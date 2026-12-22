@@ -13,6 +13,9 @@ import { mountDocuments } from './modules/documents.ts';
 import { mountTimeline } from './modules/timeline.ts';
 import { mountForecast } from './modules/forecast.ts';
 import { mountAdmin } from './modules/admin.ts';
+import { mountAuth } from './modules/auth.ts';
+import { mountScim } from './modules/scim.ts';
+import { authMiddleware } from './request-auth.ts';
 
 export function createApp(db: Db) {
   const app = new Hono<AppEnv>().basePath('/api');
@@ -26,16 +29,11 @@ export function createApp(db: Db) {
   app.notFound((c) => c.json({ error: '見つかりません。' }, 404));
   const json = async (c: Context) => { try { return await c.req.json(); } catch { throw new HttpError(400, '入力を読み取れません。'); } };
 
+  // dev: the existing x-rock-user picker. sso: opaque session cookie only (x-rock-user ignored).
+  app.use(authMiddleware(db));
+  mountAuth(app, db);
+  mountScim(app, db);
   app.get('/users', async (c) => c.json((await uc.listUsers(db)).map(({ tenant_id: _, ...u }) => u)));
-
-  // NOT real authentication: the browser says who it is. Fine for a synthetic-data trial on one machine, nothing else.
-  app.use(async (c, next) => {
-    const id = c.req.header('x-rock-user');
-    const ctx = isUuid(id) ? await uc.resolveUser(db, id) : undefined;
-    if (!ctx) throw new HttpError(401, '利用者を選んでください。');
-    c.set('ctx', ctx);
-    await next();
-  });
 
   app.get('/me', async (c) => c.json(await uc.me(db, c.var.ctx)));
   app.get('/overview', async (c) => c.json(await uc.overview(db, c.var.ctx)));

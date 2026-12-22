@@ -1,0 +1,705 @@
+import { readFileSync } from 'node:fs';
+import { inflateRawSync, inflateSync } from 'node:zlib';
+import type { Hono } from 'hono';
+import * as oidc from 'openid-client';
+import { SAML, ValidateInResponseTo, type CacheItem, type CacheProvider, type Profile } from '@node-saml/node-saml';
+import type { Db, Q } from '@rock/db';
+import { HttpError } from '../access.ts';
+import { emitEvent, recordAudit, type AuditOutcome } from '../audit.ts';
+import type { AppEnv } from '../env.ts';
+import {
+  assertSameOriginOrCsrf, authTenantId, clearSessionCookie, createSession, getAuthMode, hashSessionToken,
+  publicUrl, readSessionToken, setSessionCookie, sha256Hex,
+  type SessionRecord,
+} from '../request-auth.ts';
+
+const OIDC_TX_TTL_MINUTES = 10;
+const SAML_TX_TTL_MINUTES = 10;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function env(name: string): string | undefined {
+  const v = process.env[name];
+  return v === undefined ? undefined : v.trim();
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname === '[::1]';
+}
+
+function parseBoolEnv(raw: string | undefined, fallback: boolean): boolean {
+  if (raw === undefined || raw === '') return fallback;
+  const v = raw.toLowerCase();
+  if (['1', 'true', 'yes', 'on'].includes(v)) return true;
+  if (['0', 'false', 'no', 'off'].includes(v)) return false;
+  throw new Error('invalid boolean environment value');
+}
+
+function parseNonNegativeIntEnv(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 0) throw new Error('invalid integer environment value');
+  return n;
+}
+
+function loginSuccessRedirect(): string {
+  const raw = env('ROCK_LOGIN_SUCCESS_REDIRECT');
+  if (raw && raw.startsWith('/') && !raw.startsWith('//')) return raw;
+  return '/';
+}
+
+async function auditAuthFailure(db: Db, tenantId: string, action: string, outcome: AuditOutcome, detail: Record<string, unknown>): Promise<void> {
+  try {
+    await db.write((q) => recordAudit(q, { tenantId, userId: null }, { actorLabel: 'auth', action, objectType: 'auth', outcome, detail }));
+  } catch (e) {
+    console.error('auth audit write failed:', (e as Error).message);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// OIDC
+
+type OidcConfig = {
+  tenantId: string; issuer: string; clientId: string; clientSecret: string; scopes: string; redirectUri: string;
+};
+
+function oidcConfig(): OidcConfig {
+  const tenantId = authTenantId();
+  const issuerRaw = env('ROCK_OIDC_ISSUER');
+  const clientId = env('ROCK_OIDC_CLIENT_ID');
+  if (!issuerRaw || !clientId) throw new Error('ROCK_OIDC_ISSUER and ROCK_OIDC_CLIENT_ID are required');
+  let issuerUrl: URL;
+  try { issuerUrl = new URL(issuerRaw); } catch { throw new Error('ROCK_OIDC_ISSUER is not a URL'); }
+  if (issuerUrl.protocol !== 'https:' && !(issuerUrl.protocol === 'http:' && isLoopbackHost(issuerUrl.hostname))) {
+    throw new Error('ROCK_OIDC_ISSUER must be HTTPS (loopback HTTP is allowed for tests)');
+  }
+  const issuer = issuerRaw.replace(/\/+$/, '');
+  const clientSecret = process.env.ROCK_OIDC_CLIENT_SECRET ?? '';
+  const scopes = env('ROCK_OIDC_SCOPES') || 'openid profile email';
+  if (!scopes.split(/\s+/).includes('openid')) throw new Error('ROCK_OIDC_SCOPES must include openid');
+  const redirectUri = env('ROCK_OIDC_REDIRECT_URI') || publicUrl() + '/api/auth/oidc/callback';
+  return { tenantId, issuer, clientId, clientSecret, scopes, redirectUri };
+}
+
+async function oidcClientConfig(cfg: OidcConfig): Promise<oidc.Configuration> {
+  const execute: Array<(config: oidc.Configuration) => void> = [oidc.enableNonRepudiationChecks];
+  if (new URL(cfg.issuer).protocol === 'http:') execute.unshift(oidc.allowInsecureRequests);
+  const clientAuth = cfg.clientSecret ? oidc.ClientSecretBasic(cfg.clientSecret) : oidc.None();
+  return oidc.discovery(new URL(cfg.issuer), cfg.clientId, cfg.clientSecret || undefined, clientAuth, { execute });
+}
+
+type LinkResult =
+  | { denied: true; reason: string }
+  | { denied: false; userId: string; session: SessionRecord; linkedNow: boolean };
+
+async function linkOidcIdentity(q: Q, tenantId: string, issuer: string, subject: string, email: string, emailVerified: unknown): Promise<LinkResult> {
+  const existing = (await q(
+    `select ui.id, ui.user_id, ui.tenant_id, u.active, u.tenant_id as user_tenant
+       from rock.user_identity ui join rock.app_user u on u.id = ui.user_id
+      where ui.provider = 'oidc' and ui.issuer = $1 and ui.subject = $2`,
+    [issuer, subject],
+  )).rows[0];
+  let userId: string;
+  let linkedNow = false;
+  if (existing) {
+    if (existing.tenant_id !== tenantId || existing.user_tenant !== tenantId || !existing.active) {
+      return { denied: true, reason: 'identity_user_inactive_or_other_tenant' };
+    }
+    userId = existing.user_id;
+    await q('update rock.user_identity set last_login_at = now() where id = $1', [existing.id]);
+  } else {
+    if (!email) return { denied: true, reason: 'email_missing' };
+    // Entra does not send email_verified. An explicit false (or any non-true value) is rejected;
+    // an absent claim is accepted only for first-link email matching and documented as residual risk.
+    if (emailVerified === false || (emailVerified !== undefined && emailVerified !== true)) {
+      return { denied: true, reason: 'email_unverified' };
+    }
+    const matches = (await q(
+      'select id, active from rock.app_user where tenant_id = $1 and lower(email) = lower($2)',
+      [tenantId, email],
+    )).rows;
+    if (matches.length !== 1) return { denied: true, reason: matches.length === 0 ? 'no_matching_user' : 'ambiguous_email' };
+    if (!matches[0].active) return { denied: true, reason: 'user_inactive' };
+    userId = matches[0].id;
+    const inserted = await q(
+      `insert into rock.user_identity (tenant_id, user_id, provider, issuer, subject, email, last_login_at)
+       values ($1, $2, 'oidc', $3, $4, $5, now())
+       on conflict (provider, issuer, subject) do nothing returning id`,
+      [tenantId, userId, issuer, subject, email],
+    );
+    if (!inserted.rowCount) {
+      const again = (await q(
+        `select ui.user_id, ui.tenant_id, u.active, u.tenant_id as user_tenant
+           from rock.user_identity ui join rock.app_user u on u.id = ui.user_id
+          where ui.provider = 'oidc' and ui.issuer = $1 and ui.subject = $2`,
+        [issuer, subject],
+      )).rows[0];
+      if (!again || again.tenant_id !== tenantId || again.user_tenant !== tenantId || !again.active || again.user_id !== userId) {
+        return { denied: true, reason: 'identity_conflict' };
+      }
+    } else {
+      linkedNow = true;
+    }
+  }
+  const session = await createSession(q, { tenantId, userId, authMethod: 'oidc', provider: issuer });
+  await recordAudit(q, { tenantId, userId }, {
+    actorLabel: 'auth', action: 'auth.login', objectType: 'user_session', objectId: session.sessionId, outcome: 'success',
+    detail: { provider: 'oidc', issuer, subject, linkedNow },
+  });
+  await emitEvent(q, { tenantId, userId }, {
+    type: 'auth.login_succeeded', aggregateType: 'user', aggregateId: userId,
+    payload: { provider: 'oidc', issuer, subject },
+  });
+  return { denied: false, userId, session, linkedNow };
+}
+
+// ---------------------------------------------------------------------------
+// SAML
+
+type SamlConfig = {
+  tenantId: string; entryPoint: string; issuer: string; idpCert: string; idpIssuer: string; acsUrl: string;
+  wantAuthnResponseSigned: boolean; acceptedClockSkewMs: number;
+};
+
+function samlConfig(): SamlConfig {
+  const tenantId = authTenantId();
+  const entryPoint = env('ROCK_SAML_ENTRY_POINT');
+  const idpIssuer = env('ROCK_SAML_IDP_ISSUER');
+  if (!entryPoint || !idpIssuer) throw new Error('ROCK_SAML_ENTRY_POINT and ROCK_SAML_IDP_ISSUER are required');
+  let idpCert = process.env.ROCK_SAML_IDP_CERT ?? '';
+  const certFile = env('ROCK_SAML_IDP_CERT_FILE');
+  if (!idpCert && certFile) idpCert = readFileSync(certFile, 'utf8');
+  if (!idpCert) throw new Error('ROCK_SAML_IDP_CERT or ROCK_SAML_IDP_CERT_FILE is required');
+  if (!idpCert.includes('\n')) idpCert = idpCert.replace(/\\n/g, '\n');
+  const base = publicUrl();
+  const issuer = env('ROCK_SAML_ISSUER') || base + '/api/auth/saml/metadata';
+  const acsUrl = env('ROCK_SAML_ACS_URL') || base + '/api/auth/saml/acs';
+  const wantAuthnResponseSigned = parseBoolEnv(env('ROCK_SAML_WANT_AUTHN_RESPONSE_SIGNED'), true);
+  const acceptedClockSkewMs = parseNonNegativeIntEnv(env('ROCK_SAML_ACCEPTED_CLOCK_SKEW_MS'), 0);
+  return { tenantId, entryPoint, issuer, idpCert, idpIssuer, acsUrl, wantAuthnResponseSigned, acceptedClockSkewMs };
+}
+
+/** DB-backed node-saml cache: request IDs live in auth_transaction and are consumed with a CAS update. */
+function samlCacheProvider(db: Db, tenantId: string): CacheProvider {
+  const consume = async (key: string | null): Promise<string | null> => {
+    if (!key) return null;
+    const r = await db.write((q) => q(
+      `update rock.auth_transaction set consumed_at = now()
+        where state_hash = $1 and provider = 'saml' and tenant_id = $2 and consumed_at is null and expires_at > now()
+        returning created_at`,
+      [sha256Hex(key), tenantId],
+    ));
+    return r.rows[0] ? new Date(r.rows[0].created_at).toISOString() : null;
+  };
+  return {
+    async saveAsync(key: string, value: string): Promise<CacheItem | null> {
+      await db.write((q) => q(
+        `insert into rock.auth_transaction (tenant_id, provider, state_hash, payload, expires_at)
+         values ($1, 'saml', $2, $3::jsonb, now() + ($4::int * interval '1 minute'))
+         on conflict (state_hash) do nothing`,
+        [tenantId, sha256Hex(key), JSON.stringify({ requestId: key }), SAML_TX_TTL_MINUTES],
+      ));
+      return { value, createdAt: Date.now() };
+    },
+    async getAsync(key: string): Promise<string | null> {
+      const r = await db.read((q) => q(
+        `select created_at from rock.auth_transaction
+          where state_hash = $1 and provider = 'saml' and tenant_id = $2 and consumed_at is null and expires_at > now()`,
+        [sha256Hex(key), tenantId],
+      ));
+      return r.rows[0] ? new Date(r.rows[0].created_at).toISOString() : null;
+    },
+    async removeAsync(key: string | null): Promise<string | null> { return consume(key); },
+    async consumeAsync(key: string): Promise<string | null> { return consume(key); },
+  };
+}
+
+function makeSaml(cfg: SamlConfig, db: Db): SAML {
+  return new SAML({
+    callbackUrl: cfg.acsUrl,
+    entryPoint: cfg.entryPoint,
+    issuer: cfg.issuer,
+    idpCert: cfg.idpCert,
+    audience: cfg.issuer,
+    idpIssuer: cfg.idpIssuer,
+    validateInResponseTo: ValidateInResponseTo.always,
+    requestIdExpirationPeriodMs: SAML_TX_TTL_MINUTES * 60 * 1000,
+    wantAssertionsSigned: true,
+    wantAuthnResponseSigned: cfg.wantAuthnResponseSigned,
+    acceptedClockSkewMs: cfg.acceptedClockSkewMs,
+    cacheProvider: samlCacheProvider(db, cfg.tenantId),
+  });
+}
+
+function extractSamlRequestId(authorizeUrl: string): string | null {
+  try {
+    const u = new URL(authorizeUrl);
+    const encoded = u.searchParams.get('SAMLRequest');
+    if (!encoded) return null;
+    const raw = Buffer.from(encoded, 'base64');
+    let xml: string;
+    try { xml = inflateRawSync(raw).toString('utf8'); } catch { xml = inflateSync(raw).toString('utf8'); }
+    const m = xml.match(/\bID="([^"]+)"/);
+    return m ? m[1] : null;
+  } catch { return null; }
+}
+
+function decodeXmlEntities(value: string): string {
+  return value
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(Number(d)))
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+}
+
+function attrValue(attrs: string, name: string): string | null {
+  const dq = new RegExp('(?:^|\\s)' + name + '\\s*=\\s*"([^"]*)"');
+  const sq = new RegExp("(?:^|\\s)" + name + "\\s*=\\s*'([^']*)'");
+  const m = attrs.match(dq) || attrs.match(sq);
+  return m ? decodeXmlEntities(m[1]) : null;
+}
+
+function tagTexts(xml: string, localName: string): string[] {
+  const re = new RegExp('<(?:[A-Za-z_][\\w.-]*:)?' + localName + '\\b[^>]*>([\\s\\S]*?)<\\/(?:[A-Za-z_][\\w.-]*:)?' + localName + '>', 'g');
+  const out: string[] = [];
+  for (const m of xml.matchAll(re)) out.push(decodeXmlEntities(m[1].replace(/<[^>]+>/g, '').trim()));
+  return out;
+}
+
+function sameUrl(a: string, b: string): boolean {
+  try { return new URL(a).href === new URL(b).href; } catch { return false; }
+}
+
+type HostCheck = { ok: true } | { ok: false; reason: string };
+
+function checkSamlHost(rawXml: string, verifiedXml: string, profile: Profile, cfg: SamlConfig): HostCheck {
+  // SHA-1 signatures/digests are accepted by node-saml 5.2.0; reject them explicitly.
+  if (/(?:SignatureMethod|DigestMethod)[^>]*Algorithm="[^"]*(?:sha1|SHA1)[^"]*"/.test(rawXml)) {
+    return { ok: false, reason: 'weak_signature_algorithm' };
+  }
+  const responseTag = rawXml.match(/<(?:[A-Za-z_][\w.-]*:)?Response\b([^>]*)>/);
+  if (!responseTag) return { ok: false, reason: 'response_missing' };
+  const destination = attrValue(responseTag[1], 'Destination');
+  if (!destination || !sameUrl(destination, cfg.acsUrl)) return { ok: false, reason: 'destination_mismatch' };
+
+  const scdTags = [...verifiedXml.matchAll(/<(?:[A-Za-z_][\w.-]*:)?SubjectConfirmationData\b([^>]*)>/g)].map((m) => m[1]);
+  if (scdTags.length === 0) return { ok: false, reason: 'recipient_missing' };
+  const recipients = scdTags.map((t) => attrValue(t, 'Recipient'));
+  if (recipients.some((r) => !r || !sameUrl(r, cfg.acsUrl))) return { ok: false, reason: 'recipient_mismatch' };
+
+  if (profile.issuer !== cfg.idpIssuer) return { ok: false, reason: 'issuer_mismatch' };
+  const rawIssuers = tagTexts(rawXml, 'Issuer');
+  const verifiedIssuers = tagTexts(verifiedXml, 'Issuer');
+  if (verifiedIssuers.length === 0 || verifiedIssuers.some((i) => i !== cfg.idpIssuer)) return { ok: false, reason: 'issuer_mismatch' };
+  if (rawIssuers.some((i) => i !== cfg.idpIssuer)) return { ok: false, reason: 'issuer_mismatch' };
+
+  const audiences = tagTexts(verifiedXml, 'Audience');
+  if (!audiences.includes(cfg.issuer)) return { ok: false, reason: 'audience_mismatch' };
+
+  if (typeof profile.inResponseTo !== 'string' || !profile.inResponseTo) return { ok: false, reason: 'in_response_to_missing' };
+  const rawInResponseTo = attrValue(responseTag[1], 'InResponseTo');
+  if (rawInResponseTo && rawInResponseTo !== profile.inResponseTo) return { ok: false, reason: 'in_response_to_mismatch' };
+
+  if (typeof profile.nameID !== 'string' || !profile.nameID.trim()) return { ok: false, reason: 'missing_nameid' };
+  const nameId = profile.nameID.trim();
+  if (EMAIL_RE.test(nameId)) {
+    const attrEmail = extractAttributeEmail(profile);
+    const lowerNameId = nameId.toLowerCase();
+    // mock-idp's samlCommentInjection turns alice@example into alice@example.evil.example.
+    // node-saml returns the full concatenated NameID; reject a suffix/prefix mismatch with the signed email attribute.
+    if (attrEmail && attrEmail !== lowerNameId && (lowerNameId.startsWith(attrEmail + '.') || attrEmail.startsWith(lowerNameId + '.'))) {
+      return { ok: false, reason: 'nameid_email_mismatch' };
+    }
+  }
+  return { ok: true };
+}
+
+function extractAssertionId(verifiedXml: string): string | null {
+  const m = verifiedXml.match(/<(?:[A-Za-z_][\w.-]*:)?Assertion\b([^>]*)>/);
+  if (!m) return null;
+  return attrValue(m[1], 'ID');
+}
+
+function replayExpiry(verifiedXml: string): string {
+  const m = verifiedXml.match(/\bNotOnOrAfter\s*=\s*"([^"]+)"/);
+  if (m) {
+    const t = Date.parse(m[1]);
+    if (Number.isFinite(t) && t > Date.now()) return new Date(t).toISOString();
+  }
+  return new Date(Date.now() + 60 * 60 * 1000).toISOString();
+}
+
+function extractAttributeEmail(profile: Profile): string | null {
+  const attrs = (profile.attributes ?? {}) as Record<string, unknown>;
+  const keys = Object.keys(attrs);
+  const preferred = keys.filter((k) => {
+    const l = k.toLowerCase();
+    return l === 'email' || l === 'mail' || l === 'emailaddress' || l.endsWith('/emailaddress') || l === 'urn:oid:0.9.2342.19200300.100.1.3';
+  });
+  for (const key of preferred) {
+    const raw = attrs[key];
+    const value = Array.isArray(raw) ? raw[0] : raw;
+    if (typeof value === 'string' && EMAIL_RE.test(value.trim())) return value.trim().toLowerCase();
+  }
+  const convenience = (profile as unknown as { email?: unknown; mail?: unknown }).email ?? (profile as unknown as { mail?: unknown }).mail;
+  if (typeof convenience === 'string' && EMAIL_RE.test(convenience.trim())) return convenience.trim().toLowerCase();
+  return null;
+}
+
+function extractSamlEmail(profile: Profile): string | null {
+  const attr = extractAttributeEmail(profile);
+  if (attr) return attr;
+  if (typeof profile.nameID === 'string' && EMAIL_RE.test(profile.nameID.trim())) return profile.nameID.trim().toLowerCase();
+  return null;
+}
+
+function classifySamlError(err: unknown): string {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  if (msg.includes('invalid document signature') || msg.includes('invalid signature')) return 'invalid_signature';
+  if (msg.includes('unknown saml issuer')) return 'issuer_mismatch';
+  if (msg.includes('audience mismatch')) return 'audience_mismatch';
+  if (msg.includes('inresponseto')) return 'in_response_to_invalid';
+  if (msg.includes('not yet valid')) return 'not_yet_valid';
+  if (msg.includes('no valid subject confirmation')) return 'expired_or_subject_confirmation';
+  if (msg.includes('missing samlid') || msg.includes('missing nameid')) return 'missing_nameid';
+  if (msg.includes('status')) return 'idp_error_status';
+  return 'validation_failed';
+}
+
+async function linkSamlIdentity(q: Q, tenantId: string, issuer: string, subject: string, email: string | null, assertionId: string): Promise<LinkResult> {
+  const existing = (await q(
+    `select ui.id, ui.user_id, ui.tenant_id, u.active, u.tenant_id as user_tenant
+       from rock.user_identity ui join rock.app_user u on u.id = ui.user_id
+      where ui.provider = 'saml' and ui.issuer = $1 and ui.subject = $2`,
+    [issuer, subject],
+  )).rows[0];
+  let userId: string;
+  let linkedNow = false;
+  if (existing) {
+    if (existing.tenant_id !== tenantId || existing.user_tenant !== tenantId || !existing.active) {
+      return { denied: true, reason: 'identity_user_inactive_or_other_tenant' };
+    }
+    userId = existing.user_id;
+    await q('update rock.user_identity set last_login_at = now() where id = $1', [existing.id]);
+  } else {
+    if (!email) return { denied: true, reason: 'email_missing' };
+    const matches = (await q(
+      'select id, active from rock.app_user where tenant_id = $1 and lower(email) = lower($2)',
+      [tenantId, email],
+    )).rows;
+    if (matches.length !== 1) return { denied: true, reason: matches.length === 0 ? 'no_matching_user' : 'ambiguous_email' };
+    if (!matches[0].active) return { denied: true, reason: 'user_inactive' };
+    userId = matches[0].id;
+    const inserted = await q(
+      `insert into rock.user_identity (tenant_id, user_id, provider, issuer, subject, email, last_login_at)
+       values ($1, $2, 'saml', $3, $4, $5, now())
+       on conflict (provider, issuer, subject) do nothing returning id`,
+      [tenantId, userId, issuer, subject, email],
+    );
+    if (!inserted.rowCount) {
+      const again = (await q(
+        `select ui.user_id, ui.tenant_id, u.active, u.tenant_id as user_tenant
+           from rock.user_identity ui join rock.app_user u on u.id = ui.user_id
+          where ui.provider = 'saml' and ui.issuer = $1 and ui.subject = $2`,
+        [issuer, subject],
+      )).rows[0];
+      if (!again || again.tenant_id !== tenantId || again.user_tenant !== tenantId || !again.active || again.user_id !== userId) {
+        return { denied: true, reason: 'identity_conflict' };
+      }
+    } else {
+      linkedNow = true;
+    }
+  }
+  const session = await createSession(q, { tenantId, userId, authMethod: 'saml', provider: issuer });
+  await recordAudit(q, { tenantId, userId }, {
+    actorLabel: 'auth', action: 'auth.login', objectType: 'user_session', objectId: session.sessionId, outcome: 'success',
+    detail: { provider: 'saml', issuer, subject, assertionId, linkedNow },
+  });
+  await emitEvent(q, { tenantId, userId }, {
+    type: 'auth.login_succeeded', aggregateType: 'user', aggregateId: userId,
+    payload: { provider: 'saml', issuer, subject },
+  });
+  return { denied: false, userId, session, linkedNow };
+}
+
+// ---------------------------------------------------------------------------
+// Routes
+
+export function mountAuth(app: Hono<AppEnv>, db: Db): void {
+  app.get('/auth/oidc/login', async (c) => {
+    const tenantId = authTenantId();
+    let cfg: OidcConfig;
+    let client: oidc.Configuration;
+    try {
+      cfg = oidcConfig();
+      client = await oidcClientConfig(cfg);
+    } catch {
+      await auditAuthFailure(db, tenantId, 'auth.oidc.login_failed', 'failure', { provider: 'oidc', reason: 'configuration_or_discovery_error' });
+      return c.json({ error: 'IDプロバイダーに接続できません。' }, 503);
+    }
+    const state = oidc.randomState();
+    const nonce = oidc.randomNonce();
+    const verifier = oidc.randomPKCECodeVerifier();
+    const challenge = await oidc.calculatePKCECodeChallenge(verifier);
+    const authUrl = oidc.buildAuthorizationUrl(client, {
+      redirect_uri: cfg.redirectUri, scope: cfg.scopes, code_challenge: challenge, code_challenge_method: 'S256', state, nonce,
+    });
+    try {
+      await db.write(async (q) => {
+        await q(
+          `insert into rock.auth_transaction (tenant_id, provider, state_hash, payload, expires_at)
+           values ($1, 'oidc', $2, $3::jsonb, now() + ($4::int * interval '1 minute'))`,
+          [tenantId, sha256Hex(state), JSON.stringify({ nonce, codeVerifier: verifier, redirectUri: cfg.redirectUri, scope: cfg.scopes }), OIDC_TX_TTL_MINUTES],
+        );
+        await recordAudit(q, { tenantId, userId: null }, {
+          actorLabel: 'auth', action: 'auth.oidc.login_started', objectType: 'auth_transaction', outcome: 'success', detail: { provider: 'oidc', issuer: cfg.issuer },
+        });
+      });
+    } catch {
+      await auditAuthFailure(db, tenantId, 'auth.oidc.login_failed', 'failure', { provider: 'oidc', reason: 'transaction_store_failed' });
+      return c.json({ error: 'ログインを開始できません。' }, 503);
+    }
+    c.header('Cache-Control', 'no-store');
+    return c.redirect(authUrl.href, 302);
+  });
+
+  app.get('/auth/oidc/callback', async (c) => {
+    const tenantId = authTenantId();
+    const state = c.req.query('state') ?? '';
+    const code = c.req.query('code') ?? '';
+    const idpError = c.req.query('error');
+    if (idpError) {
+      await auditAuthFailure(db, tenantId, 'auth.oidc.login_failed', 'failure', { provider: 'oidc', reason: 'idp_error', errorCode: idpError.slice(0, 80) });
+      return c.json({ error: 'ログインに失敗しました。' }, 401);
+    }
+    if (!state || !code) {
+      await auditAuthFailure(db, tenantId, 'auth.oidc.login_failed', 'failure', { provider: 'oidc', reason: 'missing_parameters' });
+      return c.json({ error: 'ログインに失敗しました。' }, 401);
+    }
+    let cfg: OidcConfig;
+    try { cfg = oidcConfig(); } catch {
+      await auditAuthFailure(db, tenantId, 'auth.oidc.login_failed', 'failure', { provider: 'oidc', reason: 'configuration_error' });
+      return c.json({ error: 'IDプロバイダーに接続できません。' }, 503);
+    }
+    const stateHash = sha256Hex(state);
+    let tx: any;
+    try {
+      tx = await db.write(async (q) => {
+        const r = await q(
+          `update rock.auth_transaction set consumed_at = now()
+            where state_hash = $1 and provider = 'oidc' and tenant_id = $2 and consumed_at is null and expires_at > now()
+            returning id, payload`,
+          [stateHash, tenantId],
+        );
+        return r.rows[0];
+      });
+    } catch {
+      await auditAuthFailure(db, tenantId, 'auth.oidc.login_failed', 'failure', { provider: 'oidc', reason: 'transaction_store_failed' });
+      return c.json({ error: 'ログインに失敗しました。' }, 500);
+    }
+    if (!tx) {
+      let reason = 'unknown_state';
+      try {
+        const old = (await db.read((q) => q('select consumed_at, expires_at from rock.auth_transaction where state_hash = $1 and provider = $2', [stateHash, 'oidc']))).rows[0];
+        if (old) reason = old.consumed_at ? 'state_replayed' : 'state_expired';
+      } catch { /* reason stays unknown_state */ }
+      await auditAuthFailure(db, tenantId, 'auth.oidc.login_failed', 'failure', { provider: 'oidc', issuer: cfg.issuer, reason });
+      return c.json({ error: 'ログインに失敗しました。' }, 401);
+    }
+    const payload = (tx.payload ?? {}) as { nonce?: unknown; codeVerifier?: unknown; redirectUri?: unknown };
+    if (typeof payload.nonce !== 'string' || typeof payload.codeVerifier !== 'string' || typeof payload.redirectUri !== 'string') {
+      await auditAuthFailure(db, tenantId, 'auth.oidc.login_failed', 'failure', { provider: 'oidc', issuer: cfg.issuer, reason: 'transaction_payload_invalid' });
+      return c.json({ error: 'ログインに失敗しました。' }, 401);
+    }
+    let tokens: oidc.TokenEndpointResponse & oidc.TokenEndpointResponseHelpers;
+    try {
+      const client = await oidcClientConfig(cfg);
+      tokens = await oidc.authorizationCodeGrant(client, new URL(c.req.url), {
+        pkceCodeVerifier: payload.codeVerifier, expectedState: state, expectedNonce: payload.nonce, idTokenExpected: true,
+      });
+    } catch (err) {
+      const e = err as { name?: string; code?: string };
+      await auditAuthFailure(db, tenantId, 'auth.oidc.login_failed', 'failure', {
+        provider: 'oidc', issuer: cfg.issuer, reason: 'token_or_id_token_validation_failed', errorName: e.name ?? 'Error', errorCode: e.code ?? null,
+      });
+      return c.json({ error: 'ログインに失敗しました。' }, 401);
+    }
+    const claims = tokens.claims();
+    if (!claims || typeof claims.sub !== 'string' || !claims.sub || typeof claims.iss !== 'string' || claims.iss !== cfg.issuer) {
+      await auditAuthFailure(db, tenantId, 'auth.oidc.login_failed', 'failure', { provider: 'oidc', issuer: cfg.issuer, reason: 'invalid_id_token_claims' });
+      return c.json({ error: 'ログインに失敗しました。' }, 401);
+    }
+    const issuer = claims.iss;
+    const subject = claims.sub;
+    const email = typeof claims.email === 'string' ? claims.email.trim().toLowerCase() : '';
+    let linked: LinkResult;
+    try {
+      linked = await db.write((q) => linkOidcIdentity(q, tenantId, issuer, subject, email, claims.email_verified));
+    } catch (err) {
+      console.error('OIDC identity link failed:', (err as Error).message);
+      await auditAuthFailure(db, tenantId, 'auth.oidc.login_failed', 'failure', { provider: 'oidc', issuer, subject, reason: 'identity_store_failed' });
+      return c.json({ error: 'ログインに失敗しました。' }, 500);
+    }
+    if (linked.denied) {
+      await auditAuthFailure(db, tenantId, 'auth.oidc.login_failed', 'denied', { provider: 'oidc', issuer, subject, reason: linked.reason });
+      return c.json({ error: 'このアカウントではログインできません。' }, 403);
+    }
+    setSessionCookie(c, linked.session.token, linked.session.ttlSeconds);
+    c.header('Cache-Control', 'no-store');
+    return c.redirect(loginSuccessRedirect(), 302);
+  });
+
+  app.get('/auth/saml/login', async (c) => {
+    const tenantId = authTenantId();
+    let cfg: SamlConfig;
+    try { cfg = samlConfig(); } catch {
+      await auditAuthFailure(db, tenantId, 'auth.saml.login_failed', 'failure', { provider: 'saml', reason: 'configuration_error' });
+      return c.json({ error: 'SAML の設定が不足しています。' }, 503);
+    }
+    try {
+      const saml = makeSaml(cfg, db);
+      const url = await saml.getAuthorizeUrlAsync('', undefined);
+      const requestId = extractSamlRequestId(url);
+      if (!requestId) throw new Error('request id missing');
+      await db.write(async (q) => {
+        await q(
+          `update rock.auth_transaction set payload = payload || $3::jsonb
+            where state_hash = $1 and provider = 'saml' and tenant_id = $2 and consumed_at is null`,
+          [sha256Hex(requestId), tenantId, JSON.stringify({ requestId })],
+        );
+        await recordAudit(q, { tenantId, userId: null }, {
+          actorLabel: 'auth', action: 'auth.saml.login_started', objectType: 'auth_transaction', outcome: 'success', detail: { provider: 'saml', issuer: cfg.idpIssuer },
+        });
+      });
+      c.header('Cache-Control', 'no-store');
+      return c.redirect(url, 302);
+    } catch {
+      await auditAuthFailure(db, tenantId, 'auth.saml.login_failed', 'failure', { provider: 'saml', issuer: cfg.idpIssuer, reason: 'login_start_failed' });
+      return c.json({ error: 'ログインを開始できません。' }, 503);
+    }
+  });
+
+  app.post('/auth/saml/acs', async (c) => {
+    const tenantId = authTenantId();
+    let cfg: SamlConfig;
+    try { cfg = samlConfig(); } catch {
+      await auditAuthFailure(db, tenantId, 'auth.saml.login_failed', 'failure', { provider: 'saml', reason: 'configuration_error' });
+      return c.json({ error: 'ログインに失敗しました。' }, 503);
+    }
+    let form: Record<string, unknown>;
+    try { form = await c.req.parseBody(); } catch {
+      await auditAuthFailure(db, tenantId, 'auth.saml.login_failed', 'failure', { provider: 'saml', issuer: cfg.idpIssuer, reason: 'invalid_form_body' });
+      return c.json({ error: 'ログインに失敗しました。' }, 401);
+    }
+    const raw = form.SAMLResponse;
+    if (typeof raw !== 'string' || !raw) {
+      await auditAuthFailure(db, tenantId, 'auth.saml.login_failed', 'failure', { provider: 'saml', issuer: cfg.idpIssuer, reason: 'missing_saml_response' });
+      return c.json({ error: 'ログインに失敗しました。' }, 401);
+    }
+    const rawXml = Buffer.from(raw, 'base64').toString('utf8');
+    if (/<!DOCTYPE|<!ENTITY/i.test(rawXml)) {
+      await auditAuthFailure(db, tenantId, 'auth.saml.login_failed', 'failure', { provider: 'saml', issuer: cfg.idpIssuer, reason: 'doctype_or_entity_rejected' });
+      return c.json({ error: 'ログインに失敗しました。' }, 401);
+    }
+    let validation: Awaited<ReturnType<SAML['validatePostResponseAsync']>>;
+    try {
+      validation = await makeSaml(cfg, db).validatePostResponseAsync({ SAMLResponse: raw });
+    } catch (err) {
+      await auditAuthFailure(db, tenantId, 'auth.saml.login_failed', 'failure', { provider: 'saml', issuer: cfg.idpIssuer, reason: classifySamlError(err) });
+      return c.json({ error: 'ログインに失敗しました。' }, 401);
+    }
+    const profile = validation.profile;
+    if (!profile) {
+      await auditAuthFailure(db, tenantId, 'auth.saml.login_failed', 'failure', { provider: 'saml', issuer: cfg.idpIssuer, reason: 'missing_profile' });
+      return c.json({ error: 'ログインに失敗しました。' }, 401);
+    }
+    let verifiedXml: string;
+    try {
+      const getAssertionXml = (profile as unknown as { getAssertionXml?: () => string }).getAssertionXml;
+      if (typeof getAssertionXml !== 'function') throw new Error('missing getAssertionXml');
+      verifiedXml = getAssertionXml.call(profile);
+    } catch {
+      await auditAuthFailure(db, tenantId, 'auth.saml.login_failed', 'failure', { provider: 'saml', issuer: cfg.idpIssuer, reason: 'verified_assertion_unavailable' });
+      return c.json({ error: 'ログインに失敗しました。' }, 401);
+    }
+    const hostCheck = checkSamlHost(rawXml, verifiedXml, profile, cfg);
+    if (!hostCheck.ok) {
+      await auditAuthFailure(db, tenantId, 'auth.saml.login_failed', 'failure', { provider: 'saml', issuer: cfg.idpIssuer, reason: hostCheck.reason });
+      return c.json({ error: 'ログインに失敗しました。' }, 401);
+    }
+    const assertionId = extractAssertionId(verifiedXml);
+    const issuer = profile.issuer as string;
+    const subject = profile.nameID as string;
+    if (!assertionId) {
+      await auditAuthFailure(db, tenantId, 'auth.saml.login_failed', 'failure', { provider: 'saml', issuer, reason: 'missing_assertion_id' });
+      return c.json({ error: 'ログインに失敗しました。' }, 401);
+    }
+    let replayRecorded = false;
+    try {
+      replayRecorded = await db.write(async (q) => {
+        const r = await q(
+          `insert into rock.saml_replay (tenant_id, issuer, assertion_id, expires_at)
+           values ($1, $2, $3, $4::timestamptz)
+           on conflict (issuer, assertion_id) do nothing returning id`,
+          [tenantId, issuer, assertionId, replayExpiry(verifiedXml)],
+        );
+        return Boolean(r.rowCount);
+      });
+    } catch {
+      await auditAuthFailure(db, tenantId, 'auth.saml.login_failed', 'failure', { provider: 'saml', issuer, reason: 'replay_store_failed' });
+      return c.json({ error: 'ログインに失敗しました。' }, 500);
+    }
+    if (!replayRecorded) {
+      await auditAuthFailure(db, tenantId, 'auth.saml.login_failed', 'denied', { provider: 'saml', issuer, assertionId, reason: 'assertion_replayed' });
+      return c.json({ error: 'ログインに失敗しました。' }, 401);
+    }
+    const email = extractSamlEmail(profile);
+    let linked: LinkResult;
+    try {
+      linked = await db.write((q) => linkSamlIdentity(q, tenantId, issuer, subject, email, assertionId));
+    } catch (err) {
+      console.error('SAML identity link failed:', (err as Error).message);
+      await auditAuthFailure(db, tenantId, 'auth.saml.login_failed', 'failure', { provider: 'saml', issuer, subject, reason: 'identity_store_failed' });
+      return c.json({ error: 'ログインに失敗しました。' }, 500);
+    }
+    if (linked.denied) {
+      await auditAuthFailure(db, tenantId, 'auth.saml.login_failed', 'denied', { provider: 'saml', issuer, subject, reason: linked.reason });
+      return c.json({ error: 'このアカウントではログインできません。' }, 403);
+    }
+    setSessionCookie(c, linked.session.token, linked.session.ttlSeconds);
+    c.header('Cache-Control', 'no-store');
+    return c.redirect(loginSuccessRedirect(), 302);
+  });
+
+  app.post('/auth/logout', async (c) => {
+    if (getAuthMode() === 'sso') {
+      try { assertSameOriginOrCsrf(c); } catch (err) {
+        if (err instanceof HttpError) {
+          await auditAuthFailure(db, authTenantId(), 'auth.csrf_rejected', 'denied', { method: 'POST', path: '/api/auth/logout' });
+          return c.json({ error: err.message }, err.status as 400);
+        }
+        throw err;
+      }
+    }
+    const raw = readSessionToken(c);
+    if (raw) {
+      try {
+        await db.write(async (q) => {
+          const r = await q(
+            `update rock.user_session set revoked_at = now()
+              where token_hash = $1 and revoked_at is null returning id, tenant_id, user_id`,
+            [hashSessionToken(raw)],
+          );
+          if (r.rows[0]) {
+            await recordAudit(q, { tenantId: r.rows[0].tenant_id, userId: r.rows[0].user_id }, {
+              actorLabel: 'auth', action: 'auth.logout', objectType: 'user_session', objectId: r.rows[0].id, outcome: 'success', detail: {},
+            });
+          }
+        });
+      } catch (err) {
+        console.error('logout failed:', (err as Error).message);
+      }
+    }
+    clearSessionCookie(c);
+    c.header('Cache-Control', 'no-store');
+    return c.json({ ok: true });
+  });
+}

@@ -1,0 +1,207 @@
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import type { Context, MiddlewareHandler } from 'hono';
+import { getCookie, setCookie } from 'hono/cookie';
+import type { Db, Q } from '@rock/db';
+import { TENANT } from '@rock/db/seed';
+import { type Ctx, HttpError } from './access.ts';
+import { recordAudit } from './audit.ts';
+import type { AppEnv } from './env.ts';
+import { resolveUser } from './usecases.ts';
+import { isUuid } from './validation.ts';
+
+export type AuthMode = 'dev' | 'sso';
+export type SessionAuthMethod = 'oidc' | 'saml';
+
+export function getAuthMode(): AuthMode {
+  const raw = (process.env.ROCK_AUTH_MODE ?? '').trim().toLowerCase();
+  if (!raw || raw === 'dev') return 'dev';
+  if (raw === 'sso') return 'sso';
+  throw new HttpError(500, '認証モードの設定が正しくありません。');
+}
+
+/** Tenant used for SSO logins. Rock's demo has one tenant; tests may override it. */
+export function authTenantId(): string {
+  const raw = process.env.ROCK_TENANT_ID?.trim();
+  if (raw) {
+    if (!isUuid(raw)) throw new HttpError(500, 'ROCK_TENANT_ID の設定が正しくありません。');
+    return raw;
+  }
+  return TENANT;
+}
+
+/** Public origin/base used in redirect URIs, cookies and SCIM meta.location. */
+export function publicUrl(): string {
+  const raw = process.env.ROCK_PUBLIC_URL?.trim();
+  if (raw) return raw.replace(/\/+$/, '');
+  return 'http://127.0.0.1:8790';
+}
+
+export function sessionCookieName(): string {
+  return process.env.ROCK_SESSION_COOKIE?.trim() || 'rock_session';
+}
+
+export function sessionTtlSeconds(): number {
+  const raw = process.env.ROCK_SESSION_TTL_SECONDS?.trim();
+  if (!raw) return 8 * 60 * 60;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n <= 0) throw new HttpError(500, 'ROCK_SESSION_TTL_SECONDS の設定が正しくありません。');
+  return n;
+}
+
+export function secureCookies(): boolean {
+  const raw = process.env.ROCK_SESSION_COOKIE_SECURE?.trim().toLowerCase();
+  if (raw === 'true') return true;
+  if (raw === 'false') return false;
+  return publicUrl().startsWith('https://');
+}
+
+export function sha256Hex(value: string): string {
+  return createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+export function hashSessionToken(token: string): string {
+  return sha256Hex(token);
+}
+
+/** 32 random bytes (256 bits), URL-safe. Only the SHA-256 hash is stored in the database. */
+export function newOpaqueToken(bytes = 32): string {
+  return randomBytes(bytes).toString('base64url');
+}
+
+export function constantTimeEqual(a: string, b: string): boolean {
+  const ah = createHash('sha256').update(a, 'utf8').digest();
+  const bh = createHash('sha256').update(b, 'utf8').digest();
+  return timingSafeEqual(ah, bh);
+}
+
+/** Paths that are intentionally reachable without a Rock session. c.req.path includes /api. */
+export function isPublicApiPath(path: string): boolean {
+  let p = path;
+  if (p === '/api') p = '/';
+  else if (p.startsWith('/api/')) p = p.slice(4);
+  return p === '/auth' || p.startsWith('/auth/') || p === '/scim/v2' || p.startsWith('/scim/v2/');
+}
+
+export type SessionRecord = {
+  token: string;
+  sessionId: string;
+  expiresAt: Date;
+  ttlSeconds: number;
+};
+
+/** Creates a session inside the caller's transaction. The raw token is returned once and never stored. */
+export async function createSession(q: Q, opts: {
+  tenantId: string; userId: string; authMethod: SessionAuthMethod; provider: string; ttlSeconds?: number;
+}): Promise<SessionRecord> {
+  const ttlSeconds = opts.ttlSeconds ?? sessionTtlSeconds();
+  const token = newOpaqueToken(32);
+  const tokenHash = hashSessionToken(token);
+  const r = await q(
+    `insert into rock.user_session (tenant_id, user_id, token_hash, auth_method, provider, expires_at)
+     values ($1, $2, $3, $4, $5, now() + ($6::int * interval '1 second'))
+     returning id, expires_at`,
+    [opts.tenantId, opts.userId, tokenHash, opts.authMethod, opts.provider, ttlSeconds],
+  );
+  return { token, sessionId: r.rows[0].id, expiresAt: r.rows[0].expires_at, ttlSeconds };
+}
+
+export function setSessionCookie(c: Context<AppEnv>, token: string, ttlSeconds: number): void {
+  setCookie(c, sessionCookieName(), token, {
+    httpOnly: true, sameSite: 'Lax', path: '/', maxAge: ttlSeconds, secure: secureCookies(),
+  });
+}
+
+export function clearSessionCookie(c: Context<AppEnv>): void {
+  setCookie(c, sessionCookieName(), '', {
+    httpOnly: true, sameSite: 'Lax', path: '/', maxAge: 0, secure: secureCookies(),
+  });
+}
+
+export function readSessionToken(c: Context<AppEnv>): string | undefined {
+  return getCookie(c, sessionCookieName());
+}
+
+/**
+ * Resolves an opaque session token on every request. A session is valid only when
+ * its hash exists, it is neither revoked nor expired, and the linked user is active.
+ */
+export async function resolveSession(db: Db, rawToken: string | undefined): Promise<Ctx | undefined> {
+  if (!rawToken || rawToken.length < 32) return undefined;
+  const tokenHash = hashSessionToken(rawToken);
+  return db.read(async (q) => {
+    const row = (await q(
+      `select u.id, u.tenant_id, u.name, u.email, u.role_id, r.name as role_name, r.is_admin,
+         exists (select 1 from rock.sales_role c where c.parent_id = u.role_id and c.tenant_id = u.tenant_id) as manages
+         from rock.user_session s
+         join rock.app_user u on u.id = s.user_id and u.tenant_id = s.tenant_id
+         join rock.sales_role r on r.id = u.role_id and r.tenant_id = u.tenant_id
+        where s.token_hash = $1 and s.revoked_at is null and s.expires_at > now() and u.active`,
+      [tokenHash],
+    )).rows[0];
+    if (!row) return undefined;
+    const roles = ['rep', ...(row.manages ? ['manager'] : []), ...(row.is_admin ? ['admin'] : [])];
+    return { tenantId: row.tenant_id, userId: row.id, name: row.name, roleId: row.role_id, roleName: row.role_name, isAdmin: row.is_admin, roles };
+  });
+}
+
+export function isUnsafeMethod(method: string): boolean {
+  return !['GET', 'HEAD', 'OPTIONS'].includes(method.toUpperCase());
+}
+
+/**
+ * CSRF defence for cookie-authenticated state changes in SSO mode.
+ * A browser request must carry Origin equal to ROCK_PUBLIC_URL's origin.
+ * Non-browser clients may instead send X-Rock-CSRF: 1 (a custom header that a
+ * cross-site HTML form cannot set). Missing both is rejected.
+ */
+export function assertSameOriginOrCsrf(c: Context<AppEnv>): void {
+  const origin = c.req.header('origin');
+  const expected = new URL(publicUrl()).origin;
+  if (origin !== undefined) {
+    let got: string;
+    try { got = new URL(origin).origin; } catch { throw new HttpError(403, 'リクエスト元を確認できませんでした。'); }
+    if (got !== expected) throw new HttpError(403, 'リクエスト元を確認できませんでした。');
+    return;
+  }
+  if (c.req.header('x-rock-csrf') === '1') return;
+  throw new HttpError(403, 'リクエスト元を確認できませんでした。');
+}
+
+/**
+ * Request authentication middleware.
+ * - dev: the existing x-rock-user picker (GET /api/users stays public for the picker).
+ * - sso: x-rock-user is ignored; only an opaque session cookie is accepted. Public
+ *   paths are /api/auth/* and /api/scim/v2/*. Unsafe methods need Origin/CSRF.
+ */
+export function authMiddleware(db: Db): MiddlewareHandler<AppEnv> {
+  return async (c, next) => {
+    const mode = getAuthMode();
+    if (isPublicApiPath(c.req.path)) { await next(); return; }
+
+    if (mode === 'dev') {
+      if (c.req.method === 'GET' && c.req.path === '/api/users') { await next(); return; }
+      const id = c.req.header('x-rock-user');
+      const ctx = isUuid(id) ? await resolveUser(db, id) : undefined;
+      if (!ctx) throw new HttpError(401, '利用者を選んでください。');
+      c.set('ctx', ctx);
+      await next();
+      return;
+    }
+
+    const ctx = await resolveSession(db, readSessionToken(c));
+    if (!ctx) throw new HttpError(401, 'ログインしてください。');
+    if (isUnsafeMethod(c.req.method)) {
+      try { assertSameOriginOrCsrf(c); } catch (err) {
+        try {
+          await db.write((q) => recordAudit(q, { tenantId: ctx.tenantId, userId: ctx.userId }, {
+            actorLabel: 'auth', action: 'auth.csrf_rejected', objectType: 'http_request', outcome: 'denied',
+            detail: { method: c.req.method, path: c.req.path },
+          }));
+        } catch (auditErr) { console.error('CSRF audit write failed:', (auditErr as Error).message); }
+        throw err;
+      }
+    }
+    c.set('ctx', ctx);
+    await next();
+  };
+}

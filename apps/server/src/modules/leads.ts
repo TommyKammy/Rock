@@ -30,7 +30,7 @@ const LEAD_VISIBLE = `l.tenant_id = $1 and l.owner_id in (select user_id from ro
 
 const CREATE_KEYS = ['companyName', 'contactName', 'title', 'email', 'phone', 'source', 'status', 'estimatedAmount', 'notes', 'ownerId', 'custom'];
 const PATCH_KEYS = ['version', ...CREATE_KEYS];
-const CONVERT_KEYS = ['dealName', 'amount', 'closeDate', 'stage'];
+const CONVERT_KEYS = ['dealName', 'amount', 'closeDate', 'stage', 'accountId', 'contactId'];
 
 type LeadFilters = { status?: string; q?: string; ownerId?: string };
 type LeadRow = { id: string; version: number; tenant_id: string } & Record<string, any>;
@@ -253,16 +253,40 @@ export async function convertLead(db: Db, ctx: Ctx, rawId: string, body: unknown
     const closeDate = optionalDay(b.closeDate, '完了予定日');
     const stage = b.stage === undefined || b.stage === null || b.stage === '' ? 'discovery' : oneOf(b.stage, STAGES, 'ステージ');
 
-    const accountId = (await q(
-      `insert into rock.account (tenant_id, name, industry, owner_id) values ($1, $2, '', $3) returning id`,
-      [ctx.tenantId, cur.company_name, cur.owner_id],
-    )).rows[0].id as string;
-    const contactName = cur.contact_name || `${cur.company_name} 担当者`;
-    const contactId = (await q(
-      `insert into rock.contact (tenant_id, account_id, name, title, email, phone, owner_id, is_primary)
-         values ($1, $2, $3, $4, $5, $6, $7, true) returning id`,
-      [ctx.tenantId, accountId, contactName, cur.title, cur.email, cur.phone, cur.owner_id],
-    )).rows[0].id as string;
+    // Optional existing-account / existing-contact links avoid duplicating a customer when a new lead arrives.
+    const existingAccountId = b.accountId === undefined || b.accountId === null || b.accountId === '' ? null : uuid(b.accountId, '取引先');
+    const existingContactId = b.contactId === undefined || b.contactId === null || b.contactId === '' ? null : uuid(b.contactId, '担当者');
+    if (existingContactId && !existingAccountId) throw bad('既存の担当者を選ぶときは、取引先も指定してください。');
+    let accountId: string;
+    if (existingAccountId) {
+      const existing = await q('select id from rock.account where id = $1 and tenant_id = $2 and archived_at is null', [existingAccountId, ctx.tenantId]);
+      if (!existing.rowCount) throw bad('その取引先は使用できません。');
+      accountId = existingAccountId;
+    } else {
+      accountId = (await q(
+        `insert into rock.account (tenant_id, name, industry, owner_id) values ($1, $2, '', $3) returning id`,
+        [ctx.tenantId, cur.company_name, cur.owner_id],
+      )).rows[0].id as string;
+    }
+    let contactId: string;
+    if (existingContactId) {
+      // PII-bearing contacts keep layer-2 visibility: only the owner or a role above them may attach one.
+      const existing = await q(
+        `select c.id from rock.contact c
+           where c.id = $3 and c.tenant_id = $1 and c.account_id = $4 and c.archived_at is null
+             and c.owner_id in (select user_id from rock.visible_users($1, $2))`,
+        [ctx.tenantId, ctx.userId, existingContactId, accountId],
+      );
+      if (!existing.rowCount) throw bad('その担当者は、この取引先の商談に付けられません。');
+      contactId = existingContactId;
+    } else {
+      const contactName = cur.contact_name || `${cur.company_name} 担当者`;
+      contactId = (await q(
+        `insert into rock.contact (tenant_id, account_id, name, title, email, phone, owner_id, is_primary)
+           values ($1, $2, $3, $4, $5, $6, $7, true) returning id`,
+        [ctx.tenantId, accountId, contactName, cur.title, cur.email, cur.phone, cur.owner_id],
+      )).rows[0].id as string;
+    }
     const dealId = (await q(
       `insert into rock.deal (tenant_id, account_id, owner_id, name, stage, amount, close_date, primary_contact_id, next_step)
          values ($1, $2, $3, $4, $5, $6, coalesce($7::date, current_date + 30), $8, '') returning id`,
@@ -280,7 +304,7 @@ export async function convertLead(db: Db, ctx: Ctx, rawId: string, body: unknown
       [id, accountId, contactId, dealId, ctx.tenantId],
     );
 
-    const detail = { leadId: id, accountId, contactId, dealId };
+    const detail = { leadId: id, accountId, contactId, dealId, ...(existingAccountId ? { reusedAccount: true } : {}), ...(existingContactId ? { reusedContact: true } : {}) };
     await recordAudit(q, ctx, { action: 'lead.convert', objectType: 'lead', objectId: id, detail });
     await emitEvent(q, ctx, { type: 'lead.converted', aggregateType: 'lead', aggregateId: id, payload: detail });
     await emitEvent(q, ctx, {

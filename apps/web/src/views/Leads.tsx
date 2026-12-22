@@ -1,7 +1,7 @@
 import { Plus } from 'lucide-react';
 import { type FormEvent, useEffect, useState } from 'react';
 import type { ViewProps } from '@/App';
-import { type Me, api, useData } from '@/lib/api';
+import { type Account, type Me, api, useData } from '@/lib/api';
 import { STAGES, money, stageLabel, when } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { Avatar, Badge, Button, CloseButton, Empty, Field, FormFooter, Loading, Modal, SearchBox, Stale, cardClass, formOk, inputClass, selectClass, table, type Tone } from '@/ui/kit';
@@ -19,6 +19,7 @@ type ConvertedAccount = { id: string; name: string; industry: string; owner_id: 
 type ConvertedContact = { id: string; account_id: string; name: string; title: string; email: string; phone: string; owner_id: string; owner_name: string; is_primary: boolean };
 type ConvertedDeal = { id: string; name: string; account_id: string; account_name: string; owner_id: string; owner_name: string; stage: string; amount: number; close_date: string };
 type ConvertResult = { lead: Lead; account: ConvertedAccount; contact: ConvertedContact; deal: ConvertedDeal; converted: true; alreadyConverted?: true };
+type ContactOption = { id: string; account_id: string; name: string; title: string; email: string };
 
 const STATUSES: { id: LeadStatus; label: string; tone: Tone }[] = [
   { id: 'new', label: '新規', tone: 'blue' },
@@ -176,6 +177,22 @@ function LeadForm({ lead, me, onClose, onSaved }: { lead: Lead | null; me: Me; o
 
 function ConvertForm({ lead, onClose, onDone }: { lead: Lead; onClose: () => void; onDone: (r: ConvertResult) => void }) {
   const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
+  const [accounts, setAccounts] = useState<Account[] | null>(null);
+  const [accountId, setAccountId] = useState('');
+  const [contacts, setContacts] = useState<ContactOption[]>([]);
+  const [contactId, setContactId] = useState('');
+  useEffect(() => {
+    let alive = true;
+    api<Account[]>('GET', '/accounts').then((rows) => { if (alive) setAccounts(rows); }).catch(() => { if (alive) setAccounts([]); });
+    return () => { alive = false; };
+  }, []);
+  useEffect(() => {
+    let alive = true;
+    setContactId('');
+    if (!accountId) { setContacts([]); return () => { alive = false; }; }
+    api<ContactOption[]>('GET', '/contacts?accountId=' + encodeURIComponent(accountId)).then((rows) => { if (alive) setContacts(rows); }).catch(() => { if (alive) setContacts([]); });
+    return () => { alive = false; };
+  }, [accountId]);
   const submit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault(); e.stopPropagation(); const f = e.currentTarget; if (!formOk(f)) return;
     const v = new FormData(f);
@@ -184,6 +201,8 @@ function ConvertForm({ lead, onClose, onDone }: { lead: Lead; onClose: () => voi
     const amountRaw = String(v.get('amount') ?? '').trim(); if (amountRaw !== '') body.amount = Math.round(Number(amountRaw) * 10_000);
     const closeDate = String(v.get('closeDate') ?? ''); if (closeDate) body.closeDate = closeDate;
     const stage = String(v.get('stage') ?? ''); if (stage) body.stage = stage;
+    if (accountId) body.accountId = accountId;
+    if (accountId && contactId) body.contactId = contactId;
     setBusy(true); setError('');
     try { onDone(await api<ConvertResult>('POST', `/leads/${lead.id}/convert`, body)); }
     catch (x) { setError((x as Error).message); setBusy(false); }
@@ -193,10 +212,18 @@ function ConvertForm({ lead, onClose, onDone }: { lead: Lead; onClose: () => voi
       <form noValidate onSubmit={submit}>
         <div className="flex items-center justify-between px-5 pt-5 pb-4"><h2 className="text-base font-medium tracking-[-0.01em]">リードをコンバート</h2><CloseButton onClick={onClose} /></div>
         <div className="px-5 pb-4">
-          <p className="rounded-fu-md bg-fu-sunken px-3 py-2.5 text-[13px] leading-5 text-fu-body"><span className="font-medium">{lead.company_name}</span> の取引先・担当者・商談を同時に作成し、リードを「変換済み」にします。</p>
+          <p className="rounded-fu-md bg-fu-sunken px-3 py-2.5 text-[13px] leading-5 text-fu-body"><span className="font-medium">{lead.company_name}</span> の取引先・担当者・商談を用意し、リードを「変換済み」にします。既存の取引先・担当者があれば再利用できます。</p>
           <p className="mt-1.5 text-xs leading-5 text-fu-muted">空欄の項目は既定値を使います。作成後の取り消しはできません。</p>
         </div>
         <div className="grid gap-4 px-5 pb-5 sm:grid-cols-2">
+          <div className="sm:col-span-2">
+            <Field label="既存の取引先に紐づける（任意）">{(p) => <select {...p} name="accountId" value={accountId} onChange={(e) => setAccountId(e.target.value)} className={inputClass}><option value="">新しい取引先を作成</option>{(accounts ?? []).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}</select>}</Field>
+            <p className="mt-1.5 text-xs leading-5 text-fu-muted">既存の取引先を選ぶと、リードの会社名で取引先を新規作成しません。</p>
+          </div>
+          {accountId && <div className="sm:col-span-2">
+            <Field label="既存の担当者を選ぶ（任意）">{(p) => <select {...p} name="contactId" value={contactId} onChange={(e) => setContactId(e.target.value)} className={inputClass}><option value="">リードの連絡先から新規作成</option>{contacts.map((c) => <option key={c.id} value={c.id}>{c.name}{c.title ? `（${c.title}）` : ''}</option>)}</select>}</Field>
+            <p className="mt-1.5 text-xs leading-5 text-fu-muted">選べるのは、自分または部下が担当するこの取引先の担当者です。未選択ならリードの連絡先から新しく作成します。</p>
+          </div>}
           <div className="sm:col-span-2"><Field label="商談名（任意）">{(p) => <input {...p} name="dealName" maxLength={100} placeholder={`${lead.company_name} 案件`} className={inputClass} />}</Field></div>
           <Field label="金額（万円・任意）" error="0 以上の数字を入力してください。">{(p) => <input {...p} name="amount" type="number" min={0} max={100_000_000} step="any" inputMode="decimal" placeholder={String(lead.estimated_amount / 10_000)} className={inputClass} />}</Field>
           <Field label="完了予定日（任意）">{(p) => <input {...p} name="closeDate" type="date" className={inputClass} />}</Field>

@@ -1,8 +1,9 @@
-import { Building2, Contact as ContactIcon, LineChart, ListTodo, type LucideIcon, Mountain, Plus, Receipt, Settings as SettingsIcon, SquareKanban, Table2, Target, TrendingUp } from 'lucide-react';
+import { Building2, Contact as ContactIcon, LineChart, ListTodo, type LucideIcon, Mountain, Plus, Receipt, Search as SearchIcon, Settings as SettingsIcon, SquareKanban, Table2, Target, TrendingUp } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { type Me, type Person, api, currentUser, switchUser, useData } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { Avatar, Button, cardClass, selectClass } from '@/ui/kit';
+import { GlobalSearch } from '@/ui/GlobalSearch';
 import { Accounts } from '@/views/Accounts';
 import { Board } from '@/views/Board';
 import { DealDrawer } from '@/views/DealDrawer';
@@ -93,6 +94,7 @@ function Shell({ pick, sso, onLogout }: { pick: (id: string | null) => void; sso
   const [me, setMe] = useState<Me>(); const [failed, setFailed] = useState('');
   const [page, setPage] = useState<PageId | null>(fromHash());
   const [deal, setDeal] = useState<string | null>(null); const [creating, setCreating] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
   const [owner, setOwner] = useState(''); const [rev, setRev] = useState(0);
   const [toast, setToast] = useState<{ m: string; bad?: boolean; n: number } | null>(null);
   const say = useCallback((m: string, bad?: boolean) => setToast((t) => ({ m, bad, n: (t?.n ?? 0) + 1 })), []);
@@ -132,6 +134,7 @@ function Shell({ pick, sso, onLogout }: { pick: (id: string | null) => void; sso
         <header className="mb-5 flex flex-wrap items-center justify-between gap-3">
           <div><h1 className="text-xl leading-7 font-medium tracking-[-0.02em]">{PAGES[at].label}</h1><p className="text-[13px] text-fu-muted">{PAGES[at].note}</p></div>
           <div className="flex flex-wrap items-center gap-2">
+            <Button onClick={() => setSearchOpen(true)}><SearchIcon />検索</Button>
             {me.isManager && (at === 'board' || at === 'deals') && (
               <select aria-label="担当者で絞り込む" value={owner} onChange={(e) => setOwner(e.target.value)} className={selectClass}>
                 <option value="">担当者：全員</option>{me.team.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
@@ -144,6 +147,7 @@ function Shell({ pick, sso, onLogout }: { pick: (id: string | null) => void; sso
       </main>
       {creating && <NewDeal me={me} say={say} onClose={() => setCreating(false)} onCreated={(id) => { setCreating(false); changed(); setDeal(id); }} />}
       {deal && <DealDrawer key={deal} id={deal} me={me} changed={changed} say={say} onClose={() => setDeal(null)} />}
+      {searchOpen && <GlobalSearch onClose={() => setSearchOpen(false)} onOpenDeal={(id) => { setSearchOpen(false); setDeal(id); }} onGo={(p) => { setSearchOpen(false); location.hash = '#/' + p; }} />}
       <div ref={toastBox} popover="manual" role="status" aria-live="polite" className="pointer-events-none fixed inset-x-0 top-auto bottom-5 mx-auto my-0 w-fit bg-transparent p-2">
         {toast && <p key={toast.n} className={cn('rounded-fu-md border px-4 py-2.5 text-sm font-medium shadow-fu-overlay', toast.bad ? 'border-fu-negative/20 bg-fu-negative-soft text-fu-negative-text' : 'border-fu-line bg-fu-surface text-fu-ink')}>{toast.m}</p>}
       </div>

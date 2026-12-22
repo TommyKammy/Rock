@@ -766,3 +766,77 @@ test('コンバート: 同時リクエストでも作成は一度だけ、片方
   const row = (await rows('select status, version, converted_account_id, converted_contact_id, converted_deal_id from rock.lead where id = $1', [lead.id]))[0];
   assert.deepEqual([row.status, row.version, row.converted_account_id, row.converted_contact_id, row.converted_deal_id], ['converted', lead.version + 1, created.body.account.id, created.body.contact.id, created.body.deal.id]);
 });
+
+test('コンバート: 既存の取引先・担当者を再利用でき、重複作成を防ぐ（検証失敗は無書込）', async () => {
+  const acc = await call(USER.aoki, 'POST', '/accounts', { name: '既存再利用商会', industry: '製造業', phone: '03-1234-5678' });
+  assert.equal(acc.status, 201, JSON.stringify(acc.body));
+  const contact = await call(USER.aoki, 'POST', '/contacts', { accountId: acc.body.id, name: '既存 花子', title: '購買課長', email: 'existing.hanako@example.test' });
+  assert.equal(contact.status, 201, JSON.stringify(contact.body));
+  const otherAcc = await call(USER.aoki, 'POST', '/accounts', { name: '別取引先商会' });
+  assert.equal(otherAcc.status, 201, JSON.stringify(otherAcc.body));
+  const otherContact = await call(USER.aoki, 'POST', '/contacts', { accountId: otherAcc.body.id, name: '別取引先 担当者' });
+  assert.equal(otherContact.status, 201, JSON.stringify(otherContact.body));
+
+  // Both account and contact reused: only a deal is added.
+  const before = await counts();
+  const lead = await newLead(USER.aoki, { companyName: '既存再利用商会', contactName: 'リード側の別担当者', title: '部長', email: 'lead.contact@example.test', estimatedAmount: 2_000_000 });
+  const out = await call(USER.aoki, 'POST', `/leads/${lead.id}/convert`, { accountId: acc.body.id, contactId: contact.body.id, stage: 'proposal' });
+  assert.equal(out.status, 201, JSON.stringify(out.body));
+  assert.deepEqual([out.body.account.id, out.body.account.name, out.body.account.industry], [acc.body.id, '既存再利用商会', '製造業']);
+  assert.deepEqual([out.body.contact.id, out.body.contact.name, out.body.contact.email], [contact.body.id, '既存 花子', 'existing.hanako@example.test']);
+  assert.deepEqual([out.body.deal.account_id, out.body.deal.account_name, out.body.deal.primary_contact_id, out.body.deal.stage], [acc.body.id, '既存再利用商会', contact.body.id, 'proposal']);
+  const after = await counts();
+  assert.equal(after.accounts, before.accounts, 'no account created');
+  assert.equal(after.contacts, before.contacts, 'no contact created');
+  assert.equal(after.deals, before.deals + 1, 'exactly one deal created');
+  const audit = (await auditRows('lead.convert', 'success', lead.id))[0];
+  assert.equal(audit.detail.accountId, acc.body.id);
+  assert.equal(audit.detail.contactId, contact.body.id);
+  assert.equal(audit.detail.reusedAccount, true);
+  assert.equal(audit.detail.reusedContact, true);
+  assert.equal((await get(USER.aoki, '/contacts/' + contact.body.id)).id, contact.body.id, 'original contact is untouched');
+
+  // Existing account only: a new contact is created under that account from the lead, no new account.
+  const before2 = await counts();
+  const lead2 = await newLead(USER.aoki, { companyName: '既存再利用商会', contactName: '追加 担当者', title: '課長', email: 'new.contact@example.test', phone: '03-0000-0002', estimatedAmount: 900_000 });
+  const out2 = await call(USER.aoki, 'POST', `/leads/${lead2.id}/convert`, { accountId: acc.body.id });
+  assert.equal(out2.status, 201, JSON.stringify(out2.body));
+  assert.equal(out2.body.account.id, acc.body.id);
+  assert.notEqual(out2.body.contact.id, contact.body.id);
+  assert.deepEqual([out2.body.contact.account_id, out2.body.contact.name, out2.body.contact.email, out2.body.contact.owner_id], [acc.body.id, '追加 担当者', 'new.contact@example.test', USER.aoki]);
+  assert.equal(out2.body.deal.account_id, acc.body.id);
+  assert.equal(out2.body.deal.primary_contact_id, out2.body.contact.id);
+  const after2 = await counts();
+  assert.equal(after2.accounts, before2.accounts);
+  assert.equal(after2.contacts, before2.contacts + 1);
+  assert.equal(after2.deals, before2.deals + 1);
+  assert.equal((await auditRows('lead.convert', 'success', lead2.id))[0].detail.reusedContact, undefined);
+
+  // Another rep's contact is not visible to aoki, even though accounts are tenant-shared.
+  const fAcc = await call(USER.fujino, 'POST', '/accounts', { name: '藤野専用商会' });
+  assert.equal(fAcc.status, 201, JSON.stringify(fAcc.body));
+  const fContact = await call(USER.fujino, 'POST', '/contacts', { accountId: fAcc.body.id, name: '藤野専用 先方' });
+  assert.equal(fContact.status, 201, JSON.stringify(fContact.body));
+
+  // Validation failures create nothing and leave the lead open.
+  const guarded = await newLead(USER.aoki, { companyName: '再利用検証商会', estimatedAmount: 500_000 });
+  const beforeBad = await counts();
+  const bads: [string, Record<string, unknown>][] = [
+    ['contact without account', { contactId: contact.body.id }],
+    ['missing account', { accountId: MISSING }],
+    ['malformed account', { accountId: 'not-a-uuid' }],
+    ['malformed contact', { accountId: acc.body.id, contactId: 'bad' }],
+    ['contact belongs to another account', { accountId: acc.body.id, contactId: otherContact.body.id }],
+    ['peer private contact', { accountId: fAcc.body.id, contactId: fContact.body.id }],
+  ];
+  for (const [label, body] of bads) {
+    const bad = await call(USER.aoki, 'POST', `/leads/${guarded.id}/convert`, body);
+    assert.equal(bad.status, 422, label + ': ' + JSON.stringify(bad.body));
+  }
+  assert.deepEqual(await counts(), beforeBad, 'failed reuse validation writes nothing');
+  assert.equal((await get(USER.aoki, '/leads/' + guarded.id)).status, 'new');
+  // The manager can see fujino's contact (layer 2) and convert the guarded lead using it.
+  const byManager = await call(USER.east, 'POST', `/leads/${guarded.id}/convert`, { accountId: fAcc.body.id, contactId: fContact.body.id });
+  assert.equal(byManager.status, 201, JSON.stringify(byManager.body));
+  assert.deepEqual([byManager.body.account.id, byManager.body.contact.id], [fAcc.body.id, fContact.body.id]);
+});

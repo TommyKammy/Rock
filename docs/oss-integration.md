@@ -304,3 +304,18 @@ Phase 1 のうち組織・通知・目標・レビュー/分析を追加し、Ph
 **検証**：`pnpm typecheck`・`pnpm build` 成功、`pnpm test` **176 tests / 176 pass / 0 fail**（DB 5 + サーバー171）。デモDBは001〜009のまま（新規移行なし）、最新サーバーを再起動。議事録アシスタントUIの実ブラウザ操作、外部MCPクライアント（Claude Desktop等）からの接続通しは未実施。
 
 **未実装・判断待ち**：SCIMグループのロール反映（顧客IdPのグループ設計待ち）、外部LLMプロバイダを使うAI議事録要約/更新案（同意・データ越境・実績評価待ち）、業種テンプレート、外部カレンダー/メール連携。
+
+## 15. 追加実装（2026-12-23 第6ラウンド、SCIMグループのロール同期）
+
+- `b3a37e0` **オプトインのSCIMグループ→Rockロール同期**
+  - migration 010: `rock.app_user.scim_role_synced` と `rock.scim_settings`（テナント単位、既定 `role_sync_enabled = false`、RLS付き）。
+  - 既存のSCIM Groups API（作成・PUT・PATCH・削除）は維持し、管理API `GET/PUT /api/admin/scim-settings` を追加（管理者のみ、拒否は監査）。同期無効時は従来どおりグループの `role_id` 記録のみで、利用者のロールは変えない。
+  - 同期有効時：SCIMグループの `displayName` と完全一致する管理者以外のロール（ロール名＝グループ名）をメンバーへ適用。対象はグループ作成・メンバー追加/削除・グループ更新/削除および同期有効化時の既存メンバー。ロール変更時はセッションを失効させ、監査ログ `scim.role_sync` と outbox `user.updated`（source=scim）を記録。
+  - 複数のマッピング済みグループに所属してロールが競合する利用者は変更せず、監査ログ `scim.role_sync_conflict`（failure）を記録。同期で付与した利用者が対象グループから外れた場合はSCIM既定ロール（`ROCK_SCIM_DEFAULT_ROLE_ID`、未設定なら末端の非管理者ロール）へ戻す。
+  - 管理者がUI/APIで手動ロール変更した場合は `scim_role_synced` を解除し、以後のグループ変更で自動的に上書き・戻しをしない。同期を無効化しても既存の同期済みロールは維持し、以後のイベントでは変更しない。
+  - Settingsの管理者パネルにSCIMロール同期の設定UI（既定無効、確認ダイアログ付きの有効/無効切替、対応ロールと一致グループの表示）を追加。
+  - テスト: `apps/server/test/scim.test.ts` に1件追加（計7件）。同期無効時の非変更、有効化時の既存メンバー適用、PATCHでの追加/削除による付与・既定ロールへの戻し・セッション失効、複数グループ競合の監査、手動ロール変更の優先、無効化後の非変更、管理者限定・拒否監査を検証。既存のEntra/Okta conformanceも全合格。
+
+**検証**：`pnpm typecheck`・`pnpm build` 成功、`pnpm test` **177 tests / 177 pass / 0 fail**（DB 5 + サーバー172）。デモDB `rock_mvp` はデータ保持で001〜010まで移行済み、最新サーバーを再起動。SCIMロール同期UIの実ブラウザ通し、実IdP（Entra/Okta実環境）でのグループ同期通しは未実施（mock-idp conformanceまで）。
+
+**判断待ちで未実装のまま**：外部カレンダー/メール連携、外部LLMプロバイダによるAI議事録要約、業種テンプレート（実顧客のアカウント・同意・実績データ待ち）。

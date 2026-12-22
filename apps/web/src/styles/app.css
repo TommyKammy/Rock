@@ -1,0 +1,33 @@
+@import "tailwindcss";
+@import "./loopo.css";
+@import "@fontsource-variable/geist";
+
+:root { --fu-font: "Geist Variable", "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", ui-sans-serif, system-ui, sans-serif; }
+
+@layer base {
+  html { background: var(--fu-page); color: var(--fu-ink); font-family: var(--fu-font); font-feature-settings: "palt"; color-scheme: light; }
+  body { margin: 0; min-width: 320px; }
+  button:not(:disabled), select, summary { cursor: pointer; }
+  button:disabled { cursor: not-allowed; opacity: .45; }
+  :focus-visible { outline: 2px solid var(--fu-accent); outline-offset: 2px; }
+  ::placeholder { color: var(--fu-muted); opacity: 1; }
+  .lucide { width: 1rem; height: 1rem; flex-shrink: 0; stroke-width: 1.6; }
+}
+
+/* The part of an amount that has stopped moving */
+@utility hatch { background: repeating-linear-gradient(45deg, color-mix(in srgb, var(--fu-negative) 45%, transparent) 0 2px, var(--fu-negative-soft) 2px 7px); }
+
+/* The browser's own arrow sticks to the edge of a rounded select */
+select {
+  appearance: none; padding-right: 2rem; background-repeat: no-repeat; background-position: right .7rem center;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' fill='none' stroke='%236b6b6b' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m3 4.5 3 3 3-3'/%3E%3C/svg%3E");
+}
+
+dialog { max-width: none; max-height: none; border: 0; padding: 0; color: inherit; }
+dialog::backdrop { background: var(--fu-scrim); }
+html:has(dialog[open]) { overflow: hidden; }
+html.dragging, html.dragging * { cursor: grabbing !important; user-select: none; -webkit-user-select: none; }
+@media (prefers-reduced-motion: no-preference) {
+  dialog.drawer[open] { animation: slide .18s ease-out; }
+  @keyframes slide { from { transform: translateX(24px); opacity: 0; } }
+}

@@ -1,0 +1,87 @@
+import { ArrowRight, Phone, StickyNote, Users } from 'lucide-react';
+import { type FormEvent, useEffect, useRef, useState } from 'react';
+import { type ApiError, type DealDetail, type Me, type Stage, api } from '@/lib/api';
+import { STAGES, change, money, when } from '@/lib/format';
+import { cn } from '@/lib/utils';
+import { Avatar, Badge, Button, CloseButton, Field, Modal, Segments, Tile, formOk, inputClass } from '@/ui/kit';
+
+const NOTE = { note: ['メモ', StickyNote], call: ['電話', Phone], meeting: ['面談', Users] } as const;
+
+export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: Me; onClose: () => void; changed: () => void; say: (m: string, bad?: boolean) => void }) {
+  const [deal, setDeal] = useState<DealDetail>(); const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
+  const [fresh, setFresh] = useState(0); // a new key resets the form after a save or a reload
+  const [kind, setKind] = useState<keyof typeof NOTE>('note'); const [note, setNote] = useState('');
+  const form = useRef<HTMLFormElement>(null);
+  const load = () => api<DealDetail>('GET', `/deals/${id}`).then((d) => { setDeal(d); setFresh((x) => x + 1); }, (e) => setError(e.message));
+  useEffect(() => { void load(); }, []);
+
+  const edits = () => {
+    const f = form.current; if (!f || !deal) return {};
+    const v = new FormData(f); const out: Record<string, unknown> = {};
+    const put = (k: string, now: unknown, was: unknown) => { if (now !== was) out[k] = now; };
+    put('name', String(v.get('name')).trim(), deal.name); put('amount', Math.round(Number(v.get('amount')) * 10_000), deal.amount);
+    put('closeDate', v.get('closeDate'), deal.close_date); put('nextStep', String(v.get('nextStep')).trim(), deal.next_step);
+    if (v.get('ownerId')) put('ownerId', v.get('ownerId'), deal.owner_id);
+    return out;
+  };
+  const unsaved = () => Object.keys(edits()).length > 0 || note.trim() !== '';
+  const canClose = () => { if (!unsaved()) return true; setError('保存していない内容があります。保存するか、「破棄して閉じる」を押してください。'); return false; };
+  const run = async (fn: () => Promise<DealDetail>, done: string) => {
+    setBusy(true); setError('');
+    try { const d = await fn(); setDeal(d); changed(); say(done); return true; }
+    catch (e) { setError((e as Error).message + ((e as ApiError).status === 409 ? '（「読み直す」を押すと、入力中の内容は消えます）' : '')); return false; }
+    finally { setBusy(false); }
+  };
+  const save = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault(); if (!deal || !formOk(e.currentTarget)) return;
+    const b = edits(); if (!Object.keys(b).length) { say('変更はありません。'); return; }
+    if (await run(() => api('PATCH', `/deals/${id}`, { version: deal.version, ...b }), '保存しました。')) setFresh((x) => x + 1);
+  };
+  const setStage = (stage: Stage) => deal && stage !== deal.stage && run(() => api('PATCH', `/deals/${id}`, { version: deal.version, stage }), `${STAGES.find((s) => s.id === stage)!.label}に移しました。`);
+  const addNote = async (e: FormEvent) => { e.preventDefault(); if (!note.trim()) return; if (await run(() => api('POST', `/deals/${id}/notes`, { kind, body: note }), '記録しました。')) setNote(''); };
+
+  return (
+    <Modal drawer label={deal ? `商談 ${deal.name}` : '商談'} onClose={onClose} canClose={canClose}>
+      <div className="flex h-full flex-col">
+        <header className="flex items-start gap-3 border-b border-fu-line px-5 py-4">
+          <div className="min-w-0 flex-1">
+            <p className="text-xs text-fu-muted">{deal?.account_name ?? ' '}</p><h2 className="text-lg leading-6 font-medium tracking-[-0.02em]">{deal?.name ?? '読み込んでいます…'}</h2>
+            {deal && <p className="mt-2 flex flex-wrap items-center gap-2 text-[13px] text-fu-body"><Avatar id={deal.owner_id} name={deal.owner_name} />{deal.owner_name}<span className="font-medium text-fu-ink">{money(deal.amount)}</span>{deal.is_stalled && <Badge tone="red">{deal.quiet_days}日動きなし</Badge>}{deal.is_overdue && <Badge tone="yellow">完了予定日を超過</Badge>}</p>}
+          </div>
+          <CloseButton onClick={() => { if (canClose()) onClose(); }} />
+        </header>
+        {error && <div role="alert" className="flex items-center gap-2 bg-fu-negative-soft px-5 py-2.5 text-[13px] text-fu-negative-text"><span className="flex-1">{error}</span>{deal && error.includes('読み直') && <Button size="sm" onClick={() => { setError(''); void load(); }}>読み直す</Button>}{deal && error.includes('破棄') && <Button size="sm" onClick={onClose}>破棄して閉じる</Button>}</div>}
+        {deal && (
+          <div className="flex-1 overflow-y-auto px-5 py-4">
+            <div role="group" aria-label="ステージ" className="grid grid-cols-3 gap-1.5 sm:grid-cols-6">{STAGES.map((s) => (
+              <button key={s.id} type="button" disabled={busy} aria-pressed={deal.stage === s.id} onClick={() => setStage(s.id)} className={cn('h-8 rounded-full border px-1 text-xs font-medium whitespace-nowrap', deal.stage === s.id ? 'border-fu-accent/50 bg-fu-accent-soft text-fu-accent-text' : 'border-fu-line-strong bg-fu-surface text-fu-body hover:bg-fu-hover')}>{s.label}</button>
+            ))}</div>
+
+            <form onSubmit={addNote} className="mt-5">
+              <div className="mb-2 flex items-center justify-between"><h3 className="text-sm font-medium">活動を記録</h3><Segments label="種類" value={kind} onChange={setKind} options={(Object.keys(NOTE) as (keyof typeof NOTE)[]).map((k) => { const [label, Icon] = NOTE[k]; return { id: k, label: <><Icon className="size-3.5" />{label}</> }; })} /></div>
+              <textarea aria-label="活動の内容" value={note} onChange={(e) => setNote(e.target.value)} maxLength={2000} rows={3} placeholder="話した内容や、分かったこと" className={cn(inputClass, 'block h-auto resize-y py-2 leading-5')} />
+              <div className="mt-2 flex justify-end"><Button type="submit" disabled={busy || !note.trim()}>記録する</Button></div>
+            </form>
+
+            <form key={fresh} ref={form} noValidate onSubmit={save} className="mt-3 grid grid-cols-2 gap-x-3 gap-y-4 border-t border-fu-line pt-4">
+              <div className="col-span-2"><Field label="次の一手">{(p) => <input {...p} name="nextStep" maxLength={200} defaultValue={deal.next_step} placeholder="例：木曜に見積の前提を電話で確認" className={inputClass} />}</Field></div>
+              <Field label="金額（万円）" error="0 以上の数字を入力してください。">{(p) => <input {...p} name="amount" type="number" required min={0} max={100_000_000} step="any" inputMode="decimal" defaultValue={deal.amount / 10_000} className={inputClass} />}</Field>
+              <Field label="完了予定日" error="日付を入力してください。">{(p) => <input {...p} name="closeDate" type="date" required defaultValue={deal.close_date} className={inputClass} />}</Field>
+              <div className={me.isManager ? '' : 'col-span-2'}><Field label="商談名" error="商談名を入力してください。">{(p) => <input {...p} name="name" required maxLength={100} pattern=".*\S.*" defaultValue={deal.name} className={inputClass} />}</Field></div>
+              {me.isManager && <Field label="担当者">{(p) => <select {...p} name="ownerId" defaultValue={deal.owner_id} className={inputClass}>{me.team.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}</select>}</Field>}
+              <div className="col-span-2 flex justify-end"><Button type="submit" variant="primary" disabled={busy}>変更を保存</Button></div>
+            </form>
+
+            <h3 className="mt-3 border-t border-fu-line pt-4 text-sm font-medium">これまでの経緯</h3>
+            <ol className="mt-1">{deal.events.map((e) => { const icon = e.kind in NOTE ? NOTE[e.kind as keyof typeof NOTE][1] : ArrowRight; return (
+              <li key={e.id} className="flex gap-3 border-b border-fu-line py-3 last:border-0">
+                <Tile icon={icon} />
+                <div className="min-w-0 flex-1"><p className="text-[13px] leading-5 break-words whitespace-pre-wrap">{e.kind in NOTE ? e.body : change(e.kind, e.old_value, e.new_value)}</p><p className="mt-0.5 text-xs text-fu-muted">{e.actor}・{when(e.created_at)}</p></div>
+              </li>
+            ); })}</ol>
+          </div>
+        )}
+      </div>
+    </Modal>
+  );
+}

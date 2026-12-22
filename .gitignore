@@ -1,0 +1,10 @@
+node_modules/
+dist/
+
+# run output, screenshots, scratch: never committed
+.local/
+
+# personal settings
+.env*
+.claude/
+.DS_Store

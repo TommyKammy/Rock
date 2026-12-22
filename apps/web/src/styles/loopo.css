@@ -1,0 +1,87 @@
+/* Design tokens of Loopo, the free (MIT) design system of Ingot UI: https://ingotui.com
+   Light values only, and only the ones this app uses. Licence notice: THIRD_PARTY_NOTICES.md */
+:root {
+  --fu-page: #f5f5f5;
+  --fu-surface: #ffffff;
+  --fu-sunken: #fafafa;
+  --fu-hover: #f4f4f5;
+  --fu-line: #ececec;
+  --fu-line-strong: #e1e1e1;
+  --fu-ink: #202020;
+  --fu-body: #2d2d2d;
+  --fu-muted: #6b6b6b; /* Loopo has #747474; darker here so small text also passes 4.5:1 on the page colour */
+  --fu-accent: #fd4b23;
+  --fu-accent-soft: #fff1ed;
+  --fu-accent-ink: #ffffff;
+  --fu-accent-text: #c2361a;
+  --fu-accent-grad: linear-gradient(180deg, #fd6a48 0%, #fd4b23 100%);
+  --fu-primary-grad: linear-gradient(180deg, #838383 0%, #2d2d2d 100%);
+  --fu-series-2: #4d98fe;
+  --fu-positive: #18b170;
+  --fu-positive-soft: #ebf8f2;
+  --fu-positive-text: #0f7d4f;
+  --fu-negative: #e5484d;
+  --fu-negative-soft: #fdeeee;
+  --fu-negative-text: #c4282e;
+  --fu-warning: #d99a06;
+  --fu-warning-soft: #fdf6e3;
+  --fu-warning-text: #8a6000;
+  --fu-selected: #ececed;
+  --fu-track: #f4f4f5;
+  --fu-scrim: rgb(13 13 18 / 0.32);
+  --fu-tint-1: #ffe3d9;
+  --fu-tint-2: #dce9ff;
+  --fu-tint-3: #ffe1ee;
+  --fu-tint-4: #fdf1c9;
+  --fu-tint-5: #dff5ea;
+  --fu-radius-xs: 6px;
+  --fu-radius-sm: 8px;
+  --fu-radius-md: 10px;
+  --fu-radius-lg: 14px;
+  --fu-radius-xl: 22px;
+  --fu-shadow-card: 0 1px 4px rgb(0 0 0 / 0.05);
+  --fu-shadow-overlay: 0 16px 32px -12px rgb(13 13 18 / 0.12), 0 1px 2px rgb(13 13 18 / 0.05);
+  --fu-shadow-button: 0 9px 8px rgb(0 0 0 / 0.04), inset 0 1px 0 rgb(255 255 255 / 0.18);
+}
+
+@theme inline {
+  --color-fu-page: var(--fu-page);
+  --color-fu-surface: var(--fu-surface);
+  --color-fu-sunken: var(--fu-sunken);
+  --color-fu-hover: var(--fu-hover);
+  --color-fu-line: var(--fu-line);
+  --color-fu-line-strong: var(--fu-line-strong);
+  --color-fu-ink: var(--fu-ink);
+  --color-fu-body: var(--fu-body);
+  --color-fu-muted: var(--fu-muted);
+  --color-fu-accent: var(--fu-accent);
+  --color-fu-accent-soft: var(--fu-accent-soft);
+  --color-fu-accent-ink: var(--fu-accent-ink);
+  --color-fu-accent-text: var(--fu-accent-text);
+  --color-fu-series-2: var(--fu-series-2);
+  --color-fu-positive: var(--fu-positive);
+  --color-fu-positive-soft: var(--fu-positive-soft);
+  --color-fu-positive-text: var(--fu-positive-text);
+  --color-fu-negative: var(--fu-negative);
+  --color-fu-negative-soft: var(--fu-negative-soft);
+  --color-fu-negative-text: var(--fu-negative-text);
+  --color-fu-warning: var(--fu-warning);
+  --color-fu-warning-soft: var(--fu-warning-soft);
+  --color-fu-warning-text: var(--fu-warning-text);
+  --color-fu-selected: var(--fu-selected);
+  --color-fu-track: var(--fu-track);
+  --color-fu-scrim: var(--fu-scrim);
+  --color-fu-tint-1: var(--fu-tint-1);
+  --color-fu-tint-2: var(--fu-tint-2);
+  --color-fu-tint-3: var(--fu-tint-3);
+  --color-fu-tint-4: var(--fu-tint-4);
+  --color-fu-tint-5: var(--fu-tint-5);
+  --radius-fu-xs: var(--fu-radius-xs);
+  --radius-fu-sm: var(--fu-radius-sm);
+  --radius-fu-md: var(--fu-radius-md);
+  --radius-fu-lg: var(--fu-radius-lg);
+  --radius-fu-xl: var(--fu-radius-xl);
+  --shadow-fu-card: var(--fu-shadow-card);
+  --shadow-fu-overlay: var(--fu-shadow-overlay);
+  --shadow-fu-button: var(--fu-shadow-button);
+}

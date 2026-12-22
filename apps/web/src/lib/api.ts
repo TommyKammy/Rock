@@ -1,0 +1,60 @@
+import { useCallback, useEffect, useState } from 'react';
+
+export type Stage = 'contact' | 'discovery' | 'proposal' | 'negotiation' | 'won' | 'lost';
+export type Person = { id: string; name: string; role: string };
+export type Me = { user: Person; team: Person[]; isManager: boolean; stallDays: number };
+export type Deal = {
+  id: string; name: string; account_id: string; account_name: string; owner_id: string; owner_name: string; stage: Stage; amount: number;
+  close_date: string; next_step: string; stage_since: string; touched_at: string; version: number;
+  is_open: boolean; is_stalled: boolean; is_overdue: boolean; quiet_days: number;
+};
+export type DealEvent = { id: number; kind: string; body: string; old_value: string | null; new_value: string | null; created_at: string; actor: string };
+export type DealDetail = Deal & { events: DealEvent[] };
+export type Account = {
+  id: string; name: string; industry: string; owner_id: string; owner_name: string; version: number; can_edit: boolean;
+  open_count: number; open_amount: number; stalled_count: number; last_touched: string | null;
+};
+export type Overview = {
+  kpi: Record<'open' | 'stalled' | 'overdue' | 'closing' | 'won' extends infer K ? `${K & string}_count` | `${K & string}_amount` : never, number>;
+  stages: { stage: Stage; count: number; amount: number; stalled_count: number; stalled_amount: number }[];
+  members: { owner_id: string; owner_name: string; stage: Stage; count: number; amount: number; stalled_count: number; last_touched: string }[];
+  attention: Deal[];
+  moves: { id: number; kind: string; old_value: string | null; new_value: string | null; created_at: string; deal_id: string; name: string; account_name: string; owner_name: string; amount: number }[];
+};
+
+// Per tab, so a rep and a manager can be open side by side.
+const KEY = 'rock-mvp-user';
+export const currentUser = () => sessionStorage.getItem(KEY);
+export const switchUser = (id: string | null) => { if (id) sessionStorage.setItem(KEY, id); else sessionStorage.removeItem(KEY); };
+
+export class ApiError extends Error { status: number; constructor(status: number, message: string) { super(message); this.status = status; } }
+
+export async function api<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  let r: Response;
+  try {
+    r = await fetch(`/api${path}`, { method, signal, headers: { 'content-type': 'application/json', 'x-rock-user': currentUser() ?? '' }, body: body === undefined ? undefined : JSON.stringify(body) });
+  } catch (e) {
+    if ((e as Error).name === 'AbortError') throw e;
+    throw new ApiError(0, 'サーバーにつながりません。起動しているか確かめてください。');
+  }
+  const data = await r.json().catch(() => ({ error: 'サーバーの応答を読み取れません。' }));
+  if (!r.ok) throw new ApiError(r.status, data.error);
+  return data as T;
+}
+
+/** Loads a path, and again every 15s and when the tab comes back, so a manager's screen follows the reps' updates. */
+export function useData<T>(path: string) {
+  const [state, set] = useState<{ data?: T; error?: string }>({});
+  const [n, bump] = useState(0);
+  const reload = useCallback(() => bump((x) => x + 1), []);
+  useEffect(() => {
+    const ac = new AbortController();
+    const load = () => api<T>('GET', path, undefined, ac.signal).then((data) => set({ data }), (e) => { if (e.name !== 'AbortError') set((s) => ({ ...s, error: e.message })); });
+    void load();
+    const t = setInterval(() => { if (!document.hidden) void load(); }, 15_000);
+    const seen = () => { if (!document.hidden) void load(); };
+    document.addEventListener('visibilitychange', seen);
+    return () => { ac.abort(); clearInterval(t); document.removeEventListener('visibilitychange', seen); };
+  }, [path, n]);
+  return { ...state, reload, set };
+}

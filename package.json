@@ -1,0 +1,19 @@
+{
+  "name": "rock",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.29.0",
+  "scripts": {
+    "start": "./scripts/start.sh",
+    "dev:web": "pnpm --filter @rock/web dev",
+    "build": "pnpm --filter @rock/web build",
+    "test": "pnpm -r test",
+    "typecheck": "pnpm -r typecheck",
+    "db:setup": "pnpm --filter @rock/db setup-db",
+    "db:reset": "pnpm --filter @rock/db setup-db --reset"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
+  }
+}

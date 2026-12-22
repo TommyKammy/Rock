@@ -11,7 +11,9 @@ export const dbUrl = (name: string) => { const u = new URL(ADMIN_URL); u.pathnam
 export const APP_ROLE = 'rock_app';
 export const appPassword = () => process.env.ROCK_APP_PASSWORD ?? 'rock_app_local_only';
 export const appDbUrl = (name: string) => {
-  const u = new URL(dbUrl(name));
+  // ROCK_APP_URL lets production supply only the least-privilege connection details; no owner credential is needed to start.
+  const u = new URL(process.env.ROCK_APP_URL ?? dbUrl(name));
+  u.pathname = '/' + name;
   u.username = APP_ROLE;
   u.password = appPassword();
   return u.href;

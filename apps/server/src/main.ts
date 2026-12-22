@@ -1,18 +1,27 @@
 import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
-import { openDb } from '@rock/db';
+import { type Db, openAppDb } from '@rock/db';
 import { Hono } from 'hono';
 import { createApp } from './app.ts';
+import { validateRuntimeConfig } from './runtime-config.ts';
+
+// Fail before opening a listener or database pool when production still carries synthetic/dev settings.
+const configErrors = validateRuntimeConfig(process.env);
+if (configErrors.length) {
+  console.error('Rock を起動できません:\n- ' + configErrors.join('\n- '));
+  process.exit(1);
+}
 
 const web = fileURLToPath(new URL('../../web/dist', import.meta.url)); // built by `pnpm build`
-const db = openDb();
+// Runtime only ever holds the least-privilege app role; migrations/setup use the owner connection separately.
+const db: Db = openAppDb();
 const root = new Hono();
 root.route('/', createApp(db));
 root.all('/api/*', (c) => c.json({ error: '見つかりません。' }, 404)); // never answer an API path with the page
 root.use('*', serveStatic({ root: web }));
 root.get('*', serveStatic({ root: web, path: 'index.html' }));
 const port = Number(process.env.PORT ?? 8790);
-// Loopback only: there is no real login yet.
-const server = serve({ fetch: root.fetch, hostname: '127.0.0.1', port }, () => console.log(`Rock: http://127.0.0.1:${port}`));
+const hostname = process.env.ROCK_HOST?.trim() || '127.0.0.1';
+const server = serve({ fetch: root.fetch, hostname, port }, () => console.log(`Rock listening on http://${hostname}:${port}`));
 for (const s of ['SIGINT', 'SIGTERM'] as const) process.on(s, () => { server.close(); void db.close().then(() => process.exit(0)); });

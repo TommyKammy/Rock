@@ -31,6 +31,12 @@ export function createApp(ownerDb: Db) {
   app.notFound((c) => c.json({ error: '見つかりません。' }, 404));
   const json = async (c: Context) => { try { return await c.req.json(); } catch { throw new HttpError(400, '入力を読み取れません。'); } };
 
+  // Unauthenticated liveness/readiness probe for a reverse proxy or orchestrator. No tenant data is returned.
+  app.get('/healthz', async (c) => {
+    try { await db.read((q) => q('select 1')); return c.json({ ok: true, db: 'ok', time: new Date().toISOString() }); }
+    catch { return c.json({ ok: false, db: 'error' }, 503); }
+  });
+
   // dev: the existing x-rock-user picker. sso: opaque session cookie only (x-rock-user ignored).
   app.use(authMiddleware(db));
   mountAuth(app, db);

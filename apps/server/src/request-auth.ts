@@ -175,6 +175,7 @@ export function assertSameOriginOrCsrf(c: Context<AppEnv>): void {
  */
 export function authMiddleware(db: Db): MiddlewareHandler<AppEnv> {
   return async (c, next) => {
+    if (c.req.path === '/api/healthz') { await next(); return; }
     const mode = getAuthMode();
     if (isPublicApiPath(c.req.path)) {
       // SCIM sets its own tenant context per bearer token inside its wrapper. Auth routes use the single SSO tenant.

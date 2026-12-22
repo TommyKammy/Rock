@@ -18,6 +18,7 @@ import { mountNotifications } from './modules/notifications.ts';
 import { mountQuotas } from './modules/quotas.ts';
 import { mountInsights } from './modules/insights.ts';
 import { mountData } from './modules/data.ts';
+import { mountProcess } from './modules/process.ts';
 import { mountAuth } from './modules/auth.ts';
 import { mountScim } from './modules/scim.ts';
 import { authMiddleware } from './request-auth.ts';
@@ -72,5 +73,6 @@ export function createApp(ownerDb: Db) {
   mountQuotas(app, db);
   mountInsights(app, db);
   mountData(app, db);
+  mountProcess(app, db);
   return app;
 }

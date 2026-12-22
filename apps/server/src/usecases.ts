@@ -51,7 +51,7 @@ export const me = (db: Db, ctx: Ctx) => db.read(async (q) => {
       where u.id in (select user_id from rock.visible_users($1, $2)) order by u.sort`, P(ctx))).rows;
   return {
     user: team.find((u) => u.id === ctx.userId), team, isManager: team.length > 1, isAdmin: ctx.isAdmin ?? false,
-    stallDays: STALL_DAYS, capabilities: capabilitiesFor(ctx),
+    stallDays: Number((await q('select coalesce((select stall_days from rock.sales_process where tenant_id = $1), 14) as n', [ctx.tenantId])).rows[0].n), capabilities: capabilitiesFor(ctx),
   };
 });
 

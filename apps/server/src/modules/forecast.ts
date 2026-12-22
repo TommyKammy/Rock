@@ -9,12 +9,10 @@ import { only, text } from '../validation.ts';
 
 // Forecast probability by stage. The same mapping is used by the live forecast and by snapshot rows.
 export const PROBABILITY_BY_STAGE = { contact: 10, discovery: 25, proposal: 50, negotiation: 75, won: 100, lost: 0 } as const;
+export const DEFAULT_STAGE_PROBABILITIES = { contact: 10, discovery: 25, proposal: 50, negotiation: 75 } as const;
 type Stage = keyof typeof PROBABILITY_BY_STAGE;
 const SNAPSHOT_NOT_FOUND = 'スナップショットが見つかりません。';
 const SNAPSHOT_ACTION = 'forecast.snapshot';
-
-/** SQL expression for the stage probability of a column (e.g. `v.stage`). */
-const probabilitySql = (column: string) => `(case ${column} when 'contact' then 10 when 'discovery' then 25 when 'proposal' then 50 when 'negotiation' then 75 when 'won' then 100 when 'lost' then 0 else 0 end)`;
 
 /**
  * CTE `scored`: VISIBLE_DEALS plus probability and weighted_amount.
@@ -22,8 +20,7 @@ const probabilitySql = (column: string) => `(case ${column} when 'contact' then 
  * so the exact bigint form of Math.round is floor((amount * probability + 50) / 100).
  */
 const SCORED_CTE = `scored as (
-  select v.*, ${probabilitySql('v.stage')}::int as probability,
-    (((v.amount * ${probabilitySql('v.stage')}) + 50) / 100)::bigint as weighted_amount
+  select v.*, (((v.amount * v.probability) + 50) / 100)::bigint as weighted_amount
   from v
 )`;
 
@@ -53,7 +50,7 @@ type RawOwner = { owner_id: string; owner_name: string; count: number; amount: n
 type RawStage = { stage: Stage; count: number; amount: number; probability: number; weighted_amount: number };
 
 /** Shapes the live forecast. When amounts are not readable, monetary keys are omitted entirely (not zeroed or masked). */
-function shapeForecast(amountReadable: boolean, raw: { summary: RawSummary; byMonth: RawMonth[]; byOwner: RawOwner[]; byStage: RawStage[] }) {
+function shapeForecast(amountReadable: boolean, raw: { summary: RawSummary; byMonth: RawMonth[]; byOwner: RawOwner[]; byStage: RawStage[] }, probabilities: Record<string, number> = PROBABILITY_BY_STAGE) {
   const summary = amountReadable
     ? { open_count: safeInt(raw.summary.open_count, 'open_count'), open_amount: safeInt(raw.summary.open_amount, 'open_amount'), weighted_amount: safeInt(raw.summary.weighted_amount, 'weighted_amount') }
     : { open_count: safeInt(raw.summary.open_count, 'open_count') };
@@ -66,7 +63,7 @@ function shapeForecast(amountReadable: boolean, raw: { summary: RawSummary; byMo
   const byStage = raw.byStage.map((s) => amountReadable
     ? { stage: s.stage, count: safeInt(s.count, 'count'), amount: safeInt(s.amount, 'amount'), probability: safeInt(s.probability, 'probability'), weighted_amount: safeInt(s.weighted_amount, 'weighted_amount') }
     : { stage: s.stage, count: safeInt(s.count, 'count'), probability: safeInt(s.probability, 'probability') });
-  return { probabilityByStage: { ...PROBABILITY_BY_STAGE }, summary, byMonth, byOwner, byStage };
+  return { probabilityByStage: { won: 100, lost: 0, ...probabilities }, summary, byMonth, byOwner, byStage };
 }
 
 /** Shapes a snapshot header from rows the caller may currently see. */
@@ -107,7 +104,9 @@ export function mountForecast(app: Hono<AppEnv>, db: Db): void {
            coalesce(sum(weighted_amount), 0)::bigint as weighted_amount
          from scored where is_open group by stage, probability
          order by case stage when 'contact' then 1 when 'discovery' then 2 when 'proposal' then 3 when 'negotiation' then 4 else 5 end, stage`, params)).rows as RawStage[];
-      return shapeForecast(amountReadable, { summary, byMonth, byOwner, byStage });
+      const cfg = (await q('select probabilities from rock.sales_process where tenant_id = $1', [ctx.tenantId])).rows[0];
+      const probs = { ...DEFAULT_STAGE_PROBABILITIES, ...(cfg?.probabilities ?? {}) };
+      return shapeForecast(amountReadable, { summary, byMonth, byOwner, byStage }, probs);
     });
     return c.json(result);
   });
@@ -135,8 +134,8 @@ export function mountForecast(app: Hono<AppEnv>, db: Db): void {
          insert into rock.forecast_snapshot_row
            (snapshot_id, tenant_id, deal_id, account_id, owner_id, owner_name, stage, amount, probability, weighted_amount, close_date, period)
          select $3, $1, v.id, v.account_id, v.owner_id, v.owner_name, v.stage, v.amount,
-           ${probabilitySql('v.stage')}::int,
-           (((v.amount * ${probabilitySql('v.stage')}) + 50) / 100)::bigint,
+           v.probability,
+           (((v.amount * v.probability) + 50) / 100)::bigint,
            v.close_date, to_char(v.close_date, 'YYYY-MM')
          from v where v.is_open`, [ctx.tenantId, ctx.userId, snap.id]);
       const capturedRowCount = Number(inserted.rowCount ?? 0);

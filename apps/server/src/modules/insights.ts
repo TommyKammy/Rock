@@ -9,7 +9,7 @@ import { readableDealEventKinds } from '../usecases.ts';
 // Every query starts from the caller's visible deals; hidden rows never contribute to any figure.
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const PROB = "(case v.stage when 'contact' then 10 when 'discovery' then 25 when 'proposal' then 50 when 'negotiation' then 75 when 'won' then 100 when 'lost' then 0 else 0 end)";
+const PROB = 'v.probability';
 type Row = Record<string, any>;
 const num = (v: unknown) => Number(v ?? 0);
 function canAmount(ctx: { [k: string]: any }): boolean { const d = check(ctx as any, 'Deal', 'read'); return d.allow && d.fields.includes('amount'); }

@@ -2,7 +2,7 @@ import { ArrowRightLeft, Download, FileUp, Pencil, RefreshCw, ShieldCheck, Slide
 import { type FormEvent, useEffect, useState } from 'react';
 import type { ViewProps } from '@/App';
 import { api, currentUser, useData } from '@/lib/api';
-import { when } from '@/lib/format';
+import { stageLabel, when } from '@/lib/format';
 import { Badge, Button, CloseButton, Empty, Field, FormFooter, Loading, Modal, Stale, cardClass, formOk, inputClass, selectClass, table } from '@/ui/kit';
 import { cn } from '@/lib/utils';
 import type { CustomDef } from '@/ui/CustomFields';
@@ -21,6 +21,7 @@ export function Settings({ me, rev, changed, say }: ViewProps) {
   const canImport = Boolean(me.capabilities.Lead?.import) || Boolean(me.isManager);
   return (
     <div className="space-y-5">
+      {(me.isManager || me.isAdmin) && <SalesProcessPanel changed={changed} say={say} />}
       {(canExport || canImport) && <DataPanel canExport={canExport} canImport={canImport} changed={changed} say={say} />}
       {canImport && <DuplicatePanel changed={changed} say={say} />}
       {me.isAdmin ? <AdminPanels rev={rev} changed={changed} say={say} /> : (
@@ -154,6 +155,58 @@ function DuplicatePanel({ changed, say }: { changed: () => void; say: (m: string
           })}
         </div>
       )}
+    </section>
+  );
+}
+
+type ProcessData = {
+  probabilities: { contact: number; discovery: number; proposal: number; negotiation: number };
+  stallDays: number; updatedAt: string | null; updatedBy: string | null;
+  actual: { sample_size: number; won_count: number; lost_count: number; win_rate_pct: number | null; avg_won_amount?: number | null; byStage: { stage: string; decided_count: number; won_count: number; rate_pct: number | null }[]; note: string };
+};
+
+function SalesProcessPanel({ changed, say }: { changed: () => void; say: (m: string, bad?: boolean) => void }) {
+  const { data, error, reload } = useData<ProcessData>('/sales-process');
+  const [prob, setProb] = useState({ contact: '10', discovery: '25', proposal: '50', negotiation: '75' });
+  const [stall, setStall] = useState('14');
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (!data) return;
+    setProb({ contact: String(data.probabilities.contact), discovery: String(data.probabilities.discovery), proposal: String(data.probabilities.proposal), negotiation: String(data.probabilities.negotiation) });
+    setStall(String(data.stallDays));
+  }, [data?.updatedAt, data?.probabilities.contact, data?.probabilities.discovery, data?.probabilities.proposal, data?.probabilities.negotiation, data?.stallDays]);
+  const save = async (e: FormEvent) => {
+    e.preventDefault(); setBusy(true);
+    try {
+      const probabilities = { contact: Number(prob.contact), discovery: Number(prob.discovery), proposal: Number(prob.proposal), negotiation: Number(prob.negotiation) };
+      await api('PUT', '/sales-process', { probabilities, stallDays: Number(stall) });
+      await reload(); changed(); say('営業プロセス設定（ステージ確率・停滞日数）を更新しました。');
+    } catch (x) { say((x as Error).message, true); } finally { setBusy(false); }
+  };
+  if (!data) return error ? <section className={cn(cardClass, 'p-5')}><Stale error={error} /></section> : null;
+  return (
+    <section className={cn(cardClass, 'p-5')}>
+      <h2 className="text-base font-medium tracking-[-0.01em]">営業プロセス設定（ステージ確率・停滞日数）</h2>
+      <p className="mt-1 text-[13px] text-fu-muted">予測の加重額・目標の着地見込み・予測ブリッジには、ここで設定したステージ確率を使います。過去の予測スナップショットは撮影時の確率を保持します。停滞日数は「最終顧客接点からの経過日数」がこの日数を超えた進行中商談を要注意として扱う基準です。</p>
+      <Stale error={error} />
+      <form onSubmit={(e) => void save(e)} className="mt-4">
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+          {([['contact', '初回接触'], ['discovery', 'ヒアリング'], ['proposal', '提案'], ['negotiation', '交渉']] as const).map(([key, label]) => (
+            <label key={key} className="text-xs text-fu-muted">{label}の確率（%）<input aria-label={label + 'の確率'} type="number" min={0} max={100} step={1} value={prob[key]} onChange={(e) => setProb((p) => ({ ...p, [key]: e.target.value }))} className={cn(inputClass, 'mt-1 w-full tabular-nums')} /></label>
+          ))}
+          <label className="text-xs text-fu-muted">停滞日数（日）<input aria-label="停滞日数" type="number" min={1} max={365} step={1} value={stall} onChange={(e) => setStall(e.target.value)} className={cn(inputClass, 'mt-1 w-full tabular-nums')} /></label>
+        </div>
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2"><p className="text-xs text-fu-muted">受注は100%・失注は0%として固定です。{data.updatedAt ? when(data.updatedAt) + 'に' + (data.updatedBy ?? '管理者') + 'が更新' : '未設定（既定値）'}</p><Button type="submit" variant="primary" size="sm" disabled={busy}>{busy ? '保存中…' : '設定を保存'}</Button></div>
+      </form>
+      <div className="mt-4 border-t border-fu-line pt-4">
+        <h3 className="text-sm font-medium">実績確率（参考値）</h3>
+        <p className="mt-1 text-xs text-fu-muted">見える範囲の受注・失注済み {data.actual.sample_size}件（受注 {data.actual.won_count}件・失注 {data.actual.lost_count}件）、実績受注率 {data.actual.win_rate_pct === null ? '—' : data.actual.win_rate_pct + '%'}。{data.actual.note}</p>
+        <div className="mt-2 grid gap-2 sm:grid-cols-4">
+          {data.actual.byStage.map((x) => (
+            <div key={x.stage} className="rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-2"><p className="text-xs text-fu-muted">{stageLabel(x.stage)}</p><p className="mt-1 text-base font-medium tabular-nums">{x.rate_pct === null ? '—' : x.rate_pct + '%'}<span className="ml-1 text-xs font-normal text-fu-muted">（{x.won_count}/{x.decided_count}件）</span></p></div>
+          ))}
+        </div>
+      </div>
     </section>
   );
 }

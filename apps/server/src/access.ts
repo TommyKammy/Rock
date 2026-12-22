@@ -12,18 +12,29 @@ export const STALL_DAYS = 14;
 export const OPEN = `('contact', 'discovery', 'proposal', 'negotiation')`;
 
 /** CTE `v`: exactly the deals this user may see. $1 = tenant, $2 = user. Lists, totals and details all start from it. */
-export const VISIBLE_DEALS = `v as (
+export const VISIBLE_DEALS = `cfg as (
+  select coalesce(p.stall_days, 14) as stall_days,
+    coalesce((p.probabilities->>'contact')::int, 10) as p_contact,
+    coalesce((p.probabilities->>'discovery')::int, 25) as p_discovery,
+    coalesce((p.probabilities->>'proposal')::int, 50) as p_proposal,
+    coalesce((p.probabilities->>'negotiation')::int, 75) as p_negotiation
+  from (select 1) _
+  left join rock.sales_process p on p.tenant_id = $1
+), v as (
   select d.*, a.name as account_name, u.name as owner_name,
     (d.stage in ${OPEN}) as is_open,
     -- Stall is measured from the last customer-facing contact, falling back to creation when there has been none.
     -- Record edits (manager notes, amount/date changes, internal comments) update touched_at but never last_contact_at.
     greatest(0, extract(day from now() - coalesce(d.last_contact_at, d.created_at)))::int as quiet_days,
-    (d.stage in ${OPEN} and coalesce(d.last_contact_at, d.created_at) < now() - interval '${STALL_DAYS} days') as is_stalled,
+    (d.stage in ${OPEN} and coalesce(d.last_contact_at, d.created_at) < now() - make_interval(days => cfg.stall_days)) as is_stalled,
     (d.stage in ${OPEN} and d.close_date < current_date) as is_overdue
-    ,(d.stage in ${OPEN} and d.next_step_due_date is not null and d.next_step_due_date < current_date) as is_next_step_overdue
+    ,(d.stage in ${OPEN} and d.next_step_due_date is not null and d.next_step_due_date < current_date) as is_next_step_overdue,
+    -- Configured stage probability for this tenant (won=100, lost=0 fixed).
+    (case d.stage when 'contact' then cfg.p_contact when 'discovery' then cfg.p_discovery when 'proposal' then cfg.p_proposal when 'negotiation' then cfg.p_negotiation when 'won' then 100 when 'lost' then 0 else 0 end)::int as probability
   from rock.deal d
   join rock.account a on a.id = d.account_id
   join rock.app_user u on u.id = d.owner_id
+  cross join cfg
   where d.tenant_id = $1 and d.archived_at is null and d.owner_id in (select user_id from rock.visible_users($1, $2)))`;
 
 /** Locks and returns a deal for writing. Invisible and missing deals give the same 404. */

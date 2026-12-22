@@ -10,7 +10,7 @@ import { only, optionalDay, uuid } from '../validation.ts';
 // Monthly sales targets per owner, and the landing view (won + weighted open pipeline vs quota).
 // Amounts are read through the same Deal.read capability as the forecast. Managers edit only their visible team.
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
-const PROB_SQL = "(case v.stage when 'contact' then 10 when 'discovery' then 25 when 'proposal' then 50 when 'negotiation' then 75 else 0 end)";
+const PROB_SQL = 'v.probability';
 
 function canReadAmount(ctx: Ctx): boolean {
   const d = check(ctx, 'Deal', 'read'); return d.allow && d.fields.includes('amount');

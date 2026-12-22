@@ -10,11 +10,13 @@
   "dependencies": {
     "@accesskit/contract": "file:../../vendor/accesskit/accesskit-contract-0.1.0.tgz",
     "@accesskit/core": "file:../../vendor/accesskit/accesskit-core-0.1.0.tgz",
-    "@accesskit/provider-casl": "file:../../vendor/accesskit/accesskit-provider-casl-0.1.0.tgz",
     "@accesskit/protector-json": "file:../../vendor/accesskit/accesskit-protector-json-0.1.0.tgz",
+    "@accesskit/provider-casl": "file:../../vendor/accesskit/accesskit-provider-casl-0.1.0.tgz",
     "@hono/node-server": "^2.1.13",
+    "@node-saml/node-saml": "5.2.0",
     "@rock/db": "workspace:*",
     "@sinclair/typebox": "0.34.52",
-    "hono": "^5.0.4"
+    "hono": "^5.0.4",
+    "openid-client": "6.9.1"
   }
 }

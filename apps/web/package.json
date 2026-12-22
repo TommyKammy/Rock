@@ -9,6 +9,8 @@
   },
   "dependencies": {
     "@fontsource-variable/geist": "^5.3.1",
+    "@timelinekit/core": "file:../../vendor/timelinekit/timelinekit-core-0.5.1.tgz",
+    "@timelinekit/element": "file:../../vendor/timelinekit/timelinekit-element-0.5.1.tgz",
     "clsx": "^2.1.1",
     "lucide-react": "^1.94.0",
     "react": "^19.3.1",

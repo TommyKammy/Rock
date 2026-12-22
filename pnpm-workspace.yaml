@@ -1,3 +1,6 @@
 packages:
   - apps/*
   - packages/*
+
+overrides:
+  '@timelinekit/core': 'file:./vendor/timelinekit/timelinekit-core-0.5.1.tgz'

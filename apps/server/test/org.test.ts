@@ -90,12 +90,17 @@ test('handover previews counts and atomically transfers deals, accounts, contact
   assert.deepEqual(preview.body.resources, ['deals', 'accounts', 'contacts', 'leads', 'tasks']);
   const counts = preview.body.counts;
   for (const key of ['deals', 'accounts', 'contacts', 'leads', 'tasks']) assert.ok(counts[key] > 0, key + ' should have rows');
-  const expectedDeals = (await rows('select count(*)::int as n from rock.deal where tenant_id=$1 and owner_id=$2 and archived_at is null', [TENANT, USER.aoki]))[0].n;
+  const expectedDeals = (await rows("select count(*)::int as n from rock.deal where tenant_id=$1 and owner_id=$2 and archived_at is null and stage in ('contact','discovery','proposal','negotiation')", [TENANT, USER.aoki]))[0].n;
   assert.equal(counts.deals, expectedDeals);
+  const closedBefore = (await rows("select count(*)::int as n from rock.deal where tenant_id=$1 and owner_id=$2 and archived_at is null and stage in ('won','lost')", [TENANT, USER.aoki]))[0].n;
+  assert.ok(closedBefore > 0);
+  const withClosed = await call(DIRECTOR, 'POST', '/admin/handover/preview', { fromUserId: USER.aoki, toUserId: USER.fujino, resources: ['deals'], includeClosed: true });
+  assert.equal(withClosed.status, 200, JSON.stringify(withClosed.body));
+  assert.equal(withClosed.body.counts.deals, expectedDeals + closedBefore);
   const expectedTasks = (await rows("select count(*)::int as n from rock.task where tenant_id=$1 and assignee_id=$2 and status='open' and archived_at is null", [TENANT, USER.aoki]))[0].n;
   assert.equal(counts.tasks, expectedTasks);
   // Read-only preview changes nothing.
-  assert.equal((await rows('select count(*)::int as n from rock.deal where tenant_id=$1 and owner_id=$2 and archived_at is null', [TENANT, USER.aoki]))[0].n, counts.deals);
+  assert.equal((await rows("select count(*)::int as n from rock.deal where tenant_id=$1 and owner_id=$2 and archived_at is null and stage in ('contact','discovery','proposal','negotiation')", [TENANT, USER.aoki]))[0].n, counts.deals);
 
   const onlyDeals = await call(DIRECTOR, 'POST', '/admin/handover/preview', { fromUserId: USER.aoki, toUserId: USER.fujino, resources: ['deals'] });
   assert.equal(onlyDeals.status, 200);
@@ -103,15 +108,27 @@ test('handover previews counts and atomically transfers deals, accounts, contact
   assert.equal((await call(DIRECTOR, 'POST', '/admin/handover/preview', { fromUserId: USER.aoki, toUserId: USER.aoki })).status, 422);
   assert.equal((await call(DIRECTOR, 'POST', '/admin/handover/preview', { fromUserId: USER.aoki, toUserId: USER.fujino, resources: ['bogus'] })).status, 422);
   assert.equal((await call(DIRECTOR, 'POST', '/admin/handover/preview', { fromUserId: USER.aoki, toUserId: randomUUID() })).status, 422);
+  // Moving a task without its linked deal would make the task invisible to the target rep: refused before any change.
+  const linkedDeal = (await rows("select id from rock.deal where tenant_id=$1 and owner_id=$2 and archived_at is null and stage in ('contact','discovery','proposal','negotiation') limit 1", [TENANT, USER.aoki]))[0];
+  await db.write((q) => q("insert into rock.task (tenant_id, title, assignee_id, created_by, deal_id) values ($1,'リンク検証タスク',$2,$2,$3)", [TENANT, USER.aoki, linkedDeal.id]));
+  const tasksOnly = await call(DIRECTOR, 'POST', '/admin/handover/preview', { fromUserId: USER.aoki, toUserId: USER.fujino, resources: ['tasks'] });
+  assert.equal(tasksOnly.status, 422);
+  assert.equal((await rows('select assignee_id from rock.task where tenant_id=$1 and title=$2', [TENANT, 'リンク検証タスク']))[0].assignee_id, USER.aoki);
+  const tasksWithDeals = await call(DIRECTOR, 'POST', '/admin/handover/preview', { fromUserId: USER.aoki, toUserId: USER.fujino, resources: ['deals', 'tasks'] });
+  assert.equal(tasksWithDeals.status, 200, JSON.stringify(tasksWithDeals.body));
+  counts.tasks += 1; // the newly linked open task is part of the full handover executed below
 
-  const dealBefore = (await rows('select id, version, last_contact_at from rock.deal where tenant_id=$1 and owner_id=$2 and archived_at is null order by id limit 1', [TENANT, USER.aoki]))[0];
+  const dealBefore = (await rows("select id, version, last_contact_at from rock.deal where tenant_id=$1 and owner_id=$2 and archived_at is null and stage in ('contact','discovery','proposal','negotiation') order by id limit 1", [TENANT, USER.aoki]))[0];
   const moved = await call(DIRECTOR, 'POST', '/admin/handover', { fromUserId: USER.aoki, toUserId: USER.fujino });
   assert.equal(moved.status, 200, JSON.stringify(moved.body));
   assert.deepEqual(moved.body.counts, counts);
   for (const [table, col] of [['deal', 'owner_id'], ['account', 'owner_id'], ['contact', 'owner_id'], ['lead', 'owner_id']] as const) {
-    const remaining = (await rows(`select count(*)::int as n from rock.${table} where tenant_id=$1 and ${col}=$2 and archived_at is null`, [TENANT, USER.aoki]))[0].n;
+    const openOnly = table === 'deal' ? " and stage in ('contact','discovery','proposal','negotiation')" : '';
+    const remaining = (await rows(`select count(*)::int as n from rock.${table} where tenant_id=$1 and ${col}=$2 and archived_at is null${openOnly}`, [TENANT, USER.aoki]))[0].n;
     assert.equal(remaining, 0, table + ' rows moved');
   }
+  const closedAfter = (await rows("select count(*)::int as n from rock.deal where tenant_id=$1 and owner_id=$2 and archived_at is null and stage in ('won','lost')", [TENANT, USER.aoki]))[0].n;
+  assert.equal(closedAfter, closedBefore, 'historical won/lost deals stay with the previous owner by default');
   assert.equal((await rows('select count(*)::int as n from rock.task where tenant_id=$1 and assignee_id=$2 and status=\'open\' and archived_at is null', [TENANT, USER.aoki]))[0].n, 0);
   assert.equal((await rows('select assignee_id from rock.task where id=$1', [doneTask]))[0].assignee_id, USER.aoki, 'completed task history stays with its assignee');
   const afterDeal = (await rows('select owner_id, version, last_contact_at from rock.deal where id=$1', [dealBefore.id]))[0];

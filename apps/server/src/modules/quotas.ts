@@ -44,7 +44,9 @@ export function mountQuotas(app: Hono<AppEnv>, db: Db): void {
         from rock.app_user u
         left join rock.quota q on q.tenant_id = u.tenant_id and q.user_id = u.id and q.month = ($3 || '-01')::date
         left join agg on agg.owner_id = u.id
-        where u.tenant_id = $1 and u.active and u.id in (select user_id from rock.visible_users($1, $2))
+        where u.tenant_id = $1 and u.id in (select user_id from rock.visible_users($1, $2))
+          and (u.active or exists (select 1 from rock.quota q2 where q2.tenant_id = u.tenant_id and q2.user_id = u.id)
+               or u.id in (select v.owner_id from v))
         order by u.sort, u.id`;
       return { month, rows: (await q(sql, [ctx.tenantId, ctx.userId, monthDate])).rows };
     });
@@ -55,7 +57,8 @@ export function mountQuotas(app: Hono<AppEnv>, db: Db): void {
       return { owner_id: r.owner_id, owner_name: r.owner_name, quota_amount: quota, won_amount: won, won_count: r.won_count, weighted_open: weighted, open_count: r.open_count, landing_amount: landing, gap_amount: quota === null ? null : landing - quota };
     });
     const withQuota = shaped.filter((r) => r.quota_amount !== null);
-    const totals = { quota_amount: withQuota.reduce((n, r) => n + (r.quota_amount ?? 0), 0), quota_owners: withQuota.length, won_amount: shaped.reduce((n, r) => n + r.won_amount, 0), weighted_open: shaped.reduce((n, r) => n + r.weighted_open, 0), landing_amount: shaped.reduce((n, r) => n + r.landing_amount, 0) };
+    // Totals cover only owners with a target, so the gap compares like with like (people without a target cannot flatter attainment).
+    const totals = { quota_amount: withQuota.reduce((n, r) => n + (r.quota_amount ?? 0), 0), quota_owners: withQuota.length, won_amount: withQuota.reduce((n, r) => n + r.won_amount, 0), weighted_open: withQuota.reduce((n, r) => n + r.weighted_open, 0), landing_amount: withQuota.reduce((n, r) => n + r.landing_amount, 0) };
     return c.json({ month: rows.month, rows: shaped, totals: { ...totals, gap_amount: totals.quota_owners ? totals.landing_amount - totals.quota_amount : null } });
   });
 

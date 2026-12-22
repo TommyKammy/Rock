@@ -111,7 +111,9 @@ async function createDueTaskNotifications(q: Q, tenantId: string): Promise<numbe
   const tasks = (await q(
     `select t.id, t.title, t.due_date, t.assignee_id from rock.task t join rock.app_user u on u.id = t.assignee_id and u.tenant_id = t.tenant_id
       where t.tenant_id = $1 and t.status = 'open' and t.archived_at is null and u.active and t.due_date <= current_date
-      order by t.due_date, t.id limit 200`, [tenantId])).rows;
+        and not exists (select 1 from rock.notification n where n.tenant_id = t.tenant_id and n.user_id = t.assignee_id
+          and n.dedupe_key = 'task_due:' || t.id::text || ':' || current_date::text)
+      order by t.due_date desc, t.id limit 200`, [tenantId])).rows;
   let created = 0;
   for (const t of tasks) {
     const due = String(t.due_date); const overdue = due < today;
@@ -131,7 +133,8 @@ export async function dispatchOutbox(db: Db, options: { limit?: number } = {}): 
   const tenants = (await db.read((q) => q('select id from rock.tenant order by id'))).rows.map((r) => r.id as string);
   let processed = 0; let failed = 0; let notifications = 0;
   for (const tenantId of tenants) {
-    await runWithTenant(tenantId, async () => {
+    try {
+      await runWithTenant(tenantId, async () => {
       const batch = await db.write(async (q) => {
         let p = 0, f = 0, n = 0;
         const events = (await q(
@@ -148,7 +151,7 @@ export async function dispatchOutbox(db: Db, options: { limit?: number } = {}): 
           } catch (e) {
             await q('rollback to savepoint outbox_event');
             const msg = (e as Error).message ? String((e as Error).message).slice(0, 500) : 'outbox handler failed';
-            await q("update rock.outbox_event set attempts = attempts + 1, last_error = $3, next_attempt_at = now() + interval '60 seconds' where id = $1 and tenant_id = $2", [ev.id, tenantId, msg]);
+            await q("update rock.outbox_event set attempts = attempts + 1, last_error = $3, next_attempt_at = now() + make_interval(secs => least(21600, (60 * power(2, least(attempts, 9)))::int)) where id = $1 and tenant_id = $2", [ev.id, tenantId, msg]);
             f += 1;
           }
         }
@@ -157,7 +160,11 @@ export async function dispatchOutbox(db: Db, options: { limit?: number } = {}): 
       processed += batch.p; failed += batch.f; notifications += batch.n;
       const due = await db.write((q) => createDueTaskNotifications(q, tenantId));
       notifications += due;
-    });
+      });
+    } catch (e) {
+      failed += 1;
+      console.error('outbox worker tenant ' + tenantId + ':', (e as Error).message);
+    }
   }
   return { processed, failed, notifications };
 }

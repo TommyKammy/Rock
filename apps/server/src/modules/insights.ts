@@ -3,6 +3,7 @@ import type { Db, Q } from '@rock/db';
 import { VISIBLE_DEALS, HttpError } from '../access.ts';
 import { check } from '../authz.ts';
 import type { AppEnv } from '../env.ts';
+import { readableDealEventKinds } from '../usecases.ts';
 
 // Read-only management insights: weekly deal review, standard reports, and forecast bridge.
 // Every query starts from the caller's visible deals; hidden rows never contribute to any figure.
@@ -23,7 +24,7 @@ function dayParam(raw: string | undefined, label: string): string | null {
 
 async function loadSnapshotRows(q: Q, ctx: { tenantId: string; userId: string; roles?: string[]; isAdmin?: boolean }, snapshotId: string): Promise<{ header: Row; rows: Row[] } | null> {
   if (!UUID_RE.test(snapshotId)) throw new HttpError(404, 'スナップショットが見つかりません。');
-  const header = (await q('select id, captured_at, label from rock.forecast_snapshot where id = $2 and tenant_id = $1', [ctx.tenantId, snapshotId])).rows[0];
+  const header = (await q('select id, captured_at, label, captured_by from rock.forecast_snapshot where id = $2 and tenant_id = $1', [ctx.tenantId, snapshotId])).rows[0];
   if (!header) return null;
   const rows = (await q(
     `select r.deal_id, r.owner_id, r.owner_name, r.stage, r.amount, r.probability, r.weighted_amount, r.close_date::text as close_date, r.period
@@ -49,6 +50,7 @@ export function mountInsights(app: Hono<AppEnv>, db: Db): void {
   app.get('/reports', async (c) => {
     const ctx = c.var.ctx;
     const fromRaw = dayParam(c.req.query('from'), '開始日'); const toRaw = dayParam(c.req.query('to'), '終了日');
+    const allowedKinds = readableDealEventKinds(ctx);
     const data = await db.read(async (q) => {
       const bounds = (await q("select coalesce($1::date, current_date - 29)::text as from_date, coalesce($2::date, current_date)::text as to_date, (coalesce($2::date, current_date) - coalesce($1::date, current_date - 29))::int as days", [fromRaw, toRaw])).rows[0];
       if (bounds.days < 0) throw new HttpError(422, '開始日は終了日以前にしてください。');
@@ -74,7 +76,7 @@ export function mountInsights(app: Hono<AppEnv>, db: Db): void {
       const activity = (await q(
         `with ${VISIBLE_DEALS} select e.kind, count(*)::int as count
            from rock.deal_event e join v on v.id = e.deal_id
-          where e.created_at >= $3::date and e.created_at < ($4::date + 1) group by e.kind order by count desc, e.kind`, params)).rows as Row[];
+          where e.created_at >= $3::date and e.created_at < ($4::date + 1) and e.kind = any($5::text[]) group by e.kind order by count desc, e.kind`, [...params, allowedKinds])).rows as Row[];
       const byOwner = (await q(
         `with ${VISIBLE_DEALS} select owner_id, owner_name, count(*)::int as open_count, coalesce(sum(amount), 0)::bigint as open_amount,
            count(*) filter (where is_stalled)::int as stalled_count, count(*) filter (where is_next_step_overdue)::int as next_step_overdue_count
@@ -102,6 +104,7 @@ export function mountInsights(app: Hono<AppEnv>, db: Db): void {
   app.get('/review', async (c) => {
     const ctx = c.var.ctx;
     const sinceRaw = dayParam(c.req.query('since'), '比較開始日');
+    const allowedKinds = readableDealEventKinds(ctx);
     const data = await db.read(async (q) => {
       const bounds = (await q("select coalesce($1::date, current_date - 7)::text as since_date, current_date::text as today", [sinceRaw])).rows[0];
       const deals = (await q(
@@ -113,7 +116,7 @@ export function mountInsights(app: Hono<AppEnv>, db: Db): void {
       const changes = (await q(
         `with ${VISIBLE_DEALS} select e.id, e.deal_id, e.kind, e.body, e.old_value, e.new_value, e.created_at, u.name as actor
            from rock.deal_event e join v on v.id = e.deal_id join rock.app_user u on u.id = e.actor_id and u.tenant_id = e.tenant_id
-          where e.created_at >= $3::date order by e.created_at desc, e.id desc limit 500`, [ctx.tenantId, ctx.userId, bounds.since_date])).rows as Row[];
+          where e.created_at >= $3::date and e.kind = any($4::text[]) order by e.created_at desc, e.id desc limit 500`, [ctx.tenantId, ctx.userId, bounds.since_date, allowedKinds])).rows as Row[];
       return { bounds, deals, changes };
     });
     const map = new Map<string, Row[]>();
@@ -129,6 +132,7 @@ export function mountInsights(app: Hono<AppEnv>, db: Db): void {
 
   app.get('/forecast/bridge', async (c) => {
     const ctx = c.var.ctx;
+    if (!canAmount(ctx)) throw new HttpError(403, '金額を読む権限がありません。', 'NO_GRANT');
     const fromId = c.req.query('from') ?? ''; const toRaw = c.req.query('to') || 'current';
     if (!fromId) throw new HttpError(422, '比較元のスナップショット（from）を指定してください。');
     const data = await db.read(async (q) => {
@@ -137,9 +141,22 @@ export function mountInsights(app: Hono<AppEnv>, db: Db): void {
       let to: { kind: 'snapshot' | 'current'; id?: string; captured_at?: unknown; label?: string; rows: Row[] };
       if (toRaw === 'current') to = { kind: 'current', rows: await loadCurrentRows(q, ctx) };
       else { const snap = await loadSnapshotRows(q, ctx, toRaw); if (!snap) throw new HttpError(404, '比較先のスナップショットが見つかりません。'); to = { kind: 'snapshot', id: String(snap.header.id), captured_at: snap.header.captured_at, label: String(snap.header.label ?? ''), rows: snap.rows }; }
+      // A snapshot only represents the deals visible to its photographer. Compare like-for-like: restrict current rows
+      // to the from-snapshot scope, and restrict snapshot-vs-snapshot to the intersection of both photographers' scopes.
+      const scopeOf = async (userId: string): Promise<Set<string>> => new Set((await q('select user_id from rock.visible_users($1, $2)', [ctx.tenantId, userId])).rows.map((r) => String(r.user_id)));
+      const fromScope = await scopeOf(String(from.header.captured_by));
+      if (to.kind === 'current') {
+        to.rows = to.rows.filter((r) => fromScope.has(String(r.owner_id)));
+      } else {
+        const snapRow = (await q('select captured_by from rock.forecast_snapshot where id = $2 and tenant_id = $1', [ctx.tenantId, to.id])).rows[0];
+        const toScope = await scopeOf(String(snapRow?.captured_by ?? ''));
+        const shared = new Set([...fromScope].filter((id) => toScope.has(id)));
+        from.rows = from.rows.filter((r) => shared.has(String(r.owner_id)));
+        to.rows = to.rows.filter((r) => shared.has(String(r.owner_id)));
+      }
       // Current status for deals that were open at `from` but are no longer in open `to`: won, lost or removed/reassigned.
       const fromIds = [...new Set(from.rows.map((r) => String(r.deal_id)))];
-      const gone = fromIds.length ? (await q(`with ${VISIBLE_DEALS} select id, stage, amount from v where id = any($3::uuid[])`, [ctx.tenantId, ctx.userId, fromIds])).rows as Row[] : [];
+      const gone = to.kind === 'current' && fromIds.length ? (await q(`with ${VISIBLE_DEALS} select id, stage, amount from v where id = any($3::uuid[])`, [ctx.tenantId, ctx.userId, fromIds])).rows as Row[] : [];
       return { from, to, gone };
     });
     const amountOk = canAmount(ctx);
@@ -148,7 +165,7 @@ export function mountInsights(app: Hono<AppEnv>, db: Db): void {
     const gone = new Map(data.gone.map((r) => [String(r.id), r]));
     const cats: Record<string, { key: string; label: string; count: number; delta: number }> = {
       new: { key: 'new', label: '新規', count: 0, delta: 0 }, expanded: { key: 'expanded', label: '増加（確度・金額）', count: 0, delta: 0 }, reduced: { key: 'reduced', label: '減少（確度・金額）', count: 0, delta: 0 },
-      slipped: { key: 'slipped', label: '完了時期の変更', count: 0, delta: 0 }, won: { key: 'won', label: '受注（進行中から除外）', count: 0, delta: 0 }, lost: { key: 'lost', label: '失注', count: 0, delta: 0 }, removed: { key: 'removed', label: '対象外・非表示', count: 0, delta: 0 },
+      slipped: { key: 'slipped', label: '完了時期の変更', count: 0, delta: 0 }, won: { key: 'won', label: '受注（進行中から除外）', count: 0, delta: 0 }, lost: { key: 'lost', label: '失注', count: 0, delta: 0 }, removed: { key: 'removed', label: '対象外・クローズ済み（撮影範囲）', count: 0, delta: 0 },
     };
     let wonAmount = 0; let wonCount = 0; let unchanged = 0;
     for (const [id, t] of toRows) {
@@ -163,8 +180,8 @@ export function mountInsights(app: Hono<AppEnv>, db: Db): void {
     for (const [id, f] of fromRows) {
       if (toRows.has(id)) continue;
       const g = gone.get(id); const delta = -num(f.weighted_amount);
-      if (g && g.stage === 'won') { cats.won.count++; cats.won.delta += delta; wonCount++; wonAmount += num(g.amount); }
-      else if (g && g.stage === 'lost') { cats.lost.count++; cats.lost.delta += delta; }
+      if (data.to.kind === 'current' && g && g.stage === 'won') { cats.won.count++; cats.won.delta += delta; wonCount++; wonAmount += num(g.amount); }
+      else if (data.to.kind === 'current' && g && g.stage === 'lost') { cats.lost.count++; cats.lost.delta += delta; }
       else { cats.removed.count++; cats.removed.delta += delta; }
     }
     const start = [...fromRows.values()].reduce((n, r) => n + num(r.weighted_amount), 0);

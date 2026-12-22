@@ -42,9 +42,33 @@ function parseResources(v: unknown): HandoverResource[] {
   return [...new Set(v)] as HandoverResource[];
 }
 
-async function countHandover(q: Q, ctx: Ctx, from: string, to: string, resources: HandoverResource[]) {
+async function assertTaskLinksVisible(q: Q, ctx: Ctx, from: string, to: string, resources: HandoverResource[], includeClosed: boolean) {
+  const tasks = (await q("select id, deal_id, contact_id, lead_id, account_id from rock.task where tenant_id = $1 and assignee_id = $2 and status = 'open' and archived_at is null", [ctx.tenantId, from])).rows;
+  if (!tasks.length) return;
+  const visible = new Set((await q('select user_id from rock.visible_users($1, $2)', [ctx.tenantId, to])).rows.map((r) => String(r.user_id)));
+  const bad = () => new HttpError(422, '移管先が参照できないレコードに紐づく未完了タスクがあります。関連する商談・担当者・リードも一緒に移管するか、タスクの割当を外してください。');
+  for (const t of tasks) {
+    for (const [table, id, resource] of [['deal', t.deal_id, 'deals'], ['contact', t.contact_id, 'contacts'], ['lead', t.lead_id, 'leads']] as const) {
+      if (!id) continue;
+      const extra = table === 'deal' ? 'stage' : "'x' as stage";
+      const row = (await q(`select owner_id, archived_at, ${extra} from rock.${table} where id = $1 and tenant_id = $2`, [id, ctx.tenantId])).rows[0];
+      let ok = false;
+      if (row && !row.archived_at) {
+        if (visible.has(String(row.owner_id))) ok = true;
+        else if (resources.includes(resource) && row.owner_id === from) ok = table !== 'deal' || includeClosed || ['contact', 'discovery', 'proposal', 'negotiation'].includes(row.stage);
+      }
+      if (!ok) throw bad();
+    }
+    if (t.account_id) {
+      const acc = (await q('select archived_at from rock.account where id = $1 and tenant_id = $2', [t.account_id, ctx.tenantId])).rows[0];
+      if (!acc || acc.archived_at) throw bad();
+    }
+  }
+}
+
+async function countHandover(q: Q, ctx: Ctx, from: string, to: string, resources: HandoverResource[], includeClosed: boolean) {
   const counts: Record<HandoverResource, number> = { deals: 0, accounts: 0, contacts: 0, leads: 0, tasks: 0 };
-  if (resources.includes('deals')) counts.deals = (await q('select count(*)::int as n from rock.deal where tenant_id = $1 and owner_id = $2 and archived_at is null', [ctx.tenantId, from])).rows[0].n;
+  if (resources.includes('deals')) counts.deals = (await q(`select count(*)::int as n from rock.deal where tenant_id = $1 and owner_id = $2 and archived_at is null${includeClosed ? '' : " and stage in ('contact', 'discovery', 'proposal', 'negotiation')"}`, [ctx.tenantId, from])).rows[0].n;
   if (resources.includes('accounts')) counts.accounts = (await q('select count(*)::int as n from rock.account where tenant_id = $1 and owner_id = $2 and archived_at is null', [ctx.tenantId, from])).rows[0].n;
   if (resources.includes('contacts')) counts.contacts = (await q('select count(*)::int as n from rock.contact where tenant_id = $1 and owner_id = $2 and archived_at is null', [ctx.tenantId, from])).rows[0].n;
   if (resources.includes('leads')) counts.leads = (await q('select count(*)::int as n from rock.lead where tenant_id = $1 and owner_id = $2 and archived_at is null', [ctx.tenantId, from])).rows[0].n;
@@ -53,12 +77,13 @@ async function countHandover(q: Q, ctx: Ctx, from: string, to: string, resources
 }
 
 async function parseHandover(db: Db, ctx: Ctx, body: unknown) {
-  const b = only(body, ['fromUserId', 'toUserId', 'resources']);
+  const b = only(body, ['fromUserId', 'toUserId', 'resources', 'includeClosed']);
   const fromUserId = uuid(b.fromUserId, '移管元の担当者');
   const toUserId = uuid(b.toUserId, '移管先の担当者');
   if (fromUserId === toUserId) throw new HttpError(422, '移管元と移管先は別の人を選んでください。');
   const resources = parseResources(b.resources);
-  return { fromUserId, toUserId, resources };
+  const includeClosed = b.includeClosed === undefined ? false : bool(b.includeClosed, '完了済み商談の移管');
+  return { fromUserId, toUserId, resources, includeClosed };
 }
 
 export function mountOrg(app: Hono<AppEnv>, db: Db): void {
@@ -109,6 +134,8 @@ export function mountOrg(app: Hono<AppEnv>, db: Db): void {
     if (b.roleId !== undefined) patch.role_id = uuid(b.roleId, 'ロール');
     if (b.active !== undefined) patch.active = bool(b.active, '有効');
     const row = await db.write(async (q) => {
+      // Serialise role/active changes per tenant so two admins cannot concurrently remove the last active admin.
+      await q('select id from rock.tenant where id = $1 for update', [ctx.tenantId]);
       const cur = (await q(`${USER_SELECT} where u.id = $1 and u.tenant_id = $2 for update of u`, [id, ctx.tenantId])).rows[0];
       if (!cur) throw new HttpError(404, USER_NOT_FOUND);
       let nextRoleId = cur.role_id as string; let nextIsAdmin = Boolean(cur.is_admin);
@@ -145,7 +172,8 @@ export function mountOrg(app: Hono<AppEnv>, db: Db): void {
       if (!target || !target.active) throw new HttpError(422, '移管先は有効な利用者を選んでください。');
       const source = (await q('select id from rock.app_user where id = $1 and tenant_id = $2', [req.fromUserId, ctx.tenantId])).rows[0];
       if (!source) throw new HttpError(404, '移管元の利用者が見つかりません。');
-      return countHandover(q, ctx, req.fromUserId, req.toUserId, req.resources);
+      if (req.resources.includes('tasks')) await assertTaskLinksVisible(q, ctx, req.fromUserId, req.toUserId, req.resources, req.includeClosed);
+      return countHandover(q, ctx, req.fromUserId, req.toUserId, req.resources, req.includeClosed);
     });
     return c.json({ ...req, counts });
   });
@@ -158,9 +186,10 @@ export function mountOrg(app: Hono<AppEnv>, db: Db): void {
       const source = users.find((u) => u.id === req.fromUserId); const target = users.find((u) => u.id === req.toUserId);
       if (!source) throw new HttpError(404, '移管元の利用者が見つかりません。');
       if (!target || !target.active) throw new HttpError(422, '移管先は有効な利用者を選んでください。');
+      if (req.resources.includes('tasks')) await assertTaskLinksVisible(q, ctx, req.fromUserId, req.toUserId, req.resources, req.includeClosed);
       const moved: Record<HandoverResource, number> = { deals: 0, accounts: 0, contacts: 0, leads: 0, tasks: 0 };
       if (req.resources.includes('deals')) {
-        const deals = (await q('update rock.deal set owner_id = $3, version = version + 1, touched_at = now(), updated_at = now() where tenant_id = $1 and owner_id = $2 and archived_at is null returning id', [ctx.tenantId, req.fromUserId, req.toUserId])).rows;
+        const deals = (await q(`update rock.deal set owner_id = $3, version = version + 1, touched_at = now(), updated_at = now() where tenant_id = $1 and owner_id = $2 and archived_at is null${req.includeClosed ? '' : " and stage in ('contact', 'discovery', 'proposal', 'negotiation')"} returning id`, [ctx.tenantId, req.fromUserId, req.toUserId])).rows;
         for (const d of deals) await q("insert into rock.deal_event (tenant_id, deal_id, actor_id, kind, body, old_value, new_value) values ($1,$2,$3,'owner','担当を一括変更',$4,$5)", [ctx.tenantId, d.id, ctx.userId, source.name, target.name]);
         moved.deals = deals.length;
       }

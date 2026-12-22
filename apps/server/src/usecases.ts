@@ -70,6 +70,15 @@ const EVENT_FIELD: Record<string, string> = {
   name: 'name', stage: 'stage', amount: 'amount', close_date: 'close_date', next_step: 'next_step',
   owner: 'owner_id', contact: 'primary_contact_id', lost_reason: 'lost_reason', management_note: 'management_note',
 };
+const DEAL_EVENT_KINDS = ['created', 'stage', 'amount', 'close_date', 'next_step', 'owner', 'name', 'note', 'call', 'meeting', 'email', 'task', 'contact', 'lost_reason', 'management_note', 'custom', 'quote', 'document'] as const;
+
+/** Event kinds whose payload/body the caller may see under the current Deal.read field grants.
+ *  Manager-only history such as management_note must be filtered in SQL/JS everywhere deal events are exposed. */
+export function readableDealEventKinds(ctx: Ctx): string[] {
+  const decision = check(ctx, 'Deal', 'read');
+  if (!decision.allow) return [];
+  return DEAL_EVENT_KINDS.filter((kind) => !(EVENT_FIELD[kind] && !decision.fields.includes(EVENT_FIELD[kind])));
+}
 
 export async function readDeal(q: Q, ctx: Ctx, id: string) {
   const raw = (await q(`with ${VISIBLE_DEALS} select ${DEAL_COLS} from v where id = $3`, P(ctx, id))).rows[0];

@@ -65,7 +65,8 @@ test('manager sets, updates and clears monthly targets; landing = won + weighted
   assert.equal(data.totals.quota_amount, 32_345_000);
   assert.equal(data.totals.quota_owners, 2);
   assert.equal(data.rows.filter((r: any) => r.quota_amount === null).length, data.rows.length - 2);
-  assert.equal(data.totals.landing_amount, data.rows.reduce((n: number, r: any) => n + r.landing_amount, 0));
+  const targeted = data.rows.filter((r: any) => r.quota_amount !== null);
+  assert.equal(data.totals.landing_amount, targeted.reduce((n: number, r: any) => n + r.landing_amount, 0));
   assert.equal(data.totals.gap_amount, data.totals.landing_amount - data.totals.quota_amount);
   // Rep sees only their own target and gap.
   const rep = await get(USER.aoki, '/quotas?month=' + month);

@@ -298,19 +298,20 @@ function HandoverPanel({ users, onDone }: { users: OrgUser[]; onDone: (summary: 
   const [fromUserId, setFrom] = useState(''); const [toUserId, setTo] = useState('');
   const [selected, setSelected] = useState<Record<keyof HandoverCounts, boolean>>({ deals: true, accounts: true, contacts: true, leads: true, tasks: true });
   const [preview, setPreview] = useState<{ counts: HandoverCounts; resources: (keyof HandoverCounts)[] } | null>(null);
+  const [includeClosed, setIncludeClosed] = useState(false);
   const [error, setError] = useState(''); const [busy, setBusy] = useState('');
   const resources = HANDOVER_RESOURCES.filter((r) => selected[r.id]).map((r) => r.id);
   const reset = () => setPreview(null);
   const runPreview = async () => {
     setError(''); setBusy('preview');
-    try { setPreview(await api('POST', '/admin/handover/preview', { fromUserId, toUserId, resources })); }
+    try { setPreview(await api('POST', '/admin/handover/preview', { fromUserId, toUserId, resources, includeClosed })); }
     catch (e) { setError((e as Error).message); setPreview(null); }
     finally { setBusy(''); }
   };
   const execute = async () => {
     setError(''); setBusy('execute');
     try {
-      const r = await api<{ counts: HandoverCounts }>('POST', '/admin/handover', { fromUserId, toUserId, resources });
+      const r = await api<{ counts: HandoverCounts }>('POST', '/admin/handover', { fromUserId, toUserId, resources, includeClosed });
       const total = Object.values(r.counts).reduce((a, b) => a + b, 0);
       setPreview(null);
       await onDone('担当を一括移管しました（' + total + '件）。');
@@ -320,12 +321,12 @@ function HandoverPanel({ users, onDone }: { users: OrgUser[]; onDone: (summary: 
   return (
     <section className={cn(cardClass, 'p-5')}>
       <h2 className="flex items-center gap-2 text-base font-medium tracking-[-0.01em]"><ArrowRightLeft className="size-4" />担当の一括移管（異動・退職時）</h2>
-      <p className="mt-1 text-[13px] text-fu-muted">移管元の担当者から、非アーカイブの商談・取引先・担当者・リードと未完了タスクを、指定した有効な利用者へまとめて移します。実行前に件数を確認できます（プレビューは変更しません）。</p>
+      <p className="mt-1 text-[13px] text-fu-muted">移管元の担当者から、進行中の商談・取引先・担当者・リードと未完了タスクを、指定した有効な利用者へまとめて移します。受注・失注済みの商談は過去実績として残すため既定では移しません。実行前に件数を確認できます（プレビューは変更しません）。</p>
       <div className="mt-4 grid gap-4 sm:grid-cols-2">
         <Field label="移管元">{(p) => <select {...p} value={fromUserId} onChange={(e) => { setFrom(e.target.value); reset(); }} className={inputClass}><option value="">選択してください</option>{users.map((u) => <option key={u.id} value={u.id}>{u.name}{u.active ? '' : '（無効）'}</option>)}</select>}</Field>
         <Field label="移管先（有効な利用者）">{(p) => <select {...p} value={toUserId} onChange={(e) => { setTo(e.target.value); reset(); }} className={inputClass}><option value="">選択してください</option>{users.filter((u) => u.active).map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}</select>}</Field>
       </div>
-      <fieldset className="mt-4"><legend className="text-xs font-medium text-fu-muted">移管するもの</legend><div className="mt-2 flex flex-wrap gap-4">{HANDOVER_RESOURCES.map((r) => <label key={r.id} className="flex items-center gap-2 text-sm"><input type="checkbox" checked={selected[r.id]} onChange={(e) => { setSelected((s) => ({ ...s, [r.id]: e.target.checked })); reset(); }} />{r.label}</label>)}</div></fieldset>
+      <fieldset className="mt-4"><legend className="text-xs font-medium text-fu-muted">移管するもの</legend><div className="mt-2 flex flex-wrap gap-4">{HANDOVER_RESOURCES.map((r) => <label key={r.id} className="flex items-center gap-2 text-sm"><input type="checkbox" checked={selected[r.id]} onChange={(e) => { setSelected((s) => ({ ...s, [r.id]: e.target.checked })); reset(); }} />{r.label}</label>)}</div><label className="mt-3 flex items-center gap-2 text-xs text-fu-muted"><input type="checkbox" checked={includeClosed} onChange={(e) => { setIncludeClosed(e.target.checked); reset(); }} />受注・失注済みの商談も移す（過去の受注実績が後任に移ります）</label></fieldset>
       {error && <p role="alert" className="mt-3 rounded-fu-md bg-fu-negative-soft px-3 py-2 text-xs text-fu-negative-text">{error}</p>}
       <div className="mt-4 flex flex-wrap items-center gap-2">
         <Button size="sm" disabled={Boolean(busy) || !fromUserId || !toUserId || resources.length === 0} onClick={() => void runPreview()}>{busy === 'preview' ? '確認中…' : '件数を確認'}</Button>

@@ -82,6 +82,24 @@ test('weekly deal review lists visible open deals with recent changes and attent
   assert.equal(peer.items.some((d: any) => d.id === created.body.id), false);
   const west = await get(USER.koyanagi, '/review');
   assert.equal(west.items.some((d: any) => d.id === created.body.id), false);
+  // P0 regression: a manager-only note edit must not leak its event/body/old/new values to a rep through review or reports.
+  const aokiOpen = (await get(USER.aoki, '/deals')).find((d: any) => d.is_open && d.id !== created.body.id);
+  const secret = '上長専用メモ：レビュー経由で漏れてはいけない';
+  const noted = await call(USER.east, 'PATCH', '/deals/' + aokiOpen.id, { version: aokiOpen.version, managementNote: secret });
+  assert.equal(noted.status, 200, JSON.stringify(noted.body));
+  const repAfterNote = await get(USER.aoki, '/review');
+  assert.equal(JSON.stringify(repAfterNote).includes(secret), false, 'rep review never contains the manager note value');
+  const repItem = repAfterNote.items.find((d: any) => d.id === aokiOpen.id);
+  assert.ok(repItem);
+  assert.equal(repItem.changes.some((e: any) => e.kind === 'management_note'), false, 'rep review omits the management_note history kind');
+  const repReports = await get(USER.aoki, '/reports');
+  assert.equal(repReports.activity.some((a: any) => a.kind === 'management_note'), false, 'rep reports omit hidden event kind counts');
+  assert.equal(JSON.stringify(repReports).includes(secret), false);
+  const managerAfterNote = await get(USER.east, '/review');
+  const managerItem = managerAfterNote.items.find((d: any) => d.id === aokiOpen.id);
+  assert.ok(managerItem.changes.some((e: any) => e.kind === 'management_note' && JSON.stringify(e).includes(secret)), 'manager still sees the event');
+  const managerReports = await get(USER.east, '/reports');
+  assert.ok(managerReports.activity.some((a: any) => a.kind === 'management_note'), 'manager reports include management_note activity');
   assert.equal((await call(USER.aoki, 'GET', '/review?since=bad')).status, 422);
   const future = await get(USER.aoki, '/review?since=2099-01-01');
   assert.equal(future.items.find((d: any) => d.id === created.body.id).changes.length, 0);
@@ -128,6 +146,14 @@ test('forecast bridge explains the weighted delta between snapshots and live for
   if (aokiDeal) assert.ok(live.categories.some((c: any) => c.key === 'expanded' && c.count >= 1));
   if (wonCandidate) assert.ok(live.categories.some((c: any) => c.key === 'won' && c.count >= 1));
   if (slipCandidate) assert.ok(live.categories.some((c: any) => c.key === 'slipped' && c.count >= 1));
+  // P1 regression: a director comparing east's snapshot must not treat west's pre-existing deals as new.
+  const directorForecast = await get(USER.director, '/forecast');
+  const directorBridge = await get(USER.director, '/forecast/bridge?from=' + fromId);
+  assert.equal(directorBridge.to.kind, 'current');
+  assert.equal(directorBridge.to.weighted_amount, live.to.weighted_amount, 'bridge uses the photographer scope, not the viewer whole tenant');
+  assert.equal(directorBridge.categories.find((c: any) => c.key === 'new')?.count, live.categories.find((c: any) => c.key === 'new')?.count);
+  assert.ok(directorForecast.summary.weighted_amount > directorBridge.to.weighted_amount, 'director sees additional west deals outside the snapshot scope');
+  assert.equal(directorBridge.reconciled, true);
 
   const snap2 = await call(USER.east, 'POST', '/forecast/snapshots', { label: 'ブリッジ後' });
   assert.equal(snap2.status, 201);

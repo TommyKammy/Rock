@@ -17,7 +17,9 @@ import { mountAuth } from './modules/auth.ts';
 import { mountScim } from './modules/scim.ts';
 import { authMiddleware } from './request-auth.ts';
 
-export function createApp(db: Db) {
+export function createApp(ownerDb: Db) {
+  // Every HTTP handler runs on the least-privilege app role; RLS receives the tenant from AsyncLocalStorage.
+  const db: Db = ownerDb.app ?? ownerDb;
   const app = new Hono<AppEnv>().basePath('/api');
   // 1 MiB for JSON payloads (rich notes and CSV imports are larger than the MVP's 64 KiB).
   app.use(bodyLimit({ maxSize: 1024 * 1024 }));

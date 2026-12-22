@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Context, Hono } from 'hono';
-import type { Db, Q } from '@rock/db';
+import { type Db, type Q, runWithTenant } from '@rock/db';
 import { emitEvent, recordAudit, type AuditOutcome } from '../audit.ts';
 import type { AppEnv } from '../env.ts';
 import { constantTimeEqual, publicUrl } from '../request-auth.ts';
@@ -904,7 +904,8 @@ export function mountScim(app: Hono<AppEnv>, db: Db): void {
     let tenantId: string | undefined;
     try {
       tenantId = authenticateScim(c);
-      return await fn(c, tenantId);
+      // Authenticated SCIM requests (including unauthenticated-response paths after token check) run inside the token tenant.
+      const tenant = tenantId; return await runWithTenant(tenant, () => fn(c, tenant));
     } catch (e) {
       if (e instanceof ScimProblem) {
         return scimError(e.status, e.message, e.scimType, e.status === 401 ? { 'www-authenticate': 'Bearer' } : {});

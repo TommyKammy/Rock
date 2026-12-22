@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import pg from 'pg';
-import { dbUrl } from './index.ts';
+import { APP_ROLE, appPassword, dbUrl } from './index.ts';
 
 type Client = pg.Client | pg.PoolClient;
 export type MigrationResult = { applied: string[]; versions: string[] };
@@ -17,6 +17,15 @@ const REQUIRED_BASELINE_TABLES = [
 const DB_NAME_RE = /^rock_mvp(_test(_[a-z0-9_]+)?)?$/;
 
 const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
+
+/** Creates/synchronises the least-privilege runtime role. Only the migration/owner connection runs this. */
+async function ensureAppRole(client: Client): Promise<void> {
+  if (!/^[a-z_][a-z0-9_]*$/.test(APP_ROLE)) throw new Error('invalid app role name');
+  const literal = "'" + appPassword().replaceAll("'", "''") + "'";
+  const exists = await client.query('select 1 from pg_roles where rolname = $1', [APP_ROLE]);
+  if (exists.rowCount) await client.query(`alter role "${APP_ROLE}" with login password ${literal}`);
+  else await client.query(`create role "${APP_ROLE}" login password ${literal}`);
+}
 
 type Migration = { version: string; sql: string; checksum: string };
 
@@ -52,6 +61,7 @@ async function hasBaselineTables(client: Client): Promise<boolean> {
  */
 export async function migrateInTransaction(client: Client): Promise<MigrationResult> {
   await client.query("select pg_advisory_xact_lock(hashtext('rock_schema_migrations'))");
+  await ensureAppRole(client);
   const hasTable = await client.query("select to_regclass('rock.schema_migration') as name");
   if (!hasTable.rows[0]?.name) {
     if (!(await hasBaselineTables(client))) {

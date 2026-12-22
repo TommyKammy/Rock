@@ -1,10 +1,10 @@
-import { Plus } from 'lucide-react';
+import { Building2, Mail, Phone, Plus } from 'lucide-react';
 import { type FormEvent, useEffect, useState } from 'react';
 import type { ViewProps } from '@/App';
 import { type Account, type Me, api, useData } from '@/lib/api';
 import { STAGES, money, stageLabel, when } from '@/lib/format';
 import { cn } from '@/lib/utils';
-import { Avatar, Badge, Button, CloseButton, Empty, Field, FormFooter, Loading, Modal, SearchBox, Stale, cardClass, formOk, inputClass, selectClass, table, type Tone } from '@/ui/kit';
+import { Avatar, Badge, Button, CloseButton, Empty, Field, FormFooter, Loading, Modal, SearchBox, Stale, Tile, cardClass, formOk, inputClass, selectClass, table, type Tone } from '@/ui/kit';
 import { CustomFields, type CustomDef, customFromForm } from '@/ui/CustomFields';
 import { NobitaTextInput } from '@/ui/NobitaField';
 
@@ -42,9 +42,8 @@ const searchable = (l: Lead, term: string) => [l.company_name, l.contact_name, l
 export function Leads({ me, rev, changed, say, open }: ViewProps) {
   const { data, error, reload } = useData<Lead[]>('/leads');
   const [text, setText] = useState(''); const [status, setStatus] = useState(''); const [owner, setOwner] = useState('');
-  const [edit, setEdit] = useState<Lead | 'new' | null>(null);
-  const [converting, setConverting] = useState<Lead | null>(null);
-  const [archiving, setArchiving] = useState<Lead | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [detail, setDetail] = useState<Lead | null>(null);
   const [result, setResult] = useState<ConvertResult | null>(null);
   useEffect(() => { if (rev) reload(); }, [rev, reload]);
 
@@ -69,7 +68,7 @@ export function Leads({ me, rev, changed, say, open }: ViewProps) {
         )}
         <div className="ml-auto flex items-center gap-2">
           {filtered && <Button size="sm" onClick={() => { setText(''); setStatus(''); setOwner(''); }}>絞り込みを解除</Button>}
-          <Button onClick={() => setEdit('new')}><Plus />リードを追加</Button>
+          <Button onClick={() => setCreating(true)}><Plus />リードを追加</Button>
         </div>
       </div>
       {!rows.length ? (
@@ -80,14 +79,14 @@ export function Leads({ me, rev, changed, say, open }: ViewProps) {
             <thead>
               <tr className={table.head}>
                 <th className={table.th}>会社・メモ</th><th className={table.th}>担当者</th><th className={table.th}>状態</th>
-                <th className={cn(table.th, 'text-right')}>見込み金額</th><th className={table.th}>流入元</th><th className={table.th}>営業担当</th><th className={table.th}><span className="sr-only">操作</span></th>
+                <th className={cn(table.th, 'text-right')}>見込み金額</th><th className={table.th}>流入元</th><th className={table.th}>営業担当</th>
               </tr>
             </thead>
             <tbody>
               {rows.map((l) => (
-                <tr key={l.id} className={table.row}>
+                <tr key={l.id} onClick={() => setDetail(l)} className={cn(table.row, 'cursor-pointer transition-colors hover:bg-fu-sunken')}>
                   <td className={table.td}>
-                    <p className="font-medium">{l.company_name}</p>
+                    <button type="button" onClick={(e) => { e.stopPropagation(); setDetail(l); }} className="text-left font-medium underline-offset-4 hover:underline">{l.company_name}</button>
                     <p className="mt-0.5 max-w-[280px] truncate text-xs text-fu-muted" title={l.notes}>{l.notes || 'メモなし'}</p>
                   </td>
                   <td className={cn(table.td, 'whitespace-nowrap')}>
@@ -101,28 +100,14 @@ export function Leads({ me, rev, changed, say, open }: ViewProps) {
                   <td className={cn(table.td, 'text-right font-medium whitespace-nowrap tabular-nums')}>{money(l.estimated_amount)}</td>
                   <td className={cn(table.td, 'whitespace-nowrap text-fu-muted')}>{sourceLabel(l.source)}</td>
                   <td className={cn(table.td, 'whitespace-nowrap')}><span className="flex items-center gap-2"><Avatar id={l.owner_id} name={l.owner_name} />{l.owner_name}</span></td>
-                  <td className={table.td}>
-                    <div className="flex justify-end gap-1.5">
-                      {l.status === 'converted' ? (
-                        l.converted_deal_id ? <Button size="sm" onClick={() => open(l.converted_deal_id!)}>作成済みの商談を開く</Button> : <span className="text-xs text-fu-muted">変換済み</span>
-                      ) : (
-                        <>
-                          <Button size="sm" onClick={() => setConverting(l)} aria-label={`${l.company_name}をコンバート`}>変換</Button>
-                          <Button size="sm" onClick={() => setEdit(l)} aria-label={`${l.company_name}を編集`}>編集</Button>
-                          <Button size="sm" className="text-fu-negative-text" onClick={() => setArchiving(l)} aria-label={`${l.company_name}をアーカイブ`}>アーカイブ</Button>
-                        </>
-                      )}
-                    </div>
-                  </td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
       )}
-      {edit && <LeadForm key={edit === 'new' ? 'new' : edit.id} lead={edit === 'new' ? null : edit} me={me} onClose={() => setEdit(null)} onSaved={(saved, created) => { setEdit(null); changed(); say(created ? `「${saved.company_name}」をリードに追加しました。` : `「${saved.company_name}」を保存しました。`); }} />}
-      {converting && <ConvertForm key={converting.id} lead={converting} onClose={() => setConverting(null)} onDone={(r) => { setConverting(null); setResult(r); changed(); say(r.alreadyConverted ? 'このリードはすでに変換済みです。作成済みの商談を表示しています。' : `「${r.deal.name}」を作成しました。`); }} />}
-      {archiving && <ArchiveDialog key={archiving.id} lead={archiving} onClose={() => setArchiving(null)} onDone={(l) => { setArchiving(null); changed(); say(`「${l.company_name}」をアーカイブしました。`); }} />}
+      {detail && <LeadDrawer lead={detail} me={me} say={say} changed={changed} onClose={() => setDetail(null)} onOpenDeal={open} onConverted={(r) => { changed(); setResult(r); say(r.alreadyConverted ? 'このリードはすでに変換済みです。作成済みの商談を表示しています。' : `「${r.deal.name}」を作成しました。`); }} />}
+      {creating && <LeadForm lead={null} me={me} onClose={() => setCreating(false)} onSaved={(saved, created) => { setCreating(false); changed(); say(created ? `「${saved.company_name}」をリードに追加しました。` : `「${saved.company_name}」を保存しました。`); }} />}
       {result && <ConvertResultDialog result={result} onClose={() => setResult(null)} onOpenDeal={() => { const id = result.deal.id; setResult(null); open(id); }} />}
     </>
   );
@@ -270,5 +255,76 @@ function ConvertResultDialog({ result, onClose, onOpenDeal }: { result: ConvertR
       </div>
       <div className="flex items-center justify-end gap-2 border-t border-fu-line px-5 py-4"><Button onClick={onClose}>閉じる</Button><Button variant="primary" onClick={onOpenDeal}>商談を開く</Button></div>
     </Modal>
+  );
+}
+
+/** Detail panel for a lead with edit, conversion and archive actions integrated. */
+function LeadDrawer({ lead, me, say, changed, onClose, onOpenDeal, onConverted }: {
+  lead: Lead; me: Me; say: (m: string, bad?: boolean) => void; changed: () => void; onClose: () => void; onOpenDeal: (dealId: string) => void; onConverted: (r: ConvertResult) => void;
+}) {
+  const [current, setCurrent] = useState(lead);
+  const [editing, setEditing] = useState(false);
+  const [converting, setConverting] = useState(false);
+  const [archiving, setArchiving] = useState(false);
+  const { data: defs } = useData<CustomDef[]>('/custom-fields?objectType=lead');
+  const customRows = (defs ?? []).filter((d) => d.active && current.custom?.[d.key] !== undefined && current.custom?.[d.key] !== '');
+  return (
+    <>
+      <Modal drawer label={`リード ${current.company_name}`} onClose={onClose}>
+        <div className="flex h-full flex-col">
+          <header className="flex items-start gap-3 border-b border-fu-line px-5 py-4">
+            <Tile icon={Building2} tone="blue" />
+            <div className="min-w-0 flex-1">
+              <p className="text-xs text-fu-muted">リード</p>
+              <h2 className="text-lg leading-6 font-medium tracking-[-0.02em]">{current.company_name}</h2>
+              <p className="mt-1 text-xs text-fu-muted">{current.contact_name || '担当者未記入'}{current.title ? `・${current.title}` : ''}</p>
+              <div className="mt-2"><Badge tone={statusMeta(current.status).tone}>{statusMeta(current.status).label}</Badge></div>
+            </div>
+            <CloseButton onClick={onClose} />
+          </header>
+          <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
+            <div className="flex flex-wrap gap-2">
+              {current.status === 'converted' ? (
+                current.converted_deal_id && <Button size="sm" variant="primary" onClick={() => { onClose(); onOpenDeal(current.converted_deal_id!); }}>作成済みの商談を開く</Button>
+              ) : (
+                <>
+                  <Button size="sm" variant="primary" onClick={() => setConverting(true)}>変換</Button>
+                  <Button size="sm" onClick={() => setEditing(true)}>編集</Button>
+                  <Button size="sm" className="text-fu-negative-text" onClick={() => setArchiving(true)}>アーカイブ</Button>
+                </>
+              )}
+            </div>
+            <dl className="grid grid-cols-2 gap-3 rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-3 text-[13px]">
+              <div><dt className="text-xs text-fu-muted">見込み金額</dt><dd className="mt-0.5 font-medium tabular-nums">{money(current.estimated_amount)}</dd></div>
+              <div><dt className="text-xs text-fu-muted">流入元</dt><dd className="mt-0.5">{sourceLabel(current.source)}</dd></div>
+              <div className="col-span-2"><dt className="text-xs text-fu-muted">営業担当</dt><dd className="mt-1 flex items-center gap-2"><Avatar id={current.owner_id} name={current.owner_name} />{current.owner_name}</dd></div>
+              {current.converted_at && <div className="col-span-2"><dt className="text-xs text-fu-muted">変換日時</dt><dd className="mt-0.5">{when(current.converted_at)}</dd></div>}
+            </dl>
+            <section>
+              <h3 className="mb-2 text-sm font-medium">連絡先</h3>
+              <dl className="overflow-hidden rounded-fu-md border border-fu-line">
+                <div className="flex items-start gap-3 border-b border-fu-line px-3 py-2.5"><dt className="flex w-20 shrink-0 items-center gap-1.5 text-xs text-fu-muted"><Mail className="size-3.5" />メール</dt><dd className="min-w-0 flex-1 text-[13px] break-all">{current.email || <span className="text-fu-muted">未登録</span>}</dd></div>
+                <div className="flex items-start gap-3 px-3 py-2.5"><dt className="flex w-20 shrink-0 items-center gap-1.5 text-xs text-fu-muted"><Phone className="size-3.5" />電話</dt><dd className="min-w-0 flex-1 text-[13px]">{current.phone || <span className="text-fu-muted">未登録</span>}</dd></div>
+              </dl>
+            </section>
+            <section>
+              <h3 className="mb-2 text-sm font-medium">メモ</h3>
+              <p className="rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-2.5 text-[13px] leading-6 whitespace-pre-wrap">{current.notes || <span className="text-fu-muted">メモなし</span>}</p>
+            </section>
+            {customRows.length > 0 && (
+              <section>
+                <h3 className="mb-2 text-sm font-medium">カスタム項目</h3>
+                <dl className="grid grid-cols-2 gap-3 rounded-fu-md border border-fu-line px-3 py-2.5">
+                  {customRows.map((d) => { const v = current.custom?.[d.key]; return <div key={d.key}><dt className="text-xs text-fu-muted">{d.label}</dt><dd className="mt-0.5 text-[13px] whitespace-pre-wrap">{typeof v === 'boolean' ? (v ? 'はい' : 'いいえ') : String(v)}</dd></div>; })}
+                </dl>
+              </section>
+            )}
+          </div>
+        </div>
+      </Modal>
+      {editing && <LeadForm lead={current} me={me} onClose={() => setEditing(false)} onSaved={(saved) => { setCurrent(saved); setEditing(false); changed(); say(`「${saved.company_name}」を保存しました。`); }} />}
+      {converting && <ConvertForm lead={current} onClose={() => setConverting(false)} onDone={(r) => { setConverting(false); onClose(); onConverted(r); }} />}
+      {archiving && <ArchiveDialog lead={current} onClose={() => setArchiving(false)} onDone={(l) => { setArchiving(false); say(`「${l.company_name}」をアーカイブしました。`); onClose(); changed(); }} />}
+    </>
   );
 }

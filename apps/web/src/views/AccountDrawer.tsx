@@ -4,6 +4,7 @@ import { type Deal, type Me, api } from '@/lib/api';
 import { day, money, stageLabel } from '@/lib/format';
 import { Avatar, Badge, Button, CloseButton, Empty, Modal, Tile } from '@/ui/kit';
 import { DocumentsDialog } from '@/ui/DocumentsDialog';
+import { AccountForm } from './AccountForm';
 import type { CustomDef } from '@/ui/CustomFields';
 
 type ContactRow = { id: string; name: string; title: string; department: string; email: string; phone: string; mobile: string };
@@ -19,12 +20,15 @@ export function AccountDrawer({ accountId, open, onClose, onChanged, me }: { acc
   const [defs, setDefs] = useState<CustomDef[]>([]);
   const [error, setError] = useState('');
   const [showDocs, setShowDocs] = useState(false);
+  const [showEdit, setShowEdit] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
+  const [notice, setNotice] = useState('');
   useEffect(() => {
     let live = true;
     Promise.all([api<AccountDetail>('GET', `/accounts/${accountId}`), api<Deal[]>('GET', '/deals').catch(() => [] as Deal[]), api<CustomDef[]>('GET', '/custom-fields?objectType=account').catch(() => [] as CustomDef[])])
-      .then(([a, ds, fs]) => { if (!live) return; setAccount(a); setDeals(ds.filter((d) => d.account_id === a.id)); setDefs(fs); }, (e) => { if (live) setError(e.message); });
+      .then(([a, ds, fs]) => { if (!live) return; setAccount(a); setDeals(ds.filter((d) => d.account_id === a.id)); setDefs(fs); setError(''); }, (e) => { if (live) setError(e.message); });
     return () => { live = false; };
-  }, [accountId]);
+  }, [accountId, reloadKey]);
   const a = account;
   return (
     <>
@@ -37,9 +41,11 @@ export function AccountDrawer({ accountId, open, onClose, onChanged, me }: { acc
             <h2 className="text-lg leading-6 font-medium tracking-[-0.02em]">{a?.name ?? '読み込んでいます…'}</h2>
             {a && <p className="mt-2 flex flex-wrap items-center gap-2 text-[13px] text-fu-body"><Avatar id={a.owner_id} name={a.owner_name} />{a.owner_name}{a.stalled_count > 0 && <Badge tone="red">停滞 {a.stalled_count}件</Badge>}</p>}
           </div>
+          {a?.can_edit && <Button size="sm" onClick={() => setShowEdit(true)}>編集</Button>}
           <Button size="sm" onClick={() => setShowDocs(true)}><FileText className="size-3.5" />議事録</Button>
           <CloseButton onClick={onClose} />
         </header>
+        {notice && <p role="status" className="bg-fu-positive-soft px-5 py-2 text-xs text-fu-positive-text">{notice}</p>}
         {error && <p role="alert" className="bg-fu-negative-soft px-5 py-2.5 text-[13px] text-fu-negative-text">{error}</p>}
         {a && !error && (
           <div className="flex-1 overflow-y-auto px-5 py-4">
@@ -81,6 +87,7 @@ export function AccountDrawer({ accountId, open, onClose, onChanged, me }: { acc
       </div>
     </Modal>
     {showDocs && a && <DocumentsDialog parentType="account" parentId={accountId} me={me} onClose={() => setShowDocs(false)} onChanged={onChanged} />}
+    {showEdit && a && <AccountForm account={a as any} onClose={() => setShowEdit(false)} onSaved={(name) => { setShowEdit(false); setReloadKey((x) => x + 1); setNotice(`「${name}」を保存しました。`); onChanged?.(); }} />}
     </>
   );
 }

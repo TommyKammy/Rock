@@ -41,9 +41,8 @@ function todayInTokyo(): string {
 export function Tasks({ me, rev, changed, say }: ViewProps) {
   const { data, error, reload } = useData<Task[]>('/tasks');
   const [text, setText] = useState(''); const [status, setStatus] = useState(''); const [due, setDue] = useState(''); const [assignee, setAssignee] = useState('');
-  const [edit, setEdit] = useState<Task | 'new' | null>(null);
-  const [archiving, setArchiving] = useState<Task | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [detail, setDetail] = useState<Task | null>(null);
   useEffect(() => { if (rev) reload(); }, [rev, reload]);
   if (!data) return <Loading error={error} />;
 
@@ -64,18 +63,6 @@ export function Tasks({ me, rev, changed, say }: ViewProps) {
   const doneCount = rows.filter((t) => t.status === 'done').length;
   const filtered = Boolean(term || status || due || assignee);
   const clearFilters = () => { setText(''); setStatus(''); setDue(''); setAssignee(''); };
-
-  const complete = async (t: Task) => {
-    setBusyId(t.id);
-    try {
-      const done = await api<Task>('POST', '/tasks/' + t.id + '/complete', { version: t.version });
-      say('「' + done.title + '」を完了しました。');
-      changed();
-    } catch (x) {
-      say((x as Error).message, true);
-      changed(); // a conflict (409) means someone else got there first: refresh so the screen shows the latest state
-    } finally { setBusyId(null); }
-  };
 
   return (
     <>
@@ -101,7 +88,7 @@ export function Tasks({ me, rev, changed, say }: ViewProps) {
         )}
         <div className="ml-auto flex items-center gap-2">
           {filtered && <Button size="sm" onClick={clearFilters}>絞り込みを解除</Button>}
-          <Button variant="primary" onClick={() => setEdit('new')}><Plus />タスクを追加</Button>
+          <Button variant="primary" onClick={() => setCreating(true)}><Plus />タスクを追加</Button>
         </div>
       </div>
       <div className="mb-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-fu-muted">
@@ -123,7 +110,6 @@ export function Tasks({ me, rev, changed, say }: ViewProps) {
                 <th className={table.th}>タスク</th>
                 <th className={table.th}>期限</th>
                 <th className={table.th}>担当</th>
-                <th className={cn(table.th, 'text-right')}><span className="sr-only">操作</span></th>
               </tr>
             </thead>
             <tbody>
@@ -138,7 +124,7 @@ export function Tasks({ me, rev, changed, say }: ViewProps) {
                 if (t.contact_name) links.push({ label: '先方', value: t.contact_name });
                 if (t.lead_company) links.push({ label: 'リード', value: t.lead_company });
                 return (
-                  <tr key={t.id} className={table.row}>
+                  <tr key={t.id} onClick={() => setDetail(t)} className={cn(table.row, 'cursor-pointer transition-colors hover:bg-fu-sunken')}>
                     <td className={cn(table.td, 'align-top')}>
                       <div className="flex flex-col items-start gap-1 pt-1">
                         <Badge tone={done ? 'green' : 'blue'}>{done ? '完了' : '未完了'}</Badge>
@@ -146,7 +132,7 @@ export function Tasks({ me, rev, changed, say }: ViewProps) {
                     </td>
                     <td className={cn(table.td, 'align-top pt-3 pb-3')}>
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <p className={cn('font-medium', done && 'text-fu-muted')}>{t.title}</p>
+                        <button type="button" onClick={(e) => { e.stopPropagation(); setDetail(t); }} className={cn('text-left font-medium underline-offset-4 hover:underline', done && 'text-fu-muted')}>{t.title}</button>
                         <Badge tone="plain">{KIND_LABEL[t.kind] ?? t.kind}</Badge>
                         {t.priority !== 'normal' && <Badge tone={pm.tone}>{'優先度：' + pm.label}</Badge>}
                       </div>
@@ -170,17 +156,6 @@ export function Tasks({ me, rev, changed, say }: ViewProps) {
                     <td className={cn(table.td, 'align-top pt-3 whitespace-nowrap')}>
                       <span className="flex items-center gap-2"><Avatar id={t.assignee_id} name={t.assignee_name} />{t.assignee_name}</span>
                     </td>
-                    <td className={cn(table.td, 'align-top pt-3')}>
-                      <div className="flex justify-end gap-1.5">
-                        {!done && (
-                          <Button size="sm" variant="primary" disabled={busyId === t.id} onClick={() => complete(t)} aria-label={'「' + t.title + '」を完了'}>
-                            {busyId === t.id ? '完了中…' : '完了'}
-                          </Button>
-                        )}
-                        <Button size="sm" onClick={() => setEdit(t)} aria-label={'「' + t.title + '」を編集'}>編集</Button>
-                        <Button size="sm" className="text-fu-negative-text" onClick={() => setArchiving(t)} aria-label={'「' + t.title + '」をアーカイブ'}>アーカイブ</Button>
-                      </div>
-                    </td>
                   </tr>
                 );
               })}
@@ -188,13 +163,10 @@ export function Tasks({ me, rev, changed, say }: ViewProps) {
           </table>
         </div>
       )}
-      {edit && (
-        <TaskForm key={edit === 'new' ? 'new' : edit.id} task={edit === 'new' ? null : edit} me={me} onClose={() => setEdit(null)}
-          onSaved={(saved, created) => { setEdit(null); changed(); say(created ? '「' + saved.title + '」を追加しました。' : '「' + saved.title + '」を保存しました。'); }} />
-      )}
-      {archiving && (
-        <ArchiveDialog key={archiving.id} task={archiving} onClose={() => setArchiving(null)}
-          onDone={(t) => { setArchiving(null); changed(); say('「' + t.title + '」をアーカイブしました。'); }} />
+      {detail && <TaskDrawer task={detail} me={me} say={say} changed={changed} onClose={() => setDetail(null)} />}
+      {creating && (
+        <TaskForm task={null} me={me} onClose={() => setCreating(false)}
+          onSaved={(saved) => { setCreating(false); changed(); say('「' + saved.title + '」を追加しました。'); }} />
       )}
     </>
   );
@@ -336,5 +308,81 @@ function ArchiveDialog({ task, onClose, onDone }: { task: Task; onClose: () => v
         <Button variant="primary" disabled={busy} onClick={archive} className="bg-fu-negative text-fu-accent-ink hover:brightness-110">アーカイブする</Button>
       </div>
     </Modal>
+  );
+}
+
+/** Detail panel for a task with completion, edit and archive actions integrated. */
+function TaskDrawer({ task, me, say, changed, onClose }: { task: Task; me: Me; say: (m: string, bad?: boolean) => void; changed: () => void; onClose: () => void }) {
+  const [current, setCurrent] = useState(task);
+  const [editing, setEditing] = useState(false);
+  const [archiving, setArchiving] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const today = todayInTokyo();
+  const overdue = current.status === 'open' && current.due_date !== null && current.due_date < today;
+  const isToday = current.status === 'open' && current.due_date === today;
+  const done = current.status === 'done';
+  const pm = priorityMeta(current.priority);
+  const finish = async () => {
+    setBusy(true);
+    try {
+      const result = await api<Task>('POST', '/tasks/' + current.id + '/complete', { version: current.version });
+      setCurrent(result); changed(); say('「' + result.title + '」を完了しました。');
+    } catch (x) { say((x as Error).message, true); changed(); } finally { setBusy(false); }
+  };
+  const links: { label: string; value: string }[] = [];
+  if (current.deal_name) links.push({ label: '商談', value: current.deal_name });
+  if (current.account_name) links.push({ label: '取引先', value: current.account_name });
+  if (current.contact_name) links.push({ label: '先方担当者', value: current.contact_name });
+  if (current.lead_company) links.push({ label: 'リード', value: current.lead_company });
+  return (
+    <>
+      <Modal drawer label={`タスク ${current.title}`} onClose={onClose}>
+        <div className="flex h-full flex-col">
+          <header className="flex items-start gap-3 border-b border-fu-line px-5 py-4">
+            <div className="min-w-0 flex-1">
+              <p className="text-xs text-fu-muted">タスク</p>
+              <h2 className={cn('text-lg leading-6 font-medium tracking-[-0.02em]', done && 'text-fu-muted')}>{current.title}</h2>
+              <div className="mt-2 flex flex-wrap gap-2">
+                <Badge tone={done ? 'green' : 'blue'}>{done ? '完了' : '未完了'}</Badge>
+                <Badge tone="plain">{KIND_LABEL[current.kind] ?? current.kind}</Badge>
+                {current.priority !== 'normal' && <Badge tone={pm.tone}>{'優先度：' + pm.label}</Badge>}
+              </div>
+            </div>
+            <CloseButton onClick={onClose} />
+          </header>
+          <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
+            <div className="flex flex-wrap gap-2">
+              {!done && <Button size="sm" variant="primary" disabled={busy} onClick={() => void finish()}>{busy ? '完了中…' : '完了にする'}</Button>}
+              <Button size="sm" onClick={() => setEditing(true)}>編集</Button>
+              <Button size="sm" className="text-fu-negative-text" onClick={() => setArchiving(true)}>アーカイブ</Button>
+            </div>
+            <dl className="grid grid-cols-2 gap-3 rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-3 text-[13px]">
+              <div>
+                <dt className="text-xs text-fu-muted">期限</dt>
+                <dd className="mt-0.5 flex flex-wrap items-center gap-1.5">
+                  {current.due_date ? <><span className={cn('tabular-nums', overdue ? 'font-medium text-fu-negative-text' : done ? 'text-fu-muted' : '')}>{day(current.due_date)}</span>{overdue && <Badge tone="red">期限超過</Badge>}{isToday && <Badge tone="yellow">今日</Badge>}</> : <span className="text-fu-muted">期限なし</span>}
+                </dd>
+              </div>
+              <div><dt className="text-xs text-fu-muted">担当</dt><dd className="mt-1 flex items-center gap-2"><Avatar id={current.assignee_id} name={current.assignee_name} />{current.assignee_name}</dd></div>
+              {done && current.completed_at && <div className="col-span-2"><dt className="text-xs text-fu-muted">完了日時</dt><dd className="mt-0.5">{when(current.completed_at)}</dd></div>}
+            </dl>
+            <section>
+              <h3 className="mb-2 text-sm font-medium">メモ</h3>
+              <p className="rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-2.5 text-[13px] leading-6 whitespace-pre-wrap">{current.notes || <span className="text-fu-muted">メモなし</span>}</p>
+            </section>
+            {links.length > 0 && (
+              <section>
+                <h3 className="mb-2 text-sm font-medium">リンク</h3>
+                <dl className="overflow-hidden rounded-fu-md border border-fu-line">
+                  {links.map((l) => <div key={l.label} className="flex items-start gap-3 border-b border-fu-line px-3 py-2.5 last:border-0"><dt className="w-24 shrink-0 text-xs text-fu-muted">{l.label}</dt><dd className="min-w-0 flex-1 text-[13px]">{l.value}</dd></div>)}
+                </dl>
+              </section>
+            )}
+          </div>
+        </div>
+      </Modal>
+      {editing && <TaskForm task={current} me={me} onClose={() => setEditing(false)} onSaved={(saved) => { setCurrent(saved); setEditing(false); changed(); say('「' + saved.title + '」を保存しました。'); }} />}
+      {archiving && <ArchiveDialog task={current} onClose={() => setArchiving(false)} onDone={(t) => { setArchiving(false); say('「' + t.title + '」をアーカイブしました。'); onClose(); changed(); }} />}
+    </>
   );
 }

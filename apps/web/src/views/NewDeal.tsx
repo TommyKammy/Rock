@@ -2,7 +2,7 @@ import { type FormEvent, useEffect, useState } from 'react';
 import { type Account, type DealDetail, type Me, api, useData } from '@/lib/api';
 import { OPEN_STAGES } from '@/lib/format';
 import { Button, CloseButton, Field, FormFooter, Modal, formOk, inputClass } from '@/ui/kit';
-import { AccountForm } from './Accounts';
+import { AccountForm } from './AccountForm';
 
 export function NewDeal({ me, onClose, onCreated, say }: { me: Me; onClose: () => void; onCreated: (id: string) => void; say: (m: string) => void }) {
   const { data: accounts, reload } = useData<Account[]>('/accounts');

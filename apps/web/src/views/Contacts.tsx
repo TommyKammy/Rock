@@ -17,9 +17,9 @@ export type Contact = {
 export function Contacts({ me, rev, changed, say, open }: ViewProps) {
   const [text, setText] = useState('');
   const [accountId, setAccountId] = useState('');
-  const [detailId, setDetailId] = useState<string | null>(null);
-  const [editing, setEditing] = useState<Contact | 'new' | null>(null);
-  const [archiving, setArchiving] = useState<Contact | null>(null);
+  const [accountDetailId, setAccountDetailId] = useState<string | null>(null);
+  const [detailContact, setDetailContact] = useState<Contact | null>(null);
+  const [creating, setCreating] = useState(false);
   const q = useDeferredValue(text.trim());
   const params = new URLSearchParams();
   if (q) params.set('q', q);
@@ -44,7 +44,7 @@ export function Contacts({ me, rev, changed, say, open }: ViewProps) {
           </select>
           {data && <span className="text-xs text-fu-muted tabular-nums">{data.length}名</span>}
         </div>
-        <Button variant="primary" onClick={() => setEditing('new')}><Plus />担当者を追加</Button>
+        <Button variant="primary" onClick={() => setCreating(true)}><Plus />担当者を追加</Button>
       </div>
       {!data ? <Loading error={error} /> : !data.length ? (
         <div className={cn(cardClass, 'p-4')}><Empty>{filtered ? '条件に合う担当者はいません。' : '閲覧できる担当者がいません。'}</Empty></div>
@@ -57,23 +57,22 @@ export function Contacts({ me, rev, changed, say, open }: ViewProps) {
                 <th className={table.th}>取引先</th>
                 <th className={table.th}>連絡先</th>
                 <th className={table.th}>担当営業</th>
-                <th className={cn(table.th, 'text-right')}><span className="sr-only">操作</span></th>
               </tr>
             </thead>
             <tbody>
               {data.map((c) => (
-                <tr key={c.id} className={table.row}>
+                <tr key={c.id} onClick={() => setDetailContact(c)} className={cn(table.row, 'cursor-pointer transition-colors hover:bg-fu-sunken')}>
                   <td className={table.td}>
                     <div className="flex items-center gap-2.5">
                       <Avatar id={c.id} name={c.name} size={28} />
                       <div className="min-w-0">
-                        <p className="flex flex-wrap items-center gap-1.5 font-medium">{c.name}{c.is_primary && <Badge tone="blue">主担当</Badge>}</p>
+                        <p className="flex flex-wrap items-center gap-1.5 font-medium"><button type="button" onClick={(e) => { e.stopPropagation(); setDetailContact(c); }} className="text-left underline-offset-4 hover:underline">{c.name}</button>{c.is_primary && <Badge tone="blue">主担当</Badge>}</p>
                         <p className="mt-0.5 text-xs text-fu-muted">{[c.title, c.department].filter(Boolean).join('・') || '役職・部署未記入'}</p>
                       </div>
                     </div>
                   </td>
                   <td className={cn(table.td, 'whitespace-nowrap')}>
-                    <button type="button" onClick={() => setDetailId(c.account_id)} className="text-left font-medium underline-offset-4 hover:underline" title="取引先の詳細を開く">{c.account_name}</button>
+                    <button type="button" onClick={(e) => { e.stopPropagation(); setAccountDetailId(c.account_id); }} className="text-left font-medium underline-offset-4 hover:underline" title="取引先の詳細を開く">{c.account_name}</button>
                   </td>
                   <td className={table.td}>
                     {c.email || c.phone || c.mobile ? (
@@ -85,12 +84,6 @@ export function Contacts({ me, rev, changed, say, open }: ViewProps) {
                     ) : <span className="text-xs text-fu-muted">未登録</span>}
                   </td>
                   <td className={cn(table.td, 'whitespace-nowrap')}><span className="flex items-center gap-2"><Avatar id={c.owner_id} name={c.owner_name} />{c.owner_name}</span></td>
-                  <td className={table.td}>
-                    <div className="flex justify-end gap-1.5">
-                      <Button size="sm" onClick={() => setEditing(c)} aria-label={`${c.name}を編集`}>編集</Button>
-                      <Button size="sm" onClick={() => setArchiving(c)} aria-label={`${c.name}をアーカイブ`}>アーカイブ</Button>
-                    </div>
-                  </td>
                 </tr>
               ))}
             </tbody>
@@ -98,22 +91,16 @@ export function Contacts({ me, rev, changed, say, open }: ViewProps) {
         </div>
       )}
       <p className="mt-3 text-xs leading-5 text-fu-muted">担当者の連絡先は、担当営業とその上長（自分に見える範囲）だけに表示されます。</p>
-      {detailId && <AccountDrawer key={`${detailId}-${rev}`} accountId={detailId} open={open} onClose={() => setDetailId(null)} me={me} />}
-      {editing && (
+      {detailContact && <ContactDrawer contact={detailContact} accounts={accountList} me={me} say={say} onClose={() => setDetailContact(null)} onChanged={() => { changed(); reload(); }} onOpenAccount={(id) => { setDetailContact(null); setAccountDetailId(id); }} />}
+      {accountDetailId && <AccountDrawer key={`${accountDetailId}-${rev}`} accountId={accountDetailId} open={open} me={me} onChanged={changed} onClose={() => setAccountDetailId(null)} />}
+      {creating && (
         <ContactForm
-          contact={editing === 'new' ? null : editing}
+          contact={null}
           accounts={accountList}
           defaultAccountId={accountId}
           me={me}
-          onClose={() => setEditing(null)}
-          onSaved={(saved, created) => { setEditing(null); changed(); say(`「${saved.name}」を${created ? '追加' : '保存'}しました。`); }}
-        />
-      )}
-      {archiving && (
-        <ArchiveContact
-          contact={archiving}
-          onClose={() => setArchiving(null)}
-          onArchived={() => { const name = archiving.name; setArchiving(null); changed(); say(`「${name}」をアーカイブしました。`); }}
+          onClose={() => setCreating(false)}
+          onSaved={(saved) => { setCreating(false); changed(); say(`「${saved.name}」を追加しました。`); }}
         />
       )}
     </>
@@ -205,5 +192,72 @@ function ArchiveContact({ contact, onClose, onArchived }: { contact: Contact; on
         <Button variant="primary" disabled={busy} onClick={run}>アーカイブする</Button>
       </div>
     </Modal>
+  );
+}
+
+/** Read-only detail panel for one contact, with edit and archive actions integrated. */
+function ContactDrawer({ contact, accounts, me, say, onClose, onChanged, onOpenAccount }: {
+  contact: Contact; accounts: Account[]; me: Me; say: (m: string, bad?: boolean) => void;
+  onClose: () => void; onChanged: () => void; onOpenAccount: (accountId: string) => void;
+}) {
+  const [current, setCurrent] = useState(contact);
+  const [editing, setEditing] = useState(false);
+  const [archiving, setArchiving] = useState(false);
+  const { data: defs } = useData<CustomDef[]>('/custom-fields?objectType=contact');
+  const customRows = (defs ?? []).filter((d) => d.active && current.custom?.[d.key] !== undefined && current.custom?.[d.key] !== '');
+  const contactLines = [
+    { icon: Mail, label: 'メール', value: current.email },
+    { icon: Phone, label: '電話', value: current.phone },
+    { icon: Smartphone, label: '携帯電話', value: current.mobile },
+  ];
+  return (
+    <>
+      <Modal drawer label={`担当者 ${current.name}`} onClose={onClose}>
+        <div className="flex h-full flex-col">
+          <header className="flex items-start gap-3 border-b border-fu-line px-5 py-4">
+            <Avatar id={current.id} name={current.name} size={36} />
+            <div className="min-w-0 flex-1">
+              <p className="text-xs text-fu-muted">取引先</p>
+              <button type="button" onClick={() => { onClose(); onOpenAccount(current.account_id); }} className="text-left text-[13px] font-medium underline-offset-4 hover:underline">{current.account_name}</button>
+              <h2 className="mt-1 flex flex-wrap items-center gap-2 text-lg leading-6 font-medium tracking-[-0.02em]">{current.name}{current.is_primary && <Badge tone="blue">主担当</Badge>}</h2>
+              <p className="mt-1 text-xs text-fu-muted">{[current.title, current.department].filter(Boolean).join('・') || '役職・部署未記入'}</p>
+            </div>
+            <CloseButton onClick={onClose} />
+          </header>
+          <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" onClick={() => setEditing(true)}>編集</Button>
+              <Button size="sm" className="text-fu-negative-text" onClick={() => setArchiving(true)}>アーカイブ</Button>
+            </div>
+            <section>
+              <h3 className="mb-2 text-sm font-medium">連絡先</h3>
+              <dl className="overflow-hidden rounded-fu-md border border-fu-line">
+                {contactLines.map(({ icon: Icon, label, value }) => (
+                  <div key={label} className="flex items-start gap-3 border-b border-fu-line px-3 py-2.5 last:border-0">
+                    <dt className="flex w-24 shrink-0 items-center gap-1.5 text-xs text-fu-muted"><Icon className="size-3.5" />{label}</dt>
+                    <dd className="min-w-0 flex-1 text-[13px] break-all">{value || <span className="text-fu-muted">未登録</span>}</dd>
+                  </div>
+                ))}
+              </dl>
+            </section>
+            <section className="rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-2.5">
+              <p className="text-xs text-fu-muted">担当営業</p>
+              <p className="mt-1 flex items-center gap-2 text-[13px]"><Avatar id={current.owner_id} name={current.owner_name} />{current.owner_name}</p>
+            </section>
+            {customRows.length > 0 && (
+              <section>
+                <h3 className="mb-2 text-sm font-medium">カスタム項目</h3>
+                <dl className="grid grid-cols-2 gap-3 rounded-fu-md border border-fu-line px-3 py-2.5">
+                  {customRows.map((d) => { const v = current.custom?.[d.key]; return <div key={d.key}><dt className="text-xs text-fu-muted">{d.label}</dt><dd className="mt-0.5 text-[13px] whitespace-pre-wrap">{typeof v === 'boolean' ? (v ? 'はい' : 'いいえ') : String(v)}</dd></div>; })}
+                </dl>
+              </section>
+            )}
+            <p className="text-xs leading-5 text-fu-muted">連絡先は、担当営業とその上長（自分に見える範囲）だけに表示されます。</p>
+          </div>
+        </div>
+      </Modal>
+      {editing && <ContactForm contact={current} accounts={accounts} me={me} onClose={() => setEditing(false)} onSaved={(saved) => { setCurrent(saved); setEditing(false); onChanged(); say(`「${saved.name}」を保存しました。`); }} />}
+      {archiving && <ArchiveContact contact={current} onClose={() => setArchiving(false)} onArchived={() => { setArchiving(false); say(`「${current.name}」をアーカイブしました。`); onClose(); onChanged(); }} />}
+    </>
   );
 }

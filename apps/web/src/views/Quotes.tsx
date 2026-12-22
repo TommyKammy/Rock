@@ -76,8 +76,8 @@ export function Quotes({ me, rev, changed, say }: ViewProps) {
             <table className={cn(table.table, 'min-w-[900px]')}>
               <thead><tr className={table.head}><th className={table.th}>見積番号・件名</th><th className={table.th}>商談</th><th className={table.th}>担当・作成者</th><th className={cn(table.th, 'text-right')}>値引き率</th><th className={cn(table.th, 'text-right')}>合計</th><th className={table.th}>状態</th><th className={table.th}>最新の承認</th></tr></thead>
               <tbody>{rows.map((q) => (
-                <tr key={q.id} className={table.row}>
-                  <td className={table.td}><button type="button" onClick={() => setDetailId(q.id)} className="text-left font-medium underline-offset-4 hover:underline">{q.quote_number}</button><p className="mt-0.5 max-w-[220px] truncate text-xs text-fu-muted">{q.title || '（件名なし）'} · 明細 {q.linesCount} 行</p></td>
+                <tr key={q.id} onClick={() => setDetailId(q.id)} className={cn(table.row, 'cursor-pointer transition-colors hover:bg-fu-sunken')}>
+                  <td className={table.td}><button type="button" onClick={(e) => { e.stopPropagation(); setDetailId(q.id); }} className="text-left font-medium underline-offset-4 hover:underline">{q.quote_number}</button><p className="mt-0.5 max-w-[220px] truncate text-xs text-fu-muted">{q.title || '（件名なし）'} · 明細 {q.linesCount} 行</p></td>
                   <td className={cn(table.td, 'whitespace-nowrap')}>{q.deal_name}</td>
                   <td className={cn(table.td, 'whitespace-nowrap text-xs text-fu-body')}>{q.owner_name}<span className="text-fu-muted"> / 作成 {q.creator_name}</span></td>
                   <td className={cn(table.td, 'text-right tabular-nums whitespace-nowrap')}>{rateText(effectiveBp(q.subtotal, q.discount_total))}<p className="text-[11px] text-fu-muted">{money(q.discount_total)} 値引き</p></td>

@@ -6,6 +6,7 @@ import { money, when } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { Badge, Button, CloseButton, Empty, Field, FormFooter, Loading, Modal, Segments, Stale, cardClass, formOk, inputClass, selectClass, table } from '@/ui/kit';
 import { NobitaTextInput } from '@/ui/NobitaField';
+import { ArchiveToggle, RestoreDialog } from '@/ui/ArchiveControls';
 
 type ApprovalRow = {
   id: string; quote_id: string; content_revision: number; content_hash: string; policy_version: string;
@@ -26,6 +27,7 @@ type QuoteRow = {
   subtotal: number; discount_total: number; total: number; requires_approval: boolean; content_revision: number; version: number;
   confirmed_by: string | null; confirmed_at: string | null; created_by: string; created_at: string; updated_at: string;
   deal_name: string; owner_name: string; creator_name: string; linesCount: number; latest_approval: ApprovalRow | null;
+  archived_at?: string | null; parent_deal_archived_at?: string | null;
 };
 type QuoteDetail = QuoteRow & { lines: LineRow[]; approvals: ApprovalRow[] };
 type Product = { id: string; code: string; name: string; category: string; unit: string; unit_price: number; active: boolean };
@@ -53,8 +55,10 @@ export function Quotes({ me, rev, changed, say }: ViewProps) {
   const [editing, setEditing] = useState<QuoteDetail | 'new' | null>(null);
   const [approvalId, setApprovalId] = useState<string | null>(null);
   const [localRev, setLocalRev] = useState(0);
+  const [archived, setArchived] = useState(false);
+  const [restoring, setRestoring] = useState<QuoteRow | null>(null);
   const [statusFilter, setStatusFilter] = useState('open');
-  const quotes = useData<QuoteRow[]>('/quotes');
+  const quotes = useData<QuoteRow[]>(archived ? '/quotes?archived=1' : '/quotes');
   const canApproveTab = me.isManager || me.isAdmin;
   const refresh = () => { setLocalRev((x) => x + 1); changed(); quotes.reload(); };
   useEffect(() => { if (rev || localRev) quotes.reload(); }, [rev, localRev, quotes.reload]);
@@ -66,24 +70,28 @@ export function Quotes({ me, rev, changed, say }: ViewProps) {
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <Segments label="見積と承認" value={tab} onChange={(v) => setTab(v)} options={[
           { id: 'quotes', label: `見積一覧 (${rows.length})` },
-          ...(canApproveTab ? [{ id: 'approvals' as const, label: '承認待ち・承認履歴' }] : []),
+          ...(canApproveTab && !archived ? [{ id: 'approvals' as const, label: '承認待ち・承認履歴' }] : []),
         ]} />
-        <Button variant="primary" onClick={() => setEditing('new')}><Plus />見積を作成</Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <ArchiveToggle archived={archived} onChange={(v) => { setArchived(v); setRestoring(null); setDetailId(null); setApprovalId(null); setTab('quotes'); }} />
+          <Button variant="primary" onClick={() => setEditing('new')}><Plus />見積を作成</Button>
+        </div>
       </div>
       {tab === 'quotes' ? (
-        !quotes.data ? <Loading error={quotes.error} /> : !rows.length ? <div className={cn(cardClass, 'p-4')}><Empty>見積はまだありません。「見積を作成」から始められます。</Empty></div> : (
+        !quotes.data ? <Loading error={quotes.error} /> : !rows.length ? <div className={cn(cardClass, 'p-4')}><Empty>{archived ? 'アーカイブ済みの見積はありません。' : '見積はまだありません。「見積を作成」から始められます。'}</Empty></div> : (
           <div className={table.wrap}>
             <table className={cn(table.table, 'min-w-[900px]')}>
-              <thead><tr className={table.head}><th className={table.th}>見積番号・件名</th><th className={table.th}>商談</th><th className={table.th}>担当・作成者</th><th className={cn(table.th, 'text-right')}>値引き率</th><th className={cn(table.th, 'text-right')}>合計</th><th className={table.th}>状態</th><th className={table.th}>最新の承認</th></tr></thead>
+              <thead><tr className={table.head}><th className={table.th}>見積番号・件名</th><th className={table.th}>商談</th><th className={table.th}>担当・作成者</th><th className={cn(table.th, 'text-right')}>値引き率</th><th className={cn(table.th, 'text-right')}>合計</th><th className={table.th}>状態</th><th className={table.th}>最新の承認</th>{archived && <th className={cn(table.th, 'text-right')}>操作</th>}</tr></thead>
               <tbody>{rows.map((q) => (
-                <tr key={q.id} onClick={() => setDetailId(q.id)} className={cn(table.row, 'cursor-pointer transition-colors hover:bg-fu-sunken')}>
-                  <td className={table.td}><button type="button" onClick={(e) => { e.stopPropagation(); setDetailId(q.id); }} className="text-left font-medium underline-offset-4 hover:underline">{q.quote_number}</button><p className="mt-0.5 max-w-[220px] truncate text-xs text-fu-muted">{q.title || '（件名なし）'} · 明細 {q.linesCount} 行</p></td>
+                <tr key={q.id} onClick={archived ? undefined : () => setDetailId(q.id)} className={cn(table.row, !archived && 'cursor-pointer transition-colors hover:bg-fu-sunken')}>
+                  <td className={table.td}>{archived ? <span className="font-medium">{q.quote_number}</span> : <button type="button" onClick={(e) => { e.stopPropagation(); setDetailId(q.id); }} className="text-left font-medium underline-offset-4 hover:underline">{q.quote_number}</button>}<p className="mt-0.5 max-w-[220px] truncate text-xs text-fu-muted">{q.title || '（件名なし）'} · 明細 {q.linesCount} 行{archived && q.archived_at ? ' · アーカイブ ' + when(q.archived_at) : ''}</p>{archived && q.parent_deal_archived_at && <p className="mt-1 text-[11px] font-medium text-fu-warning-text">親商談がアーカイブ中のため復元不可</p>}</td>
                   <td className={cn(table.td, 'whitespace-nowrap')}>{q.deal_name}</td>
                   <td className={cn(table.td, 'whitespace-nowrap text-xs text-fu-body')}>{q.owner_name}<span className="text-fu-muted"> / 作成 {q.creator_name}</span></td>
                   <td className={cn(table.td, 'text-right tabular-nums whitespace-nowrap')}>{rateText(effectiveBp(q.subtotal, q.discount_total))}<p className="text-[11px] text-fu-muted">{money(q.discount_total)} 値引き</p></td>
                   <td className={cn(table.td, 'text-right font-medium tabular-nums whitespace-nowrap')}>{money(q.total)}</td>
                   <td className={table.td}><QuoteStatusBadge status={q.status} />{q.requires_approval && <p className="mt-1 text-[11px] text-fu-muted">承認必要</p>}</td>
                   <td className={table.td}>{q.latest_approval ? <><ApprovalStatusBadge status={q.latest_approval.status} /><p className="mt-1 text-[11px] text-fu-muted">{q.latest_approval.engine === 'draflow' ? 'Draflow' : 'ホスト'}{q.latest_approval.requested_by_name ? ` · 申請 ${q.latest_approval.requested_by_name}` : ''}</p></> : <span className="text-xs text-fu-muted">なし</span>}</td>
+                  {archived && <td className={cn(table.td, 'text-right whitespace-nowrap')}><Button size="sm" onClick={() => setRestoring(q)}>復元</Button></td>}
                 </tr>
               ))}</tbody>
             </table>
@@ -95,6 +103,7 @@ export function Quotes({ me, rev, changed, say }: ViewProps) {
       {detailId && <QuoteDrawer id={detailId} me={me} say={say} onClose={() => setDetailId(null)} onChanged={refresh} onEdit={(d) => { setDetailId(null); setEditing(d); }} />}
       {editing && <QuoteForm me={me} quote={editing === 'new' ? null : editing} onClose={() => setEditing(null)} onSaved={(id) => { setEditing(null); refresh(); setDetailId(id); say('見積を保存しました。'); }} />}
       {approvalId && <ApprovalDrawer id={approvalId} me={me} say={say} onClose={() => setApprovalId(null)} onChanged={refresh} />}
+      {restoring && <RestoreDialog title="見積" name={restoring.quote_number + ' ' + (restoring.title || '（件名なし）')} version={restoring.version} endpoint={`/quotes/${restoring.id}/restore`} onClose={() => setRestoring(null)} onRestored={() => { const label = restoring.quote_number + ' ' + (restoring.title || '（件名なし）'); setRestoring(null); refresh(); say(`「${label}」を復元しました。取消済みのままです。`); }} />}
     </>
   );
 }
@@ -159,6 +168,7 @@ function LinesTable({ lines }: { lines: LineRow[] }) {
 
 function QuoteDrawer({ id, me, say, onClose, onChanged, onEdit }: { id: string; me: Me; say: (m: string, bad?: boolean) => void; onClose: () => void; onChanged: () => void; onEdit: (q: QuoteDetail) => void }) {
   const [quote, setQuote] = useState<QuoteDetail>(); const [error, setError] = useState(''); const [busy, setBusy] = useState(false); const [note, setNote] = useState('');
+  const [showArchive, setShowArchive] = useState(false);
   const load = () => api<QuoteDetail>('GET', `/quotes/${id}`).then(setQuote, (e) => setError((e as Error).message));
   useEffect(() => { void load(); }, [id]);
   const act = async (method: string, path: string, body: unknown, done: string) => {
@@ -171,6 +181,7 @@ function QuoteDrawer({ id, me, say, onClose, onChanged, onEdit }: { id: string; 
   const threshold = a?.threshold_bp ?? 1000;
   const canManage = me.isManager || me.isAdmin;
   return (
+    <>
     <Modal drawer label={`見積 ${quote.quote_number}`} onClose={onClose}>
       <div className="flex h-full flex-col">
         <header className="flex items-start gap-3 border-b border-fu-line px-5 py-4">
@@ -195,9 +206,11 @@ function QuoteDrawer({ id, me, say, onClose, onChanged, onEdit }: { id: string; 
               {quote.status === 'approved' && <Button variant="primary" disabled={busy} onClick={() => void act('POST', `/quotes/${quote.id}/confirm`, { version: quote.version }, '見積を確定しました。')}>確定する</Button>}
               {['pending_approval', 'approved', 'rejected'].includes(quote.status) && <Button disabled={busy} onClick={() => void act('POST', `/quotes/${quote.id}/withdraw`, { version: quote.version }, '承認を取り下げ、下書きに戻しました。')}>取り下げて下書きに戻す</Button>}
               {canManage && a?.engine === 'draflow' && ['pending_dispatch', 'approved', 'rejected'].includes(a.status) && <Button disabled={busy} onClick={() => void act('POST', `/quotes/${quote.id}/retry-approval`, {}, 'Draflowへ再送しました。')}>Draflowへ再試行</Button>}
+              {quote.status === 'cancelled' && <Button className="text-fu-negative-text" disabled={busy} onClick={() => setShowArchive(true)}>アーカイブ</Button>}
               {quote.status === 'draft' && quote.requires_approval && <p className="basis-full text-xs text-fu-muted">値引き率が基準（{rateText(threshold)}）を超えているか、自由明細を含むため、上長の承認なしには確定できません。</p>}
               {quote.status === 'pending_approval' && <p className="basis-full text-xs text-fu-muted">上長の承認待ちです。承認・却下は「承認待ち・承認履歴」タブから行います。</p>}
               {quote.status === 'rejected' && <p className="basis-full text-xs text-fu-muted">却下されたため確定できません。内容を修正して下書きに戻し、再申請してください。</p>}
+              {quote.status === 'cancelled' && <p className="basis-full text-xs text-fu-muted">取消済みの見積のみアーカイブできます。アーカイブ後も取消済みのまま保持され、アーカイブ済み一覧から復元できます。</p>}
             </div>
           </section>
           <section><h3 className="mb-2 text-sm font-medium">承認履歴</h3>
@@ -214,6 +227,8 @@ function QuoteDrawer({ id, me, say, onClose, onChanged, onEdit }: { id: string; 
         </div>
       </div>
     </Modal>
+    {showArchive && <QuoteArchiveDialog quote={quote} onClose={() => setShowArchive(false)} onArchived={() => { setShowArchive(false); say(`見積 ${quote.quote_number} をアーカイブしました。`); onClose(); onChanged(); }} />}
+    </>
   );
 }
 
@@ -318,3 +333,27 @@ function ApprovalDrawer({ id, me, say, onClose, onChanged }: { id: string; me: M
 }
 
 export default Quotes;
+
+function QuoteArchiveDialog({ quote, onClose, onArchived }: { quote: QuoteDetail; onClose: () => void; onArchived: () => void }) {
+  const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
+  const run = async () => {
+    setBusy(true); setError('');
+    try { await api<{ id: string; archived: boolean }>('POST', '/quotes/' + quote.id + '/archive', { version: quote.version }); onArchived(); }
+    catch (x) { setError((x as Error).message); setBusy(false); }
+  };
+  return (
+    <Modal label="見積をアーカイブ" onClose={onClose}>
+      <div className="flex items-center justify-between px-5 pt-5 pb-4"><h2 className="text-base font-medium tracking-[-0.01em]">見積をアーカイブ</h2><CloseButton onClick={onClose} /></div>
+      <div className="px-5 pb-5">
+        <p className="text-sm leading-6 text-fu-body">「{quote.quote_number} {quote.title || '（件名なし）'}」をアーカイブしますか？</p>
+        <p className="mt-1.5 text-[13px] leading-5 text-fu-muted">アーカイブ済みの見積は通常の一覧・承認履歴に表示されなくなります。内容・明細・承認履歴は保持され、アーカイブ済み一覧から復元できます。復元しても取消済みのままです。</p>
+        {error && <p role="alert" className="mt-3 rounded-fu-md bg-fu-negative-soft px-3 py-2 text-xs leading-5 text-fu-negative-text">{error}</p>}
+      </div>
+      <div className="flex items-center justify-end gap-2 border-t border-fu-line px-5 py-4">
+        <Button onClick={onClose}>やめる</Button>
+        <Button variant="primary" disabled={busy} onClick={() => void run()} className="bg-fu-negative text-fu-accent-ink hover:brightness-110">{busy ? 'アーカイブ中…' : 'アーカイブする'}</Button>
+      </div>
+    </Modal>
+  );
+}
+

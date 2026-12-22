@@ -455,3 +455,20 @@ Phase 1 のうち組織・通知・目標・レビュー/分析を追加し、Ph
 - `pnpm typecheck`・`pnpm build` 成功。
 - `pnpm test`：DB 5件＋サーバー178件＝**183 tests**（新規復元テスト3件を含む。全件再実行で1件既知のflakyなTimelineKitカーソルテストが一時失敗したが、単独再実行では6件すべて合格）。
 - Playwright実ブラウザ：取引先・担当者・リード・タスクそれぞれで、フィクスチャ作成→APIアーカイブ→一覧の「アーカイブ済みを表示」→「復元」→確認ダイアログ→復元POST 200→アーカイブ済み一覧から消える→「通常の一覧に戻る」で復帰、を確認。コンソール/ページエラー0件。スクリーンショットは `.local/evidence/restore-dialog-account.png`。
+
+## 23. 見積のアーカイブ・復元（取消済み限定・ステータス保持）（2026-12-23）
+
+- migration 013: `rock.quote.archived_at` と部分インデックスを追加。
+- 方針：**取消済み（cancelled）の見積のみアーカイブ・復元可能。復元してもステータスは cancelled のまま。親商談がアーカイブ中の場合は復元不可。**
+- バックエンド（`apps/server/src/modules/commerce.ts`）
+  - `POST /api/quotes/:id/archive`：`version` 必須・可視範囲/委譲権限（AccessKit `Quote.archive`、担当者・上長・管理者）・`cancelled` のみ許可。監査 `quote.archive`・outbox `quote.archived`。バージョン加算。
+  - `POST /api/quotes/:id/restore`：`version` 必須・可視範囲/`archive` 権限・`cancelled` のみ・親商談がアーカイブ中なら409「親商談がアーカイブされています。先に商談を復元してください。」。監査 `quote.restore`・outbox `quote.restored`。`status` は変更せず、`version` のみ加算。
+  - `GET /api/quotes?archived=1`：アーカイブ済み見積のみ返し、`parent_deal_archived_at` を含める（親商談がアーカイブ中でもアーカイブ一覧には表示）。通常一覧・詳細・更新・取消・確定・承認再試行は `archived_at is null` を要求。
+  - 承認一覧（`/api/approvals`）・承認詳細・判断対象からアーカイブ済み見積を除外（確定・取消を経た承認履歴は見積詳細内には保持）。
+  - テスト `apps/server/test/quote-archive.test.ts` 2件：下書きのアーカイブ拒否、権限/可視範囲/バージョン/未知キー、承認履歴の除外、復元後も `cancelled` のまま・編集/確定不可、親商談アーカイブ中の復元409と復元後の成功を検証。
+- フロントエンド（`apps/web/src/views/Quotes.tsx`）
+  - 見積一覧ツールバーに「アーカイブ済みを表示」／「通常の一覧に戻る」を追加。アーカイブ済みモードでは行に取消済みステータス・アーカイブ日時・「復元」ボタンを表示し、行クリックでは詳細を開かない。
+  - 親商談がアーカイブ中の行には「親商談がアーカイブ中のため復元不可」と表示。
+  - `QuoteDrawer` の操作欄に、取消済みの見積のみ「アーカイブ」ボタンと説明文を表示。確認ダイアログ `QuoteArchiveDialog` は「復元しても取消済みのまま」「アーカイブ済み一覧から復元できる」ことを明示。
+  - 復元は共通の `RestoreDialog` を利用し、成功時は「取消済みのままです。」と通知。
+- 検証：`pnpm typecheck`・`pnpm build` 成功、`pnpm test` 全件合格（DB 5件＋サーバー180件＝185件）。Playwright実ブラウザで、下書き見積をAPIで取消→見積一覧の行クリック→詳細の「アーカイブ」→確認→一覧から消える→「アーカイブ済みを表示」→「復元」→通常一覧・詳細へ復帰、復元後も取消済みで確定不可・再アーカイブ可能を確認。コンソール/ページエラー0件。スクリーンショットは `.local/evidence/quote-archive-confirm.png`、`quote-archived-list.png`、`quote-restored-drawer.png`。

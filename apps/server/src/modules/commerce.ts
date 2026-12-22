@@ -185,7 +185,7 @@ async function insertLines(q: Q, tenantId: string, quoteId: string, lines: Price
 async function quoteForUpdate(q: Q, ctx: Ctx, id: string): Promise<Row> {
   const r = await q(
     `select q.* from rock.quote q join rock.deal d on d.id = q.deal_id and d.tenant_id = q.tenant_id
-      where q.id = $3 and q.tenant_id = $1 and d.archived_at is null
+      where q.id = $3 and q.tenant_id = $1 and q.archived_at is null and d.archived_at is null
         and d.owner_id in (select user_id from rock.visible_users($1, $2))
       for update of q`,
     [ctx.tenantId, ctx.userId, id],
@@ -202,7 +202,7 @@ async function readQuote(q: Q, ctx: Ctx, id: string): Promise<Row> {
        ou.name as owner_name, cu.name as creator_name
        from rock.quote q join rock.deal d on d.id = q.deal_id and d.tenant_id = q.tenant_id
        join rock.app_user ou on ou.id = d.owner_id join rock.app_user cu on cu.id = q.created_by
-      where q.id = $3 and q.tenant_id = $1 and d.archived_at is null
+      where q.id = $3 and q.tenant_id = $1 and q.archived_at is null and d.archived_at is null
         and d.owner_id in (select user_id from rock.visible_users($1, $2))`,
     [ctx.tenantId, ctx.userId, id],
   )).rows[0];
@@ -348,6 +348,7 @@ export async function archiveProduct(db: Db, ctx: Ctx, id: string, body: unknown
 export async function listQuotes(db: Db, ctx: Ctx, query: Record<string, string | undefined>): Promise<Row[]> {
   const dealIdFilter = query.dealId;
   if (dealIdFilter !== undefined && dealIdFilter !== '' && !isUuid(dealIdFilter)) throw bad('商談の指定が正しくありません。');
+  const archived = query.archived === '1' || query.archived === 'true';
   return db.read(async (q) => {
     const params: unknown[] = [ctx.tenantId, ctx.userId];
     let dealClause = '';
@@ -355,7 +356,7 @@ export async function listQuotes(db: Db, ctx: Ctx, query: Record<string, string 
     const rows = (await q(
       `select q.*, d.name as deal_name, d.owner_id as deal_owner_id, ou.name as owner_name, cu.name as creator_name,
          (select count(*)::int from rock.quote_line l where l.quote_id = q.id and l.tenant_id = q.tenant_id) as "linesCount",
-         la.latest_approval
+         la.latest_approval${archived ? ', d.archived_at as parent_deal_archived_at' : ''}
          from rock.quote q
          join rock.deal d on d.id = q.deal_id and d.tenant_id = q.tenant_id
          join rock.app_user ou on ou.id = d.owner_id join rock.app_user cu on cu.id = q.created_by
@@ -369,9 +370,9 @@ export async function listQuotes(db: Db, ctx: Ctx, query: Record<string, string 
            from rock.quote_approval a join rock.app_user ru on ru.id = a.requested_by left join rock.app_user du on du.id = a.decided_by
            where a.quote_id = q.id and a.tenant_id = q.tenant_id order by a.requested_at desc, a.id desc limit 1
          ) la on true
-         where q.tenant_id = $1 and d.archived_at is null
+         where q.tenant_id = $1 and q.archived_at is ${archived ? 'not null' : 'null'}${archived ? '' : ' and d.archived_at is null'}
            and d.owner_id in (select user_id from rock.visible_users($1, $2)) ${dealClause}
-         order by q.updated_at desc, q.created_at desc, q.id`, params)).rows;
+         order by ${archived ? 'q.archived_at desc, ' : ''}q.updated_at desc, q.created_at desc, q.id`, params)).rows;
     return rows.map((r) => ({ ...r, lines_count: Number(r.linesCount), latest_approval: r.latest_approval ?? null }));
   });
 }
@@ -569,6 +570,48 @@ export async function cancelQuote(db: Db, ctx: Ctx, id: string, body: unknown): 
   return result.detail;
 }
 
+export async function archiveQuote(db: Db, ctx: Ctx, id: string, body: unknown) {
+  return writeWithDeniedAudit(db, ctx, { action: 'quote.archive', objectType: 'quote', objectId: id }, async (q) => {
+    const cur = await quoteForUpdate(q, ctx, id);
+    const b = only(body, ['version']);
+    if (b.version !== cur.version) throw new HttpError(409, 'ほかの人が先に更新しました。最新の内容を読み直してください。');
+    assertAllowed(ctx, 'Quote', 'archive', cur);
+    if (cur.status !== 'cancelled') throw new HttpError(409, '取消済みの見積のみアーカイブできます。');
+    const updated = await q(
+      "update rock.quote set archived_at = now(), version = version + 1, updated_at = now() where id = $1 and tenant_id = $2 and version = $3 and status = 'cancelled' and archived_at is null",
+      [id, ctx.tenantId, cur.version]);
+    if (!updated.rowCount) throw new HttpError(409, 'ほかの人が先に更新しました。最新の内容を読み直してください。');
+    await recordAudit(q, ctx, { action: 'quote.archive', objectType: 'quote', objectId: id, detail: { status: cur.status } });
+    await emitEvent(q, ctx, { type: 'quote.archived', aggregateType: 'quote', aggregateId: id, payload: { status: cur.status } });
+    return { id, archived: true };
+  });
+}
+
+export async function restoreQuote(db: Db, ctx: Ctx, id: string, body: unknown) {
+  return writeWithDeniedAudit(db, ctx, { action: 'quote.restore', objectType: 'quote', objectId: id }, async (q) => {
+    const cur = (await q(
+      `select q.*, d.archived_at as parent_deal_archived_at from rock.quote q join rock.deal d on d.id = q.deal_id and d.tenant_id = q.tenant_id
+         where q.id = $3 and q.tenant_id = $1 and q.archived_at is not null
+           and d.owner_id in (select user_id from rock.visible_users($1, $2))
+         for update of q`,
+      [ctx.tenantId, ctx.userId, id])).rows[0];
+    if (!cur) throw new HttpError(404, '見積が見つかりません。');
+    const b = only(body, ['version']);
+    if (b.version !== cur.version) throw new HttpError(409, 'ほかの人が先に更新しました。最新の内容を読み直してください。');
+    assertAllowed(ctx, 'Quote', 'archive', cur);
+    if (cur.parent_deal_archived_at) throw new HttpError(409, '親商談がアーカイブされています。先に商談を復元してください。');
+    if (cur.status !== 'cancelled') throw new HttpError(409, '取消済みの見積のみ復元できます。');
+    // Restoring only makes the quote visible again; the business status stays cancelled.
+    const updated = await q(
+      "update rock.quote set archived_at = null, version = version + 1, updated_at = now() where id = $1 and tenant_id = $2 and version = $3 and status = 'cancelled' and archived_at is not null",
+      [id, ctx.tenantId, cur.version]);
+    if (!updated.rowCount) throw new HttpError(409, 'ほかの人が先に更新しました。最新の内容を読み直してください。');
+    await recordAudit(q, ctx, { action: 'quote.restore', objectType: 'quote', objectId: id, detail: { status: cur.status } });
+    await emitEvent(q, ctx, { type: 'quote.restored', aggregateType: 'quote', aggregateId: id, payload: { status: cur.status } });
+    return { id, restored: true };
+  });
+}
+
 export async function confirmQuote(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Row> {
   const b = only(body, ['version']);
   return writeWithDeniedAudit(db, ctx, { action: 'quote.confirm', objectType: 'quote', objectId: id }, async (q) => {
@@ -667,7 +710,7 @@ export async function listApprovals(db: Db, ctx: Ctx, query: Record<string, stri
     if (statusClause.includes('$3')) params.push(statusParam);
     const rows = (await q(
       `select ${APPROVAL_JOIN_SELECT} ${APPROVAL_JOIN_FROM}
-        where a.tenant_id = $1 and d.archived_at is null
+        where a.tenant_id = $1 and d.archived_at is null and q.archived_at is null
           and d.owner_id in (select user_id from rock.visible_users($1, $2))
           ${statusClause}
           ${isAdmin ? '' : 'and a.requested_by <> $2'}
@@ -680,7 +723,7 @@ export async function getApproval(db: Db, ctx: Ctx, id: string): Promise<Row> {
   return db.read(async (q) => {
     const row = (await q(
       `select ${APPROVAL_JOIN_SELECT} ${APPROVAL_JOIN_FROM}
-        where a.id = $3 and a.tenant_id = $1 and d.archived_at is null
+        where a.id = $3 and a.tenant_id = $1 and d.archived_at is null and q.archived_at is null
           and d.owner_id in (select user_id from rock.visible_users($1, $2))`,
       [ctx.tenantId, ctx.userId, id],
     )).rows[0];
@@ -702,7 +745,7 @@ export async function decideApproval(db: Db, ctx: Ctx, id: string, body: unknown
     const result = await writeWithDeniedAudit(db, ctx, { action, objectType: 'quote_approval', objectId: id }, async (q) => {
       const pre = (await q('select id, quote_id from rock.quote_approval where id = $1 and tenant_id = $2', [id, ctx.tenantId])).rows[0];
       if (!pre) throw new HttpError(404, '承認申請が見つかりません。');
-      const quote = (await q('select * from rock.quote where id = $1 and tenant_id = $2 for update', [pre.quote_id, ctx.tenantId])).rows[0];
+      const quote = (await q('select * from rock.quote where id = $1 and tenant_id = $2 and archived_at is null for update', [pre.quote_id, ctx.tenantId])).rows[0];
       const approval = (await q('select * from rock.quote_approval where id = $1 and tenant_id = $2 for update', [id, ctx.tenantId])).rows[0] as ApprovalRow | undefined;
       if (!quote || !approval || approval.quote_id !== quote.id) throw new HttpError(404, '承認申請が見つかりません。');
       if (approval.status === 'pending_dispatch') throw new HttpError(409, '承認申請はまだ準備中です。しばらくしてからお試しください。', 'APPROVAL_NOT_READY');
@@ -794,6 +837,8 @@ export function mountCommerce(app: Hono<AppEnv>, db: Db): void {
   app.post('/quotes/:id/confirm', async (c) => c.json(await confirmQuote(db, c.var.ctx, requireId(c.req.param('id'), '見積が見つかりません。'), await readJson(c))));
   app.post('/quotes/:id/withdraw', async (c) => c.json(await withdrawQuote(db, c.var.ctx, requireId(c.req.param('id'), '見積が見つかりません。'), await readJson(c))));
   app.post('/quotes/:id/cancel', async (c) => c.json(await cancelQuote(db, c.var.ctx, requireId(c.req.param('id'), '見積が見つかりません。'), await readJson(c))));
+  app.post('/quotes/:id/archive', async (c) => c.json(await archiveQuote(db, c.var.ctx, requireId(c.req.param('id'), '見積が見つかりません。'), await readJson(c))));
+  app.post('/quotes/:id/restore', async (c) => c.json(await restoreQuote(db, c.var.ctx, requireId(c.req.param('id'), '見積が見つかりません。'), await readJson(c))));
   app.post('/quotes/:id/retry-approval', async (c) => c.json(await retryApproval(db, c.var.ctx, requireId(c.req.param('id'), '見積が見つかりません。'))));
 
   app.get('/approvals', async (c) => c.json(await listApprovals(db, c.var.ctx, c.req.query())));

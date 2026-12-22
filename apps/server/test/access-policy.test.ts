@@ -50,7 +50,7 @@ const MATRIX: Record<Resource, Record<string, Role[]>> = {
   Contact: { read: ALL_ROLES, create: ALL_ROLES, update: ALL_ROLES, archive: ALL_ROLES, export: MANAGERS },
   Quote: {
     read: ALL_ROLES, create: ALL_ROLES, update: ALL_ROLES, submit: ALL_ROLES,
-    approve: MANAGERS, reject: MANAGERS, withdraw_approval: ALL_ROLES, confirm: ALL_ROLES, cancel: ALL_ROLES, export: MANAGERS,
+    approve: MANAGERS, reject: MANAGERS, withdraw_approval: ALL_ROLES, confirm: ALL_ROLES, cancel: ALL_ROLES, archive: ALL_ROLES, export: MANAGERS,
   },
   Lead: { read: ALL_ROLES, create: ALL_ROLES, update: ALL_ROLES, convert: ALL_ROLES, archive: ALL_ROLES, import: MANAGERS, export: MANAGERS },
   Task: { read: ALL_ROLES, create: ALL_ROLES, update: ALL_ROLES, complete: ALL_ROLES, archive: ALL_ROLES },
@@ -202,7 +202,7 @@ test('authz: policy metadata, per-tenant compilation and fail-closed on compile 
   assert.deepEqual(summary.roles, ['rep', 'manager', 'admin']);
   assert.deepEqual(summary.resourceTypes, Object.keys(MATRIX));
   assert.match(summary.catalogDigest, /^sha256:[0-9a-f]{64}$/);
-  assert.equal(summary.grantCount, 121);
+  assert.equal(summary.grantCount, 124);
 
   const compiledA = policyFor(T1);
   const compiledB = policyFor(T2);

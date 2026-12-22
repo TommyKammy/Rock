@@ -114,6 +114,7 @@ const ACTIONS: Record<AccessType, Record<string, ActionSpec>> = {
     update: { direction: 'write', fields: ['title', 'valid_until', 'notes'] },
     submit: { direction: 'write', fields: [] }, approve: { direction: 'write', fields: [] }, reject: { direction: 'write', fields: [] },
     withdraw_approval: { direction: 'write', fields: [] }, confirm: { direction: 'write', fields: [] }, cancel: { direction: 'write', fields: [] },
+    archive: { direction: 'write', fields: [] },
     export: { direction: 'read', fields: [] },
   },
   Lead: {
@@ -174,9 +175,9 @@ const GRANTS_TABLE: Record<AccessType, Record<Role, Record<string, readonly stri
     admin: { read: ACTIONS.Contact.read.fields, create: ['account_id', ...CONTACT_MANAGER_WRITE], update: CONTACT_MANAGER_WRITE, archive: [], export: [] },
   },
   Quote: {
-    rep: { read: ACTIONS.Quote.read.fields, create: ['deal_id', ...QUOTE_WRITE], update: QUOTE_WRITE, submit: [], withdraw_approval: [], confirm: [], cancel: [] },
-    manager: { read: ACTIONS.Quote.read.fields, create: ['deal_id', ...QUOTE_WRITE], update: QUOTE_WRITE, submit: [], approve: [], reject: [], withdraw_approval: [], confirm: [], cancel: [], export: [] },
-    admin: { read: ACTIONS.Quote.read.fields, create: ['deal_id', ...QUOTE_WRITE], update: QUOTE_WRITE, submit: [], approve: [], reject: [], withdraw_approval: [], confirm: [], cancel: [], export: [] },
+    rep: { read: ACTIONS.Quote.read.fields, create: ['deal_id', ...QUOTE_WRITE], update: QUOTE_WRITE, submit: [], withdraw_approval: [], confirm: [], cancel: [], archive: [] },
+    manager: { read: ACTIONS.Quote.read.fields, create: ['deal_id', ...QUOTE_WRITE], update: QUOTE_WRITE, submit: [], approve: [], reject: [], withdraw_approval: [], confirm: [], cancel: [], archive: [], export: [] },
+    admin: { read: ACTIONS.Quote.read.fields, create: ['deal_id', ...QUOTE_WRITE], update: QUOTE_WRITE, submit: [], approve: [], reject: [], withdraw_approval: [], confirm: [], cancel: [], archive: [], export: [] },
   },
   Lead: {
     rep: { read: ACTIONS.Lead.read.fields, create: LEAD_REP_WRITE, update: LEAD_REP_WRITE, convert: [], archive: [] },

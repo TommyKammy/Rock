@@ -220,7 +220,7 @@ async function listAudit(db: Db, ctx: Ctx, params: { limit?: string; action?: st
 // ============================================================================
 // CSV export
 // ============================================================================
-type ExportColumn = { key: string; numeric?: boolean };
+type ExportColumn = { key: string; label?: string; numeric?: boolean };
 
 /** RFC4180 cell escaping plus spreadsheet-formula neutralization for string cells. Numbers stay numeric. */
 function csvCell(value: unknown, numeric = false): string {
@@ -234,11 +234,11 @@ function csvCell(value: unknown, numeric = false): string {
   return s;
 }
 
-/** Builds an RFC4180 CSV document (CRLF records, header row, trailing CRLF, no BOM). */
-export function toCsv(columns: ExportColumn[], rows: Record<string, unknown>[]): string {
-  const out = [columns.map((c) => csvCell(c.key)).join(',')];
+/** Builds an RFC4180 CSV document (CRLF records, header row, trailing CRLF). Pass bom:true for spreadsheet-friendly UTF-8. */
+export function toCsv(columns: ExportColumn[], rows: Record<string, unknown>[], options: { bom?: boolean } = {}): string {
+  const out = [columns.map((c) => csvCell(c.label ?? c.key)).join(',')];
   for (const row of rows) out.push(columns.map((c) => csvCell(row[c.key], c.numeric === true)).join(','));
-  return out.join('\r\n') + '\r\n';
+  return (options.bom ? '\uFEFF' : '') + out.join('\r\n') + '\r\n';
 }
 
 function projectExportRow(ctx: Ctx, type: AccessType, raw: Record<string, any>, values: Record<string, unknown>): Record<string, unknown> | null {
@@ -375,6 +375,14 @@ const EXPORT_SPECS: Record<string, { type: AccessType; run: (q: Q, ctx: Ctx) => 
   leads: { type: 'Lead', run: exportLeads },
   quotes: { type: 'Quote', run: exportQuotes },
 };
+const EXPORT_OBJECT: Record<string, CustomObjectType | undefined> = { deals: 'deal', accounts: 'account', contacts: 'contact', leads: 'lead', quotes: undefined };
+const EXPORT_JP_LABELS: Record<string, Record<string, string>> = {
+  deals: { id: 'ID', name: '商談名', account_name: '取引先名', owner_name: '担当者', stage: 'ステージ', amount: '金額（円）', close_date: '完了予定日', next_step: '次の一手', primary_contact_id: '主な担当者ID', lost_reason: '失注理由', management_note: '上長メモ' },
+  accounts: { id: 'ID', name: '取引先名', industry: '業種', website: 'Webサイト', phone: '電話番号', address: '所在地', description: '説明', owner_name: '担当者' },
+  contacts: { id: 'ID', account_name: '取引先名', name: '氏名', title: '役職', department: '部署', email: 'メールアドレス', phone: '電話番号', mobile: '携帯電話', is_primary: '主担当', owner_name: '担当者' },
+  leads: { id: 'ID', company_name: '会社名', contact_name: '担当者名', title: '役職', email: 'メールアドレス', phone: '電話番号', source: '流入元', status: 'ステータス', estimated_amount: '見積金額（円）', notes: 'メモ', owner_name: '担当者' },
+  quotes: { id: 'ID', quote_number: '見積番号', deal_name: '商談名', title: '件名', status: 'ステータス', valid_until: '有効期限', notes: '備考', subtotal: '小計', discount_total: '値引き合計', total: '合計', requires_approval: '承認必須', content_revision: '内容版' },
+};
 
 // ============================================================================
 // Lead CSV import
@@ -387,13 +395,13 @@ const IMPORT_STATUSES = ['new', 'working', 'qualified', 'unqualified'] as const;
 const MAX_IMPORT_ROWS = 500;
 const MAX_IMPORT_BYTES = 512 * 1024;
 
-class CsvFormatError extends Error {
+export class CsvFormatError extends Error {
   line: number;
   constructor(line: number, message: string) { super(message); this.line = line; }
 }
 
 /** Strict RFC4180 parser: quoted commas/newlines/escaped quotes, CRLF/LF/CR record terminators. */
-function parseCsvRecords(text: string): { line: number; fields: string[] }[] {
+export function parseCsvRecords(text: string): { line: number; fields: string[] }[] {
   const records: { line: number; fields: string[] }[] = [];
   let row: string[] = [];
   let field = '';
@@ -724,6 +732,48 @@ export function mountAdmin(app: Hono<AppEnv>, db: Db): void {
   });
 
   // ---- CSV export
+  app.get('/exports/:resource/enhanced', async (c) => {
+    const ctx = c.var.ctx;
+    const resource = c.req.param('resource');
+    const spec = Object.prototype.hasOwnProperty.call(EXPORT_SPECS, resource) ? EXPORT_SPECS[resource] : undefined;
+    if (!spec) throw new HttpError(404, 'エクスポート対象が見つかりません。');
+    try { assertAllowed(ctx, spec.type, 'export'); }
+    catch (e) { if (e instanceof HttpError) await recordDenied(db, ctx, 'export.create', 'export', '', { resource, reason: e.code ?? 'NO_GRANT' }); throw e; }
+    if (!check(ctx, spec.type, 'read').allow) {
+      await recordDenied(db, ctx, 'export.create', 'export', '', { resource, reason: 'NO_GRANT' });
+      throw new HttpError(403, 'この操作を行う権限がありません。', 'NO_GRANT');
+    }
+    const csv = await db.write(async (q) => {
+      const { columns, rows } = await spec.run(q, ctx);
+      const labels = EXPORT_JP_LABELS[resource] ?? {};
+      const enhanced: ExportColumn[] = columns.map((col) => ({ key: col.key, label: labels[col.key] ?? col.key, numeric: col.numeric }));
+      const objectType = EXPORT_OBJECT[resource];
+      if (objectType) {
+        const defs = (await customFieldDefs(q, ctx.tenantId, objectType)).filter((d) => d.active);
+        if (defs.length) {
+          const ids = rows.map((r) => String(r.id ?? '')).filter(Boolean);
+          const customBy = new Map<string, Record<string, unknown>>();
+          if (ids.length) {
+            const raw = await q('select id, custom from rock.' + objectType + ' where tenant_id = $1 and id = any($2::uuid[])', [ctx.tenantId, ids]);
+            for (const r of raw.rows) customBy.set(String(r.id), (r.custom ?? {}) as Record<string, unknown>);
+          }
+          for (const d of defs) {
+            const key = 'custom_' + d.key; enhanced.push({ key, label: d.label });
+            for (const row of rows) {
+              const cv = customBy.get(String(row.id))?.[d.key];
+              row[key] = cv === undefined || cv === null ? '' : typeof cv === 'boolean' ? (cv ? 'true' : 'false') : Array.isArray(cv) ? cv.join(',') : String(cv);
+            }
+          }
+        }
+      }
+      const body = toCsv(enhanced, rows, { bom: true });
+      await recordAudit(q, ctx, { action: 'export.create', objectType: 'export', objectId: '', outcome: 'success', detail: { resource, row_count: rows.length, format: 'enhanced' } });
+      await emitEvent(q, ctx, { type: 'export.created', aggregateType: 'export', aggregateId: resource, payload: { resource, row_count: rows.length, format: 'enhanced' } });
+      return body;
+    });
+    return c.body(csv, 200, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename="' + resource + '-enhanced.csv"' });
+  });
+
   app.get('/exports/:resource', async (c) => {
     const ctx = c.var.ctx;
     const resource = c.req.param('resource');
@@ -797,4 +847,3 @@ export function mountAdmin(app: Hono<AppEnv>, db: Db): void {
     return c.json(result);
   });
 }
-

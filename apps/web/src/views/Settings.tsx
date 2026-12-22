@@ -18,10 +18,11 @@ type ImportResult = { total: number; imported: number; skipped: number; errors: 
 
 export function Settings({ me, rev, changed, say }: ViewProps) {
   const canExport = Boolean(me.capabilities.Deal?.export);
-  const canImport = Boolean(me.capabilities.Lead?.import);
+  const canImport = Boolean(me.capabilities.Lead?.import) || Boolean(me.isManager);
   return (
     <div className="space-y-5">
       {(canExport || canImport) && <DataPanel canExport={canExport} canImport={canImport} changed={changed} say={say} />}
+      {canImport && <DuplicatePanel changed={changed} say={say} />}
       {me.isAdmin ? <AdminPanels rev={rev} changed={changed} say={say} /> : (
         <div className={cn(cardClass, 'p-5')}><p className="flex items-center gap-2 text-sm font-medium"><ShieldCheck className="size-4" />管理者向けの設定は表示されていません</p><p className="mt-1 text-[13px] text-fu-muted">カスタム項目の定義、監査ログ、利用者一覧は部長（管理者）だけが開けます。データのCSV出力・リード取込は部長と課長が使えます。</p></div>
       )}
@@ -33,16 +34,23 @@ function DataPanel({ canExport, canImport, changed, say }: { canExport: boolean;
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const [csv, setCsv] = useState(''); const [fileName, setFileName] = useState('');
+  const [target, setTarget] = useState<'leads' | 'accounts' | 'contacts' | 'deals'>('leads');
   const [preview, setPreview] = useState<ImportResult | null>(null);
   const [result, setResult] = useState<ImportResult | null>(null);
-
+  const TARGETS = [['leads', 'リード'], ['accounts', '取引先'], ['contacts', '担当者'], ['deals', '商談']] as const;
+  const HINTS: Record<string, string> = {
+    leads: 'ヘッダー: companyName, contactName, title, email, phone, source, status, estimatedAmount, notes（companyNameのみ必須）。メールまたは会社名＋担当者名が既存リードと重複する行は取り込みません。',
+    accounts: 'ヘッダー: 取引先名/name（必須）, 業種/industry, Webサイト/website, 電話番号/phone, 所在地/address, 説明/description, 担当者メール/ownerEmail。日本語・英語ヘッダー両対応。同名の既存取引先はスキップします。',
+    contacts: 'ヘッダー: 取引先名/accountName または 取引先ID/accountId, 氏名/name（必須）, 役職/title, 部署/department, メールアドレス/email, 電話番号/phone, 携帯電話/mobile, 主担当/isPrimary, 担当者メール/ownerEmail。取引先は先に取り込んでください。同一取引先でメール（なければ氏名）が重複する行はスキップします。',
+    deals: 'ヘッダー: 商談名/name（必須）, 取引先名/accountName または accountId, ステージ/stage（英語IDまたは日本語名）, 金額/amount（円・整数）, 完了予定日/closeDate（YYYY-MM-DD）, 次の一手/nextStep, 次の一手の期限/nextStepDueDate, 失注理由/lostReason, 担当者メール/ownerEmail。同一取引先の同名商談はスキップ。失注は失注理由が必須です。',
+  };
   const download = async (resource: string, label: string) => {
     setBusy('export:' + resource); setError('');
     try {
-      const r = await fetch('/api/exports/' + resource, { headers: { 'x-rock-user': currentUser() ?? '' }, credentials: 'include' });
+      const r = await fetch('/api/exports/' + resource + '/enhanced', { headers: { 'x-rock-user': currentUser() ?? '' }, credentials: 'include' });
       if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error((j as { error?: string }).error ?? 'CSVを出力できませんでした。'); }
       const blob = await r.blob(); const url = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = url; a.download = resource + '.csv'; document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
-      say(label + 'のCSVを出力しました。');
+      say(label + 'のCSV（日本語見出し・BOM付き・カスタム項目含む）を出力しました。');
     } catch (e) { setError((e as Error).message); say((e as Error).message, true); } finally { setBusy(''); }
   };
   const pick = async (file: File | undefined) => {
@@ -55,8 +63,8 @@ function DataPanel({ canExport, canImport, changed, say }: { canExport: boolean;
     if (!csv.trim()) { setError('取り込むCSVファイルを選んでください。'); return; }
     setBusy(dryRun ? 'dry' : 'import'); setError('');
     try {
-      const r = await api<ImportResult>('POST', '/imports/leads', { csv, dryRun });
-      if (dryRun) { setPreview(r); } else { setResult(r); setPreview(null); changed(); say(r.imported + '件のリードを取り込みました。'); }
+      const r = await api<ImportResult>('POST', '/imports/' + target, { csv, dryRun });
+      if (dryRun) { setPreview(r); } else { setResult(r); setPreview(null); changed(); const label = TARGETS.find((t) => t[0] === target)?.[1] ?? target; say(r.imported + '件の' + label + 'を取り込みました。'); }
     } catch (e) { setError((e as Error).message); } finally { setBusy(''); }
   };
   const show = result ?? preview;
@@ -67,7 +75,7 @@ function DataPanel({ canExport, canImport, changed, say }: { canExport: boolean;
       {error && <p role="alert" className="mt-3 rounded-fu-md bg-fu-negative-soft px-3 py-2 text-[13px] text-fu-negative-text">{error}</p>}
       {canExport && (
         <div className="mt-4">
-          <h3 className="text-sm font-medium">エクスポート</h3>
+          <h3 className="text-sm font-medium">エクスポート（Excel向け・日本語見出し・BOM付き）</h3>
           <div className="mt-2 flex flex-wrap gap-2">
             {([['deals', '商談'], ['accounts', '取引先'], ['contacts', '担当者'], ['leads', 'リード']] as const).map(([res, label]) => (
               <Button key={res} size="sm" disabled={Boolean(busy)} onClick={() => void download(res, label)}><Download className="size-3.5" />{label}</Button>
@@ -77,8 +85,11 @@ function DataPanel({ canExport, canImport, changed, say }: { canExport: boolean;
       )}
       {canImport && (
         <div className="mt-5 border-t border-fu-line pt-4">
-          <h3 className="flex items-center gap-2 text-sm font-medium"><FileUp className="size-4" />リードのCSV取込</h3>
-          <p className="mt-1 text-xs text-fu-muted">ヘッダー: companyName, contactName, title, email, phone, source, status, estimatedAmount, notes（companyNameのみ必須）。メールまたは会社名＋担当者名が既存リードと重複する行は取り込まずに報告します。</p>
+          <h3 className="flex items-center gap-2 text-sm font-medium"><FileUp className="size-4" />CSV取込（リード・取引先・担当者・商談）</h3>
+          <div className="mt-3 flex flex-wrap gap-2" role="tablist" aria-label="取り込むデータ">
+            {TARGETS.map(([id, label]) => <Button key={id} size="sm" variant={target === id ? 'primary' : 'outline'} onClick={() => { setTarget(id); setPreview(null); setResult(null); setError(''); }}>{label}</Button>)}
+          </div>
+          <p className="mt-2 text-xs text-fu-muted">{HINTS[target]} 1回500行・512KBまで。プレビュー（確認）では保存しません。</p>
           <div className="mt-3 flex flex-wrap items-center gap-2">
             <label className="inline-flex cursor-pointer items-center gap-2 rounded-fu-full border border-fu-line-strong bg-fu-surface px-3 py-1.5 text-xs font-medium hover:bg-fu-hover">
               <FileUp className="size-3.5" />CSVファイルを選ぶ<input type="file" accept=".csv,text/csv,text/plain" className="sr-only" onChange={(e) => void pick(e.target.files?.[0])} />
@@ -94,6 +105,53 @@ function DataPanel({ canExport, canImport, changed, say }: { canExport: boolean;
               {result && result.errors.length > 0 && <p className="mt-1 text-xs text-fu-muted">不正な行は取り込まず、残りの有効な行だけを取り込みました。</p>}
             </div>
           )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+type DuplicateRecord = { id: string; name?: string; company_name?: string; contact_name?: string; email?: string; phone?: string; website?: string; account_name?: string; owner_name?: string };
+type DuplicateGroup = { entity: 'account' | 'contact' | 'lead'; match: string; key: string; records: DuplicateRecord[] };
+
+function DuplicatePanel({ changed, say }: { changed: () => void; say: (m: string, bad?: boolean) => void }) {
+  const { data, error, reload } = useData<{ groups: DuplicateGroup[] }>('/duplicates');
+  const [picked, setPicked] = useState<Record<string, string[]>>({});
+  const [busy, setBusy] = useState('');
+  const ENTITY: Record<string, string> = { account: '取引先', contact: '担当者', lead: 'リード' };
+  const MATCH: Record<string, string> = { name: '名称一致', domain: 'Webドメイン一致', email: 'メール一致', phone: '電話番号一致', company_contact: '会社名＋担当者名一致' };
+  const toggle = (gid: string, id: string) => setPicked((p) => { const cur = p[gid] ?? []; return { ...p, [gid]: cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id] }; });
+  const merge = async (group: DuplicateGroup, gid: string) => {
+    const ids = picked[gid] ?? [];
+    if (ids.length < 2) { say('統合するレコードを2件以上選んでください。', true); return; }
+    if (!window.confirm(ENTITY[group.entity] + 'を統合します。最初に選んだレコードを残し、残りはアーカイブします。関連する商談・担当者・タスク等のリンクも付け替えます。よろしいですか？')) return;
+    setBusy(gid);
+    try {
+      await api('POST', '/duplicates/merge', { entity: group.entity, primaryId: ids[0], duplicateIds: ids.slice(1) });
+      setPicked((p) => { const n = { ...p }; delete n[gid]; return n; });
+      await reload(); changed(); say(ENTITY[group.entity] + 'を統合しました。');
+    } catch (e) { say((e as Error).message, true); } finally { setBusy(''); }
+  };
+  if (!data) return null;
+  return (
+    <section className={cn(cardClass, 'p-5')}>
+      <div className="flex flex-wrap items-center justify-between gap-2"><div><h2 className="text-base font-medium tracking-[-0.01em]">重複候補の検出と統合</h2><p className="mt-1 text-[13px] text-fu-muted">取引先（名称・Webドメイン）、担当者（メール・電話）、リード（メール・会社名＋担当者・電話）の重複候補です。統合は元に戻せませんが、重複側はアーカイブされ監査ログに残ります。</p></div><Button size="sm" onClick={() => void reload()}><RefreshCw className="size-3.5" />再検出</Button></div>
+      <Stale error={error} />
+      {data.groups.length === 0 ? <div className="mt-3"><Empty>重複候補は見つかりませんでした。</Empty></div> : (
+        <div className="mt-4 space-y-3">
+          {data.groups.map((group) => {
+            const gid = group.entity + ':' + group.match + ':' + group.key; const selected = picked[gid] ?? [];
+            return (
+              <div key={gid} className="rounded-fu-md border border-fu-line p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2"><p className="text-sm font-medium"><Badge tone="yellow">{ENTITY[group.entity]}・{MATCH[group.match] ?? group.match}</Badge><span className="ml-2 text-xs font-normal text-fu-muted">{group.key}</span></p><Button size="sm" variant="primary" disabled={selected.length < 2 || busy === gid} onClick={() => void merge(group, gid)}>{busy === gid ? '統合中…' : '選択した' + selected.length + '件を統合（最初の1件を残す）'}</Button></div>
+                <ul className="mt-2 space-y-1">
+                  {group.records.map((r) => (
+                    <li key={r.id}><label className="flex flex-wrap items-center gap-2 text-[13px]"><input type="checkbox" checked={selected.includes(r.id)} onChange={() => toggle(gid, r.id)} /><span className="font-medium">{group.entity === 'lead' ? (r.company_name ?? '') + ' / ' + (r.contact_name ?? '') : r.name}</span><span className="text-xs text-fu-muted">{[r.email, r.phone, r.website, r.account_name, r.owner_name].filter(Boolean).join('・')} {selected.includes(r.id) ? (selected[0] === r.id ? '【統合先】' : '【アーカイブ】') : ''}</span></label></li>
+                  ))}
+                </ul>
+              </div>
+            );
+          })}
         </div>
       )}
     </section>

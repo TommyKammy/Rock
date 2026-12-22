@@ -1,0 +1,387 @@
+import type { Hono } from 'hono';
+import type { Db, Q } from '@rock/db';
+import { HttpError, type Ctx } from '../access.ts';
+import { emitEvent, recordAudit, recordDenied } from '../audit.ts';
+import { check } from '../authz.ts';
+import type { AppEnv } from '../env.ts';
+import { readJson } from '../http.ts';
+import { EMAIL_RE, only, uuid } from '../validation.ts';
+import { CsvFormatError, parseCsvRecords } from './admin.ts';
+
+// CSV migration for accounts, contacts and deals, plus duplicate detection and safe merge.
+// Only admins/managers may import or merge; managers are limited to their visible team for contacts/leads and owner assignment.
+
+const MAX_BYTES = 512 * 1024;
+const MAX_ROWS = 500;
+const OPEN_STAGES = ['contact', 'discovery', 'proposal', 'negotiation'];
+const STAGE_MAP: Record<string, string> = { contact: 'contact', discovery: 'discovery', proposal: 'proposal', negotiation: 'negotiation', won: 'won', lost: 'lost', '初回接触': 'contact', 'ヒアリング': 'discovery', '提案': 'proposal', '交渉': 'negotiation', '受注': 'won', '失注': 'lost' };
+
+type ColumnDef = { key: string; label: string; aliases?: string[] };
+type Parsed = { columns: ColumnDef[]; rows: { row: number; fields: string[] }[] };
+type RowError = { row: number; message: string };
+type ImportResult = { dryRun: boolean; total: number; imported: number; skipped: number; errors: RowError[] };
+type Context = { usersByEmail: Map<string, string>; visibleUsers: Set<string>; accounts: { id: string; name: string }[]; existing: Set<string> };
+
+class RowErrorException extends Error {}
+const fail = (message: string): never => { throw new RowErrorException(message); };
+
+function requireDataRole(ctx: Ctx): void {
+  const roles = ctx.roles ?? [];
+  if (!roles.includes('manager') && !roles.includes('admin')) throw new HttpError(403, 'この操作を行う権限がありません。', 'NO_GRANT');
+}
+
+function parseImportCsv(csvRaw: string, defs: ColumnDef[]): Parsed {
+  let csv = csvRaw;
+  if (csv.charCodeAt(0) === 0xFEFF) csv = csv.slice(1);
+  if (Buffer.byteLength(csv, 'utf8') > MAX_BYTES) throw new HttpError(413, 'CSVが大きすぎます。512KB以内にしてください。');
+  if (!csv.trim()) throw new HttpError(422, 'CSVデータを入力してください。');
+  let records: { line: number; fields: string[] }[];
+  try { records = parseCsvRecords(csv); } catch (e) {
+    if (e instanceof CsvFormatError) throw new HttpError(422, 'CSVの形式が正しくありません（' + e.line + '行目付近）: ' + e.message);
+    throw e;
+  }
+  const nonEmpty = records.filter((r) => !(r.fields.length === 1 && r.fields[0].trim() === ''));
+  if (!nonEmpty.length) throw new HttpError(422, 'CSVのヘッダー行がありません。');
+  const norm = (s: string) => s.normalize('NFKC').trim().toLowerCase();
+  const lookup = new Map<string, ColumnDef>();
+  for (const d of defs) { lookup.set(norm(d.key), d); lookup.set(norm(d.label), d); for (const a of d.aliases ?? []) lookup.set(norm(a), d); }
+  const columns: ColumnDef[] = [];
+  const seen = new Set<string>();
+  const header = nonEmpty[0].fields;
+  for (let i = 0; i < header.length; i++) {
+    const def = lookup.get(norm(header[i]));
+    if (!def) throw new HttpError(422, 'CSVのヘッダー「' + (header[i].trim() || (i + 1) + '列目') + '」は使用できません。使用できる項目は ' + defs.map((d) => d.key).join(', ') + ' です。');
+    if (seen.has(def.key)) throw new HttpError(422, 'CSVのヘッダーが重複しています: ' + def.key);
+    seen.add(def.key); columns.push(def);
+  }
+  const rows = nonEmpty.slice(1).map((r, i) => ({ row: i + 2, fields: r.fields }));
+  if (rows.length > MAX_ROWS) throw new HttpError(422, 'CSVのデータ行は500行までです。');
+  return { columns, rows };
+}
+
+const isRealDate = (s: string): boolean => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (!m) return false;
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+  if (y < 1900 || y > 2100 || mo < 1 || mo > 12 || d < 1) return false;
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
+};
+
+const normText = (s: string) => s.normalize('NFKC').trim().toLowerCase();
+
+async function loadContext(q: Q, ctx: Ctx): Promise<Context> {
+  const users = (await q('select id, lower(email) as email from rock.app_user where tenant_id = $1 and active', [ctx.tenantId])).rows;
+  const visible = (await q('select user_id from rock.visible_users($1, $2)', [ctx.tenantId, ctx.userId])).rows;
+  const accounts = (await q('select id, name from rock.account where tenant_id = $1 and archived_at is null', [ctx.tenantId])).rows;
+  return {
+    usersByEmail: new Map(users.map((u) => [String(u.email), String(u.id)])),
+    visibleUsers: new Set(visible.map((r) => String(r.user_id))),
+    accounts: accounts.map((a) => ({ id: String(a.id), name: String(a.name) })),
+    existing: new Set(),
+  };
+}
+
+function resolveOwner(raw: string, ctx: Ctx, env: Context): string {
+  const value = raw.trim().toLowerCase();
+  if (!value) return ctx.userId;
+  if (!EMAIL_RE.test(value)) fail('担当者メールの形式が正しくありません。');
+  const id = env.usersByEmail.get(value);
+  if (!id || !env.visibleUsers.has(id)) fail('担当者「' + raw.trim() + '」は見つからないか、割り当てられません。');
+  return id!;
+}
+
+function resolveAccount(fields: Record<string, string>, env: Context): string {
+  const idRaw = (fields.accountId ?? '').trim();
+  if (idRaw) {
+    const a = env.accounts.find((x) => x.id === idRaw);
+    if (!a) fail('指定された取引先が見つかりません。');
+    return a!.id;
+  }
+  const nameRaw = (fields.accountName ?? '').trim();
+  if (!nameRaw) fail('取引先名または取引先IDを入力してください。');
+  const matches = env.accounts.filter((a) => normText(a.name) === normText(nameRaw));
+  if (matches.length === 0) fail('取引先「' + nameRaw + '」が見つかりません。先に取引先を取り込んでください。');
+  if (matches.length > 1) fail('同名の取引先「' + nameRaw + '」が複数あります。accountIdを指定してください。');
+  return matches[0].id;
+}
+
+function fieldMap(fields: string[], columns: ColumnDef[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  columns.forEach((c, i) => { out[c.key] = fields[i] ?? ''; });
+  return out;
+}
+function checkRecord(fields: string[], columns: ColumnDef[]): void {
+  if (fields.length !== columns.length) fail('列数がヘッダーと一致しません（' + fields.length + '列ありますが、ヘッダーは' + columns.length + '列です）。');
+  if (fields.some((f) => f.includes('\u0000'))) fail('使用できない文字が含まれています。');
+}
+
+// ---- accounts
+const ACCOUNT_COLS: ColumnDef[] = [
+  { key: 'name', label: '取引先名' }, { key: 'industry', label: '業種' }, { key: 'website', label: 'Webサイト', aliases: ['websiteUrl'] },
+  { key: 'phone', label: '電話番号' }, { key: 'address', label: '所在地' }, { key: 'description', label: '説明' }, { key: 'ownerEmail', label: '担当者メール' },
+];
+type AccountValue = { name: string; industry: string; website: string; phone: string; address: string; description: string; ownerId: string };
+function validateAccount(fields: string[], columns: ColumnDef[], ctx: Ctx, env: Context): AccountValue {
+  checkRecord(fields, columns);
+  const f = fieldMap(fields, columns); const name = (f.name ?? '').trim();
+  if (!name) fail('取引先名を入力してください。');
+  if (name.length > 100) fail('取引先名は100文字までです。');
+  const lim = (key: string, label: string, max: number) => { const v = (f[key] ?? '').trim(); if (v.length > max) fail(label + 'は' + max + '文字までです。'); return v; };
+  return { name, industry: lim('industry', '業種', 40), website: lim('website', 'Webサイト', 300), phone: lim('phone', '電話番号', 40), address: lim('address', '所在地', 300), description: lim('description', '説明', 4000), ownerId: resolveOwner(f.ownerEmail ?? '', ctx, env) };
+}
+
+// ---- contacts
+const CONTACT_COLS: ColumnDef[] = [
+  { key: 'accountName', label: '取引先名' }, { key: 'accountId', label: '取引先ID' }, { key: 'name', label: '氏名' }, { key: 'title', label: '役職' }, { key: 'department', label: '部署' },
+  { key: 'email', label: 'メールアドレス' }, { key: 'phone', label: '電話番号' }, { key: 'mobile', label: '携帯電話' }, { key: 'isPrimary', label: '主担当' }, { key: 'ownerEmail', label: '担当者メール' },
+];
+type ContactValue = { accountId: string; name: string; title: string; department: string; email: string | null; phone: string; mobile: string; isPrimary: boolean; ownerId: string };
+function parseBool(raw: string, label: string): boolean {
+  const v = raw.trim().toLowerCase();
+  if (['', 'false', '0', 'no', 'いいえ'].includes(v)) return false;
+  if (['true', '1', 'yes', 'はい'].includes(v)) return true;
+  return fail(label + 'は true か false で入力してください。');
+}
+function validateContact(fields: string[], columns: ColumnDef[], ctx: Ctx, env: Context): ContactValue {
+  checkRecord(fields, columns);
+  const f = fieldMap(fields, columns); const name = (f.name ?? '').trim();
+  if (!name) fail('氏名を入力してください。');
+  if (name.length > 100) fail('氏名は100文字までです。');
+  const lim = (key: string, label: string, max: number) => { const v = (f[key] ?? '').trim(); if (v.length > max) fail(label + 'は' + max + '文字までです。'); return v; };
+  const emailRaw = (f.email ?? '').trim().toLowerCase();
+  if (emailRaw.length > 254) fail('メールアドレスは254文字までです。');
+  if (emailRaw && !EMAIL_RE.test(emailRaw)) fail('メールアドレスの形式が正しくありません。');
+  const accountId = resolveAccount({ accountId: f.accountId ?? '', accountName: f.accountName ?? '' }, env);
+  return { accountId, name, title: lim('title', '役職', 60), department: lim('department', '部署', 60), email: emailRaw || null, phone: lim('phone', '電話番号', 40), mobile: lim('mobile', '携帯電話', 40), isPrimary: parseBool(f.isPrimary ?? '', '主担当'), ownerId: resolveOwner(f.ownerEmail ?? '', ctx, env) };
+}
+
+// ---- deals
+const DEAL_COLS: ColumnDef[] = [
+  { key: 'name', label: '商談名' }, { key: 'accountName', label: '取引先名' }, { key: 'accountId', label: '取引先ID' }, { key: 'stage', label: 'ステージ' },
+  { key: 'amount', label: '金額' }, { key: 'closeDate', label: '完了予定日' }, { key: 'nextStep', label: '次の一手' }, { key: 'nextStepDueDate', label: '次の一手の期限' },
+  { key: 'lostReason', label: '失注理由' }, { key: 'ownerEmail', label: '担当者メール' },
+];
+type DealValue = { name: string; accountId: string; stage: string; amount: number; closeDate: string; nextStep: string; nextStepDueDate: string | null; lostReason: string; ownerId: string };
+function validateDeal(fields: string[], columns: ColumnDef[], ctx: Ctx, env: Context): DealValue {
+  checkRecord(fields, columns);
+  const f = fieldMap(fields, columns); const name = (f.name ?? '').trim();
+  if (!name) fail('商談名を入力してください。');
+  if (name.length > 100) fail('商談名は100文字までです。');
+  const accountId = resolveAccount({ accountId: f.accountId ?? '', accountName: f.accountName ?? '' }, env);
+  const stageRaw = (f.stage ?? '').trim();
+  const stage = stageRaw ? STAGE_MAP[stageRaw.toLowerCase()] ?? STAGE_MAP[stageRaw] : 'contact';
+  if (!stage) fail('ステージが正しくありません（contact / discovery / proposal / negotiation / won / lost または日本語名）。');
+  const amountRaw = (f.amount ?? '').replace(/[,，\s¥￥円]/g, '');
+  if (amountRaw === '') fail('金額を入力してください。');
+  if (!/^\d+$/.test(amountRaw)) fail('金額は0以上の整数（円）で入力してください。');
+  const amount = Number(amountRaw);
+  if (!Number.isSafeInteger(amount) || amount > 1_000_000_000_000) fail('金額は 0〜1,000,000,000,000 の整数で入力してください。');
+  const closeDate = (f.closeDate ?? '').trim();
+  if (!isRealDate(closeDate)) fail('完了予定日は YYYY-MM-DD の実在する日付で入力してください。');
+  const dueRaw = (f.nextStepDueDate ?? '').trim();
+  if (dueRaw && !isRealDate(dueRaw)) fail('次の一手の期限は YYYY-MM-DD の実在する日付で入力してください。');
+  const nextStep = (f.nextStep ?? '').trim(); if (nextStep.length > 500) fail('次の一手は500文字までです。');
+  const lostReason = (f.lostReason ?? '').trim(); if (lostReason.length > 500) fail('失注理由は500文字までです。');
+  if (stage === 'lost' && !lostReason) fail('失注のときは失注理由を入力してください。');
+  return { name, accountId, stage: stage!, amount, closeDate, nextStep, nextStepDueDate: dueRaw || null, lostReason, ownerId: resolveOwner(f.ownerEmail ?? '', ctx, env) };
+}
+
+type Importer = {
+  resource: 'accounts' | 'contacts' | 'deals'; objectType: 'account' | 'contact' | 'deal'; columns: ColumnDef[]; auditAction: string;
+  loadExisting: (q: Q, ctx: Ctx) => Promise<string[]>;
+  validate: (fields: string[], cols: ColumnDef[], ctx: Ctx, env: Context) => { key: string; value: any };
+  insert: (q: Q, ctx: Ctx, value: any) => Promise<void>;
+};
+
+const IMPORTERS: Record<string, Importer> = {
+  accounts: {
+    resource: 'accounts', objectType: 'account', columns: ACCOUNT_COLS, auditAction: 'account.import',
+    loadExisting: async (q, ctx) => (await q('select name from rock.account where tenant_id = $1 and archived_at is null', [ctx.tenantId])).rows.map((r) => 'name:' + normText(String(r.name))),
+    validate: (fields, cols, ctx, env) => { const v = validateAccount(fields, cols, ctx, env); return { key: 'name:' + normText(v.name), value: v }; },
+    insert: async (q, ctx, v: AccountValue) => {
+      const row = (await q('insert into rock.account (tenant_id, owner_id, name, industry, website, phone, address, description) values ($1,$2,$3,$4,$5,$6,$7,$8) returning id', [ctx.tenantId, v.ownerId, v.name, v.industry, v.website, v.phone, v.address, v.description])).rows[0];
+      await emitEvent(q, ctx, { type: 'account.created', aggregateType: 'account', aggregateId: row.id, payload: { source: 'import', ownerId: v.ownerId } });
+    },
+  },
+  contacts: {
+    resource: 'contacts', objectType: 'contact', columns: CONTACT_COLS, auditAction: 'contact.import',
+    loadExisting: async (q, ctx) => (await q('select account_id::text as account_id, lower(email) as email, name from rock.contact where tenant_id = $1 and archived_at is null', [ctx.tenantId])).rows.map((r) => r.account_id + '\u0000' + (r.email ? 'email:' + r.email : 'name:' + normText(String(r.name)))),
+    validate: (fields, cols, ctx, env) => { const v = validateContact(fields, cols, ctx, env); return { key: v.accountId + '\u0000' + (v.email ? 'email:' + v.email : 'name:' + normText(v.name)), value: v }; },
+    insert: async (q, ctx, v: ContactValue) => {
+      const row = (await q('insert into rock.contact (tenant_id, account_id, owner_id, name, title, department, email, phone, mobile, is_primary) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning id', [ctx.tenantId, v.accountId, v.ownerId, v.name, v.title, v.department, v.email, v.phone, v.mobile, v.isPrimary])).rows[0];
+      await emitEvent(q, ctx, { type: 'contact.created', aggregateType: 'contact', aggregateId: row.id, payload: { source: 'import', ownerId: v.ownerId, accountId: v.accountId, isPrimary: v.isPrimary } });
+    },
+  },
+  deals: {
+    resource: 'deals', objectType: 'deal', columns: DEAL_COLS, auditAction: 'deal.import',
+    loadExisting: async (q, ctx) => (await q('select account_id::text as account_id, name from rock.deal where tenant_id = $1 and archived_at is null', [ctx.tenantId])).rows.map((r) => r.account_id + '\u0000' + normText(String(r.name))),
+    validate: (fields, cols, ctx, env) => { const v = validateDeal(fields, cols, ctx, env); return { key: v.accountId + '\u0000' + normText(v.name), value: v }; },
+    insert: async (q, ctx, v: DealValue) => {
+      const row = (await q('insert into rock.deal (tenant_id, account_id, owner_id, name, stage, amount, close_date, next_step, next_step_due_date, lost_reason) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning id', [ctx.tenantId, v.accountId, v.ownerId, v.name, v.stage, v.amount, v.closeDate, v.nextStep, v.nextStepDueDate, v.lostReason])).rows[0];
+      await emitEvent(q, ctx, { type: 'deal.created', aggregateType: 'deal', aggregateId: row.id, payload: { source: 'import', ownerId: v.ownerId } });
+    },
+  },
+};
+
+function makeImportRoute(db: Db, importer: Importer) {
+  return async function handler(c: any) {
+    const ctx = c.var.ctx as Ctx;
+    try { requireDataRole(ctx); } catch (e) { if (e instanceof HttpError) await recordDenied(db, ctx, importer.auditAction, importer.objectType, '', { reason: e.code ?? 'NO_GRANT' }); throw e; }
+    const b = only(await readJson(c), ['csv', 'dryRun']);
+    if (typeof b.csv !== 'string') throw new HttpError(422, 'CSVデータを入力してください。');
+    if (b.dryRun !== undefined && typeof b.dryRun !== 'boolean') throw new HttpError(422, 'dryRunは true か false で指定してください。');
+    const dryRun = b.dryRun === true;
+    const parsed = parseImportCsv(b.csv, importer.columns);
+    const run = async (q: Q): Promise<ImportResult> => {
+      const env = await loadContext(q, ctx);
+      const existing = new Set(await importer.loadExisting(q, ctx));
+      const errors: RowError[] = []; const accepted: { key: string; value: any }[] = [];
+      for (const rec of parsed.rows) {
+        let planned: { key: string; value: any };
+        try { planned = importer.validate(rec.fields, parsed.columns, ctx, env); } catch (e) { if (e instanceof RowErrorException) { errors.push({ row: rec.row, message: e.message }); continue; } throw e; }
+        if (existing.has(planned.key)) continue;
+        existing.add(planned.key); accepted.push(planned);
+      }
+      if (!dryRun) {
+        for (const item of accepted) await importer.insert(q, ctx, item.value);
+        await recordAudit(q, ctx, { action: importer.auditAction, objectType: importer.objectType, objectId: '', outcome: 'success', detail: { total: parsed.rows.length, imported: accepted.length, skipped: parsed.rows.length - accepted.length, errors: errors.length } });
+        await emitEvent(q, ctx, { type: importer.resource + '.imported', aggregateType: importer.objectType, aggregateId: ctx.userId, payload: { total: parsed.rows.length, imported: accepted.length, skipped: parsed.rows.length - accepted.length, errors: errors.length } });
+      }
+      return { dryRun, total: parsed.rows.length, imported: accepted.length, skipped: parsed.rows.length - accepted.length, errors };
+    };
+    return c.json(dryRun ? await db.read(run) : await db.write(run));
+  };
+}
+
+/** Mint a fresh token from the configured OIDC provider, then exchange it for a Rock session. */
+function websiteDomain(raw: string): string | null {
+  const value = raw.trim(); if (!value) return null;
+  try {
+    const url = new URL(/^https?:\/\//i.test(value) ? value : 'https://' + value);
+    const host = url.hostname.toLowerCase().replace(/^www\./, '');
+    return host.includes('.') ? host : null;
+  } catch { return null; }
+}
+const phoneKey = (raw: string): string | null => { const d = raw.replace(/\D/g, ''); return d.length >= 10 ? d : null; };
+const normGroup = (raw: string) => raw.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
+
+function groupBy<T>(rows: T[], keyFn: (r: T) => string | null): Map<string, T[]> {
+  const map = new Map<string, T[]>();
+  for (const r of rows) { const k = keyFn(r); if (!k) continue; const list = map.get(k) ?? []; list.push(r); map.set(k, list); }
+  return map;
+}
+
+export function mountData(app: Hono<AppEnv>, db: Db): void {
+  app.post('/imports/accounts', makeImportRoute(db, IMPORTERS.accounts));
+  app.post('/imports/contacts', makeImportRoute(db, IMPORTERS.contacts));
+  app.post('/imports/deals', makeImportRoute(db, IMPORTERS.deals));
+
+  app.get('/duplicates', async (c) => {
+    const ctx = c.var.ctx;
+    try { requireDataRole(ctx); } catch (e) { if (e instanceof HttpError) await recordDenied(db, ctx, 'duplicate.list', 'duplicate', '', { reason: 'NO_GRANT' }); throw e; }
+    const groups = await db.read(async (q) => {
+      const out: { entity: 'account' | 'contact' | 'lead'; match: string; key: string; records: any[] }[] = [];
+      const accounts = (await q('select a.id, a.name, a.website, a.phone, a.industry, a.owner_id, u.name as owner_name from rock.account a join rock.app_user u on u.id = a.owner_id where a.tenant_id = $1 and a.archived_at is null order by a.name, a.id', [ctx.tenantId])).rows;
+      for (const [match, fn] of [['name', (a: any) => normText(String(a.name))], ['domain', (a: any) => websiteDomain(String(a.website ?? ''))]] as const) {
+        for (const [key, list] of groupBy(accounts, fn as any)) if (list.length > 1) out.push({ entity: 'account', match, key, records: list.slice(0, 20).map((a: any) => ({ id: a.id, name: a.name, website: a.website, phone: a.phone, industry: a.industry, owner_id: a.owner_id, owner_name: a.owner_name })) });
+      }
+      const contacts = (await q("select c.id, c.name, c.email, c.phone, c.account_id, a.name as account_name, c.owner_id, u.name as owner_name from rock.contact c join rock.account a on a.id = c.account_id join rock.app_user u on u.id = c.owner_id where c.tenant_id = $1 and c.archived_at is null and c.owner_id in (select user_id from rock.visible_users($1, $2)) order by c.name, c.id", [ctx.tenantId, ctx.userId])).rows;
+      for (const [match, fn] of [['email', (r: any) => String(r.email ?? '').trim().toLowerCase() || null], ['phone', (r: any) => phoneKey(String(r.phone ?? ''))]] as const) {
+        for (const [key, list] of groupBy(contacts, fn as any)) if (list.length > 1) out.push({ entity: 'contact', match, key, records: list.slice(0, 20).map((r: any) => ({ id: r.id, name: r.name, email: r.email, phone: r.phone, account_id: r.account_id, account_name: r.account_name, owner_id: r.owner_id, owner_name: r.owner_name })) });
+      }
+      const leads = (await q("select l.id, l.company_name, l.contact_name, l.email, l.phone, l.status, l.owner_id, u.name as owner_name from rock.lead l join rock.app_user u on u.id = l.owner_id where l.tenant_id = $1 and l.archived_at is null and l.owner_id in (select user_id from rock.visible_users($1, $2)) order by l.company_name, l.id", [ctx.tenantId, ctx.userId])).rows;
+      for (const [match, fn] of [
+        ['email', (r: any) => String(r.email ?? '').trim().toLowerCase() || null],
+        ['company_contact', (r: any) => normText(String(r.company_name)) + '\u0000' + normText(String(r.contact_name ?? ''))],
+        ['phone', (r: any) => phoneKey(String(r.phone ?? ''))],
+      ] as const) {
+        for (const [key, list] of groupBy(leads, fn as any)) if (list.length > 1) out.push({ entity: 'lead', match, key, records: list.slice(0, 20).map((r: any) => ({ id: r.id, company_name: r.company_name, contact_name: r.contact_name, email: r.email, phone: r.phone, status: r.status, owner_id: r.owner_id, owner_name: r.owner_name })) });
+      }
+      return out;
+    });
+    return c.json({ groups });
+  });
+
+  app.post('/duplicates/merge', async (c) => {
+    const ctx = c.var.ctx;
+    try { requireDataRole(ctx); } catch (e) { if (e instanceof HttpError) await recordDenied(db, ctx, 'duplicate.merge', 'duplicate', '', { reason: 'NO_GRANT' }); throw e; }
+    const b = only(await readJson(c), ['entity', 'primaryId', 'duplicateIds']);
+    if (b.entity !== 'account' && b.entity !== 'contact' && b.entity !== 'lead') throw new HttpError(422, '統合対象は account / contact / lead のいずれかです。');
+    const primaryId = uuid(b.primaryId, '統合先');
+    if (!Array.isArray(b.duplicateIds) || b.duplicateIds.length === 0) throw new HttpError(422, '統合する重複レコードを1件以上指定してください。');
+    if (b.duplicateIds.length > 20) throw new HttpError(422, '一度に統合できる重複は20件までです。');
+    const duplicateIds = b.duplicateIds.map((v) => uuid(v, '統合する重複'));
+    if (new Set(duplicateIds).size !== duplicateIds.length) throw new HttpError(422, '統合する重複レコードが重複して指定されています。');
+    if (duplicateIds.includes(primaryId)) throw new HttpError(422, '統合先を重複レコードに含めることはできません。');
+
+    const mergeField = (raw: any): Record<string, unknown> => (raw && typeof raw === 'object' && !Array.isArray(raw) ? { ...raw } : {});
+    const fillCustom = (primary: any, dups: any[]): string => {
+      const merged = mergeField(primary);
+      for (const d of dups) { const src = mergeField(d); for (const [k, v] of Object.entries(src)) { const cur = merged[k]; if (cur === undefined || cur === null || cur === '' || (Array.isArray(cur) && cur.length === 0)) merged[k] = v; } }
+      return JSON.stringify(merged);
+    };
+    const fillText = (primary: any, dups: any[], keys: string[]): Record<string, unknown> => {
+      const out: Record<string, unknown> = {};
+      for (const k of keys) { let v = primary[k]; if (v === null || v === undefined || v === '') { for (const d of dups) { if (d[k] !== null && d[k] !== undefined && d[k] !== '') { v = d[k]; break; } } } out[k] = v ?? null; }
+      return out;
+    };
+
+    const result = await db.write(async (q) => {
+      let counts: Record<string, number> = {}; let merged: Record<string, unknown> = {};
+      if (b.entity === 'account') {
+        // Accounts are tenant-shared; any manager/admin may merge them.
+        const ids = [primaryId, ...duplicateIds];
+        const rows = (await q('select id, custom from rock.account where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null order by id for update', [ctx.tenantId, ids])).rows;
+        if (rows.length !== ids.length) throw new HttpError(404, '統合対象の取引先が見つかりません。');
+        const primary = rows.find((r) => r.id === primaryId); const dups = rows.filter((r) => r.id !== primaryId);
+        const custom = fillCustom(primary.custom, dups.map((d) => d.custom));
+        const count = async (sql: string) => (await q(sql, [ctx.tenantId, primaryId, duplicateIds])).rowCount ?? 0;
+        counts = {
+          contacts: await count('update rock.contact set account_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and account_id = any($3::uuid[])'),
+          deals: await count('update rock.deal set account_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and account_id = any($3::uuid[])'),
+          leads: await count('update rock.lead set converted_account_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and converted_account_id = any($3::uuid[])'),
+          tasks: await count('update rock.task set account_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and account_id = any($3::uuid[])'),
+          documents: await count('update rock.note_document set account_id = $2 where tenant_id = $1 and account_id = any($3::uuid[])'),
+        };
+        await q('update rock.account set version = version + 1, updated_at = now(), custom = $3::jsonb where tenant_id = $1 and id = $2', [ctx.tenantId, primaryId, custom]);
+        await q('update rock.account set archived_at = now(), version = version + 1, updated_at = now() where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null', [ctx.tenantId, duplicateIds]);
+        merged = { primaryId, mergedIds: duplicateIds, counts };
+        await recordAudit(q, ctx, { action: 'account.merge', objectType: 'account', objectId: primaryId, detail: merged });
+        await emitEvent(q, ctx, { type: 'account.merged', aggregateType: 'account', aggregateId: primaryId, payload: merged });
+      } else if (b.entity === 'contact') {
+        const ids = [primaryId, ...duplicateIds];
+        const rows = (await q('select id, title, department, email, phone, mobile, custom from rock.contact where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null and owner_id in (select user_id from rock.visible_users($1, $3)) order by id for update', [ctx.tenantId, ids, ctx.userId])).rows;
+    if (rows.length !== ids.length) throw new HttpError(404, '統合対象の担当者が見つかりません。');
+    if (rows.some((r) => r.account_id !== rows[0].account_id)) throw new HttpError(422, '同じ取引先に紐づく担当者のみ統合できます。');
+        const primary = rows.find((r) => r.id === primaryId); const dups = rows.filter((r) => r.id !== primaryId);
+        const filled = fillText(primary, dups, ['title', 'department', 'email', 'phone', 'mobile']);
+        const count = async (sql: string) => (await q(sql, [ctx.tenantId, primaryId, duplicateIds])).rowCount ?? 0;
+        counts = {
+          deals: await count('update rock.deal set primary_contact_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and primary_contact_id = any($3::uuid[])'),
+          tasks: await count('update rock.task set contact_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and contact_id = any($3::uuid[])'),
+          leads: await count('update rock.lead set converted_contact_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and converted_contact_id = any($3::uuid[])'),
+        };
+        await q('update rock.contact set version = version + 1, updated_at = now(), title = $3, department = $4, email = $5, phone = $6, mobile = $7, custom = $8::jsonb where tenant_id = $1 and id = $2', [ctx.tenantId, primaryId, filled.title, filled.department, filled.email, filled.phone, filled.mobile, fillCustom(primary.custom, dups.map((d) => d.custom))]);
+        await q('update rock.contact set archived_at = now(), version = version + 1, updated_at = now() where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null', [ctx.tenantId, duplicateIds]);
+        merged = { primaryId, mergedIds: duplicateIds, counts };
+        await recordAudit(q, ctx, { action: 'contact.merge', objectType: 'contact', objectId: primaryId, detail: merged });
+        await emitEvent(q, ctx, { type: 'contact.merged', aggregateType: 'contact', aggregateId: primaryId, payload: merged });
+      } else {
+        const ids = [primaryId, ...duplicateIds];
+        const rows = (await q('select id, company_name, contact_name, title, email, phone, notes, custom from rock.lead where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null and owner_id in (select user_id from rock.visible_users($1, $3)) order by id for update', [ctx.tenantId, ids, ctx.userId])).rows;
+        if (rows.length !== ids.length) throw new HttpError(404, '統合対象のリードが見つかりません。');
+        const primary = rows.find((r) => r.id === primaryId); const dups = rows.filter((r) => r.id !== primaryId);
+        const filled = fillText(primary, dups, ['company_name', 'contact_name', 'title', 'email', 'phone', 'notes']);
+        counts = { tasks: (await q('update rock.task set lead_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and lead_id = any($3::uuid[])', [ctx.tenantId, primaryId, duplicateIds])).rowCount ?? 0 };
+        await q('update rock.lead set version = version + 1, updated_at = now(), company_name = $3, contact_name = $4, title = $5, email = $6, phone = $7, notes = $8, custom = $9::jsonb where tenant_id = $1 and id = $2', [ctx.tenantId, primaryId, filled.company_name, filled.contact_name, filled.title, filled.email, filled.phone, filled.notes, fillCustom(primary.custom, dups.map((d) => d.custom))]);
+        await q('update rock.lead set archived_at = now(), version = version + 1, updated_at = now() where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null', [ctx.tenantId, duplicateIds]);
+        merged = { primaryId, mergedIds: duplicateIds, counts };
+        await recordAudit(q, ctx, { action: 'lead.merge', objectType: 'lead', objectId: primaryId, detail: merged });
+        await emitEvent(q, ctx, { type: 'lead.merged', aggregateType: 'lead', aggregateId: primaryId, payload: merged });
+      }
+      return { entity: b.entity, ...merged };
+    });
+    return c.json(result);
+  });
+}

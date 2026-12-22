@@ -17,7 +17,8 @@
 - **見積（CPQ-lite）**：商品カタログ、スナップショット定価、明細、値引き率・金額のサーバー計算。基準（既定10%）を超える値引きや自由明細は上長承認が必要
 - **活動と議事録**：[TimelineKit](https://github.com/TommyKammy/TimelineKit) の活動フィード、[Nobita](https://github.com/TommyKammy/Nobita) のリッチ文書エディタによる議事録
  - **権限・監査・テナント分離**：[AccessKit](https://github.com/TommyKammy/AccessKit) による層①の機能・項目権限（部下に上長メモを見せない）と SQL の可視範囲（層②）。HTTP アプリは非所有者ロール `rock_app` で接続し、業務22表に PostgreSQL のテナント RLS、監査テーブルは追記専用（権限剥奪＋トリガー）
- - **設定・管理・検索**：カスタム項目の定義、監査ログ、利用者一覧、CSV エクスポート（商談・取引先・担当者・リード・見積）とリード CSV 取込、横断検索（ヘッダーの「検索」から商談・取引先・担当者・リードを検索）
+- **設定・管理・検索**：カスタム項目の定義、監査ログ、利用者一覧、CSV エクスポート（商談・取引先・担当者・リード・見積）とリード CSV 取込、横断検索（ヘッダーの「検索」から商談・取引先・担当者・リードを検索）
+ - **組織管理・通知・予実・分析**：管理者による利用者追加・編集・ロール変更（最後の管理者保護、セッション失効）と担当の一括移管。承認依頼/結果・タスク割当/期限・移管の通知センターと再試行付き outbox ワーカー。月別目標と着地見込み（予測画面）、次の一手の期限と超過表示。分析・レビュー画面（週次案件レビュー、受注率・失注理由・滞留・活動の定型レポート、予測ブリッジ）
 - **ID 連携**：OIDC（Authorization Code + PKCE）、SAML（SP-initiated）、SCIM 2.0 Users / Groups（[mock-idp](https://github.com/ssojet/mock-idp) で検証）
 
  自作 OSS の組み込み方、API、デモ手順、制限は [docs/oss-integration.md](docs/oss-integration.md)、権限は [docs/access-control.md](docs/access-control.md)、認証・SCIM は [docs/identity.md](docs/identity.md)、移行・本番設定・バックアップ/復元は [docs/operations.md](docs/operations.md) にあります。仮説と割り切りは [docs/mvp.md](docs/mvp.md) です。
@@ -68,7 +69,7 @@ node apps/server/src/main.ts
 | バックアップ復元（訓練は検証用 DB へ） | `./scripts/restore.sh <backup.dump> rock_mvp_test_restore_check` |
 | mock-idp を起動（ID 連携テスト用） | `docker run --rm -d --name rock-mock-idp -p 127.0.0.1:7070:7070 --add-host=host.docker.internal:host-gateway -e MOCKIDP_BASE_URL=http://127.0.0.1:7070 ghcr.io/ssojet/mock-idp@sha256:d92068e81b94fe465953dc198080ce9005a53518a3e1637bb953349deab76f14` |
 
- `pnpm test` は `packages/db/test/*.test.ts`（移行・RLS・監査追記専用の5テスト）と `apps/server/test/*.test.ts`（140テスト）を順に実行します（合計 **145テスト**）。OIDC / SAML / SCIM のテストは `127.0.0.1:7070` の mock-idp に接続します。Docker Desktop では mock-idp コンテナからホストの SCIM 受信サーバーへ `host.docker.internal` で届くよう `--add-host=host.docker.internal:host-gateway` を付けます。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）でも同じイメージを digest 固定でサービスとして起動します。
+ `pnpm test` は `packages/db/test/*.test.ts`（移行・RLS・監査追記専用の5テスト）と `apps/server/test/*.test.ts`（153テスト）を順に実行します（合計 **158テスト**）。OIDC / SAML / SCIM のテストは `127.0.0.1:7070` の mock-idp に接続します。Docker Desktop では mock-idp コンテナからホストの SCIM 受信サーバーへ `host.docker.internal` で届くよう `--add-host=host.docker.internal:host-gateway` を付けます。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）でも同じイメージを digest 固定でサービスとして起動します。
 
 mise をシェルで有効にしていない場合は、`pnpm` の前に `mise exec --` を付けます。テストを並列で走らせる場合は `ROCK_DB=rock_mvp_test_<slug>` を指定すると専用 DB を使えます。
 
@@ -89,7 +90,8 @@ mise をシェルで有効にしていない場合は、`pnpm` の前に `mise e
 - `outbox_event` は記録のみで、配送ワーカー（pg-boss 等）は未実装。
  - 監査ログは `rock_app` の UPDATE/DELETE/TRUNCATE 権限剥奪＋トリガーで追記専用。ただし同一テナント内の権限変更と読み取りの直列化（固定 epoch）や監査の完全網羅性・改ざん検知は未実装。
  - テナント RLS は業務22表に適用（コンテキストなしは0行、越境書込み拒否）。ログイン解決用の `tenant` / `sales_role` / `app_user` はディレクトリ表として対象外で、アプリ層のテナント条件に依存。
- - 限定パイロット前の残課題：実 IdP でのブラウザ E2E、クラウド環境での TLS/リバースプロキシ/監視、オフサイトバックアップ自動化、未実施の仮説検証、ペネトレーションテスト。詳細は [docs/operations.md](docs/operations.md)。
+- 限定パイロット前の残課題：実 IdP でのブラウザ E2E、クラウド環境での TLS/リバースプロキシ/監視、オフサイトバックアップ自動化、未実施の仮説検証、ペネトレーションテスト。詳細は [docs/operations.md](docs/operations.md)。
+ - Phase 1〜3 は一部実装（組織管理・通知・予実・分析レビューまで）。CSV 移行（取引先/担当者/商談）・重複統合・見積PDF/消費税/採用見積・確率/停滞日数の設定化・保持削除・公開 Webhook・外部カレンダー/メール・AI 更新案・読み取り専用 MCP は未実装または見送り。詳細は [docs/oss-integration.md](docs/oss-integration.md) 第9章。
 - Draflow の既定台帳は SQLite。複数インスタンス運用では PostgreSQL 台帳を推奨。
 - カスタム項目・検索・CSV 取込・監査 API・SSO は本バージョンで追加したが、本番向けの総合的な監査・ペネトレーションテストは未実施。
 

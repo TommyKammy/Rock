@@ -1,7 +1,7 @@
 import { FileText, Mail, Phone, StickyNote, Users } from 'lucide-react';
 import { type FormEvent, useEffect, useRef, useState } from 'react';
 import { type ApiError, type DealDetail, type Me, type Stage, api } from '@/lib/api';
-import { STAGES, money, when } from '@/lib/format';
+import { STAGES, money, stageLabel, when } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { Avatar, Badge, Button, CloseButton, Field, Modal, Segments, formOk, inputClass } from '@/ui/kit';
 import { TimelineFeed } from '@/ui/TimelineFeed';
@@ -116,6 +116,8 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
               <div className="col-span-2 flex justify-end"><Button type="submit" variant="primary" disabled={busy}>変更を保存</Button></div>
             </form>
 
+            <MinutesAssistant deal={deal} onApplied={(d) => { setDeal(d); setBase(d); setFresh((x) => x + 1); setFeedRev((x) => x + 1); changed(); say('議事録から更新案を反映しました。'); }} />
+
             <h3 className="mt-3 border-t border-fu-line pt-4 text-sm font-medium">活動と経緯</h3>
             <div className="mt-1"><TimelineFeed dealId={id} refreshToken={feedRev} onDraftChange={setCommentDraft} onChanged={() => changed()} /></div>
           </div>
@@ -124,5 +126,56 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
     </Modal>
     {showDocs && deal && <DocumentsDialog parentType="deal" parentId={id} me={me} onClose={() => setShowDocs(false)} onChanged={() => { changed(); setFeedRev((x) => x + 1); }} />}
     </>
+  );
+}
+
+type AssistantSuggestion = { field: string; label: string; current: unknown; suggested: unknown; reason: string; confidence: number };
+type AssistantResponse = { source: string; version: number; suggestions: AssistantSuggestion[]; notice: string };
+
+function MinutesAssistant({ deal, onApplied }: { deal: DealDetail; onApplied: (d: DealDetail) => void }) {
+  const [text, setText] = useState('');
+  const [suggestions, setSuggestions] = useState<AssistantSuggestion[]>([]);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [notice, setNotice] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState('');
+  const suggest = async () => {
+    setBusy('suggest'); setError(''); setSuggestions([]); setSelected([]);
+    try {
+      const r = await api<AssistantResponse>('POST', '/deals/' + deal.id + '/assistant/suggestions', { text });
+      setSuggestions(r.suggestions); setSelected(r.suggestions.map((s) => s.field)); setNotice(r.suggestions.length ? r.notice : '議事録から更新できる項目は見つかりませんでした。');
+    } catch (e) { setError((e as Error).message); } finally { setBusy(''); }
+  };
+  const apply = async () => {
+    if (selected.length === 0) return;
+    setBusy('apply'); setError('');
+    try {
+      const r = await api<{ applied: string[]; deal: DealDetail }>('POST', '/deals/' + deal.id + '/assistant/apply', { version: deal.version, text, accept: selected });
+      setSuggestions([]); setSelected([]); setText(''); setNotice(''); onApplied(r.deal);
+    } catch (e) { setError((e as Error).message); } finally { setBusy(''); }
+  };
+  const show = (s: AssistantSuggestion, v: unknown) => s.field === 'stage' ? stageLabel(String(v)) : s.field === 'amount' && typeof v === 'number' ? money(v) : String(v ?? '（未設定）');
+  return (
+    <div className="mt-4 rounded-fu-md border border-fu-line bg-fu-sunken/50 p-3">
+      <h3 className="text-sm font-medium">議事録から更新案（ルールベース・外部AI送信なし）</h3>
+      <p className="mt-1 text-xs leading-5 text-fu-muted">議事録や商談メモを貼り付けると、ステージ・金額・完了予定日・次の一手と期限・失注理由の更新案をこのサーバー内のルールで作成します。議事録は保存・外部送信しません。内容を確認し、チェックした項目だけを「変更を保存」とは別に適用します。</p>
+      <textarea aria-label="議事録テキスト" value={text} onChange={(e) => setText(e.target.value)} rows={3} maxLength={5000} placeholder="例：ヒアリング実施。予算は1,500万円。提案書を提出することになった。&#10;次回: 見積書を送付する&#10;次の一手期限: 2027年2月5日" className={cn(inputClass, 'mt-2 block h-auto w-full resize-y py-2 leading-5')} />
+      <div className="mt-2 flex flex-wrap items-center gap-2">
+        <Button type="button" size="sm" disabled={busy !== '' || !text.trim()} onClick={() => void suggest()}>{busy === 'suggest' ? '更新案を作成中…' : '更新案を作成'}</Button>
+        {suggestions.length > 0 && <Button type="button" size="sm" variant="primary" disabled={busy !== '' || selected.length === 0} onClick={() => void apply()}>{busy === 'apply' ? '適用中…' : '選択した' + selected.length + '項目を適用'}</Button>}
+        {text && <Button type="button" size="sm" variant="outline" disabled={busy !== ''} onClick={() => { setText(''); setSuggestions([]); setSelected([]); setNotice(''); setError(''); }}>クリア</Button>}
+      </div>
+      {error && <p role="alert" className="mt-2 rounded-fu-md bg-fu-negative-soft px-3 py-2 text-xs text-fu-negative-text">{error}</p>}
+      {notice && <p className="mt-2 text-xs text-fu-muted">{notice}</p>}
+      {suggestions.length > 0 && (
+        <ul className="mt-2 space-y-2">
+          {suggestions.map((s) => (
+            <li key={s.field} className="rounded-fu-md border border-fu-line bg-fu-surface p-2 text-xs">
+              <label className="flex items-start gap-2"><input type="checkbox" className="mt-0.5" checked={selected.includes(s.field)} onChange={() => setSelected((cur) => cur.includes(s.field) ? cur.filter((x) => x !== s.field) : [...cur, s.field])} /><span><span className="font-medium">{s.label}：{show(s, s.current)} → {show(s, s.suggested)}</span><span className="ml-1 text-fu-muted">（確信度 {Math.round(s.confidence * 100)}%）</span><span className="mt-0.5 block text-fu-muted">{s.reason}</span></span></label>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
   );
 }

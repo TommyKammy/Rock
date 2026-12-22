@@ -1,15 +1,23 @@
 import { type Context, Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { type Ctx, HttpError } from './access.ts';
+import type { AppEnv } from './env.ts';
 import type { Db } from '@rock/db';
 import * as uc from './usecases.ts';
 import { isUuid } from './validation.ts';
-
-type Env = { Variables: { ctx: Ctx } };
+import { mountContacts } from './modules/contacts.ts';
+import { mountLeads } from './modules/leads.ts';
+import { mountTasks } from './modules/tasks.ts';
+import { mountCommerce } from './modules/commerce.ts';
+import { mountDocuments } from './modules/documents.ts';
+import { mountTimeline } from './modules/timeline.ts';
+import { mountForecast } from './modules/forecast.ts';
+import { mountAdmin } from './modules/admin.ts';
 
 export function createApp(db: Db) {
-  const app = new Hono<Env>().basePath('/api');
-  app.use(bodyLimit({ maxSize: 64 * 1024 }));
+  const app = new Hono<AppEnv>().basePath('/api');
+  // 1 MiB for JSON payloads (rich notes and CSV imports are larger than the MVP's 64 KiB).
+  app.use(bodyLimit({ maxSize: 1024 * 1024 }));
   app.onError((e, c) => {
     if (e instanceof HttpError) return c.json({ error: e.message }, e.status as 400);
     console.error(e);
@@ -39,5 +47,14 @@ export function createApp(db: Db) {
   app.get('/accounts', async (c) => c.json(await uc.listAccounts(db, c.var.ctx)));
   app.post('/accounts', async (c) => c.json(await uc.createAccount(db, c.var.ctx, await json(c)), 201));
   app.patch('/accounts/:id', async (c) => c.json(await uc.updateAccount(db, c.var.ctx, c.req.param('id'), await json(c))));
+
+  mountContacts(app, db);
+  mountLeads(app, db);
+  mountTasks(app, db);
+  mountCommerce(app, db);
+  mountDocuments(app, db);
+  mountTimeline(app, db);
+  mountForecast(app, db);
+  mountAdmin(app, db);
   return app;
 }

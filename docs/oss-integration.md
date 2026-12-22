@@ -249,3 +249,16 @@ Phase 1 のうち組織・通知・目標・レビュー/分析を追加し、Ph
 **検証**：`pnpm typecheck`・`pnpm build` 成功、`pnpm test` **167 tests / 167 pass / 0 fail**（DB 5 + サーバー162）。デモDB `rock_mvp` はデータ保持で001〜006まで移行済み。追加UI（CSV/重複/プロセス設定）の実ブラウザ通しは未実施。
 
 **残り**：保持削除・公開API/Webhook・SCIMグループのロール反映（顧客の法務・IdP・配送先設計の決定待ち）、読み取り専用MCP・AI議事録更新案・業種テンプレート（人間向け権限モデル・実績データ・同意待ち）。
+
+## 11. 追加実装（2026-12-23 第2ラウンド後半、P2-Bの一部: Webhook）
+
+- `2afaacf` **HMAC署名付きWebhook（管理画面・配信履歴・再試行）**
+  - migration 007: `rock.webhook_endpoint`（テナント単位、URL・署名シークレット・購読イベント・有効/無効）と `rock.webhook_delivery`（pending/delivered/failed、試行回数、レスポンスコード、最終エラー、次回試行、配信完了日時）。両表RLS＋tenant_isolationポリシー付き。
+  - 管理API（管理者のみ、拒否は監査）: `GET/POST /api/webhooks`、`PATCH/DELETE /api/webhooks/:id`、`POST /api/webhooks/:id/rotate-secret`、`POST /api/webhooks/:id/test`、`GET /api/webhooks/:id/deliveries`。署名シークレットは作成時・再発行時のみ返し、一覧・監査ログには保存しない。
+  - 配信: 内部outboxイベント処理と同一トランザクションで、有効かつ購読一致（`*`またはイベント名）するエンドポイントごとに配信行を作成。ワーカーが `X-Rock-Signature: sha256=<HMAC-SHA256(secret, body)>`、`X-Rock-Event-Type`、`X-Rock-Delivery-Id`、`X-Rock-Attempt` を付けてPOST。5秒タイムアウト、リダイレクト無視、HTTPS必須（非本番のみhttp://127.0.0.1/localhost許可）、本番はURLホストがプライベート/ループバックIP・localhost等の場合に拒否（DNS解決後のIP再検証・リダイレクト追跡は未実装のため、悪意あるDNS応答への対策は残課題）。失敗は最大8回まで指数バックオフ（60秒〜6時間）、8回失敗でfailed確定。
+  - Settingsの管理者パネルにWebhook管理UI（追加・イベント指定・有効/無効・テスト送信・署名再発行・削除・最新配信状態）を追加。
+  - テスト: `apps/server/test/webhooks.test.ts` 3件（権限/検証/シークレット非露出、署名検証とフィルタ、無効化・再試行・上限失敗・削除カスケード）。
+
+**検証**：`pnpm typecheck`・`pnpm build` 成功、`pnpm test` **170 tests / 170 pass / 0 fail**（DB 5 + サーバー165）。初回実行で既存タイムラインcursorテストが1件一時的に失敗したが、単独実行および再実行では合格（新規Webhookテスト3件は常に合格）。デモDB `rock_mvp` はデータ保持で001〜007まで移行済み。Webhook管理UI・追加画面の実ブラウザ通しは未実施。
+
+**未実装の残り**：保持削除・匿名化、公開APIトークン、SCIMグループのロール反映（顧客の法務・IdP設計待ち）、読み取り専用MCP・AI議事録更新案・業種テンプレート（エージェント権限設計・実績データ・同意待ち）。

@@ -1,0 +1,187 @@
+import { randomBytes } from 'node:crypto';
+import type { Hono } from 'hono';
+import { type Db, runWithTenant } from '@rock/db';
+import { VISIBLE_DEALS, HttpError, type Ctx } from '../access.ts';
+import { recordAudit, recordDenied } from '../audit.ts';
+import { check } from '../authz.ts';
+import type { AppEnv } from '../env.ts';
+import { readJson } from '../http.ts';
+import { sha256Hex } from '../request-auth.ts';
+import { getDeal, listAccounts, listDeals, me, overview } from '../usecases.ts';
+import { only, text, uuid } from '../validation.ts';
+
+// Admin-issued, read-only bearer tokens for MCP agents. Every tool call runs through the same
+// least-privilege app-role/RLS context and AccessKit projection as the linked human user.
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const TOKEN_RE = /^rock_pat_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.([A-Za-z0-9_-]{32,})$/i;
+const MAX_BODY = 64 * 1024;
+
+type TokenCtx = Ctx & { tokenId: string; tokenName: string; scopes: string[] };
+
+const TOOLS = [
+  { name: 'get_current_user', description: '現在のトークンに紐づく利用者、チーム、権限、停滞日数を返します。', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
+  { name: 'list_deals', description: '閲覧可能な商談を一覧します（読み取り専用）。AccessKitにより閲覧できない項目は返しません。', inputSchema: { type: 'object', properties: { q: { type: 'string', description: '商談名・取引先名の部分一致' }, stage: { type: 'string', enum: ['contact', 'discovery', 'proposal', 'negotiation', 'won', 'lost'] }, ownerId: { type: 'string' }, openOnly: { type: 'boolean', description: '既定は true（進行中のみ）' }, limit: { type: 'integer', minimum: 1, maximum: 50 } }, additionalProperties: false } },
+  { name: 'get_deal', description: '閲覧可能な1件の商談詳細と履歴を返します。閲覧権限のない商談IDは見つかりませんとして扱います。', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false } },
+  { name: 'get_overview', description: '閲覧可能な商談のKPI、ステージ別集計、要注意商談、直近の動きを返します。', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
+  { name: 'list_accounts', description: '閲覧可能な取引先を一覧します（読み取り専用）。', inputSchema: { type: 'object', properties: { q: { type: 'string', description: '取引先名の部分一致' }, limit: { type: 'integer', minimum: 1, maximum: 50 } }, additionalProperties: false } },
+  { name: 'get_forecast', description: '現在のテナント設定（ステージ確率）を反映した加重予測とステージ別内訳を返します。', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
+] as const;
+
+async function resolveToken(db: Db, raw: string | undefined): Promise<TokenCtx | null> {
+  if (!raw) return null;
+  const m = TOKEN_RE.exec(raw); if (!m) return null;
+  const tenantId = m[1].toLowerCase(); const hash = sha256Hex(raw);
+  return runWithTenant(tenantId, () => db.read(async (q) => {
+    const row = (await q(
+      `select t.id as token_id, t.name as token_name, t.scopes, u.id, u.name, u.email, u.role_id, r.name as role_name, r.is_admin,
+         exists (select 1 from rock.sales_role c where c.parent_id = u.role_id and c.tenant_id = u.tenant_id) as manages
+         from rock.api_token t join rock.app_user u on u.id = t.user_id and u.tenant_id = t.tenant_id
+         join rock.sales_role r on r.id = u.role_id and r.tenant_id = u.tenant_id
+        where t.tenant_id = $1 and t.token_hash = $2 and t.revoked_at is null and t.expires_at > now() and u.active`, [tenantId, hash])).rows[0];
+    if (!row) return null;
+    const scopes = Array.isArray(row.scopes) ? row.scopes.map(String) : [];
+    if (!scopes.includes('mcp:read')) return null;
+    const roles = ['rep', ...(row.manages ? ['manager'] : []), ...(row.is_admin ? ['admin'] : [])];
+    return { tenantId, userId: row.id, name: row.name, roleId: row.role_id, roleName: row.role_name, isAdmin: row.is_admin, roles, tokenId: row.token_id, tokenName: row.token_name, scopes };
+  }));
+}
+
+function argObject(args: unknown): Record<string, any> {
+  if (args === undefined || args === null) return {};
+  if (typeof args !== 'object' || Array.isArray(args)) throw new Error('引数はオブジェクトで指定してください。');
+  return args as Record<string, any>;
+}
+function argLimit(v: unknown): number {
+  if (v === undefined) return 20;
+  if (typeof v !== 'number' || !Number.isInteger(v) || v < 1 || v > 50) throw new Error('limitは1〜50の整数で指定してください。');
+  return v;
+}
+function argString(v: unknown, name: string, max = 100): string {
+  if (typeof v !== 'string') throw new Error(name + 'は文字列で指定してください。');
+  if (v.length > max) throw new Error(name + 'は' + max + '文字以内で指定してください。');
+  return v;
+}
+
+async function callTool(db: Db, ctx: TokenCtx, name: string, rawArgs: unknown): Promise<unknown> {
+  const args = argObject(rawArgs);
+  if (name === 'get_current_user') return me(db, ctx);
+  if (name === 'list_deals') {
+    if (args.stage !== undefined && !['contact', 'discovery', 'proposal', 'negotiation', 'won', 'lost'].includes(args.stage)) throw new Error('stageが正しくありません。');
+    if (args.ownerId !== undefined && (typeof args.ownerId !== 'string' || !UUID_RE.test(args.ownerId))) throw new Error('ownerIdが正しくありません。');
+    if (args.openOnly !== undefined && typeof args.openOnly !== 'boolean') throw new Error('openOnlyは真偽値で指定してください。');
+    const q = args.q === undefined ? '' : argString(args.q, 'q').trim().toLowerCase();
+    const limit = argLimit(args.limit); const openOnly = args.openOnly !== false;
+    const all = await listDeals(db, ctx);
+    const matched = all.filter((d: any) => (openOnly ? d.is_open : true)
+      && (args.stage === undefined || d.stage === args.stage)
+      && (args.ownerId === undefined || d.owner_id === args.ownerId)
+      && (!q || String(d.name ?? '').toLowerCase().includes(q) || String(d.account_name ?? '').toLowerCase().includes(q)));
+    return { total: matched.length, returned: Math.min(matched.length, limit), truncated: matched.length > limit, items: matched.slice(0, limit) };
+  }
+  if (name === 'get_deal') {
+    const id = argString(args.id, 'id', 64); if (!UUID_RE.test(id)) throw new Error('idは商談のUUIDで指定してください。');
+    return getDeal(db, ctx, id);
+  }
+  if (name === 'get_overview') return overview(db, ctx);
+  if (name === 'list_accounts') {
+    const q = args.q === undefined ? '' : argString(args.q, 'q').trim().toLowerCase();
+    const limit = argLimit(args.limit);
+    const all = await listAccounts(db, ctx);
+    const matched = all.filter((a: any) => !q || String(a.name ?? '').toLowerCase().includes(q));
+    return { total: matched.length, returned: Math.min(matched.length, limit), truncated: matched.length > limit, items: matched.slice(0, limit) };
+  }
+  if (name === 'get_forecast') {
+    return db.read(async (q) => {
+      const params = [ctx.tenantId, ctx.userId];
+      const summary = (await q(`with ${VISIBLE_DEALS} select count(*)::int as open_count, coalesce(sum(amount) filter (where is_open), 0)::bigint as open_amount, coalesce(sum(((amount * probability) + 50) / 100) filter (where is_open), 0)::bigint as weighted_amount from v`, params)).rows[0];
+      const byStage = (await q(`with ${VISIBLE_DEALS} select stage, count(*)::int as count, coalesce(sum(amount), 0)::bigint as amount, probability, coalesce(sum(((amount * probability) + 50) / 100), 0)::bigint as weighted_amount from v where is_open group by stage, probability order by case stage when 'contact' then 1 when 'discovery' then 2 when 'proposal' then 3 when 'negotiation' then 4 else 5 end, stage`, params)).rows;
+      const cfg = (await q('select probabilities from rock.sales_process where tenant_id = $1', [ctx.tenantId])).rows[0];
+      const probabilities = { contact: 10, discovery: 25, proposal: 50, negotiation: 75, ...(cfg?.probabilities ?? {}), won: 100, lost: 0 };
+      const amountReadable = check(ctx, 'Deal', 'read').fields.includes('amount');
+      return {
+        probabilityByStage: probabilities,
+        summary: amountReadable ? { open_count: summary.open_count, open_amount: Number(summary.open_amount), weighted_amount: Number(summary.weighted_amount) } : { open_count: summary.open_count },
+        byStage: byStage.map((s: any) => ({ stage: s.stage, count: s.count, probability: s.probability, ...(amountReadable ? { amount: Number(s.amount), weighted_amount: Number(s.weighted_amount) } : {}) })),
+      };
+    });
+  }
+  throw new Error('ツール「' + name.slice(0, 80) + '」はありません。読み取り専用ツールのみ利用できます。');
+}
+
+export function mountTokens(app: Hono<AppEnv>, db: Db): void {
+  // ---- Admin token management
+  async function requireAdmin(ctx: Ctx, action: string, objectId = ''): Promise<void> {
+    if (!ctx.isAdmin) { await recordDenied(db, ctx, action, 'api_token', objectId, { reason: 'NOT_ADMIN' }); throw new HttpError(403, 'この操作には管理者の権限が必要です。', 'NOT_ADMIN'); }
+  }
+  app.get('/tokens', async (c) => {
+    const ctx = c.var.ctx; await requireAdmin(ctx, 'api_token.list');
+    const items = await db.read(async (q) => (await q(
+      `select t.id, t.name, t.user_id, u.name as user_name, t.token_prefix, t.scopes, t.expires_at, t.revoked_at, t.last_used_at, t.created_at, cu.name as created_by_name
+         from rock.api_token t join rock.app_user u on u.id = t.user_id and u.tenant_id = t.tenant_id left join rock.app_user cu on cu.id = t.created_by and cu.tenant_id = t.tenant_id
+        where t.tenant_id = $1 order by t.created_at desc, t.id desc limit 200`, [ctx.tenantId])).rows.map((r) => ({ ...r, expired: new Date(r.expires_at).getTime() <= Date.now(), active: !r.revoked_at && new Date(r.expires_at).getTime() > Date.now() })));
+    return c.json({ items });
+  });
+  app.post('/tokens', async (c) => {
+    const ctx = c.var.ctx; await requireAdmin(ctx, 'api_token.create');
+    const b = only(await readJson(c), ['name', 'userId', 'expiresInDays']);
+    const name = text(b.name, 'トークン名', 80);
+    const userId = b.userId === undefined ? ctx.userId : uuid(b.userId, '利用者');
+    const days = b.expiresInDays === undefined ? 90 : b.expiresInDays;
+    if (typeof days !== 'number' || !Number.isInteger(days) || days < 1 || days > 365) throw new HttpError(422, '有効日数は1〜365の整数で指定してください。');
+    const raw = 'rock_pat_' + ctx.tenantId + '.' + randomBytes(32).toString('base64url');
+    const hash = sha256Hex(raw); const prefix = raw.slice(-8);
+    const row = await db.write(async (q) => {
+      const target = (await q('select id, name from rock.app_user where id = $1 and tenant_id = $2 and active', [userId, ctx.tenantId])).rows[0];
+      if (!target) throw new HttpError(422, '有効な利用者を指定してください。');
+      const r = (await q('insert into rock.api_token (tenant_id, user_id, name, token_hash, token_prefix, scopes, expires_at, created_by) values ($1,$2,$3,$4,$5,$6::jsonb, now() + make_interval(days => $7::int), $8) returning id, name, user_id, token_prefix, scopes, expires_at, created_at', [ctx.tenantId, userId, name, hash, prefix, JSON.stringify(['mcp:read']), days, ctx.userId])).rows[0];
+      await recordAudit(q, ctx, { action: 'api_token.create', objectType: 'api_token', objectId: r.id, detail: { name, userId, expiresInDays: days, scopes: ['mcp:read'] } });
+      return { ...r, userId };
+    });
+    // The raw token is returned exactly once; only its SHA-256 hash is stored.
+    return c.json({ id: row.id, name: row.name, user_id: userId, token_prefix: prefix, scopes: ['mcp:read'], expires_at: row.expires_at, created_at: row.created_at, token: raw }, 201);
+  });
+  app.delete('/tokens/:id', async (c) => {
+    const ctx = c.var.ctx; const id = c.req.param('id'); if (!UUID_RE.test(id)) throw new HttpError(404, 'トークンが見つかりません。'); await requireAdmin(ctx, 'api_token.revoke', id);
+    const row = await db.write(async (q) => {
+      const r = (await q('update rock.api_token set revoked_at = coalesce(revoked_at, now()) where id = $1 and tenant_id = $2 returning id, name, revoked_at', [id, ctx.tenantId])).rows[0];
+      if (!r) throw new HttpError(404, 'トークンが見つかりません。');
+      await recordAudit(q, ctx, { action: 'api_token.revoke', objectType: 'api_token', objectId: id, detail: { name: r.name } });
+      return r;
+    });
+    return c.json({ revoked: true, id: row.id, revoked_at: row.revoked_at });
+  });
+
+  // ---- Read-only MCP over HTTP (JSON-RPC 2.0). Reachable without a session only with a valid bearer token.
+  app.post('/mcp', async (c) => {
+    const auth = c.req.header('authorization') ?? '';
+    const m = /^Bearer\s+(.+)$/i.exec(auth);
+    const token = await resolveToken(db, m?.[1]);
+    if (!token) return c.json({ jsonrpc: '2.0', id: null, error: { code: -32001, message: '有効なAPIトークンが必要です。' } }, 401);
+    const raw = await c.req.text(); if (Buffer.byteLength(raw, 'utf8') > MAX_BODY) return c.json({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'リクエストが大きすぎます。' } }, 413);
+    let req: any; try { req = JSON.parse(raw); } catch { return c.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'JSONを読み取れません。' } }, 400); }
+    if (!req || typeof req !== 'object' || Array.isArray(req) || req.jsonrpc !== '2.0' || typeof req.method !== 'string') return c.json({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'JSON-RPC 2.0のリクエストが正しくありません。' } }, 400);
+    const id = Object.prototype.hasOwnProperty.call(req, 'id') ? req.id : null; const isNotification = !Object.prototype.hasOwnProperty.call(req, 'id');
+    await runWithTenant(token.tenantId, () => db.write((q) => q('update rock.api_token set last_used_at = now() where id = $1 and tenant_id = $2', [token.tokenId, token.tenantId])));
+    const reply = (result: unknown) => isNotification ? c.body(null, 202) : c.json({ jsonrpc: '2.0', id, result });
+    const rpcError = (code: number, message: string) => isNotification ? c.body(null, 202) : c.json({ jsonrpc: '2.0', id, error: { code, message } });
+    if (req.method === 'initialize') return reply({ protocolVersion: '2024-11-05', serverInfo: { name: 'rock-readonly', version: '0.1.0' }, capabilities: { tools: { listChanged: false } } });
+    if (req.method === 'notifications/initialized' || req.method === 'notifications/cancelled') return c.body(null, 202);
+    if (req.method === 'ping') return reply({});
+    if (req.method === 'tools/list') return reply({ tools: TOOLS });
+    if (req.method !== 'tools/call') return rpcError(-32601, 'method not found: ' + req.method.slice(0, 80));
+    const p = req.params; if (!p || typeof p !== 'object' || typeof p.name !== 'string') return rpcError(-32602, 'params.name を指定してください。');
+    let isError = false; let textOut = '';
+    try {
+      const result = await callTool(db, token, p.name, p.arguments);
+      textOut = JSON.stringify(result);
+    } catch (e) {
+      isError = true;
+      textOut = e instanceof HttpError ? e.message : String((e as Error).message ?? e).slice(0, 500);
+    }
+    try {
+      await runWithTenant(token.tenantId, () => db.write((q) => recordAudit(q, token, { action: 'mcp.tool_call', objectType: 'api_token', objectId: token.tokenId, outcome: isError ? 'failure' : 'success', detail: { tool: p.name.slice(0, 80), tokenId: token.tokenId, isError } })));
+    } catch (e) { console.error('MCP audit write failed:', (e as Error).message); }
+    if (isNotification) return c.body(null, 202);
+    return c.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: textOut }], isError } });
+  });
+}

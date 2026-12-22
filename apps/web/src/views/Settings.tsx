@@ -304,6 +304,50 @@ function RetentionPanel({ say }: { say: (m: string, bad?: boolean) => void }) {
   );
 }
 
+type ApiTokenRow = { id: string; name: string; user_id: string; user_name: string; token_prefix: string; scopes: string[]; expires_at: string; revoked_at: string | null; last_used_at: string | null; created_at: string; active: boolean; expired: boolean };
+
+function TokensPanel({ say }: { say: (m: string, bad?: boolean) => void }) {
+  const { data, error, reload } = useData<{ items: ApiTokenRow[] }>('/tokens');
+  const { data: users } = useData<AdminUser[]>('/admin/org/users');
+  const [name, setName] = useState(''); const [userId, setUserId] = useState(''); const [days, setDays] = useState('90');
+  const [secret, setSecret] = useState(''); const [busy, setBusy] = useState('');
+  const create = async (e: FormEvent) => {
+    e.preventDefault(); setBusy('create'); setSecret('');
+    try {
+      const r = await api<ApiTokenRow & { token: string }>('POST', '/tokens', { name, ...(userId ? { userId } : {}), expiresInDays: Number(days) });
+      setSecret(r.token); setName(''); await reload(); say('APIトークンを発行しました。トークン文字列はこの画面に一度だけ表示します。');
+    } catch (x) { say((x as Error).message, true); } finally { setBusy(''); }
+  };
+  const revoke = async (t: ApiTokenRow) => { if (!window.confirm(t.name + 'を失効させますか？ このトークンを使う外部クライアントは直ちにアクセスできなくなります。')) return; try { await api('DELETE', '/tokens/' + t.id); await reload(); say('APIトークンを失効させました。'); } catch (x) { say((x as Error).message, true); } };
+  return (
+    <section className={cn(cardClass, 'p-5')}>
+      <h2 className="text-base font-medium tracking-[-0.01em]">APIトークン（読み取り専用MCPエージェント用）</h2>
+      <p className="mt-1 text-[13px] text-fu-muted">発行したトークンは、紐づけた利用者の権限・閲覧範囲のまま <code>/api/mcp</code>（JSON-RPC 2.0、読み取り専用ツールのみ：現在の利用者・商談一覧/詳細・概要・取引先・予測）にアクセスできます。書き込みツールはありません。トークンはSHA-256ハッシュのみ保存し、平文は発行時に一度だけ表示します。</p>
+      <Stale error={error} />
+      {secret && <div role="status" className="mt-3 rounded-fu-md border border-fu-line-strong bg-fu-sunken p-3 text-xs"><p className="font-medium">APIトークン（この画面を離れると再表示できません）</p><p className="mt-1 break-all font-mono">{secret}</p><p className="mt-1 text-fu-muted">Authorization: Bearer &lt;トークン&gt; で /api/mcp にPOST（initialize → tools/list → tools/call）。</p></div>}
+      <form onSubmit={(e) => void create(e)} className="mt-4 grid gap-2 md:grid-cols-4">
+        <label className="text-xs text-fu-muted">トークン名<input aria-label="APIトークン名" value={name} onChange={(e) => setName(e.target.value)} required maxLength={80} placeholder="例：議事録アシスタント" className={cn(inputClass, 'mt-1 w-full')} /></label>
+        <label className="text-xs text-fu-muted">紐づける利用者<select aria-label="APIトークンの利用者" value={userId} onChange={(e) => setUserId(e.target.value)} className={cn(selectClass, 'mt-1 w-full')}><option value="">自分（管理者）</option>{users?.filter((u) => u.active).map((u) => <option key={u.id} value={u.id}>{u.name}（{u.role}）</option>)}</select></label>
+        <label className="text-xs text-fu-muted">有効日数（1〜365）<input aria-label="APIトークン有効日数" type="number" min={1} max={365} value={days} onChange={(e) => setDays(e.target.value)} className={cn(inputClass, 'mt-1 w-full tabular-nums')} /></label>
+        <div className="flex items-end"><Button type="submit" variant="primary" size="sm" disabled={Boolean(busy)}>{busy === 'create' ? '発行中…' : 'トークンを発行'}</Button></div>
+      </form>
+      {!data ? <Loading error={error} /> : data.items.length === 0 ? <div className="mt-4"><Empty>発行されたAPIトークンはありません。</Empty></div> : (
+        <div className={cn(table.wrap, 'mt-4')}><table className={cn(table.table, 'min-w-[760px]')}>
+          <thead><tr className={table.head}><th className={table.th}>名前</th><th className={table.th}>利用者</th><th className={table.th}>末尾</th><th className={table.th}>有効期限</th><th className={table.th}>最終使用</th><th className={table.th}>状態</th><th className={table.th}>操作</th></tr></thead>
+          <tbody>{data.items.map((t) => (
+            <tr key={t.id} className={table.row}>
+              <td className={cn(table.td, 'font-medium')}>{t.name}</td><td className={table.td}>{t.user_name}</td><td className={cn(table.td, 'font-mono text-xs')}>…{t.token_prefix}</td>
+              <td className={cn(table.td, 'whitespace-nowrap text-xs tabular-nums')}>{when(t.expires_at)}</td><td className={cn(table.td, 'whitespace-nowrap text-xs tabular-nums')}>{t.last_used_at ? when(t.last_used_at) : '未使用'}</td>
+              <td className={table.td}><Badge tone={t.active ? 'green' : t.revoked_at ? 'red' : 'yellow'}>{t.active ? '有効' : t.revoked_at ? '失効済み' : '期限切れ'}</Badge></td>
+              <td className={table.td}>{!t.revoked_at && <Button size="sm" variant="outline" onClick={() => void revoke(t)}>失効</Button>}</td>
+            </tr>
+          ))}</tbody>
+        </table></div>
+      )}
+    </section>
+  );
+}
+
 function AdminPanels({ rev, changed, say }: { rev: number; changed: () => void; say: (m: string, bad?: boolean) => void }) {
   return (<>
     <CustomFieldsPanel rev={rev} changed={changed} say={say} />
@@ -311,6 +355,7 @@ function AdminPanels({ rev, changed, say }: { rev: number; changed: () => void; 
     <UsersPanel rev={rev} changed={changed} say={say} />
     <WebhooksPanel say={say} />
     <RetentionPanel say={say} />
+    <TokensPanel say={say} />
   </>);
 }
 

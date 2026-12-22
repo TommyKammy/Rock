@@ -21,6 +21,7 @@ import { mountData } from './modules/data.ts';
 import { mountProcess } from './modules/process.ts';
 import { mountWebhooks } from './modules/webhooks.ts';
 import { mountRetention } from './modules/retention.ts';
+import { mountTokens } from './modules/tokens.ts';
 import { mountAuth } from './modules/auth.ts';
 import { mountScim } from './modules/scim.ts';
 import { authMiddleware } from './request-auth.ts';
@@ -78,5 +79,6 @@ export function createApp(ownerDb: Db) {
   mountProcess(app, db);
   mountWebhooks(app, db);
   mountRetention(app, db);
+  mountTokens(app, db);
   return app;
 }

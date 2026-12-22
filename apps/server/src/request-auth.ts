@@ -79,7 +79,7 @@ export function isPublicApiPath(path: string): boolean {
   let p = path;
   if (p === '/api') p = '/';
   else if (p.startsWith('/api/')) p = p.slice(4);
-  return p === '/auth' || p.startsWith('/auth/') || p === '/scim/v2' || p.startsWith('/scim/v2/');
+  return p === '/auth' || p.startsWith('/auth/') || p === '/scim/v2' || p.startsWith('/scim/v2/') || p === '/mcp';
 }
 
 export type SessionRecord = {

@@ -1,4 +1,4 @@
-import { Building2, Contact as ContactIcon, LineChart, ListTodo, type LucideIcon, Mountain, Plus, Receipt, SquareKanban, Table2, Target, TrendingUp } from 'lucide-react';
+import { Building2, Contact as ContactIcon, LineChart, ListTodo, type LucideIcon, Mountain, Plus, Receipt, Settings as SettingsIcon, SquareKanban, Table2, Target, TrendingUp } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { type Me, type Person, api, currentUser, switchUser, useData } from '@/lib/api';
 import { cn } from '@/lib/utils';
@@ -11,6 +11,7 @@ import { Contacts } from '@/views/Contacts';
 import { Forecast } from '@/views/Forecast';
 import { Leads } from '@/views/Leads';
 import { Quotes } from '@/views/Quotes';
+import { Settings } from '@/views/Settings';
 import { Tasks } from '@/views/Tasks';
 import { NewDeal } from '@/views/NewDeal';
 import { Overview } from '@/views/Overview';
@@ -25,14 +26,44 @@ const PAGES = {
   tasks: { label: 'タスク', icon: ListTodo, note: '自分とチームのToDo・電話・打合せ・メール。完了すると商談の経緯に残ります' },
   quotes: { label: '見積', icon: Receipt, note: '明細から見積を作成。値引きが基準を超えると上長の承認が必要です' },
   forecast: { label: '予測', icon: LineChart, note: '確率で加重した見込みと、過去の予測スナップショット' },
+  settings: { label: '設定・管理', icon: SettingsIcon, note: 'カスタム項目、監査ログ、利用者、CSVの入出力' },
 } satisfies Record<string, { label: string; icon: LucideIcon; note: string }>;
 export type PageId = keyof typeof PAGES;
 export type ViewProps = { me: Me; owner: string; setOwner: (id: string) => void; open: (id: string) => void; go: (p: PageId) => void; rev: number; changed: () => void; say: (m: string, bad?: boolean) => void };
 
+type AuthProviders = { mode: 'dev' | 'sso'; oidc: boolean; saml: boolean };
+const LoadingScreen = () => <main className="mx-auto flex min-h-dvh w-[min(480px,calc(100vw-32px))] flex-col justify-center py-10"><Brand /><p role="status" className="mt-4 text-sm text-fu-muted">読み込んでいます…</p></main>;
+
 export function App() {
+  const [auth, setAuth] = useState<AuthProviders | null>(null);
   const [user, setUser] = useState(currentUser());
+  useEffect(() => { api<AuthProviders>('GET', '/auth/providers').then(setAuth, () => setAuth({ mode: 'dev', oidc: false, saml: false })); }, []);
   const pick = (id: string | null) => { switchUser(id); setUser(id); };
+  if (!auth) return <LoadingScreen />;
+  if (auth.mode === 'sso') return <SsoApp providers={auth} />;
   return user ? <Shell key={user} pick={pick} /> : <PickUser pick={pick} />;
+}
+
+/** In SSO mode the browser holds only an HttpOnly session cookie; /me tells us whether it is still valid. */
+function SsoApp({ providers }: { providers: AuthProviders }) {
+  const [phase, setPhase] = useState<'loading' | 'authed' | 'anon'>('loading');
+  useEffect(() => { let live = true; api<Me>('GET', '/me').then(() => { if (live) setPhase('authed'); }, () => { if (live) setPhase('anon'); }); return () => { live = false; }; }, []);
+  const logout = async () => { try { await api('POST', '/auth/logout', {}); } catch { /* the local screen still returns to sign-in */ } setPhase('anon'); };
+  if (phase === 'loading') return <LoadingScreen />;
+  if (phase === 'authed') return <Shell key="sso" pick={() => {}} sso onLogout={logout} />;
+  return (
+    <main className="mx-auto flex min-h-dvh w-[min(480px,calc(100vw-32px))] flex-col justify-center py-10">
+      <Brand />
+      <h1 className="mt-4 text-xl font-medium tracking-[-0.02em]">Rock にログイン</h1>
+      <p className="mt-1 text-[13px] text-fu-muted">会社のIDプロバイダーで認証します。パスワードはRockに渡りません。</p>
+      <div className={cn(cardClass, 'mt-5 flex flex-col gap-2 p-5')}>
+        {providers.oidc && <Button variant="primary" onClick={() => { location.href = '/api/auth/oidc/login'; }}>OIDC（OpenID Connect）でログイン</Button>}
+        {providers.saml && <Button onClick={() => { location.href = '/api/auth/saml/login'; }}>SAML でログイン</Button>}
+        {!providers.oidc && !providers.saml && <p role="alert" className="text-sm text-fu-negative-text">IDプロバイダーが設定されていません。環境設定（ROCK_OIDC_* / ROCK_SAML_*）を確認してください。</p>}
+      </div>
+      <p className="mt-4 text-xs leading-5 text-fu-muted">ログイン後は、許可された範囲のデータだけが表示されます。ログインの記録は監査ログに残ります。</p>
+    </main>
+  );
 }
 
 const Brand = () => <span className="flex size-8 shrink-0 items-center justify-center rounded-fu-sm text-fu-accent-ink shadow-fu-button [background:var(--fu-accent-grad)]"><Mountain /></span>;
@@ -58,7 +89,7 @@ function PickUser({ pick }: { pick: (id: string) => void }) {
 
 const fromHash = (): PageId | null => { const p = location.hash.slice(2); return p in PAGES ? (p as PageId) : null; };
 
-function Shell({ pick }: { pick: (id: string | null) => void }) {
+function Shell({ pick, sso, onLogout }: { pick: (id: string | null) => void; sso?: boolean; onLogout?: () => void }) {
   const [me, setMe] = useState<Me>(); const [failed, setFailed] = useState('');
   const [page, setPage] = useState<PageId | null>(fromHash());
   const [deal, setDeal] = useState<string | null>(null); const [creating, setCreating] = useState(false);
@@ -66,7 +97,7 @@ function Shell({ pick }: { pick: (id: string | null) => void }) {
   const [toast, setToast] = useState<{ m: string; bad?: boolean; n: number } | null>(null);
   const say = useCallback((m: string, bad?: boolean) => setToast((t) => ({ m, bad, n: (t?.n ?? 0) + 1 })), []);
   const changed = useCallback(() => setRev((x) => x + 1), []);
-  useEffect(() => { api<Me>('GET', '/me').then(setMe, (e) => { if (e.status === 401) pick(null); else setFailed(e.message); }); }, []);
+  useEffect(() => { api<Me>('GET', '/me').then(setMe, (e) => { if (e.status === 401) { if (sso) location.reload(); else pick(null); } else setFailed(e.message); }); }, []);
   useEffect(() => { const f = () => { setPage(fromHash()); window.scrollTo(0, 0); }; addEventListener('hashchange', f); return () => removeEventListener('hashchange', f); }, []);
   const toastBox = useRef<HTMLDivElement>(null);
   useEffect(() => { const b = toastBox.current; if (!b) return; if (b.matches(':popover-open')) b.hidePopover(); if (toast) b.showPopover(); }, [toast]); // re-shown each time, so it sits above an open dialog
@@ -76,7 +107,7 @@ function Shell({ pick }: { pick: (id: string | null) => void }) {
   const at: PageId = page ?? (me.isManager ? 'overview' : 'board');
   const go = (p: PageId) => { location.hash = `/${p}`; };
   const view: ViewProps = { me, owner, setOwner, open: setDeal, go, rev, changed, say };
-  const View = { overview: Overview, board: Board, deals: DealsTable, accounts: Accounts, contacts: Contacts, leads: Leads, tasks: Tasks, quotes: Quotes, forecast: Forecast }[at];
+  const View = { overview: Overview, board: Board, deals: DealsTable, accounts: Accounts, contacts: Contacts, leads: Leads, tasks: Tasks, quotes: Quotes, forecast: Forecast, settings: Settings }[at];
   return (
     <div className="min-h-dvh lg:pl-60">
       <aside className="flex flex-wrap items-center gap-3 border-b border-fu-line bg-fu-surface p-3 lg:fixed lg:inset-y-0 lg:left-0 lg:w-60 lg:flex-col lg:items-stretch lg:gap-5 lg:border-r lg:border-b-0">
@@ -94,7 +125,7 @@ function Shell({ pick }: { pick: (id: string | null) => void }) {
         <div className="ml-auto flex min-w-0 items-center gap-2.5 lg:ml-0 lg:border-t lg:border-fu-line lg:pt-3">
           <Avatar id={me.user.id} name={me.user.name} size={32} />
           <div className="min-w-0 flex-1"><p className="truncate text-[13px] font-medium">{me.user.name}</p><p className="truncate text-xs text-fu-muted">{me.user.role}</p></div>
-          <Button size="sm" onClick={() => pick(null)}>切り替え</Button>
+          <Button size="sm" onClick={() => { if (sso) void onLogout?.(); else pick(null); }}>{sso ? 'ログアウト' : '切り替え'}</Button>
         </div>
       </aside>
       <main className="p-4 lg:p-6">

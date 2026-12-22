@@ -424,6 +424,18 @@ async function linkSamlIdentity(q: Q, tenantId: string, issuer: string, subject:
 // Routes
 
 export function mountAuth(app: Hono<AppEnv>, db: Db): void {
+  // Public, non-sensitive discovery for the web shell: which login buttons should it offer?
+  app.get('/auth/providers', (c) => {
+    let mode: 'dev' | 'sso' = 'dev';
+    try { mode = getAuthMode(); } catch { mode = 'dev'; }
+    let oidcOk = false; let samlOk = false;
+    if (mode === 'sso') {
+      try { oidcConfig(); oidcOk = true; } catch { oidcOk = false; }
+      try { samlConfig(); samlOk = true; } catch { samlOk = false; }
+    }
+    c.header('Cache-Control', 'no-store');
+    return c.json({ mode, oidc: oidcOk, saml: samlOk });
+  });
   app.get('/auth/oidc/login', async (c) => {
     const tenantId = authTenantId();
     let cfg: OidcConfig;

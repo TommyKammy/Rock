@@ -5,6 +5,7 @@ import { type Db, openAppDb } from '@rock/db';
 import { Hono } from 'hono';
 import { createApp } from './app.ts';
 import { validateRuntimeConfig } from './runtime-config.ts';
+import { startOutboxWorker } from './outbox.ts';
 
 // Fail before opening a listener or database pool when production still carries synthetic/dev settings.
 const configErrors = validateRuntimeConfig(process.env);
@@ -24,4 +25,6 @@ root.get('*', serveStatic({ root: web, path: 'index.html' }));
 const port = Number(process.env.PORT ?? 8790);
 const hostname = process.env.ROCK_HOST?.trim() || '127.0.0.1';
 const server = serve({ fetch: root.fetch, hostname, port }, () => console.log(`Rock listening on http://${hostname}:${port}`));
-for (const s of ['SIGINT', 'SIGTERM'] as const) process.on(s, () => { server.close(); void db.close().then(() => process.exit(0)); });
+// In-process outbox worker: notification delivery/due reminders. It uses the same least-privilege app role and RLS.
+const stopOutbox = startOutboxWorker(db, { intervalMs: Number(process.env.ROCK_OUTBOX_INTERVAL_MS ?? 15000) || 15000 });
+for (const s of ['SIGINT', 'SIGTERM'] as const) process.on(s, () => { stopOutbox(); server.close(); void db.close().then(() => process.exit(0)); });

@@ -4,6 +4,7 @@ import { type Me, type Person, api, currentUser, switchUser, useData } from '@/l
 import { cn } from '@/lib/utils';
 import { Avatar, Button, cardClass, selectClass } from '@/ui/kit';
 import { GlobalSearch } from '@/ui/GlobalSearch';
+import { NotificationBell } from '@/ui/NotificationBell';
 import { Accounts } from '@/views/Accounts';
 import { Board } from '@/views/Board';
 import { DealDrawer } from '@/views/DealDrawer';
@@ -135,6 +136,7 @@ function Shell({ pick, sso, onLogout }: { pick: (id: string | null) => void; sso
           <div><h1 className="text-xl leading-7 font-medium tracking-[-0.02em]">{PAGES[at].label}</h1><p className="text-[13px] text-fu-muted">{PAGES[at].note}</p></div>
           <div className="flex flex-wrap items-center gap-2">
             <Button onClick={() => setSearchOpen(true)}><SearchIcon />検索</Button>
+            <NotificationBell rev={rev} onOpenDeal={(id) => setDeal(id)} onGo={(p) => { location.hash = '#/' + p; }} />
             {me.isManager && (at === 'board' || at === 'deals') && (
               <select aria-label="担当者で絞り込む" value={owner} onChange={(e) => setOwner(e.target.value)} className={selectClass}>
                 <option value="">担当者：全員</option>{me.team.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}

@@ -23,6 +23,7 @@ import { mountWebhooks } from './modules/webhooks.ts';
 import { mountRetention } from './modules/retention.ts';
 import { mountTokens } from './modules/tokens.ts';
 import { mountAssistant } from './modules/assistant.ts';
+import { mountScimSettings } from './modules/scim-roles.ts';
 import { mountAuth } from './modules/auth.ts';
 import { mountScim } from './modules/scim.ts';
 import { authMiddleware } from './request-auth.ts';
@@ -82,5 +83,6 @@ export function createApp(ownerDb: Db) {
   mountRetention(app, db);
   mountTokens(app, db);
   mountAssistant(app, db);
+  mountScimSettings(app, db);
   return app;
 }

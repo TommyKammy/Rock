@@ -5,6 +5,7 @@ import { emitEvent, recordAudit, type AuditOutcome } from '../audit.ts';
 import type { AppEnv } from '../env.ts';
 import { constantTimeEqual, publicUrl } from '../request-auth.ts';
 import { isUuid } from '../validation.ts';
+import { syncUserRolesFromScimGroups } from './scim-roles.ts';
 
 const SCIM_CT = 'application/scim+json; charset=utf-8';
 const SCHEMA_USER = 'urn:ietf:params:scim:schemas:core:2.0:User';
@@ -773,6 +774,7 @@ async function createGroup(c: Context<AppEnv>, db: Db, tenantId: string): Promis
       for (const userId of memberIds) {
         await q('insert into rock.scim_group_member (group_id, user_id, tenant_id) values ($1, $2, $3)', [row.id, userId, tenantId]);
       }
+      if (memberIds.length) await syncUserRolesFromScimGroups(q, tenantId, memberIds);
       await recordAudit(q, actorFor(tenantId), {
         actorLabel: 'scim', action: 'scim.group.create', objectType: 'scim_group', objectId: row.id, outcome: 'success',
         detail: { displayName, roleId, memberIds },
@@ -812,10 +814,12 @@ async function replaceGroup(c: Context<AppEnv>, db: Db, tenantId: string, id: st
       );
       if (!r.rows[0]) throw new ScimProblem(404, 'Group not found');
       const row = r.rows[0] as GroupRow;
+      const prevMembers = (await q('select user_id from rock.scim_group_member where group_id = $1 and tenant_id = $2', [id, tenantId])).rows.map((m) => String(m.user_id));
       await q('delete from rock.scim_group_member where group_id = $1 and tenant_id = $2', [id, tenantId]);
       for (const userId of memberIds) {
         await q('insert into rock.scim_group_member (group_id, user_id, tenant_id) values ($1, $2, $3)', [id, userId, tenantId]);
       }
+      await syncUserRolesFromScimGroups(q, tenantId, [...prevMembers, ...memberIds]);
       await recordAudit(q, actorFor(tenantId), {
         actorLabel: 'scim', action: 'scim.group.update', objectType: 'scim_group', objectId: id, outcome: 'success',
         detail: { displayName, roleId, memberIds },
@@ -855,10 +859,12 @@ async function patchGroup(c: Context<AppEnv>, db: Db, tenantId: string, id: stri
       );
       if (!r.rows[0]) throw new ScimProblem(404, 'Group not found');
       const row = r.rows[0] as GroupRow;
+      const prevMembers = (await q('select user_id from rock.scim_group_member where group_id = $1 and tenant_id = $2', [id, tenantId])).rows.map((m) => String(m.user_id));
       await q('delete from rock.scim_group_member where group_id = $1 and tenant_id = $2', [id, tenantId]);
       for (const userId of next.memberIds) {
         await q('insert into rock.scim_group_member (group_id, user_id, tenant_id) values ($1, $2, $3)', [id, userId, tenantId]);
       }
+      await syncUserRolesFromScimGroups(q, tenantId, [...prevMembers, ...next.memberIds]);
       await recordAudit(q, actorFor(tenantId), {
         actorLabel: 'scim', action: 'scim.group.update', objectType: 'scim_group', objectId: id, outcome: 'success',
         detail: { displayName: next.displayName, roleId: next.roleId, memberIds: next.memberIds },
@@ -884,8 +890,10 @@ async function deleteGroup(c: Context<AppEnv>, db: Db, tenantId: string, id: str
   const existing = await db.read((q) => findScimGroup(q, tenantId, id));
   if (!existing) throw new ScimProblem(404, 'Group not found');
   await db.write(async (q) => {
+    const oldMembers = (await q('select user_id from rock.scim_group_member where group_id = $1 and tenant_id = $2', [id, tenantId])).rows.map((m) => String(m.user_id));
     const r = await q('delete from rock.scim_group where id = $1 and tenant_id = $2 returning id', [id, tenantId]);
     if (!r.rows[0]) throw new ScimProblem(404, 'Group not found');
+    await syncUserRolesFromScimGroups(q, tenantId, oldMembers);
     await recordAudit(q, actorFor(tenantId), {
       actorLabel: 'scim', action: 'scim.group.delete', objectType: 'scim_group', objectId: id, outcome: 'success', detail: { displayName: existing.display_name },
     });

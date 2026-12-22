@@ -348,6 +348,39 @@ function TokensPanel({ say }: { say: (m: string, bad?: boolean) => void }) {
   );
 }
 
+type ScimSettings = { roleSyncEnabled: boolean; updatedAt: string | null; updatedBy: string | null; roles: { id: string; name: string }[]; linkedGroups: { id: string; display_name: string; role_id: string | null }[] };
+
+function ScimSettingsPanel({ changed, say }: { changed: () => void; say: (m: string, bad?: boolean) => void }) {
+  const { data, error, reload } = useData<ScimSettings>('/admin/scim-settings');
+  const [busy, setBusy] = useState(false);
+  const toggle = async (enabled: boolean) => {
+    if (enabled && !window.confirm('SCIMグループのメンバーシップをRockのロールへ同期します。\n・グループ表示名と一致する非管理者ロール（例：「東日本担当」）に、そのグループのメンバーのロールを変更します。\n・ロールが変わる利用者のセッションは失効します。\n・複数の対象グループに所属してロールが競合する利用者は変更しません（監査ログに記録）。\n・手動でロールを変更した利用者は自動同期の対象から外れます。\n\n有効にしますか？')) return;
+    setBusy(true);
+    try { await api('PUT', '/admin/scim-settings', { roleSyncEnabled: enabled }); await reload(); changed(); say('SCIMロール同期を' + (enabled ? '有効' : '無効') + 'にしました。' + (enabled ? '既存の対象グループのメンバーへ反映しました。' : '既存の同期済みロールは維持されます。')); }
+    catch (x) { say((x as Error).message, true); } finally { setBusy(false); }
+  };
+  return (
+    <section className={cn(cardClass, 'p-5')}>
+      <h2 className="text-base font-medium tracking-[-0.01em]">SCIMグループのロール同期</h2>
+      <p className="mt-1 text-[13px] text-fu-muted">IdPのSCIMグループをRockの営業ロールへ反映するかを設定します。既定は無効で、グループを作成・更新してもグループ情報にロール名が記録されるだけで、利用者のロールは変わりません。対応付けは「SCIMグループのdisplayName＝管理者以外のロール名（例：東日本担当）」の完全一致です。管理者ロールは同期対象外です。競合時は変更せず監査ログを残します。</p>
+      <Stale error={error} />
+      {data && (
+        <>
+          <div className="mt-3 flex flex-wrap items-center gap-3 rounded-fu-md border border-fu-line bg-fu-sunken p-3">
+            <label className="flex items-center gap-2 text-sm font-medium"><input type="checkbox" checked={data.roleSyncEnabled} disabled={busy} onChange={(e) => void toggle(e.target.checked)} />SCIMグループのメンバーシップをロールへ同期する</label>
+            <Badge tone={data.roleSyncEnabled ? 'green' : 'plain'}>{data.roleSyncEnabled ? '有効' : '無効（既定）'}</Badge>
+            <span className="text-xs text-fu-muted">{data.updatedAt ? when(data.updatedAt) + 'に' + (data.updatedBy ?? '管理者') + 'が更新' : '未設定'}</span>
+          </div>
+          <div className="mt-3 grid gap-3 md:grid-cols-2">
+            <div><p className="text-xs font-medium text-fu-muted">対応付けられるRockのロール（管理者以外）</p><div className="mt-1 flex flex-wrap gap-1">{data.roles.map((r) => <Badge key={r.id} tone="plain">{r.name}</Badge>)}</div></div>
+            <div><p className="text-xs font-medium text-fu-muted">現在ロール名と一致しているSCIMグループ</p><p className="mt-1 text-xs text-fu-muted">{data.linkedGroups.length ? data.linkedGroups.map((g) => g.display_name).join('、') : 'なし'}</p></div>
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
 function AdminPanels({ rev, changed, say }: { rev: number; changed: () => void; say: (m: string, bad?: boolean) => void }) {
   return (<>
     <CustomFieldsPanel rev={rev} changed={changed} say={say} />
@@ -356,6 +389,7 @@ function AdminPanels({ rev, changed, say }: { rev: number; changed: () => void; 
     <WebhooksPanel say={say} />
     <RetentionPanel say={say} />
     <TokensPanel say={say} />
+    <ScimSettingsPanel changed={changed} say={say} />
   </>);
 }
 

@@ -3,10 +3,11 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { after, before, test } from 'node:test';
 import { openDb } from '@rock/db';
 import { setup } from '@rock/db/setup';
-import { TENANT } from '@rock/db/seed';
+import { TENANT, USER } from '@rock/db/seed';
 import { createApp } from '../src/app.ts';
 import { countRows, insertAppUser, roleIdByName } from './helpers/db.ts';
 import { cookieHeader, readJsonSafe, startServer, type RunningServer } from './helpers/http.ts';
+import { createSession } from '../src/request-auth.ts';
 import {
   MOCK_IDP_URL, createMockTenant, deleteMockTenant, mockApi, mockIdpReady, type MockTenant,
 } from './helpers/mock-idp.ts';
@@ -409,4 +410,85 @@ test('SCIM Groups: CRUD, role linking only for non-admin role names, member vali
   assert.equal(await countRows(db, 'scim_group_member', 'group_id = $1', [groupId]), 0);
   assert.equal(await countRows(db, 'audit_event', "action = 'scim.group.delete' and object_id = $1 and outcome = 'success'", [groupId]), 1);
   assert.equal(await countRows(db, 'outbox_event', "event_type = 'scim.group.deleted' and aggregate_id = $1", [groupId]), 1);
+});
+
+test('SCIM group role sync is opt-in: enabling applies mapped members, membership changes update/revert roles, conflicts are audited, manual changes win', async () => {
+  // Admin and manager sessions in SSO mode for the settings API.
+  const adminSess = await db.write((q) => createSession(q, { tenantId: TENANT, userId: USER.director, authMethod: 'oidc', provider: 'test' }));
+  const managerSess = await db.write((q) => createSession(q, { tenantId: TENANT, userId: USER.east, authMethod: 'oidc', provider: 'test' }));
+  const adminHeaders = { cookie: cookieHeader(adminSess.token), 'content-type': 'application/json', 'x-rock-csrf': '1' };
+  const managerHeaders = { cookie: cookieHeader(managerSess.token), 'content-type': 'application/json', 'x-rock-csrf': '1' };
+  const api = async (headers: Record<string, string>, method: string, path: string, body?: unknown) => { const r = await fetch(localUrl + '/api' + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) }); return { status: r.status, body: await readJsonSafe(r) }; };
+  assert.equal((await fetch(localUrl + '/api/admin/scim-settings')).status, 401);
+  assert.equal((await api(managerHeaders, 'GET', '/admin/scim-settings')).status, 403);
+  assert.equal((await api(managerHeaders, 'PUT', '/admin/scim-settings', { roleSyncEnabled: true })).status, 403);
+  assert.ok(await countRows(db, 'audit_event', "action = 'scim.settings.update' and outcome = 'denied'") >= 1);
+  const initial = await api(adminHeaders, 'GET', '/admin/scim-settings');
+  assert.equal(initial.status, 200, JSON.stringify(initial.body)); assert.equal(initial.body.roleSyncEnabled, false);
+  assert.ok(initial.body.roles.some((r: any) => r.id === westRoleId && r.name === '西日本担当'));
+
+  const u1 = await createScimUser('scim-sync-u1@example.test');
+  const u2 = await createScimUser('scim-sync-u2@example.test');
+  const roleOf = async (id: string) => (await db.read((q) => q('select role_id, scim_role_synced from rock.app_user where id=$1', [id]))).rows[0];
+  assert.deepEqual([(await roleOf(u1.id)).role_id, (await roleOf(u2.id)).role_id], [repRoleId, repRoleId]);
+
+  // Sync disabled by default: creating a mapped group records role_id on the group but leaves user roles untouched.
+  const westGroup = await scim('POST', '/Groups', { schemas: [SCHEMA_GROUP], displayName: '西日本担当', externalId: 'grp-sync-west', members: [{ value: u1.id }] });
+  assert.equal(westGroup.status, 201, JSON.stringify(westGroup.body));
+  const westGroupId = westGroup.body.id;
+  assert.equal((await roleOf(u1.id)).role_id, repRoleId, 'group creation must not change roles while sync is disabled');
+  assert.equal(await countRows(db, 'audit_event', "action = 'scim.role_sync'"), 0);
+
+  // Enabling via the admin API applies existing mapped memberships immediately.
+  assert.equal((await api(adminHeaders, 'PUT', '/admin/scim-settings', { roleSyncEnabled: 'yes' })).status, 422);
+  const enabled = await api(adminHeaders, 'PUT', '/admin/scim-settings', { roleSyncEnabled: true });
+  assert.equal(enabled.status, 200, JSON.stringify(enabled.body)); assert.equal(enabled.body.roleSyncEnabled, true);
+  let r1 = await roleOf(u1.id);
+  assert.deepEqual([r1.role_id, r1.scim_role_synced], [westRoleId, true]);
+  assert.equal(await countRows(db, 'audit_event', "action = 'scim.role_sync' and outcome = 'success' and object_id = $1", [u1.id]), 1);
+  assert.ok(await countRows(db, 'outbox_event', "event_type = 'user.updated' and aggregate_id = $1 and payload->>'source' = 'scim'", [u1.id]) >= 1);
+
+  // Adding a member through SCIM PATCH applies the mapped role; adding them to a second mapped group with a different role is a conflict (no change, audited).
+  const addU2 = await scim('PATCH', '/Groups/' + westGroupId, { schemas: [SCHEMA_PATCH], Operations: [{ op: 'Add', path: 'members', value: [{ value: u2.id }] }] });
+  assert.equal(addU2.status, 200, JSON.stringify(addU2.body));
+  assert.deepEqual([(await roleOf(u2.id)).role_id, (await roleOf(u2.id)).scim_role_synced], [westRoleId, true]);
+  const eastGroup = await scim('POST', '/Groups', { schemas: [SCHEMA_GROUP], displayName: '東日本担当', externalId: 'grp-sync-east', members: [{ value: u2.id }] });
+  assert.equal(eastGroup.status, 201, JSON.stringify(eastGroup.body));
+  assert.equal((await roleOf(u2.id)).role_id, westRoleId, 'ambiguous multi-group mapping keeps the current role');
+  assert.equal(await countRows(db, 'audit_event', "action = 'scim.role_sync_conflict' and outcome = 'failure' and object_id = $1", [u2.id]), 1);
+  // Removing the conflicting group re-evaluates u2 and keeps the remaining mapped west role.
+  assert.equal((await scim('DELETE', '/Groups/' + eastGroup.body.id)).status, 204);
+  assert.equal((await roleOf(u2.id)).role_id, westRoleId);
+
+  // Removing u1 from the mapped group reverts the SCIM-synced role to the default role and revokes sessions.
+  const userSess = await db.write((q) => createSession(q, { tenantId: TENANT, userId: u1.id, authMethod: 'oidc', provider: 'test' }));
+  assert.equal((await fetch(localUrl + '/api/me', { headers: { cookie: cookieHeader(userSess.token) } })).status, 200);
+  const removeU1 = await scim('PATCH', '/Groups/' + westGroupId, { schemas: [SCHEMA_PATCH], Operations: [{ op: 'Remove', path: 'members[value eq "' + u1.id + '"]' }] });
+  assert.equal(removeU1.status, 200, JSON.stringify(removeU1.body));
+  r1 = await roleOf(u1.id);
+  assert.deepEqual([r1.role_id, r1.scim_role_synced], [repRoleId, false]);
+  assert.equal(await countRows(db, 'audit_event', "action = 'scim.role_sync' and outcome = 'success' and detail->>'reason' = 'no_mapped_group' and object_id = $1", [u1.id]), 1);
+  assert.equal((await fetch(localUrl + '/api/me', { headers: { cookie: cookieHeader(userSess.token) } })).status, 401, 'role change revokes sessions');
+
+  // Re-add u1 (synced again), then a manual admin role change clears scim_role_synced; later group removal must not overwrite the manual role.
+  const readd = await scim('PATCH', '/Groups/' + westGroupId, { schemas: [SCHEMA_PATCH], Operations: [{ op: 'Add', path: 'members', value: [{ value: u1.id }] }] });
+  assert.equal(readd.status, 200, JSON.stringify(readd.body));
+  assert.deepEqual([(await roleOf(u1.id)).role_id, (await roleOf(u1.id)).scim_role_synced], [westRoleId, true]);
+  const manual = await api(adminHeaders, 'PATCH', '/admin/users/' + u1.id, { roleId: repRoleId });
+  assert.equal(manual.status, 200, JSON.stringify(manual.body));
+  assert.deepEqual([(await roleOf(u1.id)).role_id, (await roleOf(u1.id)).scim_role_synced], [repRoleId, false]);
+  const removeAgain = await scim('PATCH', '/Groups/' + westGroupId, { schemas: [SCHEMA_PATCH], Operations: [{ op: 'Remove', path: 'members[value eq "' + u1.id + '"]' }] });
+  assert.equal(removeAgain.status, 200, JSON.stringify(removeAgain.body));
+  assert.equal((await roleOf(u1.id)).role_id, repRoleId, 'manually changed role is not reverted by SCIM sync');
+
+  // Disable sync: future membership changes stop changing roles; existing synced roles stay until manually changed.
+  const disabled = await api(adminHeaders, 'PUT', '/admin/scim-settings', { roleSyncEnabled: false });
+  assert.equal(disabled.status, 200, JSON.stringify(disabled.body)); assert.equal(disabled.body.roleSyncEnabled, false);
+  const addWhileOff = await scim('PATCH', '/Groups/' + westGroupId, { schemas: [SCHEMA_PATCH], Operations: [{ op: 'Add', path: 'members', value: [{ value: u1.id }] }] });
+  assert.equal(addWhileOff.status, 200, JSON.stringify(addWhileOff.body));
+  assert.equal((await roleOf(u1.id)).role_id, repRoleId);
+  assert.equal((await roleOf(u2.id)).role_id, westRoleId, 'existing synced role remains when sync is disabled');
+  const cleanup = await scim('DELETE', '/Groups/' + westGroupId);
+  assert.equal(cleanup.status, 204);
+  assert.equal((await roleOf(u2.id)).role_id, westRoleId, 'deleting a group while sync is disabled does not change roles');
 });

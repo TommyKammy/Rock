@@ -1,5 +1,6 @@
 import { type Db, type Q, runWithTenant } from '@rock/db';
 import { createNotification } from './modules/notifications.ts';
+import { deliverWebhookDeliveries, enqueueWebhookDeliveries } from './modules/webhooks.ts';
 
 // Durable outbox dispatcher. Runs inside the least-privilege app role and processes each tenant inside its
 // RLS context. Unknown event types are acknowledged (future workers may handle them); handler errors retry with backoff.
@@ -146,6 +147,7 @@ export async function dispatchOutbox(db: Db, options: { limit?: number } = {}): 
           await q('savepoint outbox_event');
           try {
             n += await handleEvent(q, tenantId, ev);
+            await enqueueWebhookDeliveries(q, tenantId, { event_type: ev.event_type, aggregate_type: ev.aggregate_type, aggregate_id: ev.aggregate_id, payload: ev.payload });
             await q('update rock.outbox_event set processed_at = now(), attempts = attempts + 1, last_error = null, next_attempt_at = null where id = $1 and tenant_id = $2', [ev.id, tenantId]);
             await q('release savepoint outbox_event'); p += 1;
           } catch (e) {
@@ -175,7 +177,7 @@ export function startOutboxWorker(db: Db, options: { intervalMs?: number; limit?
   let running = false;
   const tick = async () => {
     if (running) return; running = true;
-    try { await dispatchOutbox(db, { limit: options.limit ?? 100 }); }
+    try { await dispatchOutbox(db, { limit: options.limit ?? 100 }); await deliverWebhookDeliveries(db, { limit: 50 }); }
     catch (e) { console.error('outbox worker:', (e as Error).message); }
     finally { running = false; }
   };

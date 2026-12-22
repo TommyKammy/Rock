@@ -211,11 +211,61 @@ function SalesProcessPanel({ changed, say }: { changed: () => void; say: (m: str
   );
 }
 
+type WebhookEndpoint = { id: string; name: string; url: string; events: string[]; active: boolean; created_at: string; updated_at: string; created_by_name: string | null; last_delivery: { event_type: string; status: string; attempts: number; response_status: number | null; last_error: string | null } | null };
+
+function WebhooksPanel({ say }: { say: (m: string, bad?: boolean) => void }) {
+  const { data, error, reload } = useData<{ endpoints: WebhookEndpoint[]; availableEvents: string[] }>('/webhooks');
+  const [name, setName] = useState(''); const [url, setUrl] = useState(''); const [events, setEvents] = useState('*');
+  const [secret, setSecret] = useState(''); const [busy, setBusy] = useState(false);
+  const create = async (e: FormEvent) => {
+    e.preventDefault(); setBusy(true); setSecret('');
+    try {
+      const list = events.split(',').map((x) => x.trim()).filter(Boolean);
+      const r = await api<WebhookEndpoint & { secret: string }>('POST', '/webhooks', { name, url, events: list.length ? list : ['*'] });
+      setSecret(r.secret); setName(''); setUrl(''); setEvents('*'); await reload(); say('Webhookを作成しました。署名シークレットはこの画面に一度だけ表示します。');
+    } catch (x) { say((x as Error).message, true); } finally { setBusy(false); }
+  };
+  const toggle = async (ep: WebhookEndpoint) => { try { await api('PATCH', '/webhooks/' + ep.id, { active: !ep.active }); await reload(); say(ep.name + 'を' + (ep.active ? '停止' : '再開') + 'しました。'); } catch (x) { say((x as Error).message, true); } };
+  const rotate = async (ep: WebhookEndpoint) => { if (!window.confirm(ep.name + 'の署名シークレットを再発行しますか？ 送信先の検証設定も新しいシークレットに更新してください。')) return; try { const r = await api<{ secret: string }>('POST', '/webhooks/' + ep.id + '/rotate-secret', {}); setSecret(r.secret); say('署名シークレットを再発行しました。新しいシークレットは一度だけ表示します。'); } catch (x) { say((x as Error).message, true); } };
+  const testPing = async (ep: WebhookEndpoint) => { try { await api('POST', '/webhooks/' + ep.id + '/test', {}); say(ep.name + 'へテスト送信を予約しました。配信結果は下の最新配信に表示されます。'); await reload(); } catch (x) { say((x as Error).message, true); } };
+  const remove = async (ep: WebhookEndpoint) => { if (!window.confirm(ep.name + 'を削除しますか？ 配信履歴も削除されます。')) return; try { await api('DELETE', '/webhooks/' + ep.id); await reload(); say('Webhookを削除しました。'); } catch (x) { say((x as Error).message, true); } };
+  const EVENT_JP: Record<string, string> = { '*': 'すべて', 'deal.created': '商談作成', 'deal.updated': '商談更新', 'deal.stage_changed': '商談ステージ変更', 'opportunity.closed_won': '受注', 'activity.logged': '活動記録', 'task.created': 'タスク作成', 'task.completed': 'タスク完了', 'webhook.ping': '接続テスト' };
+  return (
+    <section className={cn(cardClass, 'p-5')}>
+      <h2 className="text-base font-medium tracking-[-0.01em]">Webhook（外部システム連携）</h2>
+      <p className="mt-1 text-[13px] text-fu-muted">商談・タスク等のイベントを、登録したhttps URLへPOSTします。各配信はHMAC-SHA256（<code>X-Rock-Signature: sha256=…</code>、本文に対して計算）で署名し、失敗時は最大8回まで指数バックオフで再試行します。テスト送信・配信履歴も確認できます。</p>
+      <Stale error={error} />
+      {secret && <div role="status" className="mt-3 rounded-fu-md border border-fu-line-strong bg-fu-sunken p-3 text-xs"><p className="font-medium">署名シークレット（この画面を離れると再表示できません）</p><p className="mt-1 break-all font-mono">{secret}</p></div>}
+      <form onSubmit={(e) => void create(e)} className="mt-4 grid gap-2 md:grid-cols-3">
+        <label className="text-xs text-fu-muted">名前<input aria-label="Webhook名" value={name} onChange={(e) => setName(e.target.value)} required maxLength={80} placeholder="例：社内通知連携" className={cn(inputClass, 'mt-1 w-full')} /></label>
+        <label className="text-xs text-fu-muted md:col-span-2">送信先URL<input aria-label="Webhook URL" value={url} onChange={(e) => setUrl(e.target.value)} required maxLength={2048} placeholder="https://example.com/rock-webhook" className={cn(inputClass, 'mt-1 w-full')} /></label>
+        <label className="text-xs text-fu-muted md:col-span-2">イベント（カンマ区切り。すべてなら *）<input aria-label="Webhookイベント" value={events} onChange={(e) => setEvents(e.target.value)} className={cn(inputClass, 'mt-1 w-full font-mono text-xs')} /></label>
+        <div className="flex items-end"><Button type="submit" variant="primary" size="sm" disabled={busy}>{busy ? '作成中…' : 'Webhookを追加'}</Button></div>
+      </form>
+      {data && data.endpoints.length === 0 ? <div className="mt-4"><Empty>登録されたWebhookはありません。</Empty></div> : data && (
+        <div className={cn(table.wrap, 'mt-4')}><table className={cn(table.table, 'min-w-[860px]')}>
+          <thead><tr className={table.head}><th className={table.th}>名前・送信先</th><th className={table.th}>イベント</th><th className={table.th}>状態</th><th className={table.th}>最新の配信</th><th className={table.th}>操作</th></tr></thead>
+          <tbody>{data.endpoints.map((ep) => (
+            <tr key={ep.id} className={table.row}>
+              <td className={table.td}><p className="font-medium">{ep.name}</p><p className="mt-0.5 max-w-[260px] truncate font-mono text-xs text-fu-muted" title={ep.url}>{ep.url}</p></td>
+              <td className={table.td}><div className="flex max-w-[220px] flex-wrap gap-1">{ep.events.slice(0, 4).map((ev) => <Badge key={ev} tone="plain">{EVENT_JP[ev] ?? ev}</Badge>)}{ep.events.length > 4 && <span className="text-xs text-fu-muted">+{ep.events.length - 4}</span>}</div></td>
+              <td className={table.td}><Badge tone={ep.active ? 'green' : 'plain'}>{ep.active ? '有効' : '停止中'}</Badge></td>
+              <td className={table.td}>{ep.last_delivery ? <span className="text-xs"><Badge tone={ep.last_delivery.status === 'delivered' ? 'green' : ep.last_delivery.status === 'failed' ? 'red' : 'yellow'}>{ep.last_delivery.status === 'delivered' ? '成功' : ep.last_delivery.status === 'failed' ? '失敗' : '待機/再試行'}</Badge><span className="ml-1 text-fu-muted">{ep.last_delivery.event_type}・{ep.last_delivery.response_status ? 'HTTP ' + ep.last_delivery.response_status + '・' : ''}{ep.last_delivery.attempts}回</span></span> : <span className="text-xs text-fu-muted">なし</span>}</td>
+              <td className={table.td}><div className="flex flex-wrap gap-1"><Button size="sm" onClick={() => void testPing(ep)}>テスト送信</Button><Button size="sm" onClick={() => void toggle(ep)}>{ep.active ? '停止' : '再開'}</Button><Button size="sm" onClick={() => void rotate(ep)}>署名再発行</Button><Button size="sm" variant="outline" onClick={() => void remove(ep)}>削除</Button></div></td>
+            </tr>
+          ))}</tbody>
+        </table></div>
+      )}
+    </section>
+  );
+}
+
 function AdminPanels({ rev, changed, say }: { rev: number; changed: () => void; say: (m: string, bad?: boolean) => void }) {
   return (<>
     <CustomFieldsPanel rev={rev} changed={changed} say={say} />
     <AuditPanel rev={rev} />
     <UsersPanel rev={rev} changed={changed} say={say} />
+    <WebhooksPanel say={say} />
   </>);
 }
 

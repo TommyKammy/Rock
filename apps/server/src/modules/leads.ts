@@ -5,7 +5,8 @@ import { emitEvent, recordAudit, writeWithDeniedAudit } from '../audit.ts';
 import { assertAllowed, validatePatch } from '../authz.ts';
 import type { AppEnv } from '../env.ts';
 import { readJson, requireId } from '../http.ts';
-import { STAGES } from '../usecases.ts';
+import { STAGES, readDeal } from '../usecases.ts';
+import { readVisibleContact } from './contacts.ts';
 import { amount, bad, email, oneOf, only, optionalDay, text, uuid } from '../validation.ts';
 import { customFieldDefs, normalizeCustomValues } from './admin.ts';
 
@@ -210,24 +211,19 @@ async function conversionTargets(q: Q, ctx: Ctx, lead: Record<string, any>) {
       where a.id = $1 and a.tenant_id = $2`,
     [lead.converted_account_id, ctx.tenantId],
   )).rows[0];
-  const contact = (await q(
-    `select c.id, c.account_id, c.name, c.title, c.department, c.email, c.phone, c.mobile, c.is_primary,
-        c.owner_id, u.name as owner_name, c.version, c.created_at, c.updated_at
-       from rock.contact c join rock.app_user u on u.id = c.owner_id and u.tenant_id = c.tenant_id
-      where c.id = $1 and c.tenant_id = $2`,
-    [lead.converted_contact_id, ctx.tenantId],
-  )).rows[0];
-  const deal = (await q(
-    `select d.id, d.name, d.account_id, a.name as account_name, d.owner_id, u.name as owner_name, d.stage,
-        d.amount, d.close_date, d.next_step, d.primary_contact_id, d.lost_reason, d.management_note, d.custom,
-        d.stage_since, d.touched_at, d.version, d.created_at, d.updated_at
-       from rock.deal d
-       join rock.account a on a.id = d.account_id and a.tenant_id = d.tenant_id
-       join rock.app_user u on u.id = d.owner_id and u.tenant_id = d.tenant_id
-      where d.id = $1 and d.tenant_id = $2`,
-    [lead.converted_deal_id, ctx.tenantId],
-  )).rows[0];
-  if (!account || !contact || !deal) throw new HttpError(409, 'このリードの変換先を読み込めませんでした。');
+  // Never return raw target rows here: a converted lead can be replayed by its owner, while the
+  // linked deal/contact may since have been reassigned or carry manager-only fields (e.g. management_note).
+  // The existing read paths apply layer-2 visibility and AccessKit read projections to the current caller.
+  if (!account) throw new HttpError(409, 'このリードの変換先を読み込めませんでした。');
+  let contact: Record<string, any>;
+  let deal: Record<string, any>;
+  try {
+    contact = await readVisibleContact(q, ctx, lead.converted_contact_id);
+    deal = await readDeal(q, ctx, lead.converted_deal_id);
+  } catch (e) {
+    if (e instanceof HttpError && e.status === 404) throw e;
+    throw e;
+  }
   return { account, contact, deal };
 }
 

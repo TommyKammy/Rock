@@ -82,6 +82,11 @@ async function readContact(q: Q, ctx: Ctx, id: string): Promise<Record<string, a
   return contactDto(ctx, row);
 }
 
+/** Reusable projected/visibility-checked contact read (also used by lead conversion). */
+export async function readVisibleContact(q: Q, ctx: Ctx, id: string): Promise<Record<string, any>> {
+  return readContact(q, ctx, id);
+}
+
 // ---- contacts
 
 export const listContacts = (db: Db, ctx: Ctx, filter: { accountId?: string | null; q?: string | null } = {}) => db.read(async (q) => {

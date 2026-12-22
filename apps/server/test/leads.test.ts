@@ -544,7 +544,9 @@ test('コンバート: 取引先・担当者・商談を同一トランザクシ
   assert.equal(deal.id.length, 36);
   assert.deepEqual([deal.name, deal.account_id, deal.account_name, deal.owner_id, deal.owner_name, deal.stage, deal.amount, deal.close_date],
     [`${company} 案件`, account.id, company, USER.aoki, '青木 陽', 'discovery', 1_234_567, expectedClose]);
-  assert.deepEqual([deal.next_step, deal.primary_contact_id, deal.lost_reason, deal.management_note, deal.version], ['', contact.id, '', '', 1]);
+  // The conversion response now uses the same AccessKit read projection as GET /deals: a rep's copy has no management_note field.
+  assert.equal('management_note' in deal, false);
+  assert.deepEqual([deal.next_step, deal.primary_contact_id, deal.lost_reason, deal.management_note, deal.version], ['', contact.id, '', undefined, 1]);
   const dealRow = (await rows('select * from rock.deal where id = $1', [deal.id]))[0];
   assert.deepEqual([dealRow.tenant_id, dealRow.account_id, dealRow.owner_id, dealRow.name, dealRow.stage, dealRow.amount, dealRow.close_date, dealRow.primary_contact_id, dealRow.next_step, dealRow.archived_at],
     [TENANT, account.id, USER.aoki, `${company} 案件`, 'discovery', 1_234_567, expectedClose, contact.id, '', null]);
@@ -570,6 +572,45 @@ test('コンバート: 取引先・担当者・商談を同一トランザクシ
   const relatedOutbox = await rows("select event_type, aggregate_id from rock.outbox_event where tenant_id = $1 and aggregate_id = any($2::text[]) order by id", [TENANT, [lead.id, account.id, contact.id, deal.id]]);
   assert.deepEqual(relatedOutbox, [{ event_type: 'lead.created', aggregate_id: lead.id }, { event_type: 'lead.converted', aggregate_id: lead.id }, { event_type: 'deal.created', aggregate_id: deal.id }]);
   assert.deepEqual(await companyRecords(company), { accounts: 1, contacts: 1, deals: 1 });
+});
+
+test('コンバート応答は現在の項目権限と可視範囲を適用する（再送時の上長メモ漏えい防止）', async () => {
+  const lead = await newLead(USER.aoki, { companyName: nextName('権限投影商会') });
+  const first = await call(USER.aoki, 'POST', `/leads/${lead.id}/convert`, {});
+  assert.equal(first.status, 201, JSON.stringify(first.body));
+  assert.equal('management_note' in first.body.deal, false, 'initial rep response has no management_note');
+  const deal = first.body.deal;
+
+  // A manager writes a manager-only note. Replaying the conversion as the rep must not return it.
+  const secret = '上長専用メモ：コンバート再送で漏えてはいけない';
+  const noted = await call(USER.east, 'PATCH', `/deals/${deal.id}`, { version: deal.version, managementNote: secret });
+  assert.equal(noted.status, 200, JSON.stringify(noted.body));
+  const replayAsRep = await call(USER.aoki, 'POST', `/leads/${lead.id}/convert`, {});
+  assert.equal(replayAsRep.status, 200);
+  assert.equal(replayAsRep.body.alreadyConverted, true);
+  assert.equal('management_note' in replayAsRep.body.deal, false);
+  assert.equal(JSON.stringify(replayAsRep.body).includes(secret), false);
+  assert.equal(JSON.stringify(replayAsRep.body).includes('management_note'), false);
+
+  // The manager may read the field AccessKit allows for their role.
+  const replayAsManager = await call(USER.east, 'POST', `/leads/${lead.id}/convert`, {});
+  assert.equal(replayAsManager.status, 200);
+  assert.equal(replayAsManager.body.deal.management_note, secret);
+
+  // Move the deal to a peer rep the original rep cannot see: the old replay must not return the hidden deal.
+  const moved = await call(USER.east, 'PATCH', `/deals/${deal.id}`, { version: replayAsManager.body.deal.version, ownerId: USER.fujino });
+  assert.equal(moved.status, 200, JSON.stringify(moved.body));
+  const before = await counts();
+  const hiddenReplay = await call(USER.aoki, 'POST', `/leads/${lead.id}/convert`, {});
+  assert.equal(hiddenReplay.status, 404);
+  assert.equal(hiddenReplay.body.error, '商談が見つかりません。');
+  assert.equal(JSON.stringify(hiddenReplay.body).includes(secret), false);
+  assert.deepEqual(await counts(), before, 'a refused replay writes nothing');
+  // The manager who can still see the new owner keeps the idempotent link response.
+  const stillVisible = await call(USER.east, 'POST', `/leads/${lead.id}/convert`, {});
+  assert.equal(stillVisible.status, 200);
+  assert.equal(stillVisible.body.deal.owner_id, USER.fujino);
+  assert.equal(stillVisible.body.lead.id, lead.id);
 });
 
 test('コンバート: 再送は冪等—重複作成ゼロで同じリンクを返す', async () => {

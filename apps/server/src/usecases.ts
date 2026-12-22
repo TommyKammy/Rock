@@ -71,7 +71,7 @@ const EVENT_FIELD: Record<string, string> = {
   owner: 'owner_id', contact: 'primary_contact_id', lost_reason: 'lost_reason', management_note: 'management_note',
 };
 
-async function readDeal(q: Q, ctx: Ctx, id: string) {
+export async function readDeal(q: Q, ctx: Ctx, id: string) {
   const raw = (await q(`with ${VISIBLE_DEALS} select ${DEAL_COLS} from v where id = $3`, P(ctx, id))).rows[0];
   if (!raw) throw new HttpError(404, '商談が見つかりません。');
   const deal = readDealDto(ctx, raw);

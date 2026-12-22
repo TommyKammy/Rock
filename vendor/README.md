@@ -34,3 +34,11 @@ Each tarball or copied runtime contains only the built distribution, its source 
 - Licence: MIT (Copyright (c) 2026 Tomoaki Kawada); copy in `apps/web/vendor/nobita/LICENSE`
 - Runtime: 132 built JS/d.ts files copied to `apps/web/vendor/nobita/{core,element,react}/` (66 JS + 66 .d.ts, 960.7 kB raw), built with `pnpm install --frozen-lockfile && pnpm build`. Bare internal imports were rewritten to relative paths, `sourceMappingURL` comments removed, and the bundled Japanese dictionary is loaded from the vendored element package. No external network or CDN is used at runtime.
 - Used in: `apps/web/src/ui/NobitaEditor.tsx`, hosted by `apps/web/src/ui/DocumentsDialog.tsx`; Rock stores document JSON/version in `note_document` and persists it through `apps/server/src/modules/documents.ts`.
+
+## Draflow 0.1.0 (Developer Preview)
+
+- Source: https://github.com/TommyKammy/Draflow, commit `028e57c` (tag `v0.1.0`)
+- Licence: MIT (Copyright (c) 2026 Tomoaki Kawada); `vendor/draflow/LICENSE`
+- Contents: six public packages (`@draflow/core`, `nodes`, `human-task`, `runtime`, `storage`, `host-command` 0.1.0) in `vendor/draflow/tarballs/`, plus the private NodeHost build in `vendor/draflow/server/dist/` and its manifest. Upstream does not publish the Node server in release tarballs, so the digest-verified build is vendored with its provenance.
+- The six tarballs are pinned by overrides in `pnpm-workspace.yaml`; `vendor/draflow/server` is a workspace package. See `vendor/draflow/SHA256SUMS` and `vendor/draflow/README.md` for package-level provenance, ledger schema version and PostgreSQL notes.
+- Used in: `apps/server/src/draflow.ts` (in-process `NodeHost` + `ApprovalPort`) and `apps/server/draflow/quote-discount-approval.json` (manual trigger → approval node → Approved / Rejected / Expired / Canceled branches).

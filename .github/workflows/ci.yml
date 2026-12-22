@@ -11,7 +11,7 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     services:
       postgres:
         image: postgres:18.7
@@ -20,12 +20,35 @@ jobs:
         ports: ["127.0.0.1:55440:5432"]
         options: >-
           --health-cmd "pg_isready -h 127.0.0.1 -U postgres" --health-interval 2s --health-timeout 5s --health-retries 30
+      # External IdP/SCIM peer for the OIDC, SAML and SCIM integration tests (apps/server/test/auth-*.test.ts, scim.test.ts).
+      # Pinned to the digest verified on 2026-12-22 (mock-idp 0.1.0). The image is distroless, so readiness is checked from the job.
+      mock-idp:
+        image: ghcr.io/ssojet/mock-idp@sha256:d92068e81b94fe465953dc198080ce9005a53518a3e1637bb953349deab76f14
+        env:
+          MOCKIDP_BASE_URL: http://127.0.0.1:7070
+        ports:
+          - 127.0.0.1:7070:7070
+        options: >-
+          --add-host=host.docker.internal:host-gateway
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: jdx/mise-action@v5
+      - name: Wait for mock-idp
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:7070/api/info >/dev/null; then
+              echo "mock-idp is ready"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "mock-idp did not become ready" >&2
+          exit 1
       - run: mise exec -- pnpm install --frozen-lockfile
       - run: mise exec -- pnpm typecheck
+      # All apps/server/test/*.test.ts, including real OIDC/SAML flows and SCIM conformance against mock-idp.
       - run: mise exec -- pnpm test
       - run: mise exec -- pnpm build

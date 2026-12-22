@@ -1,0 +1,156 @@
+# Rock v0.2 — 自作 OSS を組み込んだ汎用 CRM/SFA
+
+Rock は「営業担当者が商談を更新するだけで、マネージャーが報告を集めなくても案件の現状と停滞を把握できるか」を検証する、合成データ専用の実験プロジェクトです。v0.2 では、作者の自作 OSS 4 つを組み込み、商談管理だけでなく見込み客から受注・承認までの一連の営業プロセスを扱えるようにしました。
+
+これは実運用向けの完成品ではなく、**何ができて何が残っているかを正直に示す開発スナップショット**です。実際の顧客データを入れる前に [docs/mvp.md](mvp.md) と [SECURITY.md](../SECURITY.md) の制限を確認してください。
+
+## 1. 自作 OSS の組み込み
+
+| OSS | 版・固定 | 組み込んだ場所 | 役割 |
+|---|---|---|---|
+| [AccessKit](https://github.com/TommyKammy/AccessKit) | 0.1.0 Developer Preview, commit `137178f55415426d365abeb79863312156222232` | `apps/server/src/authz.ts`（`@accesskit/core` + provider-casl + protector-json） | 層①の機能・項目権限。`compilePolicy` / `authorize` / `projectRead` / `validateWrite`。`Deal` の `management_note`・`owner_id` を部下から隠す／書かせない |
+| [TimelineKit](https://github.com/TommyKammy/TimelineKit) | 0.5.1, commit `4f3e198` | `apps/server/src/modules/timeline.ts`、`apps/web/src/ui/TimelineFeed.tsx`、`src/lib/timeline-*.ts`（`@timelinekit/core` + `element`） | 商談の活動・変更履歴を表示する標準フィード。署名付きカーソル、標準コメント投稿、日本語辞書、ホスト renderer |
+| [Nobita](https://github.com/TommyKammy/Nobita) | 0.1.0, commit `67bbb82` | `apps/web/src/ui/NobitaEditor.tsx`、`DocumentsDialog.tsx`、`apps/web/vendor/nobita`（core / element / react） | 議事録・メモのリッチ文書エディタ。Rock がタイトル・文書 ID・版・権限・保存先を持つ |
+| [Draflow](https://github.com/TommyKammy/Draflow) | 0.1.0 Developer Preview, commit `028e57c` | `apps/server/src/draflow.ts`、`apps/server/draflow/quote-discount-approval.json`、`vendor/draflow` | 値引き承認ワークフローの進行役（NodeHost をプロセス内実行）。承認の正本は Rock の DB |
+
+固定 tarball の SHA-256 は [vendor/README.md](../vendor/README.md)、Draflow の詳細は [vendor/draflow/README.md](../vendor/draflow/README.md)、AccessKit の完全な権限表と差分は [docs/access-control.md](access-control.md) にあります。MIT ライセンスと第三者通知は [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) です。
+
+### 1.1 AccessKit：層①と層②
+
+- 層①（AccessKit）：`rep` / `manager` / `admin` の実効ロール（`rep` に `manager`・`admin` を加算）。catalog は 8 resource types・45 actions・121 grants。
+- 層②（SQL）：`visible_users(tenant, user)` による担当者・上長系の可視範囲。不可視・不存在・アーカイブ済み・不正 ID は同じ 404 にします。
+- `update` の管理項目（`owner_id`・`management_note`）を `rep` が送ると 422 `FIELD_NOT_ALLOWED`。拒否は本体ロールバック後に別トランザクションで監査へ best-effort 記録します。
+- AccessKit は enum・範囲・動的カスタム項目まで見ないので、ホストの `validation.ts` と各モジュールでドメイン検証します。
+- 詳細な保証・保証しないこと・残課題は [docs/access-control.md](access-control.md) を参照。
+
+### 1.2 TimelineKit：活動フィード
+
+- `GET /api/deals/:id/timeline/context` で scope・viewerKey・capabilities を取得し、`GET /api/deals/:id/timeline?limit=&cursor=&eventType=` で TimelineKit v1 のページを返します。
+- `deal_event` の kind を `comment.created`・`record.created`・`record.fieldsChanged`・`rock.call` / `meeting` / `email` / `task` / `quote` / `document` に写像。`management_note` など読めない項目の変更は **LIMIT・ORDER BY の前に SQL で除外**するため、ページ境界やフィルタにも混ざりません。
+- cursor は tenant・viewer・deal・eventType・TTL（900 秒）・権限版と最後のイベント ID＋時刻（マイクロ秒）を HMAC-SHA256 で束縛。改ざん・期限切れ・別利用者などは 410。`ROCK_TIMELINE_CURSOR_SECRET` 未設定時はプロセス起動ごとのランダム値です。
+- コメント投稿 `POST /api/deals/:id/timeline/comments` は closed DTO、送信者を `ctx.userId` に固定、冪等（同一 submissionId・同一内容は同じ receipt、異なる内容は 409）、最大 6,000 UTF-8 bytes。投稿は `deal_event` の `note` として保存し、`touched_at` を更新（商談の version は増やさない）し、監査と outbox に記録します。本文は監査・outbox に保存しません。
+- UI は `DealDrawer` 内の `<timeline-kit>`。Loopo の CSS トークンを `--timeline-*` に写像し、日本語辞書・JST 表示・内部メモ向け renderer を使います。
+- 既存の「活動を記録」フォーム（メモ・電話・面談・メールを `POST /deals/:id/notes` で記録）も残しています。TimelineKit の標準 composer はコメント専用で、電話・面談・メールはクイックフォームから記録します。
+
+### 1.3 Nobita：議事録・メモ
+
+- `GET/POST /api/deals/:id/documents`、`GET/POST /api/accounts/:id/documents`、`GET/PATCH /api/documents/:id`、`POST /api/documents/:id/archive`。
+- 文書は `note_document` に保存（`doc` はプレーンな JSON オブジェクト、最大 512KiB）。商談文書は商談の可視性、取引先文書は取引先オーナーの可視範囲に従います。不可視・不存在は同じ 404。
+- 更新は `version` による楽観ロック（409）。`title` のみ更新なら AccessKit の `assertAllowed`、`doc` のみ更新なら `assertAllowed`、タイトルを変更する場合は `validatePatch` を通します。作成・更新・アーカイブは監査と outbox、商談文書は `deal_event(kind='document')` と `touched_at` 更新も行います。
+- UI は商談・取引先ドロワーの「議事録」ボタン → `DocumentsDialog`。一覧、新規作成、Nobita での編集（閲覧モード切替）、保存、版競合表示、読み直し、未保存破棄確認があります。文書のアーカイブは API のみで、UI ボタンは未実装です。
+- `apps/web/vendor/nobita` はビルド済み JS/d.ts 132 ファイルを同梱し、bare の内部 import を相対パスへ書き換え、`sourceMappingURL` を除去しています。実行時に外部 CDN は使いません。
+- Nobita の Doc JSON 形式をそのまま保存し、Rock のタイトルを正本にします（Nobita 内蔵タイトルは非表示）。新規文書でタイトルだけ保存した場合、親（`DocumentsDialog`）が空の Doc オブジェクトを補います。
+
+### 1.4 Draflow：値引き承認
+
+- 商品 `GET/POST/PATCH /api/products`（作成・変更・アーカイブは admin のみ、version CAS、code 重複 409）と、見積 `GET/POST/PATCH /api/quotes`、`submit` / `confirm` / `withdraw` / `cancel` / `retry-approval`、承認 `GET /api/approvals`・`GET /api/approvals/:id`・`POST /api/approvals/:id/decide`。
+- 値引き判定：閾値は `ROCK_DISCOUNT_APPROVAL_THRESHOLD_BP`（既定 1,000bp = 10%）。`discount_total × 10000 > subtotal × threshold_bp` で要承認。カタログ定価を下回る `unitPrice` はその差額を値引きとして合算し、閾値を超えた場合に要承認です（価格を下げて承認を回避できないよう、定価は明細に `list_unit_price` としてスナップショット保存）。商品を選ばない自由明細は値引き率に関係なく常に要承認です。
+- 金額はサーバーで BigInt 計算し、`quotes` / `quote_lines` の合計上限 CHECK（10^12）と API 検証の両方で守ります。クライアントから `subtotal` 等を送っても 422 です。
+- 状態：`draft → pending_approval → approved | rejected`、`approved → confirmed`、`draft/rejected/pending_approval/approved → canceled` など。`pending_approval` と `approved` の内容は編集禁止で、変更したい場合は取り下げて下書きに戻します。
+- 承認レコード `quote_approval` は `content_revision`・`content_hash`・`policy_version`・`engine`・`run_id`・`status` を持ち、未完了の申請は見積ごとに最大 1 件（部分一意インデックス）。申請者の自己承認・別チームの上長による承認は 403。判断時は通知や Draflow の表示を信用せず、Rock の DB のハッシュ・ポリシー版・可視性を再検証します。
+- Draflow は `@draflow/core` / `human-task` / `nodes` / `runtime` / `storage` / `host-command` と非公開 NodeHost ビルドを `vendor/draflow` に固定。既定の台帳は SQLite（`ROCK_DRAFLOW_LEDGER`、既定 `.local/draflow/ledger.sqlite`）、`recordRef = rock-quote-approval:<approvalId>`。起動時に `ROCK_APPROVAL_ENGINE=draflow|host` を固定し、障害時も自動で切り替えません。
+- Draflow が停止・未起動のときの申請は `pending_dispatch` として残り、確定はできません。管理者は `retry-approval` で再送できます。閾値未満の見積は Draflow 停止中でも通常確定できます。
+- 承認後、申請者（または権限ある利用者）が `confirm` すると、再計算した内容ハッシュ・版・ポリシー版・承認状態を検証したうえで見積を `confirmed` にし、同じトランザクションで商談の金額を確定額へ同期し、`deal_event(kind='quote')` を記録します。確定は何度送っても同じ結果です。
+- 本番の複数インスタンス運用では Draflow の PostgreSQL 共有台帳を推奨します（現実装の既定は SQLite）。
+
+## 2. v0.2 で追加・拡張した CRM 機能
+
+| 領域 | できること | 主な API（すべて `/api` 配下） |
+|---|---|---|
+| 取引先 | 一覧・検索、Web/電話/住所/説明/カスタム、オーナー変更、アーカイブ（進行中商談があれば 409）、詳細（可視の担当者・可視の商談のみ） | `/accounts`, `/accounts/:id`, `POST /accounts/:id/archive` |
+| 担当者 | 検索（氏名・メール・部署・取引先名）、取引先フィルタ、作成・編集・アーカイブ、主担当、version CAS | `/contacts` |
+| リード | 検索・状態/担当者フィルタ、作成・編集・アーカイブ、`POST /leads/:id/convert` で取引先＋担当者＋商談を同一トランザクション作成。再送・同時実行でも重複しない | `/leads` |
+| タスク | ToDo / 電話 / 打合せ / メール、期限・状態・担当者・リンク先フィルタ、完了（冪等、商談に活動記録・停滞解除）、アーカイブ。担当者変更は上長以上 | `/tasks`, `POST /tasks/:id/complete` |
+| 商品・見積 | 商品カタログ、見積ドラフト、明細編集、値引き承認申請・取下げ・確定、承認受信箱、却下後の再編集 | `/products`, `/quotes`, `/approvals` |
+| 予測 | 可視の進行中商談からステージ確率（10/25/50/75/100/0%）で加重した金額を月別・担当者別・ステージ別に集計。上長以上はスナップショット撮影、読取時は常に現在の可視行だけで合計 | `GET /forecast`, `/forecast/snapshots` |
+| カスタム項目 | 対象は deal / account / contact / lead。型は text / textarea / number / integer / date / boolean / select。admin が定義を作成・編集・無効化。既存値は項目を無効にしても保持 | `/custom-fields` |
+| 監査・管理 | 監査ログ（成功・拒否・失敗、最大 500 件、admin）、利用者一覧（admin）、CSV エクスポート（商談・取引先・担当者・リード・見積。上長以上。商談・担当者・リード・見積は可視範囲のみ、取引先はテナント内の全非アーカイブ取引先）、リード CSV 取込（上長以上、RFC 4180、dry-run、行単位エラー、重複スキップ、500 行・512KiB 上限） | `/audit`, `/admin/users`, `/exports/:resource`, `POST /imports/leads`, `GET /search?q=` |
+| 画面 | 左ナビに 案件の状況 / ボード / 商談一覧 / 取引先 / 担当者 / リード / タスク / 見積 / 予測 / 設定・管理。日本語 UI、Loopo デザイン、レスポンシブ | `apps/web/src/views/*` |
+
+補足：
+
+- カスタム項目は **deal / account / contact / lead の作成・更新 API と各フォーム**で検証・保存・編集できます。対象オブジェクトの読取権限がある人は値も見られます。項目単位の追加 ACL や PII マスキングは未実装です。
+- 横断検索 API `GET /search?q=`（要ログイン）は実装済みですが、専用の検索画面は未実装です。
+- 監査ログの画面は admin のみ。CSV 取込・出力は行単位の監査・outbox を記録します。
+- 既存の仮説検証（停滞・ボード・商談ドロワー）の動きは維持しています。
+
+## 3. ID 連携・SCIM
+
+- **OIDC**：openid-client 6.9.1。Authorization Code + PKCE、state/nonce、issuer/audience/署名/nonce 検証、`enableNonRepudiationChecks`。初回は検証済みメール一致で既存 `app_user` に紐付け、以後は issuer+subject のみで解決。JIT 作成はしません。
+- **SAML**：@node-saml/node-saml 5.2.0。SP-initiated の Redirect、署名・issuer・audience・Destination・Recipient・InResponseTo・期限検証、DOCTYPE/ENTITY 拒否、`saml_replay` で同一 Assertion の再送拒否。Okta（Response+Assertion 署名）と Entra（Assertion のみ署名）の両方をテスト。暗号化 Assertion は未対応です。
+- **SCIM 2.0**：Bearer トークンからテナントを決定（`ROCK_SCIM_TOKENS` または `ROCK_SCIM_TOKEN`+`ROCK_SCIM_TENANT_ID`）。Users の作成・取得・一覧・フィルタ・ページング・PUT/PATCH（Entra/Okta 方言）・DELETE（論理削除）。無効化・削除で既存セッションを同一トランザクションで失効。最後の管理者の無効化は拒否。Groups は台帳で、所属変更は `app_user.role_id` を直接変えません。
+- `sso` モードでは `x-rock-user` を無視し、不透明ランダムトークンの HttpOnly Cookie（DB には SHA-256 ハッシュのみ保存）を使用。状態変更は Origin 一致または `X-Rock-CSRF: 1` を要求。ログアウトでセッション失効。
+- 画面：`GET /api/auth/providers` が OIDC / SAML の設定有無を返し、SSO モードの未ログイン画面にログインボタンを表示。ログイン後は `/me` でセッションを確認します。
+- 詳細な環境変数・攻撃ケース・残リスクは [docs/identity.md](identity.md)。**OIDC の初回メール一致は IdP のメールクレームへの trust-on-first-use**、Entra は `email_verified` を送らないため欠落を許容します。
+
+## 4. 検証結果（ローカル、2026-12-22）
+
+- `pnpm typecheck`：成功（packages/db・apps/server・apps/web）。
+- `pnpm build`：成功。Vite のチャンクサイズ警告（Nobita を含む main chunk が約 1MB）のみ。コード分割は今後の改善候補。
+- `pnpm test`：**133 tests / 133 pass / 0 fail**（PostgreSQL 18.7、mock-idp 実コンテナ使用）。
+  - 内訳の例：既存 API 7、AccessKit ポリシー回帰 12＋4、担当者 11、リード 13、タスク 16、商品・見積 5＋Draflow 統合 4、TimelineKit 6、Nobita 文書 6、予測 8、管理 17、カスタム項目統合 4、OIDC 7・SAML 5・SCIM 6・認証プロバイダー探索 2（mock-idp conformance は Entra / Okta 両方言で 24 pass / 0 fail / 0 warn）。
+- 実ブラウザ受け入れ（Playwright Chromium、実サーバー＋隔離 DB＋実 Draflow SQLite 台帳、コンソールエラー 0・ページエラー 0）：
+  1. 管理者が設定画面からカスタム項目 `e2e_note` を作成 → 一覧に反映。商談 CSV をダウンロードしヘッダー確認。リード CSV を確認 → 取込 → 一覧 API に反映。
+  2. 担当者 青木が 15% 値引き見積を申請（Draflow が承認をバインド）→ 上長 白石が承認受信箱から確認・承認 → Rock の見積が `approved` になる。
+  3. 青木が取引先をカスタム項目「従業員数 321」付きで作成 → 取引先ドロワーに表示。議事録ダイアログで Nobita に本文を入力して保存 → `GET /accounts/:id/documents` に Doc JSON（本文 1 ブロック）が保存される。
+  4. 青木がリード「見込み商会1」をコンバート → 商談ドロワーが開く。追加したカスタム項目と既存の「競合」「決裁状況」を編集して保存 → API が返す `custom` と履歴イベントに反映。TimelineKit の composer からコメント投稿 → フィード先頭に表示。商談議事録を Nobita で新規保存 → 文書一覧に反映。
+  5. タスクを画面から完了。承認済み見積を画面から確定 → 商談金額が確定額（85,000円）に同期。
+- 各モジュール単体の専用 DB テストと、最終的な共有 `rock_mvp_test` での全 133 件実行の両方を確認。
+- 仕上げ前に **Claude Code Opus 5.6 High Effort** へ2回相談しました。初回は AccessKit を先に導入する順序と quote/approval の版・内容ハッシュ設計、2回目は完成前の挑錯レビューです。2回目で見つかった P1 3件（活動記録後の楽観ロック基準のずれ、Nobita 保存中の入力上書き、SSO 時の /api/users 全テナント露出）と P2 2件（TimelineKit の未送信下書き消失、長大なカスタム履歴）を修正し、回帰テストを追加しました。
+- 追加のブラウザ回帰（Playwright、最終ビルド）：上長が並行更新 → 担当者が活動記録 → 担当者が金額を保存すると **409** になり上長の値が保持されること。TimelineKit の未送信下書きが refresh 後も残り、閉じると破棄確認が出ること。Nobita は保存中にタイトル・本文が編集不可で、読み直し後は下書きが残らないこと。すべて合格し、想定した 409 以外のコンソールエラー・ページエラーは0件でした。
+- **実測していないこと**：GitHub Actions 上の実行（workflow は更新済みだがローカル Docker Desktop のみ）、SSO モードでのブラウザ通しログイン（OIDC/SAML の HTTP フローは自動テストで確認）、負荷・ペネトレーションテスト、実 IdP での運用。
+
+## 5. デモシナリオ
+
+1. **仮説の確認**：青木（担当者）/ 白石（上長）でログインし、[docs/mvp.md](mvp.md) の手順を実施。
+2. **リードから受注まで**：リード「見込み商会1」を変換 → 商談ドロワーで次の一手・カスタム項目を更新 → TimelineKit にコメント、Nobita に議事録。
+3. **値引き承認**：青木で見積を作成し、値引き 15% を入力して「承認を申請」。白石の「見積」→「承認待ち・承認履歴」→「確認して判断」→「承認する」。青木の見積一覧で状態が承認済みになるのを確認し、「確定する」で商談金額が同期される。
+4. **権限の確認**：青木には上長メモの項目も履歴も見えない。白石には見える。青木が担当者・商談のオーナーを変えようとすると 422 で拒否され、監査ログ（森川）には拒否が残る。
+5. **管理**：森川（管理者）で「設定・管理」を開き、カスタム項目の追加・無効化、監査ログの絞り込み、CSV の出力・取込を確認。
+6. **ID 連携（上級）**：`docs/identity.md` に従い mock-idp を起動し、`ROCK_AUTH_MODE=sso` で OIDC / SAML ログイン、SCIM の Users / Groups 操作、無効化の即時失効を確認。
+
+## 6. 既知の制限・残リスク
+
+**認証・テナント**
+
+- 既定の `dev` 認証は仮ログイン。本番では `sso` と HTTPS が必須。
+- SSO は `ROCK_TENANT_ID` の単一テナント。SAML の暗号化 Assertion は未対応。OIDC 初回のメール検証は IdP クレーム依存（上述）。
+- SCIM は enterprise 拡張（department 等）を受理するが `app_user` に列がなく未保存。tombstone 後に同一メールで再作成すると 409（`user_name`/`external_id` を NULL にしメールは残すため）。
+- SCIM Groups は台帳のみでロール・AccessKit 権限に自動反映しない。既定ロールは非 admin のみ許可。
+- RLS はない。テナント分離は `tenant_id` 列とクエリ条件。DB 接続情報が漏れれば防御なし。
+
+**権限・監査**
+
+- AccessKit の固定 epoch `rock-access-v1` により、権限変更と読み取りの間に「返却直前の再確認」や失効の厳密な直列化はない（[docs/access-control.md](access-control.md)）。
+- 拒否監査は本体トランザクションのロールバック後に別トランザクションで best-effort。拒否監査自体の失敗は元の拒否を優先して握りつぶす。すべての拒否経路を網羅する保証はない。
+- 監査テーブルはアプリから追記のみだが、DB の追記専用ロール分離・改ざん検知チェーンはない。監査 detail は金額・メモ等の値そのものを保存しない方針。
+- `overview.moves` など一部の集計・概要、`custom` 値、検索結果の副題には AccessKit の項目単位保護が及ばない。`custom` はオブジェクトの読取権限に従う。
+- カスタム項目の定義変更・無効化は既存値を保持するが、値の暗号化・項目別マスキングは未実装。
+
+**データ・非同期**
+
+- `outbox_event` は同一トランザクションで記録するだけで、配送ワーカー・リトライ・DLQ・pg-boss 連携は未実装。
+- MCP の読み取り専用サーバー、外部カレンダー/メール同期、メール送信、見積 PDF、複数通貨は未実装。
+- アーカイブ以外の削除・保持ポリシー、バックアップ手順、本格的な監査エクスポートは未整備。
+- 予測はステージ確率と可視商談の金額のみ。過去の実績に基づく確率学習はしない。
+- 検索 API はあるが専用画面はない。
+
+**TimelineKit / Nobita / Draflow**
+
+- TimelineKit の cursor secret 未設定時はプロセスごとのランダム値。複数インスタンスや再起動をまたぐ cursor 継続には `ROCK_TIMELINE_CURSOR_SECRET` の共有設定が必要。
+- コメント冪等 receipt は専用テーブルではなく `audit_event.detail` に保存（本文なし・fingerprint のみ）。本格運用では専用テーブル推奨。
+- TimelineKit の標準 composer と既存の簡易活動フォームは並存。コメント投稿の正規化（LF・trim なし・6,000 UTF-8 bytes）と旧 API の上限（2000 文字・trim）は異なる。
+- 文書アーカイブは API のみで UI 未実装。文書の同時編集マージはなく version 競合で 409。Nobita はビルド成果物同梱のため、依存の脆弱性追跡は通常の npm 依存と別に管理が必要。バンドルサイズも大きい。
+- カスタム項目変更の履歴は key: value の要約表示で、項目の日本語ラベルではなく内部キーを表示する。
+- Draflow の既定台帳は SQLite で、プロセス内 NodeHost は単一プロセス前提。複数インスタンス・高可用性は要 PostgreSQL 台帳と別途設計。
+- Draflow が停止中の申請は `pending_dispatch` のまま残る。再試行は上長以上が画面または API から行う。`quote_approval` が pending のまま承認エンジンを切り替えると古い申請は自動移行しない。
+- 見積・商品の削除はなく、無効化・アーカイブ・キャンセルで運用する。
+- Draflow NodeHost のワーカーが実行中に故障した場合、Rock は同じ故障インスタンスを保持し続けます。そのプロセスでは `retry-approval` でも回復しないため、プロセスを再起動してから再試行してください（`pending_dispatch` の申請自体は Rock の DB に残ります）。
+
+## 7. 次にやるなら
+
+1. 本番相当の認証・認可受入：ADR の受入、RLS または単一ビュー、AccessKit ポリシーの epoch/失効改善、追記専用監査ロール、ペネトレーションテスト。
+2. outbox 配送ワーカーと失敗時再送・監視、Draflow PostgreSQL 台帳への切替。
+3. SSO のブラウザ E2E を含む CI 実機確認、SAML 暗号化 Assertion、プロバイダー別メール検証ポリシー、SCIM enterprise 属性・ロール連携の設計。
+4. 専用検索画面、文書アーカイブ UI、コード分割による初期ロード改善、文書共同編集。
+5. 実データ投入前のデータ分類・保持削除・バックアップ・災害復旧手順。

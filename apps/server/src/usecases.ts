@@ -16,7 +16,7 @@ export const DEAL_COLS = `id, name, account_id, account_name, owner_id, owner_na
 
 /** Layer-1 projection of a deal row: fields the caller's roles may not read disappear from the DTO. */
 function readDealDto(ctx: Ctx, row: Record<string, any>): Record<string, any> {
-  const dto = projectRow(ctx, 'Deal', { ...row, tenant_id: ctx.tenantId } as { id: string; version: number; tenant_id: string }, dealAccessValues(row));
+  const dto = projectRow(ctx, 'Deal', { ...row, tenant_id: row.tenant_id ?? ctx.tenantId } as { id: string; version: number; tenant_id: string }, dealAccessValues(row));
   if (!dto) throw new HttpError(403, 'この商談を読む権限がありません。', 'NO_GRANT');
   const out: Record<string, any> = { ...row };
   for (const k of Object.keys(dealAccessValues(row))) delete out[k];
@@ -147,7 +147,9 @@ export const updateDeal = (db: Db, ctx: Ctx, id: string, body: unknown) => write
   if (b.primaryContactId !== undefined) raw.primary_contact_id = b.primaryContactId === null || b.primaryContactId === '' ? '' : uuid(b.primaryContactId, '主な担当者');
   if (b.lostReason !== undefined) raw.lost_reason = text(b.lostReason, '失注理由', 500, false);
   if (b.managementNote !== undefined) raw.management_note = text(b.managementNote, '上長メモ', 1000, false);
-  const checked = validatePatch(ctx, 'Deal', cur, raw);
+  let checked: Record<string, unknown> = {};
+  if (Object.keys(raw).length) checked = validatePatch(ctx, 'Deal', cur, raw);
+  else assertAllowed(ctx, 'Deal', 'update', cur);
   const next: Record<string, any> = { ...cur };
   for (const [k, val] of Object.entries(checked)) next[k] = val;
   next.primary_contact_id = next.primary_contact_id === '' ? null : next.primary_contact_id;
@@ -239,7 +241,9 @@ export const updateAccount = (db: Db, ctx: Ctx, id: string, body: unknown) => wr
   if (b.address !== undefined) raw.address = accountText('address', b.address);
   if (b.description !== undefined) raw.description = accountText('description', b.description);
   if (b.ownerId !== undefined) raw.owner_id = uuid(b.ownerId, '担当者');
-  const checked = validatePatch(ctx, 'Account', cur, raw);
+  let checked: Record<string, unknown> = {};
+  if (Object.keys(raw).length) checked = validatePatch(ctx, 'Account', cur, raw);
+  else assertAllowed(ctx, 'Account', 'update', cur);
   const next: Record<string, any> = { ...cur };
   for (const [k, val] of Object.entries(checked)) next[k] = val;
   if (next.owner_id !== cur.owner_id) await assertAssignable(q, ctx, next.owner_id);

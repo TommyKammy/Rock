@@ -254,8 +254,9 @@ function probe(type: AccessType, ctx: Ctx): ResourceSnapshot {
   return { type, id: `probe-${type}`, tenantId: ctx.tenantId, version: '1', attributes: {} };
 }
 
-function snapshot(type: AccessType, ctx: Ctx, row: { id: string; version: number }): ResourceSnapshot {
-  return { type, id: String(row.id), tenantId: ctx.tenantId, version: String(row.version), attributes: {} };
+function snapshot(type: AccessType, ctx: Ctx, row: { id: string; version: number; tenant_id?: string }): ResourceSnapshot {
+  // The row's own tenant is used so AccessKit rejects a cross-tenant resource with TENANT_MISMATCH.
+  return { type, id: String(row.id), tenantId: row.tenant_id ?? ctx.tenantId, version: String(row.version), attributes: {} };
 }
 
 function rawDecision(ctx: Ctx, type: AccessType, action: string, resource: ResourceSnapshot): AuthorizationDecision {
@@ -265,7 +266,7 @@ function rawDecision(ctx: Ctx, type: AccessType, action: string, resource: Resou
 export type AccessDecision = { allow: boolean; fields: string[]; reasonCode?: string };
 
 /** Action-level check (rows are filtered separately by layer 2). Unknown resources/actions fail closed. */
-export function check(ctx: Ctx, type: AccessType, action: string, row?: { id: string; version: number }): AccessDecision {
+export function check(ctx: Ctx, type: AccessType, action: string, row?: { id: string; version: number; tenant_id?: string }): AccessDecision {
   try {
     const r = row ? snapshot(type, ctx, row) : probe(type, ctx);
     const d = rawDecision(ctx, type, action, r);
@@ -297,7 +298,7 @@ function denyStatus(reasonCode: string | undefined): HttpError {
 }
 
 /** Throws 403/422 when AccessKit does not allow the action. Returns the granted fields. */
-export function assertAllowed(ctx: Ctx, type: AccessType, action: string, row?: { id: string; version: number }): string[] {
+export function assertAllowed(ctx: Ctx, type: AccessType, action: string, row?: { id: string; version: number; tenant_id?: string }): string[] {
   const d = check(ctx, type, action, row);
   if (!d.allow) throw denyStatus(d.reasonCode);
   return d.fields;
@@ -312,7 +313,7 @@ export function validatePatch(ctx: Ctx, type: AccessType, row: { id: string; ver
   let d: AuthorizationDecision;
   try { d = rawDecision(ctx, type, 'update', res); } catch (e) { throw new HttpError(403, 'この操作を行う権限がありません。', 'ACCESSKIT_ERROR'); }
   if (d.outcome !== 'allow') throw denyStatus(d.reasonCode);
-  if (!Object.keys(raw).length) return {};
+  if (!Object.keys(raw).length) throw new HttpError(422, MESSAGES.INVALID_INPUT, 'INVALID_INPUT');
   const target: WriteTarget = { type: res.type, id: res.id, tenantId: res.tenantId, version: res.version, action: 'update' };
   const v = validateWrite(policyFor(ctx.tenantId), d, target, raw);
   if (v.status !== 'ok') throw denyStatus(v.reasonCode);

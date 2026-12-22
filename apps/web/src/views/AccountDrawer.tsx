@@ -14,13 +14,14 @@ type AccountDetail = {
   created_at: string; updated_at: string; contacts: ContactRow[]; open_count: number; open_amount: number; stalled_count: number;
 };
 
-export function AccountDrawer({ accountId, open, onClose, onChanged, me }: { accountId: string; open: (id: string) => void; onClose: () => void; onChanged?: () => void; me?: Me }) {
+export function AccountDrawer({ accountId, open, onClose, onChanged, me, say }: { accountId: string; open: (id: string) => void; onClose: () => void; onChanged?: () => void; me?: Me; say?: (m: string, bad?: boolean) => void }) {
   const [account, setAccount] = useState<AccountDetail>();
   const [deals, setDeals] = useState<Deal[]>([]);
   const [defs, setDefs] = useState<CustomDef[]>([]);
   const [error, setError] = useState('');
   const [showDocs, setShowDocs] = useState(false);
   const [showEdit, setShowEdit] = useState(false);
+  const [showArchive, setShowArchive] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   const [notice, setNotice] = useState('');
   useEffect(() => {
@@ -42,6 +43,7 @@ export function AccountDrawer({ accountId, open, onClose, onChanged, me }: { acc
             {a && <p className="mt-2 flex flex-wrap items-center gap-2 text-[13px] text-fu-body"><Avatar id={a.owner_id} name={a.owner_name} />{a.owner_name}{a.stalled_count > 0 && <Badge tone="red">停滞 {a.stalled_count}件</Badge>}</p>}
           </div>
           {a?.can_edit && <Button size="sm" onClick={() => setShowEdit(true)}>編集</Button>}
+          {a?.can_edit && <Button size="sm" className="text-fu-negative-text" onClick={() => setShowArchive(true)}>アーカイブ</Button>}
           <Button size="sm" onClick={() => setShowDocs(true)}><FileText className="size-3.5" />議事録</Button>
           <CloseButton onClick={onClose} />
         </header>
@@ -88,6 +90,31 @@ export function AccountDrawer({ accountId, open, onClose, onChanged, me }: { acc
     </Modal>
     {showDocs && a && <DocumentsDialog parentType="account" parentId={accountId} me={me} onClose={() => setShowDocs(false)} onChanged={onChanged} />}
     {showEdit && a && <AccountForm account={a as any} onClose={() => setShowEdit(false)} onSaved={(name) => { setShowEdit(false); setReloadKey((x) => x + 1); setNotice(`「${name}」を保存しました。`); onChanged?.(); }} />}
+    {showArchive && a && <AccountArchiveDialog account={a} onClose={() => setShowArchive(false)} onArchived={() => { setShowArchive(false); say?.(`「${a.name}」をアーカイブしました。`); onClose(); onChanged?.(); }} />}
     </>
+  );
+}
+function AccountArchiveDialog({ account, onClose, onArchived }: { account: AccountDetail; onClose: () => void; onArchived: () => void }) {
+  const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
+  const blocked = account.open_count > 0;
+  const run = async () => {
+    setBusy(true); setError('');
+    try { await api<{ id: string; archived: boolean }>('POST', '/accounts/' + account.id + '/archive', { version: account.version }); onArchived(); }
+    catch (x) { setError((x as Error).message); setBusy(false); }
+  };
+  return (
+    <Modal label="取引先をアーカイブ" onClose={onClose}>
+      <div className="flex items-center justify-between px-5 pt-5 pb-4"><h2 className="text-base font-medium tracking-[-0.01em]">取引先をアーカイブ</h2><CloseButton onClick={onClose} /></div>
+      <div className="px-5 pb-5">
+        <p className="text-sm leading-6 text-fu-body">「{account.name}」をアーカイブしますか？</p>
+        <p className="mt-1.5 text-[13px] leading-5 text-fu-muted">アーカイブした取引先は一覧や検索結果に表示されなくなります。担当者・終了済みの商談・活動履歴は保持されます。</p>
+        {blocked && <p role="alert" className="mt-3 rounded-fu-md bg-fu-warning-soft px-3 py-2 text-xs leading-5 text-fu-warning-text">進行中の商談が {account.open_count} 件あるためアーカイブできません。先に商談を完了（受注・失注）またはアーカイブしてください。</p>}
+        {error && <p role="alert" className="mt-3 rounded-fu-md bg-fu-negative-soft px-3 py-2 text-xs leading-5 text-fu-negative-text">{error}</p>}
+      </div>
+      <div className="flex items-center justify-end gap-2 border-t border-fu-line px-5 py-4">
+        <Button onClick={onClose}>やめる</Button>
+        <Button variant="primary" disabled={busy || blocked} onClick={() => void run()} className="bg-fu-negative text-fu-accent-ink hover:brightness-110">{busy ? 'アーカイブ中…' : 'アーカイブする'}</Button>
+      </div>
+    </Modal>
   );
 }

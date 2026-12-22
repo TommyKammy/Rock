@@ -92,7 +92,7 @@ export function Contacts({ me, rev, changed, say, open }: ViewProps) {
       )}
       <p className="mt-3 text-xs leading-5 text-fu-muted">担当者の連絡先は、担当営業とその上長（自分に見える範囲）だけに表示されます。</p>
       {detailContact && <ContactDrawer contact={detailContact} accounts={accountList} me={me} say={say} onClose={() => setDetailContact(null)} onChanged={() => { changed(); reload(); }} onOpenAccount={(id) => { setDetailContact(null); setAccountDetailId(id); }} />}
-      {accountDetailId && <AccountDrawer key={`${accountDetailId}-${rev}`} accountId={accountDetailId} open={open} me={me} onChanged={changed} onClose={() => setAccountDetailId(null)} />}
+      {accountDetailId && <AccountDrawer key={`${accountDetailId}-${rev}`} accountId={accountDetailId} open={open} me={me} say={say} onChanged={changed} onClose={() => setAccountDetailId(null)} />}
       {creating && (
         <ContactForm
           contact={null}

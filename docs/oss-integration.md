@@ -415,3 +415,14 @@ Phase 1 のうち組織・通知・目標・レビュー/分析を追加し、Ph
   - 見積：行全体クリックで既存の `QuoteDrawer` を開くように統一（編集は従来どおり下書き・却下の詳細内ボタン）。
   - 管理画面のカスタム項目・利用者一覧は設定レコードで詳細画面を持たないため、管理用の編集ボタンを維持。
 - **検証**：`pnpm typecheck`・`pnpm build` 成功。Playwright実ブラウザで、取引先行の非先頭セルクリック→取引先詳細→編集保存→詳細再読込、担当者/リード/タスクの同操作、タスク完了、見積行クリックを確認し、各一覧に行内編集ボタンがないこと・コンソール/ページエラー0件を確認。スクリーンショットは `.local/evidence/rows-account-drawer.png`、`rows-lead-drawer.png`、`rows-task-drawer.png`。
+
+## 21. 取引先のアーカイブUIを詳細ドロワーへ追加（2026-12-23）
+
+- バックエンドの `POST /api/accounts/:id/archive`（`apps/server/src/modules/contacts.ts` の `archiveAccount`、既存の `contacts.test.ts` で検証済み）はそのまま利用。
+- `AccountDrawer` のヘッダーに、編集権がある取引先（`can_edit`）向けの「アーカイブ」ボタンを追加。
+- 確認ダイアログ `AccountArchiveDialog` を追加。
+  - バージョン付きでアーカイブAPIを呼び出し、成功時は通知を表示して詳細ドロワーを閉じ、一覧を更新。
+  - 進行中の商談がある取引先は、確認ダイアログで対象件数を示して理由を説明し、実行ボタンを無効化（バックエンドの409と同じ条件）。
+  - APIからのエラー（権限不足・競合等）はダイアログ内に表示。
+- 取引先一覧・担当者詳細から開く `AccountDrawer` の両方から利用可能で、`say` 通知も親から渡すよう更新。
+- 検証：`pnpm typecheck`・`pnpm build` 成功。Playwright実ブラウザで、商談のない検証用取引先を作成 → 行クリック → 詳細の「アーカイブ」→ 確認 → POST 200 → ドロワーが閉じ一覧・GET APIから消えること、進行中商談がある取引先では理由表示と実行ボタン無効化、キャンセルでドロワーに戻ることを確認。コンソール/ページエラー0件。スクリーンショットは `.local/evidence/account-archive-confirm.png`、`account-archive-blocked.png`。

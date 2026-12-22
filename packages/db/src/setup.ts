@@ -5,7 +5,8 @@ import { ADMIN_URL, dbUrl } from './index.ts';
 import { seed } from './seed.ts';
 
 export async function setup(name: string, reset: boolean): Promise<'created' | 'kept'> {
-  if (!/^rock_mvp(_test)?$/.test(name)) throw new Error(`refusing to manage database ${name}`);
+  // Each test file may use its own throwaway database (rock_mvp_test_<slug>) so parallel runs never share state.
+  if (!/^rock_mvp(_test(_[a-z0-9_]+)?)?$/.test(name)) throw new Error(`refusing to manage database ${name}`);
   const admin = new pg.Client(ADMIN_URL);
   await admin.connect();
   try {

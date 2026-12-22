@@ -42,14 +42,15 @@ const FEED_THEME = {
   '--timeline-muted': 'var(--fu-muted)',
   '--timeline-border': 'var(--fu-line)',
   '--timeline-accent': 'var(--fu-accent-text)',
+  '--timeline-accent-soft': 'var(--fu-accent-soft)',
   '--timeline-on-accent': '#ffffff',
-  '--timeline-internal-background': 'var(--fu-sunken)',
+  '--timeline-internal-background': 'var(--fu-accent-soft)',
   '--timeline-control-border': 'var(--fu-line-strong)',
-  '--timeline-radius': '8px',
+  '--timeline-radius': '14px',
   '--timeline-font-family': 'var(--fu-font)',
-  '--timeline-content-font-size': '13px',
+  '--timeline-content-font-size': '13.5px',
   '--timeline-meta-font-size': '11px',
-  '--timeline-composer-min-height': '68px',
+  '--timeline-composer-min-height': '64px',
 } as CSSProperties;
 
 type ContextState =

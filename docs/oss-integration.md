@@ -387,3 +387,17 @@ Phase 1 のうち組織・通知・目標・レビュー/分析を追加し、Ph
 - 単一行の構造化入力（氏名・会社名・メール・電話・URL・日付・数値・選択肢等）と検索欄は、ブラウザ標準の検証・入力補助・autofillを維持するためネイティブinputのまま。
 - 検証: `pnpm typecheck`・`pnpm build` 成功、`pnpm test` 180 tests / 180 pass。Playwright実ブラウザで、活動記録のNobita入力→POST内容、TimelineKitコメント投稿→フィード表示・投稿後クリア・未送信下書きガード、上長メモのFormData送信→保存を確認し、コンソール/ページエラー0件（スクリーンショットは `.local/evidence/nobita-composer-and-activity.png`、`nobita-management-note.png`）。
 - 既知の制約: Nobitaのインライン装飾（太字・斜体等）は既存のプレーンテキストAPIへ保存する際に装飾としては保持されない（ブロック構造・見出し・リスト等はテキストとして保持）。リッチ書式を正本にする場合は各APIのDoc JSON保存と表示側の対応が別途必要。
+
+## 19. 活動と経緯（TimelineKit）のモダンUI刷新（2026-12-23）
+
+- 活動と経緯は引き続き **TimelineKit**（`<timeline-kit>` Web Component）を組み込み済み。`apps/web/src/ui/TimelineFeed.tsx` が provider（`/api/deals/:id/timeline`）・context・日本語辞書・ホストレンダラ・ページング・コメント投稿を接続している。
+- `apps/web/src/lib/timeline-renderers.ts` の `HOST_CSS` を拡張し、TimelineKitのシャドウDOM内で標準スタイルの後に採用されるRock専用テーマを追加。
+  - 日付グループ見出し：アクセントドット＋罫線、縦のタイムライン・レールと各エントリのノード表示。
+  - コメント（内部メモ）：白〜暖色グラデーションの角丸カード、アクセント枠、オレンジの「内部メモ」バッジ、読みやすい本文タイポグラフィ。
+  - 活動記録：種別（電話・面談・メール・タスク・見積・資料）を色分けした小さなチップ＋本文カード。
+  - 項目変更・商談作成：カードを付けず軽やかな行表示にし、変更前後を小さなピルで表示。
+  - ヘッダー：フィルタと更新を1つの丸いツールバーに統合。ステータスは控えめな補助テキストに整理。
+  - コメント composer：Nobita編集面・公開範囲・文字数・送信ボタンを1つの角丸カードに統合。フォーカス時のアクセントリング、送信ボタンは既存のダークグラデーションピル。
+  - 空状態・ページング・送信結果通知・エラー表示も角丸と余白を統一。
+  - `controls.details: false` の詳細ボタン非表示をRockテーマで上書きしていた問題も修正。
+- 検証：`pnpm typecheck`・`pnpm build` 成功。Playwright実ブラウザで活動記録（電話）・コメント・上長メモを操作し、スクリーンショットでレール／カード／チップ／composerの表示を確認、コンソール/ページエラー0件。スクリーンショットは `.local/evidence/nobita-composer-and-activity.png`。

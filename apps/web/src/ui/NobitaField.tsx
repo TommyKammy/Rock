@@ -172,7 +172,7 @@ function ComposerBridge({ textarea, maxLength }: { textarea: HTMLTextAreaElement
       placeholder="コメントを入力（「/」で見出しやリストを挿入）…"
       minHeight="64px"
       className="rock-nobita-composer-field"
-      style={{ border: '1px solid var(--fu-line-strong, #c9c7c2)', borderRadius: '8px', background: 'var(--fu-surface, #fff)', marginBottom: '10px' }}
+      style={{ border: '1px solid var(--fu-line, #ececec)', borderRadius: '10px', background: 'var(--fu-sunken, #fafafa)', marginBottom: '2px' }}
     />
   );
 }

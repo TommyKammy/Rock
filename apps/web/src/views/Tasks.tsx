@@ -6,6 +6,7 @@ import { day, when } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { Avatar, Badge, Button, CloseButton, Empty, Field, FormFooter, Loading, Modal, SearchBox, Stale, cardClass, formOk, inputClass, selectClass, table, type Tone } from '@/ui/kit';
 import { NobitaTextInput } from '@/ui/NobitaField';
+import { ArchiveToggle, RestoreDialog } from '@/ui/ArchiveControls';
 
 type TaskKind = 'todo' | 'call' | 'meeting' | 'email';
 type TaskStatus = 'open' | 'done';
@@ -16,6 +17,7 @@ export type Task = {
   deal_id: string | null; deal_name: string | null; account_id: string | null; account_name: string | null;
   contact_id: string | null; contact_name: string | null; lead_id: string | null; lead_company: string | null;
   completed_at: string | null; version: number; created_at: string; updated_at: string;
+  archived_at?: string | null;
 };
 // Minimal shapes of the other modules' list endpoints, used only to fill the link pickers.
 type ContactLite = { id: string; name: string; account_name: string; owner_id: string };
@@ -39,7 +41,9 @@ function todayInTokyo(): string {
 
 /** Activities (ToDo / 電話 / 打合せ / メール): my and my team's tasks, filters, create/edit, complete and archive. */
 export function Tasks({ me, rev, changed, say }: ViewProps) {
-  const { data, error, reload } = useData<Task[]>('/tasks');
+  const [archived, setArchived] = useState(false);
+  const [restoring, setRestoring] = useState<Task | null>(null);
+  const { data, error, reload } = useData<Task[]>(archived ? '/tasks?archived=1' : '/tasks');
   const [text, setText] = useState(''); const [status, setStatus] = useState(''); const [due, setDue] = useState(''); const [assignee, setAssignee] = useState('');
   const [creating, setCreating] = useState(false);
   const [detail, setDetail] = useState<Task | null>(null);
@@ -87,6 +91,7 @@ export function Tasks({ me, rev, changed, say }: ViewProps) {
           </select>
         )}
         <div className="ml-auto flex items-center gap-2">
+          <ArchiveToggle archived={archived} onChange={(v) => { setArchived(v); setRestoring(null); setDetail(null); }} />
           {filtered && <Button size="sm" onClick={clearFilters}>絞り込みを解除</Button>}
           <Button variant="primary" onClick={() => setCreating(true)}><Plus />タスクを追加</Button>
         </div>
@@ -99,7 +104,7 @@ export function Tasks({ me, rev, changed, say }: ViewProps) {
       </div>
       {!rows.length ? (
         <div className={cn(cardClass, 'p-4')}>
-          <Empty>{data.length ? '条件に合うタスクはありません。' : '閲覧できるタスクはありません。「タスクを追加」から登録できます。'}</Empty>
+          <Empty>{archived ? 'アーカイブ済みのタスクはありません。' : data.length ? '条件に合うタスクはありません。' : '閲覧できるタスクはありません。「タスクを追加」から登録できます。'}</Empty>
         </div>
       ) : (
         <div className={table.wrap}>
@@ -110,6 +115,7 @@ export function Tasks({ me, rev, changed, say }: ViewProps) {
                 <th className={table.th}>タスク</th>
                 <th className={table.th}>期限</th>
                 <th className={table.th}>担当</th>
+                {archived && <th className={cn(table.th, 'text-right')}>操作</th>}
               </tr>
             </thead>
             <tbody>
@@ -124,7 +130,7 @@ export function Tasks({ me, rev, changed, say }: ViewProps) {
                 if (t.contact_name) links.push({ label: '先方', value: t.contact_name });
                 if (t.lead_company) links.push({ label: 'リード', value: t.lead_company });
                 return (
-                  <tr key={t.id} onClick={() => setDetail(t)} className={cn(table.row, 'cursor-pointer transition-colors hover:bg-fu-sunken')}>
+                  <tr key={t.id} onClick={archived ? undefined : () => setDetail(t)} className={cn(table.row, !archived && 'cursor-pointer transition-colors hover:bg-fu-sunken')}>
                     <td className={cn(table.td, 'align-top')}>
                       <div className="flex flex-col items-start gap-1 pt-1">
                         <Badge tone={done ? 'green' : 'blue'}>{done ? '完了' : '未完了'}</Badge>
@@ -132,11 +138,12 @@ export function Tasks({ me, rev, changed, say }: ViewProps) {
                     </td>
                     <td className={cn(table.td, 'align-top pt-3 pb-3')}>
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <button type="button" onClick={(e) => { e.stopPropagation(); setDetail(t); }} className={cn('text-left font-medium underline-offset-4 hover:underline', done && 'text-fu-muted')}>{t.title}</button>
+                        {archived ? <span className={cn('font-medium', done && 'text-fu-muted')}>{t.title}</span> : <button type="button" onClick={(e) => { e.stopPropagation(); setDetail(t); }} className={cn('text-left font-medium underline-offset-4 hover:underline', done && 'text-fu-muted')}>{t.title}</button>}
                         <Badge tone="plain">{KIND_LABEL[t.kind] ?? t.kind}</Badge>
                         {t.priority !== 'normal' && <Badge tone={pm.tone}>{'優先度：' + pm.label}</Badge>}
                       </div>
                       {t.notes && <p className="mt-1 max-w-[420px] truncate text-xs text-fu-muted" title={t.notes}>{t.notes}</p>}
+                      {archived && t.archived_at && <p className="mt-1 text-[11px] text-fu-muted">アーカイブ {when(t.archived_at)}</p>}
                       {links.length > 0 && (
                         <p className="mt-1 flex max-w-[460px] flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-fu-muted">
                           {links.map((l) => <span key={l.label} className="whitespace-nowrap">{l.label}：<span className={done ? 'text-fu-muted' : 'text-fu-body'}>{l.value}</span></span>)}
@@ -156,6 +163,7 @@ export function Tasks({ me, rev, changed, say }: ViewProps) {
                     <td className={cn(table.td, 'align-top pt-3 whitespace-nowrap')}>
                       <span className="flex items-center gap-2"><Avatar id={t.assignee_id} name={t.assignee_name} />{t.assignee_name}</span>
                     </td>
+                    {archived && <td className={cn(table.td, 'align-top pt-3 text-right whitespace-nowrap')}><Button size="sm" onClick={() => setRestoring(t)}>復元</Button></td>}
                   </tr>
                 );
               })}
@@ -168,6 +176,7 @@ export function Tasks({ me, rev, changed, say }: ViewProps) {
         <TaskForm task={null} me={me} onClose={() => setCreating(false)}
           onSaved={(saved) => { setCreating(false); changed(); say('「' + saved.title + '」を追加しました。'); }} />
       )}
+      {restoring && <RestoreDialog title="タスク" name={restoring.title} version={restoring.version} endpoint={`/tasks/${restoring.id}/restore`} onClose={() => setRestoring(null)} onRestored={() => { const title = restoring.title; setRestoring(null); changed(); reload(); say('「' + title + '」を復元しました。'); }} />}
     </>
   );
 }

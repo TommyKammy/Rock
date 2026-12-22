@@ -61,7 +61,7 @@ export function createApp(ownerDb: Db) {
   app.get('/deals/:id', async (c) => c.json(await uc.getDeal(db, c.var.ctx, uc.dealId(c.req.param('id')))));
   app.patch('/deals/:id', async (c) => c.json(await uc.updateDeal(db, c.var.ctx, uc.dealId(c.req.param('id')), await json(c))));
   app.post('/deals/:id/notes', async (c) => c.json(await uc.addNote(db, c.var.ctx, uc.dealId(c.req.param('id')), await json(c)), 201));
-  app.get('/accounts', async (c) => c.json(await uc.listAccounts(db, c.var.ctx)));
+  app.get('/accounts', async (c) => c.json(await uc.listAccounts(db, c.var.ctx, { archived: c.req.query('archived') === '1' })));
   app.post('/accounts', async (c) => c.json(await uc.createAccount(db, c.var.ctx, await json(c)), 201));
   app.patch('/accounts/:id', async (c) => c.json(await uc.updateAccount(db, c.var.ctx, c.req.param('id'), await json(c))));
 

@@ -7,6 +7,7 @@ import { cn } from '@/lib/utils';
 import { Avatar, Badge, Button, CloseButton, Empty, Field, FormFooter, Loading, Modal, SearchBox, Stale, Tile, cardClass, formOk, inputClass, selectClass, table, type Tone } from '@/ui/kit';
 import { CustomFields, type CustomDef, customFromForm } from '@/ui/CustomFields';
 import { NobitaTextInput } from '@/ui/NobitaField';
+import { ArchiveToggle, RestoreDialog } from '@/ui/ArchiveControls';
 
 type LeadSource = 'web' | 'referral' | 'event' | 'outbound' | 'phone' | 'other';
 type LeadStatus = 'new' | 'working' | 'qualified' | 'unqualified' | 'converted';
@@ -15,6 +16,7 @@ type Lead = {
   estimated_amount: number; notes: string; custom: Record<string, unknown>; owner_id: string; owner_name: string;
   converted_at: string | null; converted_account_id: string | null; converted_contact_id: string | null; converted_deal_id: string | null;
   version: number; created_at: string; updated_at: string; touched_at: string;
+  archived_at?: string | null;
 };
 type ConvertedAccount = { id: string; name: string; industry: string; owner_id: string; owner_name: string };
 type ConvertedContact = { id: string; account_id: string; name: string; title: string; email: string; phone: string; owner_id: string; owner_name: string; is_primary: boolean };
@@ -40,11 +42,13 @@ const searchable = (l: Lead, term: string) => [l.company_name, l.contact_name, l
 
 /** Leads (見込み客): search/filter, create/edit, archive, and one-step conversion into an account, contact and deal. */
 export function Leads({ me, rev, changed, say, open }: ViewProps) {
-  const { data, error, reload } = useData<Lead[]>('/leads');
+  const [archived, setArchived] = useState(false);
+  const { data, error, reload } = useData<Lead[]>(archived ? '/leads?archived=1' : '/leads');
   const [text, setText] = useState(''); const [status, setStatus] = useState(''); const [owner, setOwner] = useState('');
   const [creating, setCreating] = useState(false);
   const [detail, setDetail] = useState<Lead | null>(null);
   const [result, setResult] = useState<ConvertResult | null>(null);
+  const [restoring, setRestoring] = useState<Lead | null>(null);
   useEffect(() => { if (rev) reload(); }, [rev, reload]);
 
   if (!data) return <Loading error={error} />;
@@ -67,12 +71,13 @@ export function Leads({ me, rev, changed, say, open }: ViewProps) {
           </select>
         )}
         <div className="ml-auto flex items-center gap-2">
+          <ArchiveToggle archived={archived} onChange={(v) => { setArchived(v); setRestoring(null); setDetail(null); }} />
           {filtered && <Button size="sm" onClick={() => { setText(''); setStatus(''); setOwner(''); }}>絞り込みを解除</Button>}
           <Button onClick={() => setCreating(true)}><Plus />リードを追加</Button>
         </div>
       </div>
       {!rows.length ? (
-        <div className={cn(cardClass, 'p-4')}><Empty>{data.length ? '条件に合うリードはありません。' : 'まだリードはありません。「リードを追加」から登録できます。'}</Empty></div>
+        <div className={cn(cardClass, 'p-4')}><Empty>{archived ? 'アーカイブ済みのリードはありません。' : data.length ? '条件に合うリードはありません。' : 'まだリードはありません。「リードを追加」から登録できます。'}</Empty></div>
       ) : (
         <div className={table.wrap}>
           <table className={cn(table.table, 'min-w-[960px]')}>
@@ -80,14 +85,15 @@ export function Leads({ me, rev, changed, say, open }: ViewProps) {
               <tr className={table.head}>
                 <th className={table.th}>会社・メモ</th><th className={table.th}>担当者</th><th className={table.th}>状態</th>
                 <th className={cn(table.th, 'text-right')}>見込み金額</th><th className={table.th}>流入元</th><th className={table.th}>営業担当</th>
+                {archived && <th className={cn(table.th, 'text-right')}>操作</th>}
               </tr>
             </thead>
             <tbody>
               {rows.map((l) => (
-                <tr key={l.id} onClick={() => setDetail(l)} className={cn(table.row, 'cursor-pointer transition-colors hover:bg-fu-sunken')}>
+                <tr key={l.id} onClick={archived ? undefined : () => setDetail(l)} className={cn(table.row, !archived && 'cursor-pointer transition-colors hover:bg-fu-sunken')}>
                   <td className={table.td}>
-                    <button type="button" onClick={(e) => { e.stopPropagation(); setDetail(l); }} className="text-left font-medium underline-offset-4 hover:underline">{l.company_name}</button>
-                    <p className="mt-0.5 max-w-[280px] truncate text-xs text-fu-muted" title={l.notes}>{l.notes || 'メモなし'}</p>
+                    {archived ? <span className="font-medium">{l.company_name}</span> : <button type="button" onClick={(e) => { e.stopPropagation(); setDetail(l); }} className="text-left font-medium underline-offset-4 hover:underline">{l.company_name}</button>}
+                    <p className="mt-0.5 max-w-[280px] truncate text-xs text-fu-muted" title={l.notes}>{l.notes || 'メモなし'}{archived && l.archived_at ? '・アーカイブ ' + when(l.archived_at) : ''}</p>
                   </td>
                   <td className={cn(table.td, 'whitespace-nowrap')}>
                     <p>{l.contact_name || '担当者未記入'}</p>
@@ -100,6 +106,7 @@ export function Leads({ me, rev, changed, say, open }: ViewProps) {
                   <td className={cn(table.td, 'text-right font-medium whitespace-nowrap tabular-nums')}>{money(l.estimated_amount)}</td>
                   <td className={cn(table.td, 'whitespace-nowrap text-fu-muted')}>{sourceLabel(l.source)}</td>
                   <td className={cn(table.td, 'whitespace-nowrap')}><span className="flex items-center gap-2"><Avatar id={l.owner_id} name={l.owner_name} />{l.owner_name}</span></td>
+                  {archived && <td className={cn(table.td, 'text-right whitespace-nowrap')}><Button size="sm" onClick={() => setRestoring(l)}>復元</Button></td>}
                 </tr>
               ))}
             </tbody>
@@ -109,6 +116,7 @@ export function Leads({ me, rev, changed, say, open }: ViewProps) {
       {detail && <LeadDrawer lead={detail} me={me} say={say} changed={changed} onClose={() => setDetail(null)} onOpenDeal={open} onConverted={(r) => { changed(); setResult(r); say(r.alreadyConverted ? 'このリードはすでに変換済みです。作成済みの商談を表示しています。' : `「${r.deal.name}」を作成しました。`); }} />}
       {creating && <LeadForm lead={null} me={me} onClose={() => setCreating(false)} onSaved={(saved, created) => { setCreating(false); changed(); say(created ? `「${saved.company_name}」をリードに追加しました。` : `「${saved.company_name}」を保存しました。`); }} />}
       {result && <ConvertResultDialog result={result} onClose={() => setResult(null)} onOpenDeal={() => { const id = result.deal.id; setResult(null); open(id); }} />}
+      {restoring && <RestoreDialog title="リード" name={restoring.company_name} version={restoring.version} endpoint={`/leads/${restoring.id}/restore`} onClose={() => setRestoring(null)} onRestored={() => { const name = restoring.company_name; setRestoring(null); changed(); reload(); say(`「${name}」を復元しました。`); }} />}
     </>
   );
 }

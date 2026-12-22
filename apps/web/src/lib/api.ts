@@ -16,6 +16,7 @@ export type Account = {
   id: string; name: string; industry: string; website: string; phone: string; address: string; description: string; custom?: Record<string, unknown>;
   owner_id: string; owner_name: string; version: number; can_edit: boolean;
   open_count: number; open_amount: number; stalled_count: number; stalled_amount?: number; last_touched: string | null;
+  archived_at?: string | null;
 };
 export type Overview = {
   kpi: Record<'open' | 'stalled' | 'overdue' | 'closing' | 'won' extends infer K ? `${K & string}_count` | `${K & string}_amount` : never, number>;

@@ -32,7 +32,7 @@ const CREATE_KEYS = ['companyName', 'contactName', 'title', 'email', 'phone', 's
 const PATCH_KEYS = ['version', ...CREATE_KEYS];
 const CONVERT_KEYS = ['dealName', 'amount', 'closeDate', 'stage', 'accountId', 'contactId'];
 
-type LeadFilters = { status?: string; q?: string; ownerId?: string };
+type LeadFilters = { status?: string; q?: string; ownerId?: string; archived?: boolean };
 type LeadRow = { id: string; version: number; tenant_id: string } & Record<string, any>;
 
 /** Escapes LIKE wildcards so q always means a literal substring. Uses '!' as the escape character. */
@@ -62,7 +62,8 @@ async function leadForUpdate(q: Q, ctx: Ctx, id: string): Promise<LeadRow> {
 // ---- reads
 export const listLeads = (db: Db, ctx: Ctx, filters: LeadFilters = {}) => db.read(async (q) => {
   const params: unknown[] = [ctx.tenantId, ctx.userId];
-  const where = [LEAD_VISIBLE, 'l.archived_at is null'];
+  const archived = filters.archived === true;
+  const where = [LEAD_VISIBLE, archived ? 'l.archived_at is not null' : 'l.archived_at is null'];
   if (filters.status !== undefined && filters.status !== '') {
     params.push(oneOf(filters.status, LEAD_STATUSES, '状態'));
     where.push(`l.status = $${params.length}`);
@@ -79,8 +80,8 @@ export const listLeads = (db: Db, ctx: Ctx, filters: LeadFilters = {}) => db.rea
       OR l.email ILIKE ${p} ESCAPE '!' OR l.notes ILIKE ${p} ESCAPE '!')`);
   }
   const rows = (await q(
-    `select ${LEAD_SELECT} from ${LEAD_FROM} where ${where.join(' and ')}
-      order by l.touched_at desc, l.created_at desc, l.id`, params)).rows;
+    `select ${LEAD_SELECT}${archived ? ', l.archived_at' : ''} from ${LEAD_FROM} where ${where.join(' and ')}
+      order by ${archived ? 'l.archived_at desc, ' : ''}l.touched_at desc, l.created_at desc, l.id`, params)).rows;
   return rows;
 });
 
@@ -197,6 +198,24 @@ export async function archiveLead(db: Db, ctx: Ctx, rawId: string, body: unknown
     )).rows[0];
     if (!row) throw new HttpError(404, NOT_FOUND);
     return row;
+  });
+}
+
+export async function restoreLead(db: Db, ctx: Ctx, rawId: string, body: unknown): Promise<Record<string, any>> {
+  const id = requireId(rawId, NOT_FOUND);
+  return writeWithDeniedAudit(db, ctx, { action: 'lead.restore', objectType: 'lead', objectId: id }, async (q) => {
+    const b = only(body, ['version']);
+    const cur = (await q(
+      `select l.* from rock.lead l where l.id = $3 and ${LEAD_VISIBLE} and l.archived_at is not null for update`,
+      [ctx.tenantId, ctx.userId, id])).rows[0];
+    if (!cur) throw new HttpError(404, NOT_FOUND);
+    if (b.version !== cur.version) throw new HttpError(409, CONFLICT);
+    assertAllowed(ctx, 'Lead', 'archive', cur);
+    const updated = await q('update rock.lead set archived_at = null, version = version + 1, updated_at = now() where id = $1 and tenant_id = $2', [id, ctx.tenantId]);
+    if (!updated.rowCount) throw new HttpError(404, NOT_FOUND);
+    await recordAudit(q, ctx, { action: 'lead.restore', objectType: 'lead', objectId: id, detail: { version: cur.version + 1 } });
+    await emitEvent(q, ctx, { type: 'lead.restored', aggregateType: 'lead', aggregateId: id, payload: { version: cur.version + 1 } });
+    return { id, restored: true };
   });
 }
 
@@ -328,12 +347,13 @@ async function readOptionalJson(c: Context): Promise<unknown> {
 
 export function mountLeads(app: Hono<AppEnv>, db: Db): void {
   app.get('/leads', async (c) => c.json(await listLeads(db, c.var.ctx, {
-    status: c.req.query('status'), q: c.req.query('q'), ownerId: c.req.query('ownerId'),
+    status: c.req.query('status'), q: c.req.query('q'), ownerId: c.req.query('ownerId'), archived: c.req.query('archived') === '1',
   })));
   app.post('/leads', async (c) => c.json(await createLead(db, c.var.ctx, await readJson(c)), 201));
   app.get('/leads/:id', async (c) => c.json(await getLead(db, c.var.ctx, c.req.param('id'))));
   app.patch('/leads/:id', async (c) => c.json(await updateLead(db, c.var.ctx, c.req.param('id'), await readJson(c))));
   app.post('/leads/:id/archive', async (c) => c.json(await archiveLead(db, c.var.ctx, c.req.param('id'), await readJson(c))));
+  app.post('/leads/:id/restore', async (c) => c.json(await restoreLead(db, c.var.ctx, c.req.param('id'), await readJson(c))));
   app.post('/leads/:id/convert', async (c) => {
     const r = await convertLead(db, c.var.ctx, c.req.param('id'), await readOptionalJson(c));
     return c.json(r.body, r.status);

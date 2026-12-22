@@ -34,6 +34,10 @@ const VISIBLE_TASK = `t.tenant_id = $1 and t.archived_at is null
   and (t.account_id is null or exists (
     select 1 from rock.account va where va.id = t.account_id and va.tenant_id = $1 and va.archived_at is null))`;
 
+/** Layer 2 for archived tasks: the assignee must be visible to the caller. Linked records may be archived; restore checks them first. */
+const VISIBLE_ARCHIVED_TASK = `t.tenant_id = $1 and t.archived_at is not null
+  and t.assignee_id in (select user_id from rock.visible_users($1, $2))`;
+
 // Names are joined only while the linked record is alive and visible to the caller; otherwise they come back null.
 const TASK_SELECT = `select t.id, t.title, t.kind, t.status, t.priority, t.due_date, t.notes,
     t.assignee_id, au.name as assignee_name, t.created_by,
@@ -105,7 +109,8 @@ export type TaskQuery = Record<string, string | undefined>;
 export const listTasks = (db: Db, ctx: Ctx, query: TaskQuery = {}) => db.read(async (q) => {
   const params: unknown[] = [ctx.tenantId, ctx.userId];
   const bind = (value: unknown) => { params.push(value); return `$${params.length}`; };
-  const where: string[] = [VISIBLE_TASK];
+  const archived = query.archived === '1' || query.archived === 'true';
+  const where: string[] = [archived ? VISIBLE_ARCHIVED_TASK : VISIBLE_TASK];
 
   const status = (query.status ?? '').trim();
   if (status) where.push(`t.status = ${bind(oneOf(status, TASK_STATUSES, '状態'))}`);
@@ -135,7 +140,9 @@ export const listTasks = (db: Db, ctx: Ctx, query: TaskQuery = {}) => db.read(as
     where.push(`(t.title ilike ${pattern} escape '!' or t.notes ilike ${pattern} escape '!')`);
   }
 
-  const rows = (await q(`${TASK_SELECT} where ${where.join(' and ')} ${TASK_ORDER}`, params)).rows;
+  const select = archived ? TASK_SELECT.replace('t.version, t.created_at', 't.version, t.archived_at, t.created_at') : TASK_SELECT;
+  const order = archived ? 'order by t.archived_at desc, t.id' : TASK_ORDER;
+  const rows = (await q(`${select} where ${where.join(' and ')} ${order}`, params)).rows;
   return rows;
 });
 
@@ -291,6 +298,30 @@ export const archiveTask = (db: Db, ctx: Ctx, id: string, body: unknown) => writ
   return { id: cur.id, archived: true };
 });
 
+// ---- restore
+export const restoreTask = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'task.restore', objectType: 'task', objectId: id }, async (q) => {
+  if (!isUuid(id)) throw new HttpError(404, TASK_NOT_FOUND);
+  const b = only(body, ['version']);
+  const cur = (await q(
+    `select t.* from rock.task t where t.id = $3 and t.tenant_id = $1 and t.archived_at is not null and t.assignee_id in (select user_id from rock.visible_users($1, $2)) for update`,
+    [ctx.tenantId, ctx.userId, id])).rows[0];
+  if (!cur) throw new HttpError(404, TASK_NOT_FOUND);
+  if (b.version !== cur.version) throw new HttpError(409, TASK_STALE);
+  assertAllowed(ctx, 'Task', 'archive', cur);
+  // Restoring a task whose linked record is archived or no longer visible would produce a task hidden by VISIBLE_TASK.
+  try {
+    await assertLinksForAssignee(q, ctx, cur.assignee_id, { dealId: cur.deal_id, accountId: cur.account_id, contactId: cur.contact_id, leadId: cur.lead_id });
+  } catch (e) {
+    if (e instanceof HttpError) throw new HttpError(409, 'リンク先のレコードがアーカイブまたは参照不可のため復元できません。先にリンク先を復元してください。');
+    throw e;
+  }
+  const updated = await q('update rock.task set archived_at = null, version = version + 1, updated_at = now() where id = $1 and version = $2', [cur.id, cur.version]);
+  if (!updated.rowCount) throw new HttpError(409, TASK_STALE);
+  await recordAudit(q, ctx, { action: 'task.restore', objectType: 'task', objectId: id, detail: {} });
+  await emitEvent(q, ctx, { type: 'task.restored', aggregateType: 'task', aggregateId: id, payload: { assigneeId: cur.assignee_id, dealId: cur.deal_id } });
+  return { id: cur.id, restored: true };
+});
+
 export function mountTasks(app: Hono<AppEnv>, db: Db): void {
   app.get('/tasks', async (c) => c.json(await listTasks(db, c.var.ctx, c.req.query())));
   app.post('/tasks', async (c) => c.json(await createTask(db, c.var.ctx, await readJson(c)), 201));
@@ -298,4 +329,5 @@ export function mountTasks(app: Hono<AppEnv>, db: Db): void {
   app.patch('/tasks/:id', async (c) => c.json(await updateTask(db, c.var.ctx, c.req.param('id'), await readJson(c))));
   app.post('/tasks/:id/complete', async (c) => c.json(await completeTask(db, c.var.ctx, c.req.param('id'), await readJson(c))));
   app.post('/tasks/:id/archive', async (c) => c.json(await archiveTask(db, c.var.ctx, c.req.param('id'), await readJson(c))));
+  app.post('/tasks/:id/restore', async (c) => c.json(await restoreTask(db, c.var.ctx, c.req.param('id'), await readJson(c))));
 }

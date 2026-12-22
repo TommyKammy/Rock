@@ -2,26 +2,31 @@ import { Mail, Phone, Plus, Smartphone } from 'lucide-react';
 import { type FormEvent, useDeferredValue, useEffect, useState } from 'react';
 import type { ViewProps } from '@/App';
 import { type Account, type Me, api, useData } from '@/lib/api';
+import { when } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { Avatar, Badge, Button, CloseButton, Empty, Field, FormFooter, Loading, Modal, SearchBox, Stale, cardClass, formOk, inputClass, selectClass, table } from '@/ui/kit';
 import { AccountDrawer } from './AccountDrawer';
 import { CustomFields, type CustomDef, customFromForm } from '@/ui/CustomFields';
+import { ArchiveToggle, RestoreDialog } from '@/ui/ArchiveControls';
 
 export type Contact = {
   id: string; account_id: string; account_name: string; owner_id: string; owner_name: string;
   name: string; title: string; department: string; email: string; phone: string; mobile: string;
-  is_primary: boolean; custom: Record<string, unknown>; version: number;
+  is_primary: boolean; custom: Record<string, unknown>; version: number; archived_at?: string | null;
 };
 
 /** 取引先担当者: searchable by server-side q, filterable by accountId, with create/edit/archive. */
 export function Contacts({ me, rev, changed, say, open }: ViewProps) {
   const [text, setText] = useState('');
   const [accountId, setAccountId] = useState('');
+  const [archived, setArchived] = useState(false);
+  const [restoring, setRestoring] = useState<Contact | null>(null);
   const [accountDetailId, setAccountDetailId] = useState<string | null>(null);
   const [detailContact, setDetailContact] = useState<Contact | null>(null);
   const [creating, setCreating] = useState(false);
   const q = useDeferredValue(text.trim());
   const params = new URLSearchParams();
+  if (archived) params.set('archived', '1');
   if (q) params.set('q', q);
   if (accountId) params.set('accountId', accountId);
   const query = params.toString();
@@ -44,10 +49,13 @@ export function Contacts({ me, rev, changed, say, open }: ViewProps) {
           </select>
           {data && <span className="text-xs text-fu-muted tabular-nums">{data.length}名</span>}
         </div>
-        <Button variant="primary" onClick={() => setCreating(true)}><Plus />担当者を追加</Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <ArchiveToggle archived={archived} onChange={(v) => { setArchived(v); setRestoring(null); setDetailContact(null); setAccountDetailId(null); }} />
+          <Button variant="primary" onClick={() => setCreating(true)}><Plus />担当者を追加</Button>
+        </div>
       </div>
       {!data ? <Loading error={error} /> : !data.length ? (
-        <div className={cn(cardClass, 'p-4')}><Empty>{filtered ? '条件に合う担当者はいません。' : '閲覧できる担当者がいません。'}</Empty></div>
+        <div className={cn(cardClass, 'p-4')}><Empty>{filtered ? (archived ? '条件に合うアーカイブ済みの担当者はいません。' : '条件に合う担当者はいません。') : archived ? 'アーカイブ済みの担当者はいません。' : '閲覧できる担当者がいません。'}</Empty></div>
       ) : (
         <div className={table.wrap}>
           <table className={cn(table.table, 'min-w-[900px]')}>
@@ -57,22 +65,23 @@ export function Contacts({ me, rev, changed, say, open }: ViewProps) {
                 <th className={table.th}>取引先</th>
                 <th className={table.th}>連絡先</th>
                 <th className={table.th}>担当営業</th>
+                {archived && <th className={cn(table.th, 'text-right')}>操作</th>}
               </tr>
             </thead>
             <tbody>
               {data.map((c) => (
-                <tr key={c.id} onClick={() => setDetailContact(c)} className={cn(table.row, 'cursor-pointer transition-colors hover:bg-fu-sunken')}>
+                <tr key={c.id} onClick={archived ? undefined : () => setDetailContact(c)} className={cn(table.row, !archived && 'cursor-pointer transition-colors hover:bg-fu-sunken')}>
                   <td className={table.td}>
                     <div className="flex items-center gap-2.5">
                       <Avatar id={c.id} name={c.name} size={28} />
                       <div className="min-w-0">
-                        <p className="flex flex-wrap items-center gap-1.5 font-medium"><button type="button" onClick={(e) => { e.stopPropagation(); setDetailContact(c); }} className="text-left underline-offset-4 hover:underline">{c.name}</button>{c.is_primary && <Badge tone="blue">主担当</Badge>}</p>
-                        <p className="mt-0.5 text-xs text-fu-muted">{[c.title, c.department].filter(Boolean).join('・') || '役職・部署未記入'}</p>
+                        <p className="flex flex-wrap items-center gap-1.5 font-medium">{archived ? <span>{c.name}</span> : <button type="button" onClick={(e) => { e.stopPropagation(); setDetailContact(c); }} className="text-left underline-offset-4 hover:underline">{c.name}</button>}{c.is_primary && <Badge tone="blue">主担当</Badge>}</p>
+                        <p className="mt-0.5 text-xs text-fu-muted">{[c.title, c.department].filter(Boolean).join('・') || '役職・部署未記入'}{archived && c.archived_at ? '・アーカイブ ' + when(c.archived_at) : ''}</p>
                       </div>
                     </div>
                   </td>
                   <td className={cn(table.td, 'whitespace-nowrap')}>
-                    <button type="button" onClick={(e) => { e.stopPropagation(); setAccountDetailId(c.account_id); }} className="text-left font-medium underline-offset-4 hover:underline" title="取引先の詳細を開く">{c.account_name}</button>
+                    {archived ? <span className="font-medium">{c.account_name}</span> : <button type="button" onClick={(e) => { e.stopPropagation(); setAccountDetailId(c.account_id); }} className="text-left font-medium underline-offset-4 hover:underline" title="取引先の詳細を開く">{c.account_name}</button>}
                   </td>
                   <td className={table.td}>
                     {c.email || c.phone || c.mobile ? (
@@ -84,6 +93,7 @@ export function Contacts({ me, rev, changed, say, open }: ViewProps) {
                     ) : <span className="text-xs text-fu-muted">未登録</span>}
                   </td>
                   <td className={cn(table.td, 'whitespace-nowrap')}><span className="flex items-center gap-2"><Avatar id={c.owner_id} name={c.owner_name} />{c.owner_name}</span></td>
+                  {archived && <td className={cn(table.td, 'text-right whitespace-nowrap')}><Button size="sm" onClick={() => setRestoring(c)}>復元</Button></td>}
                 </tr>
               ))}
             </tbody>
@@ -103,6 +113,7 @@ export function Contacts({ me, rev, changed, say, open }: ViewProps) {
           onSaved={(saved) => { setCreating(false); changed(); say(`「${saved.name}」を追加しました。`); }}
         />
       )}
+      {restoring && <RestoreDialog title="担当者" name={restoring.name} version={restoring.version} endpoint={`/contacts/${restoring.id}/restore`} onClose={() => setRestoring(null)} onRestored={() => { const name = restoring.name; setRestoring(null); changed(); reload(); say(`「${name}」を復元しました。`); }} />}
     </>
   );
 }

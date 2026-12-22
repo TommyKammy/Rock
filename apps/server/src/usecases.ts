@@ -229,16 +229,19 @@ export const addNote = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWit
 });
 
 // ---- accounts: names are shared by the whole tenant; the deal figures on them are only the caller's visible deals
-export const listAccounts = (db: Db, ctx: Ctx) => db.read(async (q) => (await q(
+export const listAccounts = (db: Db, ctx: Ctx, options: { archived?: boolean } = {}) => db.read(async (q) => {
+  const archived = options.archived === true;
+  return (await q(
   `with ${VISIBLE_DEALS}
-   select a.id, a.name, a.industry, a.website, a.phone, a.address, a.description, a.owner_id, u.name as owner_name, a.version,
+   select a.id, a.name, a.industry, a.website, a.phone, a.address, a.description, a.owner_id, u.name as owner_name, a.version, ${archived ? 'a.archived_at,' : ''}
      a.owner_id in (select user_id from rock.visible_users($1, $2)) as can_edit,
      count(v.id) filter (where v.is_open)::int as open_count, coalesce(sum(v.amount) filter (where v.is_open), 0)::bigint as open_amount,
      count(v.id) filter (where v.is_stalled)::int as stalled_count, coalesce(sum(v.amount) filter (where v.is_stalled), 0)::bigint as stalled_amount,
      max(v.touched_at) as last_touched
    from rock.account a join rock.app_user u on u.id = a.owner_id left join v on v.account_id = a.id
-   where a.tenant_id = $1 and a.archived_at is null
-   group by a.id, u.name order by open_amount desc, a.name`, P(ctx))).rows);
+   where a.tenant_id = $1 and a.archived_at is ${archived ? 'not null' : 'null'}
+   group by a.id, u.name order by ${archived ? 'a.archived_at desc, a.name' : 'open_amount desc, a.name'}`, P(ctx))).rows;
+});
 
 const ACCOUNT_API_TO_DB: Record<string, string> = { name: 'name', industry: 'industry', website: 'website', phone: 'phone', address: 'address', description: 'description', ownerId: 'owner_id' };
 const ACCOUNT_LIMITS = { industry: 40, website: 300, phone: 40, address: 300, description: 4000 } as const;

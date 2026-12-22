@@ -59,6 +59,7 @@ function contactDto(ctx: Ctx, row: Record<string, any>): Record<string, any> {
     name: projected.name, title: projected.title, department: projected.department,
     email: projected.email, phone: projected.phone, mobile: projected.mobile,
     is_primary: projected.is_primary, custom: row.custom ?? {}, version: row.version,
+    ...(row.archived_at !== undefined ? { archived_at: row.archived_at } : {}),
   };
 }
 
@@ -89,10 +90,11 @@ export async function readVisibleContact(q: Q, ctx: Ctx, id: string): Promise<Re
 
 // ---- contacts
 
-export const listContacts = (db: Db, ctx: Ctx, filter: { accountId?: string | null; q?: string | null } = {}) => db.read(async (q) => {
+export const listContacts = (db: Db, ctx: Ctx, filter: { accountId?: string | null; q?: string | null; archived?: boolean } = {}) => db.read(async (q) => {
   assertAllowed(ctx, 'Contact', 'read');
+  const archived = filter.archived === true;
   const params: unknown[] = [ctx.tenantId, ctx.userId];
-  let where = VISIBLE_CONTACT;
+  let where = archived ? `c.tenant_id = $1 and c.archived_at is not null and c.owner_id in (select user_id from rock.visible_users($1, $2))` : VISIBLE_CONTACT;
   const accountId = (filter.accountId ?? '').trim();
   if (accountId) {
     params.push(uuid(accountId, '取引先'));
@@ -104,7 +106,8 @@ export const listContacts = (db: Db, ctx: Ctx, filter: { accountId?: string | nu
     const p = `$${params.length}`;
     where += ` and (c.name ilike ${p} escape '\\' or c.email ilike ${p} escape '\\' or c.department ilike ${p} escape '\\' or a.name ilike ${p} escape '\\')`;
   }
-  const rows = (await q(`${CONTACT_SELECT} where ${where} order by a.name, c.is_primary desc, c.name, c.id`, params)).rows;
+  const select = archived ? CONTACT_SELECT.replace('c.version', 'c.version, c.archived_at') : CONTACT_SELECT;
+  const rows = (await q(`${select} where ${where} order by ${archived ? 'c.archived_at desc, ' : ''}a.name, c.is_primary desc, c.name, c.id`, params)).rows;
   return rows.map((row) => contactDto(ctx, row));
 });
 
@@ -240,12 +243,47 @@ export const archiveAccount = (db: Db, ctx: Ctx, id: string, body: unknown) => w
   return { id, archived: true };
 });
 
+export const restoreContact = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'contact.restore', objectType: 'contact', objectId: id }, async (q) => {
+  const cur = (await q(
+    `select c.* from rock.contact c where c.id = $3 and c.tenant_id = $1 and c.archived_at is not null and c.owner_id in (select user_id from rock.visible_users($1, $2)) for update`,
+    [ctx.tenantId, ctx.userId, id])).rows[0];
+  if (!cur) throw new HttpError(404, CONTACT_NOT_FOUND);
+  const b = only(body, ['version']);
+  if (b.version !== cur.version) throw new HttpError(409, STALE_VERSION);
+  assertAllowed(ctx, 'Contact', 'archive', cur);
+  const parent = (await q('select 1 from rock.account where id = $1 and tenant_id = $2 and archived_at is null', [cur.account_id, ctx.tenantId])).rowCount;
+  if (!parent) throw new HttpError(409, '取引先がアーカイブされています。先に取引先を復元してください。');
+  await q('update rock.contact set archived_at = null, updated_at = now(), version = version + 1 where id = $1 and tenant_id = $2', [id, ctx.tenantId]);
+  await recordAudit(q, ctx, { action: 'contact.restore', objectType: 'contact', objectId: id, detail: { accountId: cur.account_id } });
+  await emitEvent(q, ctx, { type: 'contact.restored', aggregateType: 'contact', aggregateId: id, payload: { accountId: cur.account_id } });
+  return { id, restored: true };
+});
+
+export const restoreAccount = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'account.restore', objectType: 'account', objectId: id }, async (q) => {
+  const cur = (await q(
+    `select a.*, (a.owner_id in (select user_id from rock.visible_users($1, $2))) as can_edit
+       from rock.account a where a.id = $3 and a.tenant_id = $1 and a.archived_at is not null for update`,
+    [ctx.tenantId, ctx.userId, id])).rows[0];
+  if (!cur) throw new HttpError(404, ACCOUNT_NOT_FOUND);
+  if (!cur.can_edit) throw new HttpError(403, ACCOUNT_READONLY);
+  const b = only(body, ['version']);
+  if (b.version !== cur.version) throw new HttpError(409, STALE_VERSION);
+  assertAllowed(ctx, 'Account', 'archive', cur);
+  const updated = await q('update rock.account set archived_at = null, updated_at = now(), version = version + 1 where id = $1 and tenant_id = $2', [id, ctx.tenantId]);
+  if (!updated.rowCount) throw new HttpError(404, ACCOUNT_NOT_FOUND);
+  await recordAudit(q, ctx, { action: 'account.restore', objectType: 'account', objectId: id, detail: { name: cur.name } });
+  await emitEvent(q, ctx, { type: 'account.restored', aggregateType: 'account', aggregateId: id, payload: { name: cur.name } });
+  return { id, restored: true };
+});
+
 export function mountContacts(app: Hono<AppEnv>, db: Db): void {
-  app.get('/contacts', async (c) => c.json(await listContacts(db, c.var.ctx, { accountId: c.req.query('accountId'), q: c.req.query('q') })));
+  app.get('/contacts', async (c) => c.json(await listContacts(db, c.var.ctx, { accountId: c.req.query('accountId'), q: c.req.query('q'), archived: c.req.query('archived') === '1' })));
   app.post('/contacts', async (c) => c.json(await createContact(db, c.var.ctx, await readJson(c)), 201));
   app.get('/contacts/:id', async (c) => c.json(await getContact(db, c.var.ctx, requireId(c.req.param('id'), CONTACT_NOT_FOUND))));
   app.patch('/contacts/:id', async (c) => c.json(await updateContact(db, c.var.ctx, requireId(c.req.param('id'), CONTACT_NOT_FOUND), await readJson(c))));
   app.post('/contacts/:id/archive', async (c) => c.json(await archiveContact(db, c.var.ctx, requireId(c.req.param('id'), CONTACT_NOT_FOUND), await readJson(c))));
+  app.post('/contacts/:id/restore', async (c) => c.json(await restoreContact(db, c.var.ctx, requireId(c.req.param('id'), CONTACT_NOT_FOUND), await readJson(c))));
   app.get('/accounts/:id', async (c) => c.json(await getAccountDetail(db, c.var.ctx, requireId(c.req.param('id'), ACCOUNT_NOT_FOUND))));
   app.post('/accounts/:id/archive', async (c) => c.json(await archiveAccount(db, c.var.ctx, requireId(c.req.param('id'), ACCOUNT_NOT_FOUND), await readJson(c))));
+  app.post('/accounts/:id/restore', async (c) => c.json(await restoreAccount(db, c.var.ctx, requireId(c.req.param('id'), ACCOUNT_NOT_FOUND), await readJson(c))));
 }

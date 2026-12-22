@@ -7,6 +7,7 @@ import { cn } from '@/lib/utils';
 import { Avatar, Badge, Button, CloseButton, Empty, Field, FormFooter, Loading, Modal, SearchBox, Stale, cardClass, formOk, inputClass, table } from '@/ui/kit';
 import { AccountDrawer } from './AccountDrawer';
 import { CustomFields, type CustomDef, customFromForm } from '@/ui/CustomFields';
+import { NobitaTextInput } from '@/ui/NobitaField';
 
 export function Accounts({ rev, changed, say, open }: ViewProps) {
   const { data, error, reload } = useData<Account[]>('/accounts');
@@ -64,7 +65,7 @@ export function AccountForm({ account, onClose, onSaved }: { account: Account | 
           <Field label="Webサイト（任意）">{(p) => <input {...p} name="website" maxLength={300} defaultValue={account?.website} placeholder="https://example.example" className={inputClass} />}</Field>
           <Field label="電話番号（任意）">{(p) => <input {...p} name="phone" maxLength={40} defaultValue={account?.phone} placeholder="03-0000-0000" className={inputClass} />}</Field>
           <div className="sm:col-span-2"><Field label="所在地（任意）">{(p) => <input {...p} name="address" maxLength={300} defaultValue={account?.address} className={inputClass} />}</Field></div>
-          <div className="sm:col-span-2"><Field label="説明（任意）">{(p) => <textarea {...p} name="description" maxLength={4000} rows={2} defaultValue={account?.description} className={`${inputClass} block h-auto resize-y py-2 leading-5`} />}</Field></div>
+          <div className="sm:col-span-2"><Field label="説明（任意）">{(p) => <NobitaTextInput {...p} name="description" maxLength={4000} defaultValue={account?.description} placeholder="取引先の説明" minHeight="76px" />}</Field></div>
           <CustomFields defs={defs} current={account?.custom} />
         </div>
         <FormFooter error={error} busy={busy} submit="保存" onCancel={onClose} />

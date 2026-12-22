@@ -6,6 +6,7 @@ import { stageLabel, when } from '@/lib/format';
 import { Badge, Button, CloseButton, Empty, Field, FormFooter, Loading, Modal, Stale, cardClass, formOk, inputClass, selectClass, table } from '@/ui/kit';
 import { cn } from '@/lib/utils';
 import type { CustomDef } from '@/ui/CustomFields';
+import { NobitaTextInput } from '@/ui/NobitaField';
 
 const OBJECT_LABEL: Record<string, string> = { deal: '商談', account: '取引先', contact: '担当者', lead: 'リード' };
 const TYPE_LABEL: Record<string, string> = { text: 'テキスト', textarea: '長文', number: '数値', integer: '整数', date: '日付', boolean: 'はい/いいえ', select: '選択肢' };
@@ -450,7 +451,7 @@ function CustomFieldForm({ def, onClose, onSaved }: { def: CustomDef | null; onC
           {!def && <Field label="キー（英小文字で始まり英数字と_）" error="a で始まり英小文字・数字・_のみ、40文字まで。">{(p) => <input {...p} name="key" required maxLength={40} pattern="[a-z][a-z0-9_]{0,39}" placeholder="例: competitor" className={inputClass} />}</Field>}
           {!def && <Field label="種類">{(p) => <select {...p} name="type" value={type} onChange={(e) => setType(e.target.value)} className={inputClass}>{Object.entries(TYPE_LABEL).map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select>}</Field>}
           <div className={def ? 'sm:col-span-2' : ''}><Field label="表示名" error="表示名を入力してください。">{(p) => <input {...p} name="label" required maxLength={60} pattern=".*\S.*" defaultValue={def?.label} placeholder="例: 競合" className={inputClass} />}</Field></div>
-          {type === 'select' && <div className="sm:col-span-2"><Field label="選択肢（1行に1つ、1〜50件）">{(p) => <textarea {...p} name="options" rows={4} defaultValue={def?.options?.join('\n')} placeholder="例: 予算確保\n稟議中\n決裁済み" className={cn(inputClass, 'block h-auto resize-y py-2 leading-5')} />}</Field></div>}
+          {type === 'select' && <div className="sm:col-span-2"><Field label="選択肢（1行に1つ、1〜50件）">{(p) => <NobitaTextInput {...p} name="options" defaultValue={def?.options?.join('\n')} placeholder="例: 予算確保\n稟議中\n決裁済み" minHeight="104px" />}</Field></div>}
           <Field label="並び順（小さいほど上）">{(p) => <input {...p} name="sort" type="number" step={1} defaultValue={def?.sort ?? 0} className={inputClass} />}</Field>
           {def && <div className="flex items-end gap-5 pb-2 sm:col-span-2"><label className="flex items-center gap-2 text-sm"><input type="checkbox" name="required" defaultChecked={def.required} />必須にする</label><label className="flex items-center gap-2 text-sm"><input type="checkbox" name="active" defaultChecked={def.active} />有効にする</label></div>}
           {!def && <div className="flex items-end pb-2 sm:col-span-2"><label className="flex items-center gap-2 text-sm"><input type="checkbox" name="required" />必須にする</label></div>}

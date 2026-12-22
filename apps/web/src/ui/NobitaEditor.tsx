@@ -29,7 +29,7 @@ const TITLE_MAX = 200;
 const DEFAULT_PLACEHOLDER = '「/」でコマンドを入力、または議事録を入力…';
 
 // Loopo tokens (--fu-*) mapped onto Nobita's --nb-* host custom properties.
-const NOBITA_THEME_VARS: Record<string, string> = {
+export const NOBITA_THEME_VARS: Record<string, string> = {
   '--nb-font': 'var(--fu-font)',
   '--nb-mono': 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
   '--nb-bg': 'var(--fu-surface)',

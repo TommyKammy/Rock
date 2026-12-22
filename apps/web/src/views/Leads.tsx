@@ -6,6 +6,7 @@ import { STAGES, money, stageLabel, when } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { Avatar, Badge, Button, CloseButton, Empty, Field, FormFooter, Loading, Modal, SearchBox, Stale, cardClass, formOk, inputClass, selectClass, table, type Tone } from '@/ui/kit';
 import { CustomFields, type CustomDef, customFromForm } from '@/ui/CustomFields';
+import { NobitaTextInput } from '@/ui/NobitaField';
 
 type LeadSource = 'web' | 'referral' | 'event' | 'outbound' | 'phone' | 'other';
 type LeadStatus = 'new' | 'working' | 'qualified' | 'unqualified' | 'converted';
@@ -165,7 +166,7 @@ function LeadForm({ lead, me, onClose, onSaved }: { lead: Lead | null; me: Me; o
           {me.isManager && (
             <Field label="営業担当">{(p) => <select {...p} name="ownerId" defaultValue={lead?.owner_id ?? me.user.id} className={inputClass}>{me.team.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}</select>}</Field>
           )}
-          <div className="sm:col-span-2"><Field label="メモ（任意）">{(p) => <textarea {...p} name="notes" maxLength={4000} rows={3} defaultValue={lead?.notes} className={cn(inputClass, 'h-auto resize-y py-2')} />}</Field></div>
+          <div className="sm:col-span-2"><Field label="メモ（任意）">{(p) => <NobitaTextInput {...p} name="notes" maxLength={4000} defaultValue={lead?.notes} placeholder="リードのメモ" minHeight="88px" />}</Field></div>
           <CustomFields defs={defs} current={(lead as (Lead & { custom?: Record<string, unknown> }) | null)?.custom} />
           <p className="text-xs leading-5 text-fu-muted sm:col-span-2">「変換済み」への変更やコンバートは一覧の「変換」から行います。</p>
         </div>

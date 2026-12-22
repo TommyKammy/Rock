@@ -5,6 +5,7 @@ import { type Account, type Deal, type Me, api, useData } from '@/lib/api';
 import { day, when } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { Avatar, Badge, Button, CloseButton, Empty, Field, FormFooter, Loading, Modal, SearchBox, Stale, cardClass, formOk, inputClass, selectClass, table, type Tone } from '@/ui/kit';
+import { NobitaTextInput } from '@/ui/NobitaField';
 
 type TaskKind = 'todo' | 'call' | 'meeting' | 'email';
 type TaskStatus = 'open' | 'done';
@@ -276,7 +277,7 @@ function TaskForm({ task, me, onClose, onSaved }: { task: Task | null; me: Me; o
               <p className="flex h-9 items-center gap-2 rounded-fu-sm border border-fu-line bg-fu-sunken px-2.5 text-sm text-fu-body"><Avatar id={me.user.id} name={me.user.name} />{me.user.name}<span className="text-xs text-fu-muted">（自分のみ）</span></p>
             </div>
           )}
-          <div className="sm:col-span-2"><Field label="メモ（任意）">{(p) => <textarea {...p} name="notes" maxLength={2000} rows={3} defaultValue={task?.notes} placeholder="準備すること、確認したいことなど" className={cn(inputClass, 'h-auto resize-y py-2')} />}</Field></div>
+          <div className="sm:col-span-2"><Field label="メモ（任意）">{(p) => <NobitaTextInput {...p} name="notes" maxLength={2000} defaultValue={task?.notes} placeholder="準備すること、確認したいことなど" minHeight="88px" />}</Field></div>
           <p className="text-xs font-medium text-fu-muted sm:col-span-2">リンク（任意）</p>
           <Field label="商談">{(p) => (
             <select {...p} name="dealId" value={dealId} onChange={(e) => pickDeal(e.target.value)} className={inputClass}>

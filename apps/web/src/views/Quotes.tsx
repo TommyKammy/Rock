@@ -5,6 +5,7 @@ import { type Deal, type Me, api, useData } from '@/lib/api';
 import { money, when } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { Badge, Button, CloseButton, Empty, Field, FormFooter, Loading, Modal, Segments, Stale, cardClass, formOk, inputClass, selectClass, table } from '@/ui/kit';
+import { NobitaTextInput } from '@/ui/NobitaField';
 
 type ApprovalRow = {
   id: string; quote_id: string; content_revision: number; content_hash: string; policy_version: string;
@@ -252,7 +253,7 @@ function QuoteForm({ me, quote, onClose, onSaved }: { me: Me; quote: QuoteDetail
           {!quote && <Field label="商談" error="商談を選んでください。">{(p) => <select {...p} value={dealId} onChange={(e) => setDealId(e.target.value)} required className={inputClass}><option value="">選択してください</option>{openDeals.map((d) => <option key={d.id} value={d.id}>{d.name}（{d.account_name}）</option>)}</select>}</Field>}
           <Field label="件名（任意）">{(p) => <input {...p} value={title} onChange={(e) => setTitle(e.target.value)} maxLength={200} className={inputClass} />}</Field>
           <Field label="有効期限（任意）">{(p) => <input {...p} type="date" value={validUntil} onChange={(e) => setValidUntil(e.target.value)} className={inputClass} />}</Field>
-          <div className="sm:col-span-2"><Field label="備考（任意）">{(p) => <textarea {...p} value={notes} onChange={(e) => setNotes(e.target.value)} maxLength={4000} rows={2} className={cn(inputClass, 'h-auto py-2')} />}</Field></div>
+          <div className="sm:col-span-2"><Field label="備考（任意）">{(p) => <NobitaTextInput {...p} value={notes} onChange={setNotes} maxLength={4000} placeholder="見積の備考" minHeight="76px" />}</Field></div>
           <div className="sm:col-span-2">
             <div className="mb-2 flex items-center justify-between"><h3 className="text-sm font-medium">明細</h3><Button size="sm" onClick={() => setLines((xs) => [...xs, emptyLine()])}><Plus />行を追加</Button></div>
             <div className="space-y-2">{lines.map((l, i) => (
@@ -307,7 +308,7 @@ function ApprovalDrawer({ id, me, say, onClose, onChanged }: { id: string; me: M
           {own && <p className="rounded-fu-md border border-fu-warning/25 bg-fu-warning-soft px-3 py-2 text-[13px] text-fu-warning-text">自分の申請のため、承認・却下はできません。別の上長が判断します。</p>}
           {approval.status === 'pending_dispatch' && <p className="rounded-fu-md border border-fu-warning/25 bg-fu-warning-soft px-3 py-2 text-[13px] text-fu-warning-text">Draflowへの登録待ちです。登録が終わるまで承認・却下はできません（上長は一覧の見積詳細から再試行できます）。</p>}
           {approval.status === 'pending' && (me.isManager || me.isAdmin) && !own && (
-            <section><h3 className="mb-2 text-sm font-medium">判断</h3><textarea aria-label="判断コメント" value={note} onChange={(e) => setNote(e.target.value)} maxLength={2000} rows={3} placeholder="任意：承認・却下の理由" className={cn(inputClass, 'block h-auto py-2')} /><div className="mt-2 flex justify-end gap-2"><Button disabled={busy || !note.trim()} onClick={() => void decide('rejected')}>却下する</Button><Button variant="primary" disabled={busy} onClick={() => void decide('approved')}>承認する</Button></div><p className="mt-2 text-xs text-fu-muted">Rockの承認記録・内容ハッシュ・ポリシー版を確認したうえで判断します。Draflowが停止していてもRock側の承認記録は確定し、配送は後から再試行できます。</p></section>
+            <section><h3 className="mb-2 text-sm font-medium">判断</h3><NobitaTextInput ariaLabel="判断コメント" value={note} onChange={setNote} maxLength={2000} placeholder="任意：承認・却下の理由" minHeight="76px" /><div className="mt-2 flex justify-end gap-2"><Button disabled={busy || !note.trim()} onClick={() => void decide('rejected')}>却下する</Button><Button variant="primary" disabled={busy} onClick={() => void decide('approved')}>承認する</Button></div><p className="mt-2 text-xs text-fu-muted">Rockの承認記録・内容ハッシュ・ポリシー版を確認したうえで判断します。Draflowが停止していてもRock側の承認記録は確定し、配送は後から再試行できます。</p></section>
           )}
           {approval.status === 'rejected' && <p className="text-xs text-fu-muted">却下済みです。申請者が内容を修正して下書きに戻し、再申請できます。</p>}
         </div>

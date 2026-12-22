@@ -7,6 +7,7 @@ import { Avatar, Badge, Button, CloseButton, Field, Modal, Segments, formOk, inp
 import { TimelineFeed } from '@/ui/TimelineFeed';
 import { DocumentsDialog } from '@/ui/DocumentsDialog';
 import { CustomFields, type CustomDef, customFromForm } from '@/ui/CustomFields';
+import { NobitaTextInput } from '@/ui/NobitaField';
 
 const NOTE = { note: ['メモ', StickyNote], call: ['電話', Phone], meeting: ['面談', Users], email: ['メール', Mail] } as const;
 type ContactRow = { id: string; name: string; title: string; department: string; email: string; phone: string };
@@ -98,7 +99,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
 
             <form onSubmit={addNote} className="mt-5">
               <div className="mb-2 flex items-center justify-between"><h3 className="text-sm font-medium">活動を記録</h3><Segments label="種類" value={kind} onChange={setKind} options={(Object.keys(NOTE) as (keyof typeof NOTE)[]).map((k) => { const [label, Icon] = NOTE[k]; return { id: k, label: <><Icon className="size-3.5" />{label}</> }; })} /></div>
-              <textarea aria-label="活動の内容" value={note} onChange={(e) => setNote(e.target.value)} maxLength={2000} rows={3} placeholder="話した内容や、分かったこと" className={cn(inputClass, 'block h-auto resize-y py-2 leading-5')} />
+              <NobitaTextInput ariaLabel="活動の内容" value={note} onChange={setNote} maxLength={2000} placeholder="話した内容や、分かったこと" minHeight="76px" />
               <div className="mt-2 flex justify-end"><Button type="submit" disabled={busy || !note.trim()}>記録する</Button></div>
             </form>
 
@@ -111,7 +112,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
               {me.isManager && <Field label="担当者">{(p) => <select {...p} name="ownerId" defaultValue={deal.owner_id} className={inputClass}>{me.team.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}</select>}</Field>}
               <div className={me.isManager ? '' : 'col-span-2'}><Field label="主な担当者（任意）">{(p) => <select {...p} name="primaryContactId" defaultValue={deal.primary_contact_id ?? ''} className={inputClass}><option value="">未設定</option>{contacts.map((c) => <option key={c.id} value={c.id}>{c.name}{c.title ? `（${c.title}）` : ''}</option>)}</select>}</Field></div>
               <div className={me.isManager ? '' : 'col-span-2'}><Field label="失注理由（失注のときは必須）">{(p) => <input {...p} name="lostReason" maxLength={500} defaultValue={deal.lost_reason} placeholder="例：競合が価格面で優位だった" className={inputClass} />}</Field></div>
-              {deal.management_note !== undefined && <div className="col-span-2"><Field label="上長メモ（上長だけが読み書きできます）">{(p) => <textarea {...p} name="managementNote" rows={2} maxLength={1000} defaultValue={deal.management_note} placeholder="上長向けの内部メモ" className={`${inputClass} block h-auto resize-y py-2 leading-5`} />}</Field></div>}
+              {deal.management_note !== undefined && <div className="col-span-2"><Field label="上長メモ（上長だけが読み書きできます）">{(p) => <NobitaTextInput {...p} name="managementNote" maxLength={1000} defaultValue={deal.management_note} placeholder="上長向けの内部メモ" minHeight="64px" />}</Field></div>}
               <CustomFields defs={defs} current={deal.custom} />
               <div className="col-span-2 flex justify-end"><Button type="submit" variant="primary" disabled={busy}>変更を保存</Button></div>
             </form>
@@ -160,7 +161,7 @@ function MinutesAssistant({ deal, onApplied }: { deal: DealDetail; onApplied: (d
     <div className="mt-4 rounded-fu-md border border-fu-line bg-fu-sunken/50 p-3">
       <h3 className="text-sm font-medium">議事録から更新案（ルールベース・外部AI送信なし）</h3>
       <p className="mt-1 text-xs leading-5 text-fu-muted">議事録や商談メモを貼り付けると、ステージ・金額・完了予定日・次の一手と期限・失注理由の更新案をこのサーバー内のルールで作成します。議事録は保存・外部送信しません。内容を確認し、チェックした項目だけを「変更を保存」とは別に適用します。</p>
-      <textarea aria-label="議事録テキスト" value={text} onChange={(e) => { setText(e.target.value); setSuggestions([]); setSelected([]); setFingerprint(''); setNotice(''); setError(''); }} rows={3} maxLength={5000} placeholder="例：ヒアリング実施。予算は1,500万円。提案書を提出することになった。&#10;次回: 見積書を送付する&#10;次の一手期限: 2027年2月5日" className={cn(inputClass, 'mt-2 block h-auto w-full resize-y py-2 leading-5')} />
+      <NobitaTextInput ariaLabel="議事録テキスト" value={text} onChange={(v) => { setText(v); setSuggestions([]); setSelected([]); setFingerprint(''); setNotice(''); setError(''); }} maxLength={5000} placeholder="例：ヒアリング実施。予算は1,500万円。提案書を提出することになった。&#10;次回: 見積書を送付する&#10;次の一手期限: 2027年2月5日" minHeight="76px" className="mt-2" />
       <div className="mt-2 flex flex-wrap items-center gap-2">
         <Button type="button" size="sm" disabled={busy !== '' || !text.trim()} onClick={() => void suggest()}>{busy === 'suggest' ? '更新案を作成中…' : '更新案を作成'}</Button>
         {suggestions.length > 0 && <Button type="button" size="sm" variant="primary" disabled={busy !== '' || selected.length === 0} onClick={() => void apply()}>{busy === 'apply' ? '適用中…' : '選択した' + selected.length + '項目を適用'}</Button>}

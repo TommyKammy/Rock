@@ -5,6 +5,7 @@ import { type CSSProperties, useEffect, useRef, useState } from 'react';
 import '@timelinekit/element/define';
 import type { TimelineKitElement } from '@timelinekit/element';
 import { cn } from '@/lib/utils';
+import { mountNobitaComposer } from '@/ui/NobitaField';
 import {
   fetchTimelineContext,
   TimelineContextError,
@@ -120,6 +121,7 @@ export function TimelineFeed({ dealId, onChanged, pageSize = DEFAULT_PAGE_SIZE, 
       theme: 'light',
       density: 'compact',
       controls: { filter: true, refresh: true, details: false },
+      onComposerMount: mountNobitaComposer,
     });
     container.append(element);
     elementRef.current = element;

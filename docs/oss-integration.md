@@ -368,3 +368,22 @@ Phase 1 のうち組織・通知・目標・レビュー/分析を追加し、Ph
 **検証**：`pnpm typecheck`・`pnpm build` 成功、`pnpm test` **180 tests / 180 pass / 0 fail**（DB 5 + サーバー175）。デモDB `rock_mvp` を001〜012まで移行し最新サーバーを再起動。
 
 **残る既知の制約（実顧客パイロット前の確認事項）**：保持・匿名化は活動本文・議事録・アーカイブ済みリードのPIIを対象外／取引先統合の監査は件数のみで子IDなし／WebhookはDNS解決後IP再検証なし・シークレットはHMAC用にDBへ平文保存・at-least-once配信（受信側の重複排除が必要）／追加画面の実ブラウザ通し・実IdP環境・負荷・侵入テストは未実施。外部カレンダー/メール・外部LLM・業種テンプレートは引き続き顧客・同意待ちで未実装。
+
+## 18. Nobitaを全テキスト編集フィールドへ展開（2026-12-23）
+
+- 共通コンポーネント `apps/web/src/ui/NobitaField.tsx` を追加。
+  - `NobitaTextInput`: 既存の `NobitaEditor` と同じテーマ・日本語辞書で、自由記述用のコンパクトなNobita編集面を提供。既存API・タイムライン表示との互換性を保つため、保存時は `blocksToPlainText` で構造化プレーンテキスト（見出し・箇条書き・番号・チェックリスト等の行表現を含む）へ変換し、既存の `FormData` 送信には非表示のネイティブtextareaで値を引き渡す。
+  - `mountNobitaComposer`: TimelineKitの `onComposerMount` フックを利用し、標準コメントtextareaを非表示にして同じフォーム内にNobita編集面を挿入。投稿ボタン・公開範囲・文字数カウント・送信状態・下書きガードはTimelineKitの状態機械をそのまま利用する。
+  - Nobita内蔵タイトルは非表示（Rockの`Field`ラベルを正本とする）。
+- 置換した全テキスト編集フィールド（UIソース上の可視textareaは0件）:
+  - 商談ドロワー: 活動を記録（メモ/電話/面談/メール）、上長メモ、議事録アシスタントの議事録テキスト
+  - 活動履歴: TimelineKitコメント composer（comment）
+  - タスク: メモ
+  - 見積: 備考、承認/却下の判断コメント
+  - リード: メモ
+  - 取引先: 説明
+  - カスタム項目: 複数行テキスト（textarea型）
+  - 設定: セレクト型カスタム項目の選択肢リスト
+- 単一行の構造化入力（氏名・会社名・メール・電話・URL・日付・数値・選択肢等）と検索欄は、ブラウザ標準の検証・入力補助・autofillを維持するためネイティブinputのまま。
+- 検証: `pnpm typecheck`・`pnpm build` 成功、`pnpm test` 180 tests / 180 pass。Playwright実ブラウザで、活動記録のNobita入力→POST内容、TimelineKitコメント投稿→フィード表示・投稿後クリア・未送信下書きガード、上長メモのFormData送信→保存を確認し、コンソール/ページエラー0件（スクリーンショットは `.local/evidence/nobita-composer-and-activity.png`、`nobita-management-note.png`）。
+- 既知の制約: Nobitaのインライン装飾（太字・斜体等）は既存のプレーンテキストAPIへ保存する際に装飾としては保持されない（ブロック構造・見出し・リスト等はテキストとして保持）。リッチ書式を正本にする場合は各APIのDoc JSON保存と表示側の対応が別途必要。

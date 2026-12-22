@@ -30,9 +30,11 @@ export async function syncUserRolesFromScimGroups(q: Q, tenantId: string, userId
   const ids = [...new Set(userIds)];
   if (!ids.length || !(await syncEnabled(q, tenantId))) return;
   const actor = { tenantId, userId: null, actorLabel: 'scim-role-sync' };
-  const users = (await q('select id, role_id, scim_role_synced from rock.app_user where tenant_id = $1 and id = any($2::uuid[]) order by id for update', [tenantId, ids])).rows;
+  const users = (await q('select u.id, u.role_id, u.scim_role_synced, u.scim_role_override, r.is_admin as role_is_admin from rock.app_user u join rock.sales_role r on r.id = u.role_id and r.tenant_id = u.tenant_id where u.tenant_id = $1 and u.id = any($2::uuid[]) order by u.id for update of u', [tenantId, ids])).rows;
   const fallback = await defaultRole(q, tenantId);
   for (const u of users) {
+    // SCIM never demotes admins and never overwrites a role explicitly chosen by an administrator.
+    if (u.role_is_admin || u.scim_role_override) continue;
     const mapped = (await q(
       `select distinct g.role_id from rock.scim_group_member m join rock.scim_group g on g.id = m.group_id and g.tenant_id = m.tenant_id
          join rock.sales_role r on r.id = g.role_id and r.tenant_id = g.tenant_id and r.is_admin = false
@@ -45,10 +47,10 @@ export async function syncUserRolesFromScimGroups(q: Q, tenantId: string, userId
     let reason = 'scim_group';
     if (!target) { if (!u.scim_role_synced) continue; target = fallback; reason = 'no_mapped_group'; if (!target) continue; }
     if (u.role_id === target) {
-      if (!u.scim_role_synced) await q('update rock.app_user set scim_role_synced = true where id = $1 and tenant_id = $2', [u.id, tenantId]);
+      if (!u.scim_role_synced) await q('update rock.app_user set scim_role_synced = true, scim_role_override = false where id = $1 and tenant_id = $2', [u.id, tenantId]);
       continue;
     }
-    await q('update rock.app_user set role_id = $3, scim_role_synced = $4 where id = $1 and tenant_id = $2', [u.id, tenantId, target, Boolean(mapped[0])]);
+    await q('update rock.app_user set role_id = $3, scim_role_synced = $4, scim_role_override = false where id = $1 and tenant_id = $2', [u.id, tenantId, target, Boolean(mapped[0])]);
     const revoked = (await q('update rock.user_session set revoked_at = now() where tenant_id = $1 and user_id = $2 and revoked_at is null returning id', [tenantId, u.id])).rowCount ?? 0;
     await recordAudit(q, actor, { action: 'scim.role_sync', objectType: 'user', objectId: u.id, outcome: 'success', detail: { userId: u.id, fromRoleId: u.role_id, toRoleId: target, reason, sessionsRevoked: revoked } });
     await emitEvent(q, actor, { type: 'user.updated', aggregateType: 'user', aggregateId: u.id, payload: { fields: ['roleId'], sessionsRevoked: revoked > 0, source: 'scim' } });

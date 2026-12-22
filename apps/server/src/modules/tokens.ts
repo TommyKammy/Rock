@@ -172,7 +172,7 @@ export function mountTokens(app: Hono<AppEnv>, db: Db): void {
     const p = req.params; if (!p || typeof p !== 'object' || typeof p.name !== 'string') return rpcError(-32602, 'params.name を指定してください。');
     let isError = false; let textOut = '';
     try {
-      const result = await callTool(db, token, p.name, p.arguments);
+      const result = await runWithTenant(token.tenantId, () => callTool(db, token, p.name, p.arguments));
       textOut = JSON.stringify(result);
     } catch (e) {
       isError = true;

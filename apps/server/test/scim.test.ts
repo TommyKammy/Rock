@@ -447,6 +447,12 @@ test('SCIM group role sync is opt-in: enabling applies mapped members, membershi
   assert.deepEqual([r1.role_id, r1.scim_role_synced], [westRoleId, true]);
   assert.equal(await countRows(db, 'audit_event', "action = 'scim.role_sync' and outcome = 'success' and object_id = $1", [u1.id]), 1);
   assert.ok(await countRows(db, 'outbox_event', "event_type = 'user.updated' and aggregate_id = $1 and payload->>'source' = 'scim'", [u1.id]) >= 1);
+  // Admins are never demoted by SCIM role sync.
+  const u3 = await createScimUser('scim-sync-admin@example.test');
+  await db.write((q) => q('update rock.app_user set role_id = $2 where id = $1', [u3.id, adminRoleId]));
+  const addAdmin = await scim('PATCH', '/Groups/' + westGroupId, { schemas: [SCHEMA_PATCH], Operations: [{ op: 'Add', path: 'members', value: [{ value: u3.id }] }] });
+  assert.equal(addAdmin.status, 200, JSON.stringify(addAdmin.body));
+  assert.equal((await roleOf(u3.id)).role_id, adminRoleId, 'SCIM sync must never demote an admin');
 
   // Adding a member through SCIM PATCH applies the mapped role; adding them to a second mapped group with a different role is a conflict (no change, audited).
   const addU2 = await scim('PATCH', '/Groups/' + westGroupId, { schemas: [SCHEMA_PATCH], Operations: [{ op: 'Add', path: 'members', value: [{ value: u2.id }] }] });
@@ -477,6 +483,10 @@ test('SCIM group role sync is opt-in: enabling applies mapped members, membershi
   const manual = await api(adminHeaders, 'PATCH', '/admin/users/' + u1.id, { roleId: repRoleId });
   assert.equal(manual.status, 200, JSON.stringify(manual.body));
   assert.deepEqual([(await roleOf(u1.id)).role_id, (await roleOf(u1.id)).scim_role_synced], [repRoleId, false]);
+  // Re-adding a manually changed user to a mapped group must not override the administrator's explicit role.
+  const readdAfterManual = await scim('PATCH', '/Groups/' + westGroupId, { schemas: [SCHEMA_PATCH], Operations: [{ op: 'Add', path: 'members', value: [{ value: u1.id }] }] });
+  assert.equal(readdAfterManual.status, 200, JSON.stringify(readdAfterManual.body));
+  assert.equal((await roleOf(u1.id)).role_id, repRoleId, 'explicit manual override survives later group membership changes');
   const removeAgain = await scim('PATCH', '/Groups/' + westGroupId, { schemas: [SCHEMA_PATCH], Operations: [{ op: 'Remove', path: 'members[value eq "' + u1.id + '"]' }] });
   assert.equal(removeAgain.status, 200, JSON.stringify(removeAgain.body));
   assert.equal((await roleOf(u1.id)).role_id, repRoleId, 'manually changed role is not reverted by SCIM sync');

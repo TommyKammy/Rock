@@ -19,10 +19,11 @@ export const WEBHOOK_EVENTS = [
 ] as const;
 const MAX_ATTEMPTS = 8;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const isProduction = () => process.env.NODE_ENV === 'production' || process.env.ROCK_ENV === 'production';
+const isProduction = () => (process.env.NODE_ENV ?? '').toLowerCase() === 'production' || (process.env.ROCK_ENV ?? '').toLowerCase() === 'production';
 
 const isPrivateHost = (host: string): boolean => {
-  const h = host.toLowerCase().replace(/^\[|\]$/g, '');
+  let h = host.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (h.startsWith('::ffff:')) h = h.slice(7);
   if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) return true;
   if (h === '::1' || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80')) return true;
   const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
@@ -42,7 +43,7 @@ export function validateWebhookUrl(raw: unknown): string {
   if (u.username || u.password) throw new HttpError(422, 'URLに認証情報を含めることはできません。');
   if (!u.hostname) throw new HttpError(422, 'URLの形式が正しくありません。');
   if (u.protocol === 'http:' && !(u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '[::1]') ) throw new HttpError(422, 'WebhookのURLは https:// で指定してください（ローカル開発の http://127.0.0.1 / localhost は除く）。');
-  if (isProduction() && isPrivateHost(u.hostname)) throw new HttpError(422, 'このホストにはWebhookを送信できません。');
+  if (isProduction() && isPrivateHost(u.hostname.replace(/\.+$/, ''))) throw new HttpError(422, 'このホストにはWebhookを送信できません。');
   u.hash = '';
   return u.toString();
 }

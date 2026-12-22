@@ -149,7 +149,7 @@ export function mountOrg(app: Hono<AppEnv>, db: Db): void {
         if (others === 0) throw new HttpError(422, '組織には有効な管理者が少なくとも1人必要です。');
       }
       const next = { name: patch.name ?? cur.name, title: patch.title ?? cur.title, roleId: nextRoleId, active: nextActive };
-      await q('update rock.app_user set name = $3, title = $4, role_id = $5, active = $6, scim_role_synced = case when role_id is distinct from $5 then false else scim_role_synced end where id = $1 and tenant_id = $2', [id, ctx.tenantId, next.name, next.title, next.roleId, next.active]);
+      await q('update rock.app_user set name = $3, title = $4, role_id = $5, active = $6, scim_role_synced = case when role_id is distinct from $5 then false else scim_role_synced end, scim_role_override = case when role_id is distinct from $5 then true else scim_role_override end where id = $1 and tenant_id = $2', [id, ctx.tenantId, next.name, next.title, next.roleId, next.active]);
       const sessionsRevoked = (!next.active || roleChanged) && Boolean(cur.active || roleChanged);
       if (sessionsRevoked) await q('update rock.user_session set revoked_at = now() where tenant_id = $1 and user_id = $2 and revoked_at is null', [ctx.tenantId, id]);
       const fields: string[] = [];

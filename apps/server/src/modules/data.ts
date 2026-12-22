@@ -218,7 +218,7 @@ const IMPORTERS: Record<string, Importer> = {
     loadExisting: async (q, ctx) => (await q('select account_id::text as account_id, name from rock.deal where tenant_id = $1 and archived_at is null', [ctx.tenantId])).rows.map((r) => r.account_id + '\u0000' + normText(String(r.name))),
     validate: (fields, cols, ctx, env) => { const v = validateDeal(fields, cols, ctx, env); return { key: v.accountId + '\u0000' + normText(v.name), value: v }; },
     insert: async (q, ctx, v: DealValue) => {
-      const row = (await q('insert into rock.deal (tenant_id, account_id, owner_id, name, stage, amount, close_date, next_step, next_step_due_date, lost_reason) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning id', [ctx.tenantId, v.accountId, v.ownerId, v.name, v.stage, v.amount, v.closeDate, v.nextStep, v.nextStepDueDate, v.lostReason])).rows[0];
+      const row = (await q(`insert into rock.deal (tenant_id, account_id, owner_id, name, stage, amount, close_date, next_step, next_step_due_date, lost_reason, stage_since) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10, case when $5 in ('won','lost') then $7::date::timestamptz else now() end) returning id`, [ctx.tenantId, v.accountId, v.ownerId, v.name, v.stage, v.amount, v.closeDate, v.nextStep, v.nextStepDueDate, v.lostReason])).rows[0];
       await emitEvent(q, ctx, { type: 'deal.created', aggregateType: 'deal', aggregateId: row.id, payload: { source: 'import', ownerId: v.ownerId } });
     },
   },
@@ -332,7 +332,7 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
       if (b.entity === 'account') {
         // Accounts are tenant-shared; any manager/admin may merge them.
         const ids = [primaryId, ...duplicateIds];
-        const rows = (await q('select id, custom from rock.account where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null order by id for update', [ctx.tenantId, ids])).rows;
+        const rows = (await q('select id, custom from rock.account where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null and owner_id in (select user_id from rock.visible_users($1, $3)) order by id for update', [ctx.tenantId, ids, ctx.userId])).rows;
         if (rows.length !== ids.length) throw new HttpError(404, '統合対象の取引先が見つかりません。');
         const primary = rows.find((r) => r.id === primaryId); const dups = rows.filter((r) => r.id !== primaryId);
         const custom = fillCustom(primary.custom, dups.map((d) => d.custom));
@@ -351,7 +351,7 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
         await emitEvent(q, ctx, { type: 'account.merged', aggregateType: 'account', aggregateId: primaryId, payload: merged });
       } else if (b.entity === 'contact') {
         const ids = [primaryId, ...duplicateIds];
-        const rows = (await q('select id, title, department, email, phone, mobile, custom from rock.contact where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null and owner_id in (select user_id from rock.visible_users($1, $3)) order by id for update', [ctx.tenantId, ids, ctx.userId])).rows;
+        const rows = (await q('select id, account_id, title, department, email, phone, mobile, custom from rock.contact where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null and owner_id in (select user_id from rock.visible_users($1, $3)) order by id for update', [ctx.tenantId, ids, ctx.userId])).rows;
     if (rows.length !== ids.length) throw new HttpError(404, '統合対象の担当者が見つかりません。');
     if (rows.some((r) => r.account_id !== rows[0].account_id)) throw new HttpError(422, '同じ取引先に紐づく担当者のみ統合できます。');
         const primary = rows.find((r) => r.id === primaryId); const dups = rows.filter((r) => r.id !== primaryId);

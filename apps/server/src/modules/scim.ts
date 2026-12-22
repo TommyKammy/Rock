@@ -850,7 +850,10 @@ async function patchGroup(c: Context<AppEnv>, db: Db, tenantId: string, id: stri
   const baseUrl = scimBaseUrl();
   try {
     const resource = await db.write(async (q) => {
-      const state = await groupStateFromRow(q, tenantId, existing);
+      // Lock and re-read the group row inside this transaction before reading members, so concurrent PATCHes cannot lose updates.
+      const locked = (await q('select id, tenant_id, role_id, display_name, external_id, created_at, updated_at from rock.scim_group where id = $1 and tenant_id = $2 for update', [id, tenantId])).rows[0] as GroupRow | undefined;
+      if (!locked) throw new ScimProblem(404, 'Group not found');
+      const state = await groupStateFromRow(q, tenantId, locked);
       const next = await applyGroupPatch(q, tenantId, state, operations);
       const r = await q(
         `update rock.scim_group set role_id = $3, display_name = $4, external_id = $5, updated_at = now()

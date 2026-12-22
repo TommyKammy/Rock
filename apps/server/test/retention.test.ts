@@ -99,3 +99,17 @@ test('preview is read-only; run soft-archives old leads/deals and anonymizes eli
   const again = await call(USER.director, 'POST', '/retention/run', { confirm: true });
   assert.equal(again.status, 200); assert.deepEqual(again.body.counts, { leads: 0, contacts: 0, deals: 0 });
 });
+
+test('retention safeguards: recently won deal protects old contact; archived old contacts are anonymized', async () => {
+  const account = await one('select id from rock.account where tenant_id=$1 and archived_at is null limit 1', [TENANT]);
+  const protectedContact = await idOf("insert into rock.contact (tenant_id, account_id, owner_id, name, email, updated_at, created_at) values ($1,$2,$3,'最近受注の旧担当','recent-won-contact@example.test',now()-interval '1300 days',now()-interval '1300 days') returning id", [TENANT, account.id, USER.aoki]);
+  await idOf("insert into rock.deal (tenant_id, account_id, owner_id, name, stage, amount, close_date, primary_contact_id, stage_since, created_at, updated_at) values ($1,$2,$3,'最近受注の保護商談','won',1000000,'2026-12-01',$4,now()-interval '10 days',now()-interval '10 days',now()-interval '10 days') returning id", [TENANT, account.id, USER.aoki, protectedContact]);
+  const archivedContact = await idOf("insert into rock.contact (tenant_id, account_id, owner_id, name, email, updated_at, created_at) values ($1,$2,$3,'アーカイブ済み旧担当','archived-old-contact@example.test',now()-interval '1300 days',now()-interval '1300 days') returning id", [TENANT, account.id, USER.aoki]);
+  await db.write((q) => q('update rock.contact set archived_at = now() where id = $1', [archivedContact]));
+  const run = await call(USER.director, 'POST', '/retention/run', { confirm: true, kinds: ['contacts'] });
+  assert.equal(run.status, 200, JSON.stringify(run.body));
+  const kept = await one('select name, email, anonymized_at from rock.contact where id=$1', [protectedContact]);
+  assert.deepEqual([kept.name, kept.email, kept.anonymized_at], ['最近受注の旧担当', 'recent-won-contact@example.test', null], 'contact linked to a recently won deal stays intact');
+  const anon = await one('select name, email, anonymized_at from rock.contact where id=$1', [archivedContact]);
+  assert.equal(anon.name, '匿名化済み担当者'); assert.equal(anon.email, ''); assert.ok(anon.anonymized_at, 'archived old contact is also anonymized');
+});

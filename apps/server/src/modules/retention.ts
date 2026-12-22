@@ -27,9 +27,9 @@ async function loadPolicy(q: Q, tenantId: string) {
 
 const leadWhere = `l.tenant_id = $1 and l.archived_at is null and l.converted_at is null
   and greatest(l.updated_at, coalesce(l.touched_at, l.created_at)) < now() - make_interval(days => $2::int)`;
-const contactWhere = `c.tenant_id = $1 and c.archived_at is null and c.anonymized_at is null
+const contactWhere = `c.tenant_id = $1 and c.anonymized_at is null
   and c.updated_at < now() - make_interval(days => $2::int)
-  and not exists (select 1 from rock.deal d where d.tenant_id = c.tenant_id and d.primary_contact_id = c.id and d.archived_at is null and d.stage in ${OPEN})
+  and not exists (select 1 from rock.deal d where d.tenant_id = c.tenant_id and d.primary_contact_id = c.id and d.archived_at is null and (d.stage in ${OPEN} or d.stage_since >= now() - make_interval(days => $2::int)))
   and not exists (select 1 from rock.task t where t.tenant_id = c.tenant_id and t.contact_id = c.id and t.status = 'open' and t.archived_at is null)`;
 const dealWhere = `d.tenant_id = $1 and d.archived_at is null and d.stage in ('won', 'lost') and d.stage_since < now() - make_interval(days => $2::int)`;
 

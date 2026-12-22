@@ -207,3 +207,17 @@ test('enhanced CSV export adds BOM, Japanese headers and active custom fields wh
   const quotesRes = await app.request('/api/exports/quotes/enhanced', { headers: { 'x-rock-user': USER.east } });
   assert.equal(quotesRes.status, 200); const qBuf = Buffer.from(await quotesRes.arrayBuffer()); assert.ok(qBuf.subarray(3).toString('utf8').split('\r\n')[0].includes('見積番号'));
 });
+
+test('merge guards: managers can only merge accounts they can edit; contacts must belong to the same account', async () => {
+  const primary = await one("select id from rock.account where tenant_id=$1 and owner_id=$2 and archived_at is null limit 1", [TENANT, USER.aoki]);
+  assert.ok(primary, 'aoki-owned account exists');
+  const westId = await idOf("insert into rock.account (tenant_id, owner_id, name, website) values ($1,$2,'西日本専用統合先','https://west-merge.example.test') returning id", [TENANT, USER.koyanagi]);
+  const blocked = await call(USER.east, 'POST', '/duplicates/merge', { entity: 'account', primaryId: primary.id, duplicateIds: [westId] });
+  assert.equal(blocked.status, 404, 'manager cannot archive/merge an account outside their visible team');
+  assert.equal((await one('select archived_at from rock.account where id=$1', [westId])).archived_at, null);
+  const c1 = await idOf("insert into rock.contact (tenant_id, account_id, owner_id, name, email) values ($1,$2,$3,'同一取引先検証A','merge-a@example.test') returning id", [TENANT, primary.id, USER.aoki]);
+  const c2 = await idOf("insert into rock.contact (tenant_id, account_id, owner_id, name, email) values ($1,$2,$3,'別取引先検証B','merge-b@example.test') returning id", [TENANT, westId, USER.aoki]);
+  const cross = await call(USER.east, 'POST', '/duplicates/merge', { entity: 'contact', primaryId: c1, duplicateIds: [c2] });
+  assert.equal(cross.status, 422); assert.ok(cross.body.error.includes('同じ取引先'));
+  assert.equal((await one('select archived_at from rock.contact where id=$1', [c2])).archived_at, null);
+});

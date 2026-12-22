@@ -1,6 +1,7 @@
 import { type Ctx, HttpError, VISIBLE_DEALS, STALL_DAYS, assertAssignable, dealForUpdate } from './access.ts';
 import { emitEvent, recordAudit, writeWithDeniedAudit } from './audit.ts';
 import { assertAllowed, capabilitiesFor, check, dealAccessValues, projectRow, validatePatch } from './authz.ts';
+import { customFieldDefs, normalizeCustomValues } from './modules/admin.ts';
 import { amount, bad, day, oneOf, only, text, uuid } from './validation.ts';
 import type { Db, Q } from '@rock/db';
 
@@ -102,7 +103,7 @@ const DEAL_API_TO_DB: Record<string, string> = {
 };
 
 export const createDeal = (db: Db, ctx: Ctx, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'deal.create', objectType: 'deal' }, async (q) => {
-  const b = only(body, ['name', 'accountId', 'amount', 'closeDate', 'stage', 'ownerId', 'nextStep', 'primaryContactId', 'lostReason', 'managementNote']);
+  const b = only(body, ['name', 'accountId', 'amount', 'closeDate', 'stage', 'ownerId', 'nextStep', 'primaryContactId', 'lostReason', 'managementNote', 'custom']);
   const fields = assertAllowed(ctx, 'Deal', 'create');
   const allowed = new Set(fields);
   for (const apiKey of Object.keys(DEAL_API_TO_DB)) {
@@ -118,13 +119,13 @@ export const createDeal = (db: Db, ctx: Ctx, body: unknown) => writeWithDeniedAu
   const closeDate = day(b.closeDate);
   const nextStep = text(b.nextStep ?? '', '次の一手', 500, false);
   const managementNote = text(b.managementNote ?? '', '上長メモ', 1000, false);
+  const customJson = JSON.stringify(normalizeCustomValues(await customFieldDefs(q, ctx.tenantId, 'deal'), b.custom ?? {}, {}, { partial: false }));
   await assertAssignable(q, ctx, ownerId);
   if (!(await q('select 1 from rock.account where id = $1 and tenant_id = $2 and archived_at is null', [accountId, ctx.tenantId])).rowCount) throw bad('取引先を選んでください。');
   const contactId = await primaryContact(q, ctx, accountId, b.primaryContactId);
   const id = (await q(
-    `insert into rock.deal (tenant_id, account_id, owner_id, name, stage, amount, close_date, next_step, primary_contact_id, lost_reason, management_note)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) returning id`,
-    [ctx.tenantId, accountId, ownerId, name, stage, amt, closeDate, nextStep, contactId, lostReason, managementNote])).rows[0].id;
+    `insert into rock.deal (tenant_id, account_id, owner_id, name, stage, amount, close_date, next_step, primary_contact_id, lost_reason, management_note, custom) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb) returning id`,
+    [ctx.tenantId, accountId, ownerId, name, stage, amt, closeDate, nextStep, contactId, lostReason, managementNote, customJson])).rows[0].id;
   await addEvent(q, ctx, id, 'created', '');
   await recordAudit(q, ctx, { action: 'deal.create', objectType: 'deal', objectId: id, detail: { stage } });
   await emitEvent(q, ctx, { type: 'deal.created', aggregateType: 'deal', aggregateId: id, payload: { stage, ownerId } });
@@ -133,7 +134,7 @@ export const createDeal = (db: Db, ctx: Ctx, body: unknown) => writeWithDeniedAu
 
 /** Every change to a deal: stage moves on the board, edits in the drawer, handing over to someone else. */
 export const updateDeal = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'deal.update', objectType: 'deal', objectId: id }, async (q) => {
-  const b = only(body, ['version', 'name', 'stage', 'amount', 'closeDate', 'nextStep', 'ownerId', 'primaryContactId', 'lostReason', 'managementNote']);
+  const b = only(body, ['version', 'name', 'stage', 'amount', 'closeDate', 'nextStep', 'ownerId', 'primaryContactId', 'lostReason', 'managementNote', 'custom']);
   const cur = await dealForUpdate(q, ctx, id);
   if (b.version !== cur.version) throw new HttpError(409, 'ほかの人が先に更新しました。最新の内容を読み直してください。');
   // Domain validation first: AccessKit's validateWrite checks allowed fields and scalar types, not enums/ranges.
@@ -147,6 +148,14 @@ export const updateDeal = (db: Db, ctx: Ctx, id: string, body: unknown) => write
   if (b.primaryContactId !== undefined) raw.primary_contact_id = b.primaryContactId === null || b.primaryContactId === '' ? '' : uuid(b.primaryContactId, '主な担当者');
   if (b.lostReason !== undefined) raw.lost_reason = text(b.lostReason, '失注理由', 500, false);
   if (b.managementNote !== undefined) raw.management_note = text(b.managementNote, '上長メモ', 1000, false);
+  // Custom fields are dynamic keys (not in the static AccessKit catalog): validate them against the tenant's definitions.
+  let nextCustomJson = JSON.stringify(cur.custom ?? {});
+  let customChanged = false;
+  if (b.custom !== undefined) {
+    const normalized = normalizeCustomValues(await customFieldDefs(q, ctx.tenantId, 'deal'), b.custom, cur.custom ?? {}, { partial: true });
+    nextCustomJson = JSON.stringify(normalized);
+    customChanged = nextCustomJson !== JSON.stringify(cur.custom ?? {});
+  }
   let checked: Record<string, unknown> = {};
   if (Object.keys(raw).length) checked = validatePatch(ctx, 'Deal', cur, raw);
   else assertAllowed(ctx, 'Deal', 'update', cur);
@@ -160,22 +169,24 @@ export const updateDeal = (db: Db, ctx: Ctx, id: string, body: unknown) => write
   const changed = (Object.keys(kinds) as (keyof typeof kinds)[]).filter((k) => next[k] !== cur[k]);
   if (next.stage === 'lost' && !next.lost_reason) throw bad('失注のときは失注理由を入力してください。');
   if (changed.includes('primary_contact_id')) next.primary_contact_id = await primaryContact(q, ctx, cur.account_id, next.primary_contact_id);
-  if (changed.length) {
+  if (changed.length || customChanged) {
     if (changed.includes('owner_id')) await assertAssignable(q, ctx, next.owner_id);
     await q(
       `update rock.deal set name = $2, stage = $3, amount = $4, close_date = $5, next_step = $6, owner_id = $7,
-         primary_contact_id = $8, lost_reason = $9, management_note = $10, version = version + 1, touched_at = now(), updated_at = now(),
+         primary_contact_id = $8, lost_reason = $9, management_note = $10, custom = $11::jsonb, version = version + 1, touched_at = now(), updated_at = now(),
          stage_since = case when stage <> $3 then now() else stage_since end where id = $1`,
-      [id, next.name, next.stage, next.amount, next.close_date, next.next_step, next.owner_id, next.primary_contact_id, next.lost_reason, next.management_note]);
+      [id, next.name, next.stage, next.amount, next.close_date, next.next_step, next.owner_id, next.primary_contact_id, next.lost_reason, next.management_note, nextCustomJson]);
     for (const k of changed) {
       let before = cur[k] === null || cur[k] === undefined ? '' : String(cur[k]);
       let after = next[k] === null || next[k] === undefined ? '' : String(next[k]);
       if (k === 'primary_contact_id') { before = await contactName(q, ctx, cur[k]); after = await contactName(q, ctx, next[k]); }
       await addEvent(q, ctx, id, kinds[k], '', before, after);
     }
-    await recordAudit(q, ctx, { action: 'deal.update', objectType: 'deal', objectId: id, detail: { fields: changed.map((k) => kinds[k]) } });
+    if (customChanged) await addEvent(q, ctx, id, 'custom', 'カスタム項目を更新', JSON.stringify(cur.custom ?? {}), nextCustomJson);
+    const allFields = [...changed.map((k) => kinds[k]), ...(customChanged ? ['custom'] : [])];
+    await recordAudit(q, ctx, { action: 'deal.update', objectType: 'deal', objectId: id, detail: { fields: allFields } });
     if (changed.includes('stage')) await emitEvent(q, ctx, { type: next.stage === 'won' ? 'opportunity.closed_won' : 'deal.stage_changed', aggregateType: 'deal', aggregateId: id, payload: { from: cur.stage, to: next.stage, ownerId: next.owner_id } });
-    else await emitEvent(q, ctx, { type: 'deal.updated', aggregateType: 'deal', aggregateId: id, payload: { fields: changed.map((k) => kinds[k]) } });
+    else await emitEvent(q, ctx, { type: 'deal.updated', aggregateType: 'deal', aggregateId: id, payload: { fields: allFields } });
   }
   return readDeal(q, ctx, id);
 });
@@ -210,24 +221,25 @@ const ACCOUNT_LABELS = { industry: '業種', website: 'Webサイト', phone: '�
 const accountText = (k: keyof typeof ACCOUNT_LIMITS, v: unknown) => text(v ?? '', ACCOUNT_LABELS[k], ACCOUNT_LIMITS[k], false);
 
 export const createAccount = (db: Db, ctx: Ctx, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'account.create', objectType: 'account' }, async (q) => {
-  const b = only(body, ['name', 'industry', 'website', 'phone', 'address', 'description', 'ownerId']);
+  const b = only(body, ['name', 'industry', 'website', 'phone', 'address', 'description', 'ownerId', 'custom']);
   const allowed = new Set(assertAllowed(ctx, 'Account', 'create'));
   for (const apiKey of Object.keys(ACCOUNT_API_TO_DB)) {
     if (b[apiKey] !== undefined && !allowed.has(ACCOUNT_API_TO_DB[apiKey])) throw new HttpError(422, 'この項目を指定する権限がありません。', 'FIELD_NOT_ALLOWED');
   }
   const ownerId = b.ownerId === undefined ? ctx.userId : uuid(b.ownerId, '担当者');
   await assertAssignable(q, ctx, ownerId);
+  const customJson = JSON.stringify(normalizeCustomValues(await customFieldDefs(q, ctx.tenantId, 'account'), b.custom ?? {}, {}, { partial: false }));
   const row = (await q(
-    `insert into rock.account (tenant_id, owner_id, name, industry, website, phone, address, description) values ($1, $2, $3, $4, $5, $6, $7, $8)
-       returning id, name, industry, website, phone, address, description, owner_id, version, created_at`,
-    [ctx.tenantId, ownerId, text(b.name, '取引先名', 100), accountText('industry', b.industry), accountText('website', b.website), accountText('phone', b.phone), accountText('address', b.address), accountText('description', b.description)])).rows[0];
+    `insert into rock.account (tenant_id, owner_id, name, industry, website, phone, address, description, custom) values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)
+       returning id, name, industry, website, phone, address, description, owner_id, custom, version, created_at`,
+    [ctx.tenantId, ownerId, text(b.name, '取引先名', 100), accountText('industry', b.industry), accountText('website', b.website), accountText('phone', b.phone), accountText('address', b.address), accountText('description', b.description), customJson])).rows[0];
   await recordAudit(q, ctx, { action: 'account.create', objectType: 'account', objectId: row.id });
   await emitEvent(q, ctx, { type: 'account.created', aggregateType: 'account', aggregateId: row.id, payload: { name: row.name } });
   return row;
 });
 
 export const updateAccount = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'account.update', objectType: 'account', objectId: id }, async (q) => {
-  const b = only(body, ['version', 'name', 'industry', 'website', 'phone', 'address', 'description', 'ownerId']);
+  const b = only(body, ['version', 'name', 'industry', 'website', 'phone', 'address', 'description', 'ownerId', 'custom']);
   if (!UUID.test(id)) throw new HttpError(404, '取引先が見つかりません。');
   const cur = (await q('select *, owner_id in (select user_id from rock.visible_users($1, $2)) as can_edit from rock.account where id = $3 and tenant_id = $1 and archived_at is null for update', P(ctx, id))).rows[0];
   if (!cur) throw new HttpError(404, '取引先が見つかりません。');
@@ -241,17 +253,24 @@ export const updateAccount = (db: Db, ctx: Ctx, id: string, body: unknown) => wr
   if (b.address !== undefined) raw.address = accountText('address', b.address);
   if (b.description !== undefined) raw.description = accountText('description', b.description);
   if (b.ownerId !== undefined) raw.owner_id = uuid(b.ownerId, '担当者');
+  let nextCustomJson = JSON.stringify(cur.custom ?? {});
+  let customChanged = false;
+  if (b.custom !== undefined) {
+    const normalized = normalizeCustomValues(await customFieldDefs(q, ctx.tenantId, 'account'), b.custom, cur.custom ?? {}, { partial: true });
+    nextCustomJson = JSON.stringify(normalized);
+    customChanged = nextCustomJson !== JSON.stringify(cur.custom ?? {});
+  }
   let checked: Record<string, unknown> = {};
   if (Object.keys(raw).length) checked = validatePatch(ctx, 'Account', cur, raw);
   else assertAllowed(ctx, 'Account', 'update', cur);
   const next: Record<string, any> = { ...cur };
   for (const [k, val] of Object.entries(checked)) next[k] = val;
   if (next.owner_id !== cur.owner_id) await assertAssignable(q, ctx, next.owner_id);
-  const changed = Object.keys(checked).filter((k) => next[k] !== cur[k]);
+  const changed = [...Object.keys(checked).filter((k) => next[k] !== cur[k]), ...(customChanged ? ['custom'] : [])];
   const row = (await q(
-    `update rock.account set name = $2, industry = $3, website = $4, phone = $5, address = $6, description = $7, owner_id = $8, version = version + 1, updated_at = now()
-      where id = $1 returning id, name, industry, website, phone, address, description, owner_id, version, updated_at`,
-    [id, next.name, next.industry, next.website, next.phone, next.address, next.description, next.owner_id])).rows[0];
+    `update rock.account set name = $2, industry = $3, website = $4, phone = $5, address = $6, description = $7, owner_id = $8, custom = $9::jsonb, version = version + 1, updated_at = now()
+      where id = $1 returning id, name, industry, website, phone, address, description, owner_id, custom, version, updated_at`,
+    [id, next.name, next.industry, next.website, next.phone, next.address, next.description, next.owner_id, nextCustomJson])).rowCount ? (await q('select id, name, industry, website, phone, address, description, owner_id, custom, version, updated_at from rock.account where id = $1', [id])).rows[0] : undefined;
   await recordAudit(q, ctx, { action: 'account.update', objectType: 'account', objectId: id, detail: { fields: changed } });
   await emitEvent(q, ctx, { type: 'account.updated', aggregateType: 'account', aggregateId: id, payload: { fields: changed } });
   return row;

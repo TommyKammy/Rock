@@ -7,6 +7,7 @@ import type { AppEnv } from '../env.ts';
 import { readJson, requireId } from '../http.ts';
 import { STAGES } from '../usecases.ts';
 import { amount, bad, email, oneOf, only, optionalDay, text, uuid } from '../validation.ts';
+import { customFieldDefs, normalizeCustomValues } from './admin.ts';
 
 // Leads (見込み客) and their idempotent conversion into an account, a contact and a deal.
 // Layer 2 (which leads exist for this caller) is enforced by the owner predicate in every query.
@@ -26,7 +27,7 @@ const LEAD_FROM = `rock.lead l
   join rock.app_user u on u.id = l.owner_id and u.tenant_id = l.tenant_id`;
 const LEAD_VISIBLE = `l.tenant_id = $1 and l.owner_id in (select user_id from rock.visible_users($1, $2))`;
 
-const CREATE_KEYS = ['companyName', 'contactName', 'title', 'email', 'phone', 'source', 'status', 'estimatedAmount', 'notes', 'ownerId'];
+const CREATE_KEYS = ['companyName', 'contactName', 'title', 'email', 'phone', 'source', 'status', 'estimatedAmount', 'notes', 'ownerId', 'custom'];
 const PATCH_KEYS = ['version', ...CREATE_KEYS];
 const CONVERT_KEYS = ['dealName', 'amount', 'closeDate', 'stage'];
 
@@ -106,11 +107,12 @@ export async function createLead(db: Db, ctx: Ctx, body: unknown): Promise<Recor
     const notes = text(b.notes ?? '', 'メモ', 4000, false);
     const ownerId = b.ownerId === undefined ? ctx.userId : uuid(b.ownerId, '担当者');
     await assertAssignable(q, ctx, ownerId);
+    const customJson = JSON.stringify(normalizeCustomValues(await customFieldDefs(q, ctx.tenantId, 'lead'), b.custom ?? {}, {}, { partial: false }));
 
     const inserted = await q(
-      `insert into rock.lead (tenant_id, company_name, contact_name, title, email, phone, source, status, estimated_amount, notes, owner_id)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) returning id`,
-      [ctx.tenantId, companyName, contactName, title, emailValue, phone, source, status, estimatedAmount, notes, ownerId],
+      `insert into rock.lead (tenant_id, company_name, contact_name, title, email, phone, source, status, estimated_amount, notes, owner_id, custom)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb) returning id`,
+      [ctx.tenantId, companyName, contactName, title, emailValue, phone, source, status, estimatedAmount, notes, ownerId, customJson],
     );
     const id = inserted.rows[0].id as string;
     await recordAudit(q, ctx, { action: 'lead.create', objectType: 'lead', objectId: id, detail: { source, status, ownerId } });
@@ -138,6 +140,13 @@ export async function updateLead(db: Db, ctx: Ctx, rawId: string, body: unknown)
     if (b.estimatedAmount !== undefined) raw.estimated_amount = amount(b.estimatedAmount);
     if (b.notes !== undefined) raw.notes = text(b.notes, 'メモ', 4000, false);
     if (b.ownerId !== undefined) raw.owner_id = uuid(b.ownerId, '担当者');
+    let nextCustomJson = JSON.stringify(cur.custom ?? {});
+    let customChanged = false;
+    if (b.custom !== undefined) {
+      const normalized = normalizeCustomValues(await customFieldDefs(q, ctx.tenantId, 'lead'), b.custom, cur.custom ?? {}, { partial: true });
+      nextCustomJson = JSON.stringify(normalized);
+      customChanged = nextCustomJson !== JSON.stringify(cur.custom ?? {});
+    }
 
     // validatePatch refuses an empty raw object, so a version-only update only asks AccessKit to confirm the action.
     let checked: Record<string, unknown>;
@@ -151,14 +160,14 @@ export async function updateLead(db: Db, ctx: Ctx, rawId: string, body: unknown)
     if (checked.status === 'converted') throw bad('リードの状態を直接「コンバート済み」に変更することはできません。');
     if (next.owner_id !== cur.owner_id) await assertAssignable(q, ctx, next.owner_id);
 
-    const changed = Object.keys(checked).filter((k) => next[k] !== cur[k]);
+    const changed = [...Object.keys(checked).filter((k) => next[k] !== cur[k]), ...(customChanged ? ['custom'] : [])];
     await q(
       `update rock.lead
           set company_name = $2, contact_name = $3, title = $4, email = $5, phone = $6, source = $7, status = $8,
-              estimated_amount = $9, notes = $10, owner_id = $11, version = version + 1, updated_at = now(), touched_at = now()
+              estimated_amount = $9, notes = $10, owner_id = $11, custom = $13::jsonb, version = version + 1, updated_at = now(), touched_at = now()
         where id = $1 and tenant_id = $12`,
       [id, next.company_name, next.contact_name, next.title, next.email, next.phone, next.source, next.status,
-        next.estimated_amount, next.notes, next.owner_id, ctx.tenantId],
+        next.estimated_amount, next.notes, next.owner_id, ctx.tenantId, nextCustomJson],
     );
     await recordAudit(q, ctx, { action: 'lead.update', objectType: 'lead', objectId: id, detail: { fields: changed } });
     await emitEvent(q, ctx, { type: 'lead.updated', aggregateType: 'lead', aggregateId: id, payload: { fields: changed } });

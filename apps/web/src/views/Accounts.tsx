@@ -6,6 +6,7 @@ import { ago, money } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { Avatar, Badge, Button, CloseButton, Empty, Field, FormFooter, Loading, Modal, SearchBox, Stale, cardClass, formOk, inputClass, table } from '@/ui/kit';
 import { AccountDrawer } from './AccountDrawer';
+import { CustomFields, type CustomDef, customFromForm } from '@/ui/CustomFields';
 
 export function Accounts({ rev, changed, say, open }: ViewProps) {
   const { data, error, reload } = useData<Account[]>('/accounts');
@@ -42,10 +43,12 @@ export function Accounts({ rev, changed, say, open }: ViewProps) {
 }
 
 export function AccountForm({ account, onClose, onSaved }: { account: Account | null; onClose: () => void; onSaved: (name: string, id: string) => void }) {
+  const { data: defs } = useData<CustomDef[]>('/custom-fields?objectType=account');
   const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
   const submit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault(); e.stopPropagation(); const f = e.currentTarget; if (!formOk(f)) return;
-    const v = new FormData(f); const body = { name: v.get('name'), industry: v.get('industry'), website: v.get('website'), phone: v.get('phone'), address: v.get('address'), description: v.get('description') };
+    const v = new FormData(f); const body: Record<string, unknown> = { name: v.get('name'), industry: v.get('industry'), website: v.get('website'), phone: v.get('phone'), address: v.get('address'), description: v.get('description') };
+    const custom = customFromForm(defs, v); if (custom !== undefined) body.custom = custom;
     setBusy(true); setError('');
     try { const r = await (account ? api<{ id: string; name: string }>('PATCH', `/accounts/${account.id}`, { ...body, version: account.version }) : api<{ id: string; name: string }>('POST', '/accounts', body)); onSaved(r.name, r.id); }
     catch (x) { setError((x as Error).message); setBusy(false); }
@@ -62,6 +65,7 @@ export function AccountForm({ account, onClose, onSaved }: { account: Account | 
           <Field label="電話番号（任意）">{(p) => <input {...p} name="phone" maxLength={40} defaultValue={account?.phone} placeholder="03-0000-0000" className={inputClass} />}</Field>
           <div className="sm:col-span-2"><Field label="所在地（任意）">{(p) => <input {...p} name="address" maxLength={300} defaultValue={account?.address} className={inputClass} />}</Field></div>
           <div className="sm:col-span-2"><Field label="説明（任意）">{(p) => <textarea {...p} name="description" maxLength={4000} rows={2} defaultValue={account?.description} className={`${inputClass} block h-auto resize-y py-2 leading-5`} />}</Field></div>
+          <CustomFields defs={defs} current={account?.custom} />
         </div>
         <FormFooter error={error} busy={busy} submit="保存" onCancel={onClose} />
       </form>

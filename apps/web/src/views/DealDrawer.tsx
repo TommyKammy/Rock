@@ -6,6 +6,7 @@ import { cn } from '@/lib/utils';
 import { Avatar, Badge, Button, CloseButton, Field, Modal, Segments, formOk, inputClass } from '@/ui/kit';
 import { TimelineFeed } from '@/ui/TimelineFeed';
 import { DocumentsDialog } from '@/ui/DocumentsDialog';
+import { CustomFields, type CustomDef, customFromForm } from '@/ui/CustomFields';
 
 const NOTE = { note: ['メモ', StickyNote], call: ['電話', Phone], meeting: ['面談', Users], email: ['メール', Mail] } as const;
 type ContactRow = { id: string; name: string; title: string; department: string; email: string; phone: string };
@@ -17,10 +18,12 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
   const [contacts, setContacts] = useState<ContactRow[]>([]);
   const [feedRev, setFeedRev] = useState(0);
   const [showDocs, setShowDocs] = useState(false);
+  const [defs, setDefs] = useState<CustomDef[] | null>(null);
   const form = useRef<HTMLFormElement>(null);
   const load = () => api<DealDetail>('GET', `/deals/${id}`).then((d) => {
     setDeal(d); setFresh((x) => x + 1);
     api<ContactRow[]>('GET', `/contacts?accountId=${d.account_id}`).then(setContacts, () => setContacts([]));
+    api<CustomDef[]>('GET', '/custom-fields?objectType=deal').then(setDefs, () => setDefs([]));
   }, (e) => setError(e.message));
   useEffect(() => { void load(); }, []);
 
@@ -34,6 +37,14 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
     put('primaryContactId', (v.get('primaryContactId') || null), deal.primary_contact_id);
     if (deal.management_note !== undefined && v.has('managementNote')) put('managementNote', String(v.get('managementNote') ?? '').trim(), deal.management_note);
     if (v.get('ownerId')) put('ownerId', v.get('ownerId'), deal.owner_id);
+    const custom = customFromForm(defs, v);
+    if (custom !== undefined) {
+      const activeKeys = (defs ?? []).filter((x) => x.active).map((x) => x.key);
+      const canonical = (o: Record<string, unknown>) => JSON.stringify(Object.fromEntries(Object.entries(o).sort(([a], [b]) => a.localeCompare(b))));
+      const cleaned = Object.fromEntries(Object.entries(custom).filter(([, val]) => val !== null && val !== ''));
+      const baseline = Object.fromEntries(activeKeys.map((k) => [k, deal.custom?.[k]]).filter(([, val]) => val !== undefined));
+      if (canonical(cleaned) !== canonical(baseline)) out.custom = custom;
+    }
     return out;
   };
   const unsaved = () => Object.keys(edits()).length > 0 || note.trim() !== '';
@@ -96,6 +107,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
               <div className={me.isManager ? '' : 'col-span-2'}><Field label="主な担当者（任意）">{(p) => <select {...p} name="primaryContactId" defaultValue={deal.primary_contact_id ?? ''} className={inputClass}><option value="">未設定</option>{contacts.map((c) => <option key={c.id} value={c.id}>{c.name}{c.title ? `（${c.title}）` : ''}</option>)}</select>}</Field></div>
               <div className={me.isManager ? '' : 'col-span-2'}><Field label="失注理由（失注のときは必須）">{(p) => <input {...p} name="lostReason" maxLength={500} defaultValue={deal.lost_reason} placeholder="例：競合が価格面で優位だった" className={inputClass} />}</Field></div>
               {deal.management_note !== undefined && <div className="col-span-2"><Field label="上長メモ（上長だけが読み書きできます）">{(p) => <textarea {...p} name="managementNote" rows={2} maxLength={1000} defaultValue={deal.management_note} placeholder="上長向けの内部メモ" className={`${inputClass} block h-auto resize-y py-2 leading-5`} />}</Field></div>}
+              <CustomFields defs={defs} current={deal.custom} />
               <div className="col-span-2 flex justify-end"><Button type="submit" variant="primary" disabled={busy}>変更を保存</Button></div>
             </form>
 

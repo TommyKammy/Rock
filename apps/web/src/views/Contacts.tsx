@@ -5,6 +5,7 @@ import { type Account, type Me, api, useData } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { Avatar, Badge, Button, CloseButton, Empty, Field, FormFooter, Loading, Modal, SearchBox, Stale, cardClass, formOk, inputClass, selectClass, table } from '@/ui/kit';
 import { AccountDrawer } from './AccountDrawer';
+import { CustomFields, type CustomDef, customFromForm } from '@/ui/CustomFields';
 
 export type Contact = {
   id: string; account_id: string; account_name: string; owner_id: string; owner_name: string;
@@ -125,6 +126,7 @@ export function ContactForm({ contact, accounts, defaultAccountId, me, onClose, 
   onClose: () => void; onSaved: (saved: Contact, created: boolean) => void;
 }) {
   const [account, setAccount] = useState(contact?.account_id ?? defaultAccountId ?? '');
+  const { data: defs } = useData<CustomDef[]>('/custom-fields?objectType=contact');
   const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
   const isEdit = Boolean(contact);
   const title = isEdit ? '担当者を編集' : '担当者を追加';
@@ -138,6 +140,7 @@ export function ContactForm({ contact, accounts, defaultAccountId, me, onClose, 
       isPrimary: v.get('isPrimary') === 'on',
     };
     if (me.isManager) body.ownerId = String(v.get('ownerId') ?? '');
+    const custom = customFromForm(defs, v); if (custom !== undefined) body.custom = custom;
     setBusy(true); setError('');
     try {
       const saved = isEdit && contact
@@ -175,6 +178,7 @@ export function ContactForm({ contact, accounts, defaultAccountId, me, onClose, 
           <label className="flex items-center gap-2 self-end pb-2 text-[13px] font-medium text-fu-body">
             <input type="checkbox" name="isPrimary" defaultChecked={contact?.is_primary ?? false} className="size-4 accent-fu-accent" />主担当にする
           </label>
+          <CustomFields defs={defs} current={contact?.custom} />
         </div>
         <FormFooter error={error} busy={busy} submit={isEdit ? '保存' : '追加'} onCancel={onClose} />
       </form>

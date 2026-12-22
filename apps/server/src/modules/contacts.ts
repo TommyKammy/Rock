@@ -6,6 +6,7 @@ import { emitEvent, recordAudit, writeWithDeniedAudit } from '../audit.ts';
 import { assertAllowed, projectRow, validatePatch } from '../authz.ts';
 import { readJson, requireId } from '../http.ts';
 import { bad, bool, email, only, text, uuid } from '../validation.ts';
+import { customFieldDefs, normalizeCustomValues } from './admin.ts';
 
 // Contacts (取引先担当者) and account profile / archive use cases.
 // Layer 2: a contact (PII included) is visible only to its owner and the roles above that owner,
@@ -105,7 +106,7 @@ export const listContacts = (db: Db, ctx: Ctx, filter: { accountId?: string | nu
 export const getContact = (db: Db, ctx: Ctx, id: string) => db.read((q) => readContact(q, ctx, id));
 
 export const createContact = (db: Db, ctx: Ctx, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'contact.create', objectType: 'contact' }, async (q) => {
-  const b = only(body, ['name', 'accountId', 'title', 'department', 'email', 'phone', 'mobile', 'isPrimary', 'ownerId']);
+  const b = only(body, ['name', 'accountId', 'title', 'department', 'email', 'phone', 'mobile', 'isPrimary', 'ownerId', 'custom']);
   const allowed = new Set(assertAllowed(ctx, 'Contact', 'create'));
   for (const [apiKey, dbKey] of Object.entries(CONTACT_CREATE_API_TO_DB)) {
     if (b[apiKey] !== undefined && !allowed.has(dbKey)) throw new HttpError(422, 'この項目を指定する権限がありません。', 'FIELD_NOT_ALLOWED');
@@ -119,13 +120,14 @@ export const createContact = (db: Db, ctx: Ctx, body: unknown) => writeWithDenie
   const phone = text(b.phone ?? '', '電話番号', CONTACT_LIMITS.phone, false);
   const mobile = text(b.mobile ?? '', '携帯電話', CONTACT_LIMITS.mobile, false);
   const isPrimary = b.isPrimary === undefined ? false : bool(b.isPrimary, '主担当');
+  const customJson = JSON.stringify(normalizeCustomValues(await customFieldDefs(q, ctx.tenantId, 'contact'), b.custom ?? {}, {}, { partial: false }));
   if (b.ownerId !== undefined) await assertAssignable(q, ctx, ownerId);
   const account = (await q('select 1 from rock.account where id = $1 and tenant_id = $2 and archived_at is null', [accountId, ctx.tenantId])).rowCount;
   if (!account) throw bad('取引先を選んでください。');
   const id = (await q(
-    `insert into rock.contact (tenant_id, account_id, owner_id, name, title, department, email, phone, mobile, is_primary)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) returning id`,
-    [ctx.tenantId, accountId, ownerId, name, title, department, emailAddress, phone, mobile, isPrimary])).rows[0].id;
+    `insert into rock.contact (tenant_id, account_id, owner_id, name, title, department, email, phone, mobile, is_primary, custom)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb) returning id`,
+    [ctx.tenantId, accountId, ownerId, name, title, department, emailAddress, phone, mobile, isPrimary, customJson])).rows[0].id;
   await recordAudit(q, ctx, { action: 'contact.create', objectType: 'contact', objectId: id, detail: { accountId } });
   await emitEvent(q, ctx, { type: 'contact.created', aggregateType: 'contact', aggregateId: id, payload: { accountId, ownerId, isPrimary } });
   return readContact(q, ctx, id);
@@ -133,7 +135,7 @@ export const createContact = (db: Db, ctx: Ctx, body: unknown) => writeWithDenie
 
 export const updateContact = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'contact.update', objectType: 'contact', objectId: id }, async (q) => {
   const cur = await contactForUpdate(q, ctx, id);
-  const b = only(body, ['version', 'name', 'title', 'department', 'email', 'phone', 'mobile', 'isPrimary', 'ownerId']);
+  const b = only(body, ['version', 'name', 'title', 'department', 'email', 'phone', 'mobile', 'isPrimary', 'ownerId', 'custom']);
   if (b.version !== cur.version) throw new HttpError(409, STALE_VERSION);
   // Refuse fields the caller's role may not write before looking at their values (denied attempts are audited).
   const allowed = new Set(assertAllowed(ctx, 'Contact', 'update', cur));
@@ -149,18 +151,25 @@ export const updateContact = (db: Db, ctx: Ctx, id: string, body: unknown) => wr
   if (b.mobile !== undefined) raw.mobile = text(b.mobile ?? '', '携帯電話', CONTACT_LIMITS.mobile, false);
   if (b.isPrimary !== undefined) raw.is_primary = bool(b.isPrimary, '主担当');
   if (b.ownerId !== undefined) raw.owner_id = uuid(b.ownerId, '担当者');
+  let nextCustomJson = JSON.stringify(cur.custom ?? {});
+  let customChanged = false;
+  if (b.custom !== undefined) {
+    const normalized = normalizeCustomValues(await customFieldDefs(q, ctx.tenantId, 'contact'), b.custom, cur.custom ?? {}, { partial: true });
+    nextCustomJson = JSON.stringify(normalized);
+    customChanged = nextCustomJson !== JSON.stringify(cur.custom ?? {});
+  }
   // AccessKit: rep may not touch owner_id (FIELD_NOT_ALLOWED); managers/admins may. No raw fields is a plain action check.
   let checked: Record<string, unknown> = {};
   if (Object.keys(raw).length) checked = validatePatch(ctx, 'Contact', cur, raw);
   else assertAllowed(ctx, 'Contact', 'update', cur);
   const next: Record<string, any> = { ...cur, ...checked };
   if (checked.owner_id !== undefined && checked.owner_id !== cur.owner_id) await assertAssignable(q, ctx, String(checked.owner_id));
-  const changed = Object.keys(checked).filter((k) => next[k] !== cur[k]);
+  const changed = [...Object.keys(checked).filter((k) => next[k] !== cur[k]), ...(customChanged ? ['custom'] : [])];
   await q(
     `update rock.contact set name = $2, title = $3, department = $4, email = $5, phone = $6, mobile = $7,
-       is_primary = $8, owner_id = $9, version = version + 1, updated_at = now()
+       is_primary = $8, owner_id = $9, custom = $11::jsonb, version = version + 1, updated_at = now()
      where id = $1 and tenant_id = $10`,
-    [id, next.name, next.title, next.department, next.email, next.phone, next.mobile, next.is_primary, next.owner_id, ctx.tenantId]);
+    [id, next.name, next.title, next.department, next.email, next.phone, next.mobile, next.is_primary, next.owner_id, ctx.tenantId, nextCustomJson]);
   await recordAudit(q, ctx, { action: 'contact.update', objectType: 'contact', objectId: id, detail: { fields: changed } });
   await emitEvent(q, ctx, { type: 'contact.updated', aggregateType: 'contact', aggregateId: id, payload: { fields: changed, accountId: cur.account_id } });
   return readContact(q, ctx, id);

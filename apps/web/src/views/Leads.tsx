@@ -5,6 +5,7 @@ import { type Me, api, useData } from '@/lib/api';
 import { STAGES, money, stageLabel, when } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { Avatar, Badge, Button, CloseButton, Empty, Field, FormFooter, Loading, Modal, SearchBox, Stale, cardClass, formOk, inputClass, selectClass, table, type Tone } from '@/ui/kit';
+import { CustomFields, type CustomDef, customFromForm } from '@/ui/CustomFields';
 
 type LeadSource = 'web' | 'referral' | 'event' | 'outbound' | 'phone' | 'other';
 type LeadStatus = 'new' | 'working' | 'qualified' | 'unqualified' | 'converted';
@@ -126,6 +127,7 @@ export function Leads({ me, rev, changed, say, open }: ViewProps) {
 }
 
 function LeadForm({ lead, me, onClose, onSaved }: { lead: Lead | null; me: Me; onClose: () => void; onSaved: (lead: Lead, created: boolean) => void }) {
+  const { data: defs } = useData<CustomDef[]>('/custom-fields?objectType=lead');
   const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
   const submit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault(); e.stopPropagation(); const f = e.currentTarget; if (!formOk(f)) return;
@@ -136,6 +138,7 @@ function LeadForm({ lead, me, onClose, onSaved }: { lead: Lead | null; me: Me; o
       source: v.get('source'), status: v.get('status'), estimatedAmount: Math.round(amountMan * 10_000), notes: v.get('notes'),
     };
     if (me.isManager) body.ownerId = v.get('ownerId');
+    const custom = customFromForm(defs, v); if (custom !== undefined) body.custom = custom;
     setBusy(true); setError('');
     try {
       const saved = lead
@@ -162,6 +165,7 @@ function LeadForm({ lead, me, onClose, onSaved }: { lead: Lead | null; me: Me; o
             <Field label="営業担当">{(p) => <select {...p} name="ownerId" defaultValue={lead?.owner_id ?? me.user.id} className={inputClass}>{me.team.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}</select>}</Field>
           )}
           <div className="sm:col-span-2"><Field label="メモ（任意）">{(p) => <textarea {...p} name="notes" maxLength={4000} rows={3} defaultValue={lead?.notes} className={cn(inputClass, 'h-auto resize-y py-2')} />}</Field></div>
+          <CustomFields defs={defs} current={(lead as (Lead & { custom?: Record<string, unknown> }) | null)?.custom} />
           <p className="text-xs leading-5 text-fu-muted sm:col-span-2">「変換済み」への変更やコンバートは一覧の「変換」から行います。</p>
         </div>
         <FormFooter error={error} busy={busy} submit={lead ? '保存' : '追加'} onCancel={onClose} />

@@ -4,6 +4,7 @@ import { type Deal, type Me, api } from '@/lib/api';
 import { day, money, stageLabel } from '@/lib/format';
 import { Avatar, Badge, Button, CloseButton, Empty, Modal, Tile } from '@/ui/kit';
 import { DocumentsDialog } from '@/ui/DocumentsDialog';
+import type { CustomDef } from '@/ui/CustomFields';
 
 type ContactRow = { id: string; name: string; title: string; department: string; email: string; phone: string; mobile: string };
 type AccountDetail = {
@@ -15,12 +16,13 @@ type AccountDetail = {
 export function AccountDrawer({ accountId, open, onClose, onChanged, me }: { accountId: string; open: (id: string) => void; onClose: () => void; onChanged?: () => void; me?: Me }) {
   const [account, setAccount] = useState<AccountDetail>();
   const [deals, setDeals] = useState<Deal[]>([]);
+  const [defs, setDefs] = useState<CustomDef[]>([]);
   const [error, setError] = useState('');
   const [showDocs, setShowDocs] = useState(false);
   useEffect(() => {
     let live = true;
-    Promise.all([api<AccountDetail>('GET', `/accounts/${accountId}`), api<Deal[]>('GET', '/deals').catch(() => [] as Deal[])])
-      .then(([a, ds]) => { if (!live) return; setAccount(a); setDeals(ds.filter((d) => d.account_id === a.id)); }, (e) => { if (live) setError(e.message); });
+    Promise.all([api<AccountDetail>('GET', `/accounts/${accountId}`), api<Deal[]>('GET', '/deals').catch(() => [] as Deal[]), api<CustomDef[]>('GET', '/custom-fields?objectType=account').catch(() => [] as CustomDef[])])
+      .then(([a, ds, fs]) => { if (!live) return; setAccount(a); setDeals(ds.filter((d) => d.account_id === a.id)); setDefs(fs); }, (e) => { if (live) setError(e.message); });
     return () => { live = false; };
   }, [accountId]);
   const a = account;
@@ -46,6 +48,7 @@ export function AccountDrawer({ accountId, open, onClose, onChanged, me }: { acc
               <div className="rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-3"><dt className="text-xs text-fu-muted">基本情報</dt><dd className="mt-0.5 text-xs leading-5 text-fu-body">{a.website && <span className="flex items-center gap-1.5"><ExternalLink className="size-3" />{a.website}</span>}{a.phone && <span className="flex items-center gap-1.5"><Phone className="size-3" />{a.phone}</span>}{a.address && <span>{a.address}</span>}{!a.website && !a.phone && !a.address && <span className="text-fu-muted">未登録</span>}</dd></div>
             </dl>
             {a.description && <p className="mt-3 rounded-fu-md bg-fu-sunken px-3 py-2 text-[13px] leading-5 whitespace-pre-wrap">{a.description}</p>}
+            {defs.filter((d) => d.active && a.custom?.[d.key] !== undefined).length > 0 && <dl className="mt-3 grid grid-cols-2 gap-2 rounded-fu-md border border-fu-line px-3 py-2">{defs.filter((d) => d.active && a.custom?.[d.key] !== undefined).map((d) => { const v = a.custom?.[d.key]; return <div key={d.key}><dt className="text-xs text-fu-muted">{d.label}</dt><dd className="mt-0.5 text-[13px]">{typeof v === 'boolean' ? (v ? 'はい' : 'いいえ') : String(v)}</dd></div>; })}</dl>}
 
             <h3 className="mt-5 flex items-center gap-2 text-sm font-medium"><UsersRound className="size-4" />担当者 <span className="text-xs font-normal text-fu-muted">{a.contacts.length}名（自分に見える範囲）</span></h3>
             {a.contacts.length === 0 ? <div className="mt-2"><Empty>この取引先に、あなたが閲覧できる担当者は登録されていません。</Empty></div> : (

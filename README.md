@@ -5,22 +5,22 @@
 *Rock is a small CRM/SFA experiment (UI and docs in Japanese). It runs on synthetic data only by default and is not production-hardened.*
 
 > [!WARNING]
-> **合成データ専用です。既定の `dev` 認証は、ブラウザが名乗った利用者をそのまま信じる仮のログインです。** `ROCK_AUTH_MODE=sso` で OIDC / SAML の本物のセッション認証と SCIM プロビジョニングを使えますが、まだ本番運用向けではありません（SAML 暗号化 Assertion 未対応、SSO は単一テナント、監査の追記専用 DB ロール未分離など）。実際の顧客データを入れたり、ネットワークに公開したりしないでください。サーバーは 127.0.0.1 で待ち受けます。
+ > **合成データ専用です。既定の `dev` 認証は、ブラウザが名乗った利用者をそのまま信じる仮のログインです。** `ROCK_AUTH_MODE=sso` で OIDC / SAML のセッション認証と SCIM プロビジョニングを使え、Phase 0 の土台改善（版付き DB 移行、実行時ロール分離、テナント RLS、監査の追記専用化、本番設定ガード、バックアップ/復元手順）を追加しました。ただし実顧客データの投入は、実 IdP での通し確認、クラウド環境での運用検証、オフサイトバックアップ、元の仮説の検証を終えるまで行わないでください（[docs/operations.md](docs/operations.md)）。`ROCK_ENV=production` では `dev` 認証の起動を拒否します。
 
 ## できること
 
 - **案件の状況・ボード・商談一覧・予測**：停滞・期限超過・加重予測（ステージ確率）、月別／担当者別の見込み、予測スナップショット
-- **商談**：次の一手、金額、完了予定日、担当者、主な担当者、失注理由、上長メモ（上長だけが読み書き）。変更はすべて経緯に残る
+ - **商談**：次の一手、金額、完了予定日、担当者、主な担当者、失注理由、上長メモ（上長だけが読み書き）。変更はすべて経緯に残る。停滞は最終顧客接点（電話・面談・メールの活動または該当タスク完了）から14日で判定し、管理編集や社内メモでは解除しない
 - **取引先・担当者**：取引先のプロフィール（Web、電話、住所、説明、従業員数などのカスタム項目）、担当者名簿、取引先詳細ドロワー、アーカイブ
-- **リード**：見込み客の評価・検索、取引先＋担当者＋商談への1トランザクション変換（再送しても重複しない）
-- **タスク**：ToDo・電話・打合せ・メール。完了すると商談の活動履歴に残り、停滞を解除する
+ - **リード**：見込み客の評価・検索、取引先＋担当者＋商談への1トランザクション変換（再送しても重複しない）。既存の取引先・担当者を選んで再利用でき、重複作成を防ぐ
+ - **タスク**：ToDo・電話・打合せ・メール。完了すると商談の活動履歴に残る。電話・打合せ・メールは顧客接点として停滞を解除し、社内 ToDo は解除しない
 - **見積（CPQ-lite）**：商品カタログ、スナップショット定価、明細、値引き率・金額のサーバー計算。基準（既定10%）を超える値引きや自由明細は上長承認が必要
 - **活動と議事録**：[TimelineKit](https://github.com/TommyKammy/TimelineKit) の活動フィード、[Nobita](https://github.com/TommyKammy/Nobita) のリッチ文書エディタによる議事録
-- **権限**：[AccessKit](https://github.com/TommyKammy/AccessKit) による層①の機能・項目権限（部下に上長メモを見せない）と、SQL の可視範囲（層②）
-- **設定・管理**：カスタム項目の定義、監査ログ、利用者一覧、CSV エクスポート（商談・取引先・担当者・リード・見積）とリード CSV 取込
+ - **権限・監査・テナント分離**：[AccessKit](https://github.com/TommyKammy/AccessKit) による層①の機能・項目権限（部下に上長メモを見せない）と SQL の可視範囲（層②）。HTTP アプリは非所有者ロール `rock_app` で接続し、業務22表に PostgreSQL のテナント RLS、監査テーブルは追記専用（権限剥奪＋トリガー）
+ - **設定・管理・検索**：カスタム項目の定義、監査ログ、利用者一覧、CSV エクスポート（商談・取引先・担当者・リード・見積）とリード CSV 取込、横断検索（ヘッダーの「検索」から商談・取引先・担当者・リードを検索）
 - **ID 連携**：OIDC（Authorization Code + PKCE）、SAML（SP-initiated）、SCIM 2.0 Users / Groups（[mock-idp](https://github.com/ssojet/mock-idp) で検証）
 
-自作 OSS の組み込み方、API、デモ手順、制限は [docs/oss-integration.md](docs/oss-integration.md)、権限は [docs/access-control.md](docs/access-control.md)、認証・SCIM は [docs/identity.md](docs/identity.md) にあります。仮説と割り切りは [docs/mvp.md](docs/mvp.md) です。
+ 自作 OSS の組み込み方、API、デモ手順、制限は [docs/oss-integration.md](docs/oss-integration.md)、権限は [docs/access-control.md](docs/access-control.md)、認証・SCIM は [docs/identity.md](docs/identity.md)、移行・本番設定・バックアップ/復元は [docs/operations.md](docs/operations.md) にあります。仮説と割り切りは [docs/mvp.md](docs/mvp.md) です。
 
 ## 起動
 
@@ -32,6 +32,8 @@ mise trust && mise install
 ```
 
 http://127.0.0.1:8790 を開き、使う人を選びます（`dev` モード）。初回だけ、データベース（PostgreSQL のコンテナ `rock-mvp-pg`）と合成データを作ります。
+
+すでに DB がある場合は、起動時に `pnpm db:setup` が未適用の移行だけを適用します（データは保持）。実行時は最小権限ロール `rock_app` で接続し、所有者資格情報は移行・テスト時だけ使います。手動で移行だけ適用する場合は `pnpm db:migrate` です。
 
 ### SSO / SCIM を使う
 
@@ -61,9 +63,12 @@ node apps/server/src/main.ts
 | 画面を編集しながら確認（サーバーは別に起動） | `pnpm dev:web` |
 | データベースだけ起動 | `./scripts/db.sh` |
 | 合成データを初期状態に戻す（入力した内容は消えます） | `pnpm db:reset` |
+| 既存 DB に未適用の移行だけ適用 | `pnpm db:migrate` |
+| バックアップ作成（既定 `.local/backups`） | `./scripts/backup.sh` |
+| バックアップ復元（訓練は検証用 DB へ） | `./scripts/restore.sh <backup.dump> rock_mvp_test_restore_check` |
 | mock-idp を起動（ID 連携テスト用） | `docker run --rm -d --name rock-mock-idp -p 127.0.0.1:7070:7070 --add-host=host.docker.internal:host-gateway -e MOCKIDP_BASE_URL=http://127.0.0.1:7070 ghcr.io/ssojet/mock-idp@sha256:d92068e81b94fe465953dc198080ce9005a53518a3e1637bb953349deab76f14` |
 
-`pnpm test` は `apps/server/test/*.test.ts` を順に実行します（133 テスト）。OIDC / SAML / SCIM のテストは `127.0.0.1:7070` の mock-idp に接続します。Docker Desktop では mock-idp コンテナからホストの SCIM 受信サーバーへ `host.docker.internal` で届くよう `--add-host=host.docker.internal:host-gateway` を付けます。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）でも同じイメージを digest 固定でサービスとして起動します。
+ `pnpm test` は `packages/db/test/*.test.ts`（移行・RLS・監査追記専用の5テスト）と `apps/server/test/*.test.ts`（140テスト）を順に実行します（合計 **145テスト**）。OIDC / SAML / SCIM のテストは `127.0.0.1:7070` の mock-idp に接続します。Docker Desktop では mock-idp コンテナからホストの SCIM 受信サーバーへ `host.docker.internal` で届くよう `--add-host=host.docker.internal:host-gateway` を付けます。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）でも同じイメージを digest 固定でサービスとして起動します。
 
 mise をシェルで有効にしていない場合は、`pnpm` の前に `mise exec --` を付けます。テストを並列で走らせる場合は `ROCK_DB=rock_mvp_test_<slug>` を指定すると専用 DB を使えます。
 
@@ -71,19 +76,20 @@ mise をシェルで有効にしていない場合は、`pnpm` の前に `mise e
 
 | 場所 | 中身 |
 |---|---|
-| `apps/server` | API（Hono）。`src/usecases.ts`（商談・取引先）、`src/modules/*`（担当者・リード・タスク・商品/見積・文書・タイムライン・予測・管理・認証・SCIM）、`src/authz.ts`（AccessKit 層①）、`src/draflow.ts`（Draflow 承認） |
-| `apps/web` | 画面（React、Tailwind CSS、Loopo のデザイントークン）。`src/views/*`、`src/ui/{TimelineFeed,NobitaEditor,DocumentsDialog,CustomFields}.tsx` |
-| `packages/db` | 表の定義・RLS なしの `tenant_id` 分離、`visible_users` 関数、合成データ |
+ | `apps/server` | API（Hono）。`src/usecases.ts`（商談・取引先）、`src/modules/*`（担当者・リード・タスク・商品/見積・文書・タイムライン・予測・管理・認証・SCIM）、`src/authz.ts`（AccessKit 層①）、`src/draflow.ts`（Draflow 承認）、`src/runtime-config.ts`（本番起動ガード） |
+ | `apps/web` | 画面（React、Tailwind CSS、Loopo のデザイントークン）。`src/views/*`、`src/ui/{TimelineFeed,NobitaEditor,DocumentsDialog,CustomFields,GlobalSearch}.tsx` |
+ | `packages/db` | 凍結ベースライン `schema.sql` と番号付き移行 `migrations/*.sql`、移行ランナー、`rock_app` 最小権限、テナント RLS、追記専用監査、`visible_users` 関数、合成データ |
 | `vendor` | AccessKit / TimelineKit / Nobita / Draflow のビルド成果物・ライセンス・SHA-256（[vendor/README.md](vendor/README.md)、[vendor/draflow/README.md](vendor/draflow/README.md)） |
-| `docs` | 仮説、権限、ID 連携、OSS 組み込み、残リスク |
-| `scripts` | 起動 |
+ | `docs` | 仮説、権限、ID 連携、OSS 組み込み、運用（移行・バックアップ/復元）、残リスク |
+ | `scripts` | 起動、DB 起動、バックアップ（`backup.sh`）、復元（`restore.sh`） |
 
 ## 主な割り切り（詳細は各ドキュメント）
 
-- 既定の `dev` 認証は仮ログイン。本番・公開には `sso` と HTTPS が必須。
+ - 既定の `dev` 認証は仮ログイン。本番・公開には `sso` と HTTPS が必須で、`ROCK_ENV=production` では設定不備や `dev` 認証を起動時に拒否。
 - `outbox_event` は記録のみで、配送ワーカー（pg-boss 等）は未実装。
-- 監査ログはアプリから追記のみだが、DB ロール分離による追記専用保証はない。
-- 行レベルセキュリティ（RLS）は未実装。テナント分離は `tenant_id` 条件。
+ - 監査ログは `rock_app` の UPDATE/DELETE/TRUNCATE 権限剥奪＋トリガーで追記専用。ただし同一テナント内の権限変更と読み取りの直列化（固定 epoch）や監査の完全網羅性・改ざん検知は未実装。
+ - テナント RLS は業務22表に適用（コンテキストなしは0行、越境書込み拒否）。ログイン解決用の `tenant` / `sales_role` / `app_user` はディレクトリ表として対象外で、アプリ層のテナント条件に依存。
+ - 限定パイロット前の残課題：実 IdP でのブラウザ E2E、クラウド環境での TLS/リバースプロキシ/監視、オフサイトバックアップ自動化、未実施の仮説検証、ペネトレーションテスト。詳細は [docs/operations.md](docs/operations.md)。
 - Draflow の既定台帳は SQLite。複数インスタンス運用では PostgreSQL 台帳を推奨。
 - カスタム項目・検索・CSV 取込・監査 API・SSO は本バージョンで追加したが、本番向けの総合的な監査・ペネトレーションテストは未実施。
 

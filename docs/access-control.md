@@ -238,7 +238,7 @@ HTTP /api/*
 - 成功時: `recordAudit(q, ...)` と `emitEvent(q, ...)` は業務 `UPDATE`/`INSERT` と同じ `db.write` トランザクション内で実行され、commit と一致する。監査 detail は項目名・変更 field 名・stage 等の限定情報で、金額などの値そのものは入れない（既存の `deal_event` 側に履歴値がある）。
 - 拒否時: `writeWithDeniedAudit(db, actor, meta, fn)` が `db.write(fn)` の例外を受け、`error.code` が `DENIAL_CODES`（`NO_GRANT`, `FIELD_NOT_ALLOWED`, `UNKNOWN_FIELD`, `INVALID_VALUE`, `STALE_CONTEXT`, `INACTIVE`, `ACCESSKIT_ERROR`）に含まれる場合、rollback 済みの業務 Tx とは別に `recordDenied` → `db.write(recordAudit(... outcome:'denied', detail:{reason: code}))` を実行する。レスポンスは元の 403/422 のまま。
 - 記録例: `deal.update`/`account.update` 拒否は `object_id` に対象 ID、`account.create`/`deal.create` 拒否は `object_id=''`（作成前のため）、`detail.reason='FIELD_NOT_ALLOWED'`。テスト `access-policy.test.ts` は拒否監査が業務 Tx の rollback 後も残り、成功監査・outbox が増えず、拒否 detail に試行値が入らないことを確認する。
-- **限界**: `writeWithDeniedAudit` は `code` 付きの `HttpError` だけを拾う。`validation.ts` の `bad()`（ドメイン検証エラー）や `only()` の未知キーは `code` なしのため拒否監査に残らない。`recordDenied` は監査 INSERT の失敗を `console.error` して握りつぶす（best-effort）であり、監査成功を応答の前提にはしていない。`audit_event` への UPDATE/DELETE を DB ロールで禁止する分離も未設定（ローカル合成 DB）。
+- **限界**: `writeWithDeniedAudit` は `code` 付きの `HttpError` だけを拾う。`validation.ts` の `bad()`（ドメイン検証エラー）や `only()` の未知キーは `code` なしのため拒否監査に残らない。`recordDenied` は監査 INSERT の失敗を `console.error` して握りつぶす（best-effort）であり、監査成功を応答の前提にはしていない。Phase 0（2026-12-23）で `rock_app` の UPDATE/DELETE/TRUNCATE 権限を剥奪し、所有者にも適用される追記専用トリガーを追加済み（本章末尾の Phase 0 追記参照）。拒否監査の best-effort とコード付きエラーのみが対象という限界は残る。
 
 ---
 
@@ -259,7 +259,7 @@ ADR-0002 の完全形（二層認可の責務分界、不変ポリシー revisio
 | R4 返却確定点の再確認 | 読取結果を返す直前に権限取消・行版変更を再確認し、取消済みなら破棄（最終確認） | 読取は `REPEATABLE READ, READ ONLY` のスナップショットで行い、返却直前の再認可・epoch/版再確認はない。`enforceRead` の `finalCheck` も未使用 | 読取中にロール変更や所有者変更が commit しても、古い権限の結果が返る残余窓がある |
 | epoch / change_seq / revocation | tenant policy epoch + principal epoch、権限・共有変更で失効、STALE_CONTEXT、trigger/advisory lock で構造変更と直列化（R6/R7） | `EPOCH = 'rock-access-v1'` 固定。`resolveUser` / `resolveSession` は毎リクエスト DB を読むが epoch は変わらない（セッション失効は認証段階では効くが、認可済みリクエストの途中失効はない）。AccessKit の `STALE_CONTEXT` 分岐は通常到達不能。`compilePolicy` はキャッシュされたまま | 権限取消・ロール変更・構造変更の即時失効はない。進行中 Tx と管理変更の競合防止もなし。合成・低同時実行・固定 profile の間だけの割り切り |
 | 動的共有・チーム・OWD | チーム共有、OWD 動的変更、構造変更 API、共有変更の直列化 | なし。可視性は `sales_role` 階層に固定的に従う。共有・OWD・権限管理 API は未実装 | ADR 完全形の大きな部分を意図的に見送り中。構造変更は seed/DB 直接のみ |
-| 監査・outbox | 成功は同一 Tx、拒否・認証失敗は別 Tx、追記専用ロール、値は入れない | `recordAudit`/`emitEvent` は同一 Tx。`writeWithDeniedAudit` は rollback 後に別 Tx で拒否監査（best-effort、code 付きエラーのみ）。監査の追記専用 DB 権限分離・配送 worker は未実装 | 成功監査と業務 commit の一致は実装済み。拒否監査の網羅性・信頼性・追記専用性は限定的 |
+| 監査・outbox | 成功は同一 Tx、拒否・認証失敗は別 Tx、追記専用ロール、値は入れない | `recordAudit`/`emitEvent` は同一 Tx。`writeWithDeniedAudit` は rollback 後に別 Tx で拒否監査（best-effort、code 付きエラーのみ）。監査の追記専用 DB 権限・トリガーは Phase 0 で実装済み。outbox の配送 worker は未実装 | 成功監査と業務 commit の一致は実装済み。拒否監査の網羅性・信頼性は限定的（追記専用性は DB ロール＋トリガーで保証） |
 | カスタム項目 | `custom_field` 定義・項目権限・登録済み定義のみ許可（ADR-0003） | `deal.custom` / `account.custom` は jsonb として返却されるが、AccessKit catalog に含まれず field grant 対象外。`readDealDto` は row の `custom` をそのまま残す | カスタム項目の値は層① field 権限で保護されない。金額なし/PII なし制約も未実装 |
 | エラー・404/403 | 不可視と不存在は同一応答。権限不足は 403/404 をオブジェクト規則で統一 | Deal の不可視・不存在・不正 UUID は 404 同一。層①拒否は 403/422。Account の非所有者編集は 403（Account は全員 read のため）。`denyStatus` の分類は実装依存 | 既存 Deal の 404 統一はテスト済み。層①の詳細 reasonCode は外部応答に出さず日本語メッセージのみ |
 | 実行環境・データ | 実データ・本番運用への拡張を見据えた統制 | 合成データ（`seed.ts` は架空の企業・人物・相対日付）、単一テナント seed、ローカル PostgreSQL。既定は dev の `x-rock-user` 選択。sso 用のセッション・OIDC/SAML・SCIM は並行実装中 | **合成データ・単一マシン試用限定**。実データ・多人数本番・外部公開前に既定 dev の廃止、sso/IdP 実結合、epoch/R4/R6/R7・権限管理・監査強化が必要 |
@@ -276,10 +276,10 @@ ADR-0002 の完全形（二層認可の責務分界、不変ポリシー revisio
 6. **アクセス制御の適用範囲**: `authz.ts` の catalog/grant は 8 種を定義するが、HTTP で層①を実際に呼ぶのは現時点で `/me`（capabilities）、Deal、Account の経路が中心。他モジュールは並行実装中であり、route 追加時に `assertAllowed`/`projectRow`/`validatePatch` を通す必要がある（付け忘れは即漏洩）。`createDeal`/`createAccount` は `validateWrite` ではなく手動 allow-list。`delete`/`archive`/`export`/`approve` 等の機能 action は grant があっても対応ルートが未実装のものがある。
 7. **項目保護の抜け**: 層①は Deal の `management_note` と `owner_id` 等の field grant を守るが、`readDealDto` が残す結合・計算列（`account_name`, `owner_name`, `is_open`, `is_stalled`, `quiet_days` 等）、`custom`、`overview`/`listAccounts` の集計値、`overview.moves`、`deal_event.body` は AccessKit catalog 外。Contact の PII 分離や金額なしプロファイルは未実装。`protectRead`/`enforcement`/`dlp`/`plan-kysely` は未使用で、応答は封印されていない。
 8. **書き込み検証の境界**: `validatePatch` は AccessKit の field 許可と catalog 型のみ。enum/range/UUID/日付/文字列長/必須/割当可能範囲は `validation.ts` とユースケース依存で、直接 `validatePatch` を呼ぶコードはドメイン検証を自分で行う必要がある。`validateWrite` は部分更新用で、作成・削除・アーカイブ・機能 action の入力検証はホストの別コード。
-9. **監査の限界**: 拒否監査は `writeWithDeniedAudit` が拾う `code` 付き AccessKit 拒否のみで、別 Tx・best-effort（失敗を握りつぶす）。`bad()` 等の入力検証拒否は監査されない。DB ロールによる追記専用制約は未設定。`audit_event` の成功監査は業務 Tx と同一だが、照会・改ざん防止・配送は未実装。
+9. **監査の限界**: 拒否監査は `writeWithDeniedAudit` が拾う `code` 付き AccessKit 拒否のみで、別 Tx・best-effort（失敗を握りつぶす）。`bad()` 等の入力検証拒否は監査されない。Phase 0 で DB ロールによる追記専用制約（UPDATE/DELETE/TRUNCATE 拒否）を実装済み。`audit_event` の成功監査は業務 Tx と同一だが、改ざん検知チェーン・保持削除・配送は未実装。
 10. **動的共有・構造変更なし**: チーム共有・OWD・ロール割当・カスタム項目定義のオンライン変更は提供しない。`sales_role` の子ロール有無で manager 判定するため、階層変更は権限に直結する。構造変更をオンライン化する際は ADR-0002 の R4/R6/R7 一式（epoch/change_seq、advisory lock、trigger、policy 再コンパイル、旧 revision 拒否、最終確認）を先に実装する必要がある。
 11. **データ型・サイズ**: AccessKit catalog は string / boolean / safe integer のみ。`amount bigint` は `@rock/db` の type parser で Number 化、`close_date` は `YYYY-MM-DD` 文字列、UUID は文字列、NULL 相当は `dealAccessValues` で空文字に正規化。AccessKit の上限（1 grant 64 field、policy 256 rule、64KB 等）は現行 121 grant で収まっているが、将来の grant/field 追加時に確認が必要。`custom` JSON や null 値は catalog の単純 scalar にそのまま乗らない。
-12. **テスト・保証の範囲**: `apps/server/test/access-policy.test.ts` は層①の許可表・fail-closed・tenant mismatch・validatePatch/projectRow・/me capabilities・Deal/Account の拒否・監査・404 既存テストを専用 DB `rock_mvp_test_accesspolicy` で検証する。テストは dev 認証モード（`x-rock-user`）で実行しており、sso セッション認証・OIDC/SAML/SCIM・並行実装中の他モジュールの完成・全オブジェクトの層②統一・実 DB ロール分離はこのテストの対象外。
+12. **テスト・保証の範囲**: `apps/server/test/access-policy.test.ts` は層①の許可表・fail-closed・tenant mismatch・validatePatch/projectRow・/me capabilities・Deal/Account の拒否・監査・404 既存テストを専用 DB `rock_mvp_test_accesspolicy` で検証する。テストは dev 認証モード（`x-rock-user`）で実行しており、sso セッション認証・OIDC/SAML/SCIM・並行実装中の他モジュールの完成・全オブジェクトの層②統一はこのテストの対象外。実 DB ロール分離（`rock_app`）とテナント RLS は Phase 0 で追加し、HTTP テストは全てアプリロール経由で実行される。専用の DB 保証テストは `packages/db/test/rls.test.ts`。
 
 ---
 
@@ -315,3 +315,11 @@ UI は本タスクの対象外（`apps/web` は変更していない）。
 4. **項目グループ・profile・PII/金額分離**とアクション分離（`update_stage`, `change_owner` 等）。計算列・`custom`・概要集計・`overview.moves` の項目保護。
 5. **書込み・監査の強化**: `validatePatch` 前のドメイン検証を共通化（直接呼び出しでも漏れない API に）、`writeWithDeniedAudit` の対象拡大と監査失敗時の扱い、監査追記専用 DB ロール。
 6. **未配線モジュールへの層①適用確認**: Contact/Quote/Lead/Task/Product/NoteDocument の route 追加時に `check`/`assertAllowed`/`projectRow`/`validatePatch` を通すことのテスト。AccessKit 更新時の再検証と vendor SHA 更新。
+
+## Phase 0 追加保証（2026-12-23）
+
+- **実行時ロール**：HTTP アプリ（`createApp`）は `openDb().app` = 非所有者ロール `rock_app` で接続する。`apps/server/src/main.ts` は `openAppDb()` のみを開き、所有者資格情報を持たない。所有者接続は setup・移行・テストの直接検査専用。
+- **テナント RLS**：`tenant_id` を持つ業務22表（`account` / `contact` / `lead` / `deal` / `deal_event` / `task` / `product` / `quote` / `quote_line` / `quote_approval` / `note_document` / `custom_field_def` / `audit_event` / `outbox_event` / `forecast_snapshot` / `forecast_snapshot_row` / `user_identity` / `user_session` / `auth_transaction` / `saml_replay` / `scim_group` / `scim_group_member`）に `tenant_isolation` ポリシーを有効化。認証コンテキストの `tenant_id` を `AsyncLocalStorage` で伝播し、アプリロールの各トランザクションで `set_config('rock.tenant_id', ..., true)` を設定する。コンテキストなしは0行、越境 INSERT は WITH CHECK で拒否、越境 UPDATE/DELETE は0行。
+- **RLS 対象外**：`tenant` / `sales_role` / `app_user` はログイン解決と利用者ディレクトリに必要なため対象外。アプリ層のテナント条件と `/api/users` のテナント絞り込みに依存する残リスクである。
+- **監査の追記専用**：`rock_app` から `audit_event` の UPDATE/DELETE/TRUNCATE 権限を剥奪し、所有者を含む UPDATE/DELETE/TRUNCATE を拒否するトリガーを追加。INSERT/SELECT はテナント内のみ許可。監査の完全な網羅性（`bad()` 等の入力検証拒否は対象外）と改ざん検知チェーンは未実装のまま。
+- **検証**：`packages/db/test/rls.test.ts` が非所有者・非スーパーユーザー、RLS 未有効テーブルなし、コンテキストなし0行、テナント分離、越境 INSERT/UPDATE/DELETE 拒否、監査 INSERT 可・UPDATE/DELETE/TRUNCATE 拒否、移行履歴の所有者専用を検証する。`packages/db/test/migrations.test.ts` が旧 DB の保持更新、`last_contact_at` 埋戻し、チェックサム改ざん検出を検証する。

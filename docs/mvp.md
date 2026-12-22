@@ -27,15 +27,15 @@
 **続ける：** マネージャーが追加で聞かずに停滞を挙げられ、担当者が「今の方法より楽」と答えた。
 **見直す：** どちらかが欠けた。機能を足す前に、仮説を変える。
 
-## 割り切り（v0.2 時点）
+## 割り切り（v0.2 + Phase 0 改善時点）
 
-実際の顧客データを入れる前に、次を必ず直します。v0.2 で AccessKit・TimelineKit・Nobita・Draflow を組み込み、監査・カスタム項目・CSV・OIDC/SAML/SCIM を追加しましたが、以下は残っています。詳細は [docs/oss-integration.md](oss-integration.md)、[docs/access-control.md](access-control.md)、[docs/identity.md](identity.md)。
+実際の顧客データを入れる前に、次を必ず直します。v0.2 で AccessKit・TimelineKit・Nobita・Draflow を組み込み、監査・カスタム項目・CSV・OIDC/SAML/SCIM を追加しました。Phase 0（2026-12-23）で、番号付き DB 移行、実行時ロール分離、業務22表のテナント RLS、監査の追記専用化、本番設定ガード、バックアップ/復元手順、リード変換での既存取引先・担当者再利用、横断検索画面を追加しました。以下は残っています。詳細は [docs/oss-integration.md](oss-integration.md)、[docs/access-control.md](access-control.md)、[docs/identity.md](identity.md)、[docs/operations.md](operations.md)。
 
-- **既定のログインは本物ではない。** `dev` モードはブラウザが名乗った利用者をそのまま信じる仮ログインです。`ROCK_AUTH_MODE=sso` で OIDC / SAML のセッション認証と SCIM を使えますが、SSO は単一テナント、SAML 暗号化 Assertion 未対応、OIDC 初回メール一致は IdP クレーム依存（trust-on-first-use）などの制限があります。サーバーは引き続き 127.0.0.1 で待ち受け、公開しません。
+ - **既定のログインは本物ではない。** `dev` モードはブラウザが名乗った利用者をそのまま信じる仮ログインです。`ROCK_ENV=production` では `dev` を拒否しますが、実 IdP でのブラウザ通しログインは未検証です。`ROCK_AUTH_MODE=sso` で OIDC / SAML のセッション認証と SCIM を使えますが、SSO は単一テナント、SAML 暗号化 Assertion 未対応、OIDC 初回メール一致は IdP クレーム依存（trust-on-first-use）などの制限があります。ローカル開発ではサーバーは引き続き 127.0.0.1 で待ち受けます。
 - **権限は2層だが、権限変更の瞬間の競合は防いでいない。** 層①は AccessKit（機能・項目）、層②は SQL の `visible_users`。固定 epoch のため、権限変更と読み取りが重なったときのロックと返却直前の再確認は要ります。特に `management_note` のような機密項目の保護は層①と履歴の SQL 除外に依存します。
-- **テナントの分離は `tenant_id` 列と SQL の条件だけ。** データベース側の行レベルの制限（RLS）はない。テナントごとの権限はアプリの SQL と AccessKit を通す前提です。
-- **監査はあるが、本番の保証はない。** `audit_event` へ同一トランザクションで追記し、拒否は別トランザクションで best-effort 記録します。追記専用 DB ロール・改ざん検知・完全な網羅性は未整備で、監査 detail は金額やメモの値そのものを保存しません。
+ - **テナントの分離はアプリ条件＋RLS の二重化にしたが、ディレクトリ表は対象外。** HTTP リクエストは非所有者ロール `rock_app` で実行し、`tenant_id` を持つ業務22表にテナント RLS を適用します（コンテキストなしは0行、越境書込みは拒否）。`tenant` / `sales_role` / `app_user` はログイン解決に必要なため RLS 対象外で、アプリ層のテナント条件に依存します。
+ - **監査は DB レベルで追記専用にした。** `rock_app` から `audit_event` の UPDATE/DELETE/TRUNCATE 権限を剥奪し、所有者を含む変更をトリガーで拒否します。ただし拒否監査は本体ロールバック後の別トランザクションで best-effort、改ざん検知チェーン・完全な網羅性・保持削除は未整備で、監査 detail は金額やメモの値そのものを保存しません。
 - **outbox は記録のみ。** 配送ワーカー・再送・監視は未実装です。
 - **Draflow の既定台帳は SQLite（プロセス内 NodeHost）。** 本番の複数インスタンス運用は PostgreSQL 共有台帳への切替と設計が必要です。Draflow 停止中の申請は `pending_dispatch` として残り、上長以上が再試行します。
-- **Nobita / TimelineKit の運用上の割り切り。** TimelineKit の cursor secret は未設定だとプロセスごとに変わります。文書アーカイブは API のみ、文書は同時編集マージせず version 競合で 409 になります。
-- バックアップ、保持削除、本番監視、負荷・侵入テストは未整備です。**合成データだけで検証してください。**
+- **Nobita / TimelineKit の運用上の割り切り。** TimelineKit の cursor secret は本番構成で必須、開発で未設定だとプロセスごとに変わります。文書アーカイブは API のみ、文書は同時編集マージせず version 競合で 409 になります。
+- バックアップ/復元スクリプトと手順（[docs/operations.md](operations.md)）は追加し、ローカルで復元訓練を実施しましたが、オフサイト保管・自動化・本番監視・負荷・侵入テストは未整備です。**合成データだけで検証してください。**

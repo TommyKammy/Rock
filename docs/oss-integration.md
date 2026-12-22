@@ -472,3 +472,58 @@ Phase 1 のうち組織・通知・目標・レビュー/分析を追加し、Ph
   - `QuoteDrawer` の操作欄に、取消済みの見積のみ「アーカイブ」ボタンと説明文を表示。確認ダイアログ `QuoteArchiveDialog` は「復元しても取消済みのまま」「アーカイブ済み一覧から復元できる」ことを明示。
   - 復元は共通の `RestoreDialog` を利用し、成功時は「取消済みのままです。」と通知。
 - 検証：`pnpm typecheck`・`pnpm build` 成功、`pnpm test` 全件合格（DB 5件＋サーバー180件＝185件）。Playwright実ブラウザで、下書き見積をAPIで取消→見積一覧の行クリック→詳細の「アーカイブ」→確認→一覧から消える→「アーカイブ済みを表示」→「復元」→通常一覧・詳細へ復帰、復元後も取消済みで確定不可・再アーカイブ可能を確認。コンソール/ページエラー0件。スクリーンショットは `.local/evidence/quote-archive-confirm.png`、`quote-archived-list.png`、`quote-restored-drawer.png`。
+
+## 24. ECharts＋GridStack.jsによる予測・分析レビューの改善（2026-12-23）
+
+### 方針
+- **分析・レビュー**：EChartsで各分析を可視化し、GridStack.jsでウィジェットの配置・リサイズを可能にする。通常表示は固定（操作を邪魔しない）、明示的な「レイアウト編集」モードだけドラッグ・リサイズ・キーボード移動を許可し、ユーザー別にサーバー保存する。
+- **予測**：ステージ別・月別・担当者別の見通しをECharts化する。目標入力・スナップショット撮影／一覧／明細は業務手順を持つUIのため固定配置のまま（グラフ領域のGridStack適用は将来の拡張）。
+
+### 依存関係
+- `apps/web` に `echarts@6.1.0`（Apache-2.0）と `gridstack@14.1.1`（MIT）を追加。いずれもRock（MIT）とライセンス互換。
+- EChartsは `echarts/core` と使用モジュール（Bar/Line/Pie、Grid/Tooltip/Legend/Aria/Title、CanvasRenderer）だけを動的importで遅延登録。実行時はチャート表示時に非同期チャンクとして読み込まれ、メインバンドルには含まれない。
+- GridStackのCSSは `DashboardGrid.tsx` でimport。
+
+### バックエンド
+- migration 014：`rock.dashboard_layout`（`tenant_id, user_id, page, layout jsonb, version, updated_at`、主キーは tenant/user/page、RLS `tenant_isolation` 有効）。
+- `GET /api/dashboard-layouts/:page`：自分のレイアウトを返す（未保存は `layout: null, version: 0`）。
+- `PUT /api/dashboard-layouts/:page`：`{ layout, version }` を保存。`version` は楽観ロック（不一致は409）、成功時はバージョンを+1。未知ページは404、未認証は401。
+- サーバー側で `insights` の6ウィジェットID（`weekly-review`, `stage-aging`, `forecast-bridge`, `loss-reasons`, `activity-volume`, `owner-pipeline`）を許可リストとして検証。全ウィジェットを重複なく配置、x/y/幅/高さは整数かつ12列グリッド内、未知フィールドは422。保存するのは配置メタデータのみで内容やHTMLは保存しない。
+- テスト `apps/server/test/dashboards.test.ts`：初期値、保存・取得、楽観ロック、入力検証、未認証、別ユーザーごとの独立レイアウトを検証。
+
+### フロントエンド共通基盤
+- `apps/web/src/ui/EChart.tsx`：ECharts遅延ロード、`ResizeObserver` によるリサイズ追従（GridStackカードのリサイズ対応）、アンマウント時の `dispose()`、クリック選択イベント、`role=img` と `aria-label`。
+- `apps/web/src/lib/chart-theme.ts`：Loopoの色・文字・ツールチップに合わせた共通チャートテーマ（ブランドカラー、Geistフォント、リッチテキストのツールチップ、金額のコンパクト表記）。
+- `apps/web/src/ui/DashboardGrid.tsx`：GridStack.jsラッパー。通常時は `staticGrid`。編集時のみヘッダーのグリップでドラッグ、カード端でリサイズ可能。フローモードで配置し、キーボード利用者向けに各ウィジェットの上下移動ボタンを提供。GridStackが `w`/`h` を省略した場合はウィジェットの最小サイズから復元して保存する。
+- `apps/web/src/lib/dashboard-layout.ts`：レイアウト取得・正規化・保存のフック。保存済みに未知IDや範囲外が含まれても既定値に安全にフォールバックする。
+
+### 分析・レビュー画面
+- 既定レイアウト：週次レビュー（12×6）、ステージ別滞留／予測ブリッジ（各6×5）、失注理由／活動量（各6×5）、担当者別パイプライン（12×5）。
+- ツールバー：「レイアウト編集」→編集中は「既定に戻す」「キャンセル」「保存」。保存成功で編集モードを終了し、キャンセルは保存済み配置へ戻す（API未呼び出し）。
+- 4つの分析ウィジェット（滞留・失注理由・活動量・担当者別パイプライン）と予測ブリッジ（ウォーターフォール：透明の基準バー＋増減バーの積み上げ）をECharts化。棒クリックでその項目の詳細を選択表示し、「選択を解除」で戻せる。
+- 各グラフには代替の数値要約（`fallbackText`）と「表で見る」で開けるデータ表を用意。EChartsのAriaコンポーネントも有効。
+- 768px未満では1列に自動折り返し、編集ボタンは非表示（保存済みの12列座標は変更しない）。
+- 予測ブリッジの比較元スナップショット選択・要因分解テーブル・注記は従来どおり保持。
+
+### 予測画面
+- ステージ別・月別・担当者別の見通しにEChartsの棒グラフ（担当者別は横棒）を追加。金額を閲覧できない場合は件数の棒グラフに切替。棒クリックで担当者・月・ステージの確率／件数／金額／加重額を選択表示。
+- 既存の詳細表は各グラフ下の「表で見る」に保持し、数値の正確な確認とアクセシビリティを両立。
+- 目標と着地見込み、予測スナップショット一覧・明細のUI・配置は変更なし。
+
+### 検証
+- `pnpm typecheck`・`pnpm build` 成功。EChartsは別チャンク（charts/components等）に分割され、遅延読み込みされることをビルド出力で確認。
+- `pnpm test`：DB 5件＋サーバー181件＝**186テスト、全件合格**（新規 `dashboards.test.ts` 1件を含む）。
+- Playwright実ブラウザ E2E（`.local/research/timelinekit/scripts/rock-dashboard-e2e.mjs`、PASS）：
+  - Insightsで6ウィジェット＋ECharts5グラフが描画、通常時はドラッグハンドルなし・GridStackが静的であることを確認。
+  - ステージ棒クリックで選択詳細が表示され、選択解除可能。「表で見る」のアクセシブル表を確認。
+  - 編集モード：各ウィジェットにハンドル表示、マウスによるリサイズ（6×5→4×9）、グリップによるドラッグ移動、キーボード（ボタン＋Enter）による上下移動を確認。
+  - 保存：PUT 200・バージョン加算・編集終了・静的化、ページ再読み込み後も配置がサーバーから復元されることを確認。
+  - キャンセル：API呼び出しなしで保存済み配置へ復帰。既定に戻す：全6ウィジェットが既定配置へ戻り、保存で新バージョンとして永続化。別ユーザー（藤野）は独立した既定レイアウトのまま。
+  - Forecast：3つのEChartsグラフ描画、ステージ棒クリックの選択詳細（確率・件数・金額・加重額）、「表で見る」を確認。
+  - モバイル幅390px：Insightsが1列に折り返し（各カード幅358px、横スクロールなし）、編集ボタン非表示、グラフ描画を確認。
+  - コンソールエラー・ページエラー0件。
+- スクリーンショット：`.local/evidence/insights-grid-initial.png`（初期表示）、`insights-edit-mode.png`（編集モード）、`insights-chart-selection.png`（選択）、`insights-saved-layout.png`（保存後）、`insights-mobile.png`（モバイル）、`forecast-echarts.png`・`forecast-chart-selection.png`（予測）。
+
+### 今後の拡張余地
+- Forecastのグラフ領域だけへのGridStack適用（同じ `dashboard_layout` と `DashboardGrid` を再利用可能。サーバーのページ許可リストに `forecast` とウィジェットIDを追加する）。
+- ウィジェット間のクロスフィルタ（EChartsのbrush連携）、レイアウトプリセットの共有、PDF/画像出力。現時点の選択状態は各ウィジェット内のローカル状態で、レイアウトのみ永続化する。

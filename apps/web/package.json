@@ -12,6 +12,8 @@
     "@timelinekit/core": "file:../../vendor/timelinekit/timelinekit-core-0.5.1.tgz",
     "@timelinekit/element": "file:../../vendor/timelinekit/timelinekit-element-0.5.1.tgz",
     "clsx": "^2.1.1",
+    "echarts": "6.1.0",
+    "gridstack": "14.1.1",
     "lucide-react": "^1.94.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

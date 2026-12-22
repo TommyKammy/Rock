@@ -1,10 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Building2, Calendar, CalendarCheck, Target, TrendingUp, Trophy, type LucideIcon } from 'lucide-react';
 import type { ViewProps } from '@/App';
 import { api, useData } from '@/lib/api';
+import { CHART_TEXT, baseChartOption, categoryAxis, chartLegend, compactYen, valueAxis } from '@/lib/chart-theme';
 import { day, money, stageLabel, when } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { Avatar, Badge, Button, Card, Empty, Loading, Stale, Tile, cardClass, inputClass, table } from '@/ui/kit';
+import { EChart } from '@/ui/EChart';
 
 // Forecast API types are defined locally so this view can be mounted without touching the shared API client.
 type ForecastStage = 'contact' | 'discovery' | 'proposal' | 'negotiation' | 'won' | 'lost';
@@ -81,7 +83,10 @@ export function Forecast({ me, rev, say }: ViewProps) {
       <div className="mt-4 grid items-start gap-4 xl:grid-cols-2">
         <Card title="ステージ別の見通し" note="ステージ確率と、その確率で加重した金額">
           {!byStage.length ? <Empty>進行中の商談はありません。</Empty> : (
-            <div className="overflow-x-auto"><table className={cn(table.table, 'min-w-[420px]')}>
+            <>
+            <StageOutlookChart rows={byStage} showAmount={showAmount} />
+            <details className="mt-3 text-xs text-fu-muted"><summary className="cursor-pointer select-none hover:text-fu-ink">表で見る</summary>
+            <div className="mt-2 overflow-x-auto"><table className={cn(table.table, 'min-w-[420px]')}>
               <thead><tr className={table.head}>
                 <th className={table.th}>ステージ</th><th className={table.th}>確率</th><th className={cn(table.th, 'text-right')}>件数</th>
                 {showAmount && <th className={cn(table.th, 'text-right')}>金額</th>}<th className={cn(table.th, 'text-right')}>加重額</th>
@@ -96,11 +101,16 @@ export function Forecast({ me, rev, say }: ViewProps) {
                 </tr>
               ))}</tbody>
             </table></div>
+            </details>
+            </>
           )}
         </Card>
         <Card title="月別の見通し" note="完了予定月ごと。進行中の商談のみ">
           {!byMonth.length ? <Empty>進行中の商談はありません。</Empty> : (
-            <div className="overflow-x-auto"><table className={cn(table.table, 'min-w-[420px]')}>
+            <>
+            <MonthOutlookChart rows={byMonth} showAmount={showAmount} />
+            <details className="mt-3 text-xs text-fu-muted"><summary className="cursor-pointer select-none hover:text-fu-ink">表で見る</summary>
+            <div className="mt-2 overflow-x-auto"><table className={cn(table.table, 'min-w-[420px]')}>
               <thead><tr className={table.head}>
                 <th className={table.th}>完了予定月</th><th className={cn(table.th, 'text-right')}>件数</th>
                 {showAmount && <th className={cn(table.th, 'text-right')}>金額</th>}<th className={cn(table.th, 'text-right')}>加重額</th>
@@ -114,6 +124,8 @@ export function Forecast({ me, rev, say }: ViewProps) {
                 </tr>
               ))}</tbody>
             </table></div>
+            </details>
+            </>
           )}
         </Card>
       </div>
@@ -121,7 +133,10 @@ export function Forecast({ me, rev, say }: ViewProps) {
       <div className="mt-4">
         <Card title="担当者別の見通し" note="自分に見える進行中商談だけを担当者ごとに集計">
           {!byOwner.length ? <Empty>進行中の商談はありません。</Empty> : (
-            <div className={table.wrap}><table className={cn(table.table, 'min-w-[560px]')}>
+            <>
+            <OwnerOutlookChart rows={byOwner} showAmount={showAmount} />
+            <details className="mt-3 text-xs text-fu-muted"><summary className="cursor-pointer select-none hover:text-fu-ink">表で見る</summary>
+            <div className={cn(table.wrap, 'mt-2')}><table className={cn(table.table, 'min-w-[560px]')}>
               <thead><tr className={table.head}>
                 <th className={table.th}>担当者</th><th className={cn(table.th, 'text-right')}>件数</th>
                 {showAmount && <th className={cn(table.th, 'text-right')}>金額</th>}<th className={cn(table.th, 'text-right')}>加重額</th>
@@ -135,6 +150,8 @@ export function Forecast({ me, rev, say }: ViewProps) {
                 </tr>
               ))}</tbody>
             </table></div>
+            </details>
+            </>
           )}
         </Card>
       </div>
@@ -307,4 +324,84 @@ function QuotaPanel({ me, rev, say }: { me: ViewProps['me']; rev: number; say: V
   );
 }
 
+function ChartPickNote({ label, children, onClear }: { label: string; children: React.ReactNode; onClear: () => void }) {
+  return (
+    <div role="status" aria-live="polite" className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-fu-body">
+      <span className="font-medium">選択中: {label}</span><span className="text-fu-muted">{children}</span>
+      <button type="button" onClick={onClear} className="text-fu-muted underline underline-offset-2 hover:text-fu-ink">選択を解除</button>
+    </div>
+  );
+}
 
+function StageOutlookChart({ rows, showAmount }: { rows: ForecastData['byStage']; showAmount: boolean }) {
+  const [picked, setPicked] = useState<string | null>(null);
+  const option = useMemo(() => {
+    const labels = rows.map((s) => stageLabel(s.stage));
+    const series = showAmount ? [
+      { name: '見込み金額', type: 'bar', data: rows.map((s) => s.amount ?? 0), barMaxWidth: 36, itemStyle: { borderRadius: [4, 4, 0, 0] } },
+      { name: '加重予測額', type: 'bar', data: rows.map((s) => s.weighted_amount ?? 0), barMaxWidth: 36, itemStyle: { borderRadius: [4, 4, 0, 0] } },
+    ] : [{ name: '件数', type: 'bar', data: rows.map((s) => s.count), barMaxWidth: 36, itemStyle: { borderRadius: [4, 4, 0, 0], color: '#4d98fe' }, label: { show: true, position: 'top', color: CHART_TEXT, fontSize: 11 } }];
+    return {
+      ...baseChartOption(), tooltip: { ...baseChartOption().tooltip, trigger: 'axis', axisPointer: { type: 'shadow' }, valueFormatter: showAmount ? (v: unknown) => money(Number(v)) : (v: unknown) => String(v) + '件' },
+      legend: showAmount ? chartLegend() : undefined, grid: { left: 4, right: 10, top: 20, bottom: showAmount ? 28 : 8, containLabel: true },
+      xAxis: categoryAxis(labels), yAxis: showAmount ? valueAxis({ axisLabel: { color: CHART_TEXT, fontSize: 11, formatter: (v: number) => compactYen(v) } }) : valueAxis({ minInterval: 1 }),
+      series,
+    };
+  }, [rows, showAmount]);
+  const current = picked ? rows.find((s) => stageLabel(s.stage) === picked) : null;
+  return (
+    <div>
+      <EChart option={option} className="h-[250px] w-full" ariaLabel="ステージ別の見通しを示す棒グラフ。ステージごとの金額と加重予測額（金額が非表示の場合は件数）を表示します。" onSelect={(p) => { if (p.name && rows.some((s) => stageLabel(s.stage) === p.name)) setPicked(p.name); }} fallbackText={rows.map((s) => stageLabel(s.stage) + '：' + s.count + '件' + (showAmount ? '、金額' + yen(s.amount) + '、加重額' + yen(s.weighted_amount) : '')).join('。')} />
+      {current && <ChartPickNote label={stageLabel(current.stage)} onClear={() => setPicked(null)}>確率 {current.probability}%・{current.count}件{yen(current.amount) !== '—' ? '・金額 ' + yen(current.amount) : ''}・加重額 {yen(current.weighted_amount)}</ChartPickNote>}
+    </div>
+  );
+}
+
+function MonthOutlookChart({ rows, showAmount }: { rows: ForecastData['byMonth']; showAmount: boolean }) {
+  const [picked, setPicked] = useState<string | null>(null);
+  const option = useMemo(() => {
+    const labels = rows.map((m) => periodLabel(m.period));
+    const series = showAmount ? [
+      { name: '見込み金額', type: 'bar', data: rows.map((m) => m.amount ?? 0), barMaxWidth: 36, itemStyle: { borderRadius: [4, 4, 0, 0] } },
+      { name: '加重予測額', type: 'bar', data: rows.map((m) => m.weighted_amount ?? 0), barMaxWidth: 36, itemStyle: { borderRadius: [4, 4, 0, 0] } },
+    ] : [{ name: '件数', type: 'bar', data: rows.map((m) => m.count), barMaxWidth: 36, itemStyle: { borderRadius: [4, 4, 0, 0], color: '#4d98fe' }, label: { show: true, position: 'top', color: CHART_TEXT, fontSize: 11 } }];
+    return {
+      ...baseChartOption(), tooltip: { ...baseChartOption().tooltip, trigger: 'axis', axisPointer: { type: 'shadow' }, valueFormatter: showAmount ? (v: unknown) => money(Number(v)) : (v: unknown) => String(v) + '件' },
+      legend: showAmount ? chartLegend() : undefined, grid: { left: 4, right: 10, top: 20, bottom: showAmount ? 28 : 8, containLabel: true },
+      xAxis: categoryAxis(labels), yAxis: showAmount ? valueAxis({ axisLabel: { color: CHART_TEXT, fontSize: 11, formatter: (v: number) => compactYen(v) } }) : valueAxis({ minInterval: 1 }),
+      series,
+    };
+  }, [rows, showAmount]);
+  const current = picked ? rows.find((m) => periodLabel(m.period) === picked) : null;
+  return (
+    <div>
+      <EChart option={option} className="h-[250px] w-full" ariaLabel="月別の見通しを示す棒グラフ。完了予定月ごとの金額と加重予測額（金額が非表示の場合は件数）を表示します。" onSelect={(p) => { if (p.name && rows.some((m) => periodLabel(m.period) === p.name)) setPicked(p.name); }} fallbackText={rows.map((m) => periodLabel(m.period) + '：' + m.count + '件' + (showAmount ? '、金額' + yen(m.amount) + '、加重額' + yen(m.weighted_amount) : '')).join('。')} />
+      {current && <ChartPickNote label={periodLabel(current.period)} onClear={() => setPicked(null)}>{current.count}件{yen(current.amount) !== '—' ? '・金額 ' + yen(current.amount) : ''}・加重額 {yen(current.weighted_amount)}</ChartPickNote>}
+    </div>
+  );
+}
+
+function OwnerOutlookChart({ rows, showAmount }: { rows: ForecastData['byOwner']; showAmount: boolean }) {
+  const [picked, setPicked] = useState<string | null>(null);
+  const option = useMemo(() => {
+    const names = rows.map((o) => o.owner_name);
+    const series = showAmount ? [
+      { name: '見込み金額', type: 'bar', data: rows.map((o) => o.amount ?? 0), barMaxWidth: 18, itemStyle: { borderRadius: [0, 3, 3, 0] } },
+      { name: '加重予測額', type: 'bar', data: rows.map((o) => o.weighted_amount ?? 0), barMaxWidth: 18, itemStyle: { borderRadius: [0, 3, 3, 0] } },
+    ] : [{ name: '件数', type: 'bar', data: rows.map((o) => o.count), barMaxWidth: 22, itemStyle: { borderRadius: [0, 3, 3, 0], color: '#4d98fe' }, label: { show: true, position: 'right', color: CHART_TEXT, fontSize: 11, formatter: (p: any) => String(p.value) + '件' } }];
+    return {
+      ...baseChartOption(), tooltip: { ...baseChartOption().tooltip, trigger: 'axis', axisPointer: { type: 'shadow' }, valueFormatter: showAmount ? (v: unknown) => money(Number(v)) : (v: unknown) => String(v) + '件' },
+      legend: showAmount ? chartLegend() : undefined, grid: { left: 4, right: showAmount ? 28 : 44, top: 12, bottom: showAmount ? 28 : 8, containLabel: true },
+      xAxis: showAmount ? valueAxis({ axisLabel: { color: CHART_TEXT, fontSize: 11, formatter: (v: number) => compactYen(v) } }) : valueAxis({ minInterval: 1 }),
+      yAxis: categoryAxis(names, { inverse: true }),
+      series,
+    };
+  }, [rows, showAmount]);
+  const current = picked ? rows.find((o) => o.owner_name === picked) : null;
+  return (
+    <div>
+      <EChart option={option} className="h-[280px] w-full" ariaLabel="担当者別の見通しを示す横棒グラフ。担当者ごとの金額と加重予測額（金額が非表示の場合は件数）を表示します。" onSelect={(p) => { if (p.name && rows.some((o) => o.owner_name === p.name)) setPicked(p.name); }} fallbackText={rows.map((o) => o.owner_name + '：' + o.count + '件' + (showAmount ? '、金額' + yen(o.amount) + '、加重額' + yen(o.weighted_amount) : '')).join('。')} />
+      {current && <ChartPickNote label={current.owner_name} onClear={() => setPicked(null)}>{current.count}件{yen(current.amount) !== '—' ? '・金額 ' + yen(current.amount) : ''}・加重額 {yen(current.weighted_amount)}</ChartPickNote>}
+    </div>
+  );
+}

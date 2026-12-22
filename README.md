@@ -9,7 +9,7 @@
 
 ## できること
 
-- **案件の状況・ボード・商談一覧・予測**：停滞・期限超過・加重予測（ステージ確率）、月別／担当者別の見込み、予測スナップショット
+- **案件の状況・ボード・商談一覧・予測**：停滞・期限超過・加重予測（ステージ確率）、月別／担当者別の見込み（EChartsのグラフと表で確認可能）、予測スナップショット
  - **商談**：次の一手、金額、完了予定日、担当者、主な担当者、失注理由、上長メモ（上長だけが読み書き）。変更はすべて経緯に残る。停滞は最終顧客接点（電話・面談・メールの活動または該当タスク完了）から14日で判定し、管理編集や社内メモでは解除しない
 - **取引先・担当者**：取引先のプロフィール（Web、電話、住所、説明、従業員数などのカスタム項目）、担当者名簿、取引先詳細ドロワー、アーカイブ
  - **リード**：見込み客の評価・検索、取引先＋担当者＋商談への1トランザクション変換（再送しても重複しない）。既存の取引先・担当者を選んで再利用でき、重複作成を防ぐ
@@ -18,7 +18,7 @@
 - **活動と議事録**：[TimelineKit](https://github.com/TommyKammy/TimelineKit) の活動フィード、[Nobita](https://github.com/TommyKammy/Nobita) のリッチ文書エディタによる議事録
  - **権限・監査・テナント分離**：[AccessKit](https://github.com/TommyKammy/AccessKit) による層①の機能・項目権限（部下に上長メモを見せない）と SQL の可視範囲（層②）。HTTP アプリは非所有者ロール `rock_app` で接続し、業務22表に PostgreSQL のテナント RLS、監査テーブルは追記専用（権限剥奪＋トリガー）
 - **設定・管理・検索**：カスタム項目の定義、監査ログ、利用者一覧、CSV エクスポート（商談・取引先・担当者・リード・見積）とリード CSV 取込、横断検索（ヘッダーの「検索」から商談・取引先・担当者・リードを検索）
- - **組織管理・通知・予実・分析**：管理者による利用者追加・編集・ロール変更（最後の管理者保護、セッション失効）と担当の一括移管。承認依頼/結果・タスク割当/期限・移管の通知センターと再試行付き outbox ワーカー。月別目標と着地見込み（予測画面）、次の一手の期限と超過表示。分析・レビュー画面（週次案件レビュー、受注率・失注理由・滞留・活動の定型レポート、予測ブリッジ）
+ - **組織管理・通知・予実・分析**：管理者による利用者追加・編集・ロール変更（最後の管理者保護、セッション失効）と担当の一括移管。承認依頼/結果・タスク割当/期限・移管の通知センターと再試行付き outbox ワーカー。月別目標と着地見込み（予測画面）、次の一手の期限と超過表示。分析・レビュー画面（週次案件レビュー、受注率・失注理由・滞留・活動の定型レポート、予測ブリッジ。EChartsグラフの選択と、GridStack.jsによるウィジェットのドラッグ・リサイズ・ユーザー別レイアウト保存に対応）
 - **ID 連携**：OIDC（Authorization Code + PKCE）、SAML（SP-initiated）、SCIM 2.0 Users / Groups（[mock-idp](https://github.com/ssojet/mock-idp) で検証）
 
  自作 OSS の組み込み方、API、デモ手順、制限は [docs/oss-integration.md](docs/oss-integration.md)、権限は [docs/access-control.md](docs/access-control.md)、認証・SCIM は [docs/identity.md](docs/identity.md)、移行・本番設定・バックアップ/復元は [docs/operations.md](docs/operations.md) にあります。仮説と割り切りは [docs/mvp.md](docs/mvp.md) です。
@@ -69,7 +69,7 @@ node apps/server/src/main.ts
 | バックアップ復元（訓練は検証用 DB へ） | `./scripts/restore.sh <backup.dump> rock_mvp_test_restore_check` |
 | mock-idp を起動（ID 連携テスト用） | `docker run --rm -d --name rock-mock-idp -p 127.0.0.1:7070:7070 --add-host=host.docker.internal:host-gateway -e MOCKIDP_BASE_URL=http://127.0.0.1:7070 ghcr.io/ssojet/mock-idp@sha256:d92068e81b94fe465953dc198080ce9005a53518a3e1637bb953349deab76f14` |
 
- `pnpm test` は `packages/db/test/*.test.ts`（移行・RLS・監査追記専用の5テスト）と `apps/server/test/*.test.ts`（175テスト）を順に実行します（合計 **180テスト**）。OIDC / SAML / SCIM のテストは `127.0.0.1:7070` の mock-idp に接続します。Docker Desktop では mock-idp コンテナからホストの SCIM 受信サーバーへ `host.docker.internal` で届くよう `--add-host=host.docker.internal:host-gateway` を付けます。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）でも同じイメージを digest 固定でサービスとして起動します。
+ `pnpm test` は `packages/db/test/*.test.ts`（移行・RLS・監査追記専用の5テスト）と `apps/server/test/*.test.ts`（181テスト）を順に実行します（合計 **186テスト**）。OIDC / SAML / SCIM のテストは `127.0.0.1:7070` の mock-idp に接続します。Docker Desktop では mock-idp コンテナからホストの SCIM 受信サーバーへ `host.docker.internal` で届くよう `--add-host=host.docker.internal:host-gateway` を付けます。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）でも同じイメージを digest 固定でサービスとして起動します。
 
 mise をシェルで有効にしていない場合は、`pnpm` の前に `mise exec --` を付けます。テストを並列で走らせる場合は `ROCK_DB=rock_mvp_test_<slug>` を指定すると専用 DB を使えます。
 
@@ -78,7 +78,7 @@ mise をシェルで有効にしていない場合は、`pnpm` の前に `mise e
 | 場所 | 中身 |
 |---|---|
  | `apps/server` | API（Hono）。`src/usecases.ts`（商談・取引先）、`src/modules/*`（担当者・リード・タスク・商品/見積・文書・タイムライン・予測・管理・認証・SCIM）、`src/authz.ts`（AccessKit 層①）、`src/draflow.ts`（Draflow 承認）、`src/runtime-config.ts`（本番起動ガード） |
- | `apps/web` | 画面（React、Tailwind CSS、Loopo のデザイントークン）。`src/views/*`、`src/ui/{TimelineFeed,NobitaEditor,DocumentsDialog,CustomFields,GlobalSearch}.tsx` |
+ | `apps/web` | 画面（React、Tailwind CSS、Loopo のデザイントークン）。`src/views/*`、`src/ui/{TimelineFeed,NobitaEditor,DocumentsDialog,CustomFields,GlobalSearch,DashboardGrid,EChart}.tsx`（分析・予測の可視化にECharts、レイアウトにGridStack.js） |
  | `packages/db` | 凍結ベースライン `schema.sql` と番号付き移行 `migrations/*.sql`、移行ランナー、`rock_app` 最小権限、テナント RLS、追記専用監査、`visible_users` 関数、合成データ |
 | `vendor` | AccessKit / TimelineKit / Nobita / Draflow のビルド成果物・ライセンス・SHA-256（[vendor/README.md](vendor/README.md)、[vendor/draflow/README.md](vendor/draflow/README.md)） |
  | `docs` | 仮説、権限、ID 連携、OSS 組み込み、運用（移行・バックアップ/復元）、残リスク |
@@ -91,7 +91,7 @@ mise をシェルで有効にしていない場合は、`pnpm` の前に `mise e
  - 監査ログは `rock_app` の UPDATE/DELETE/TRUNCATE 権限剥奪＋トリガーで追記専用。ただし同一テナント内の権限変更と読み取りの直列化（固定 epoch）や監査の完全網羅性・改ざん検知は未実装。
  - テナント RLS は業務22表に適用（コンテキストなしは0行、越境書込み拒否）。ログイン解決用の `tenant` / `sales_role` / `app_user` はディレクトリ表として対象外で、アプリ層のテナント条件に依存。
 - 限定パイロット前の残課題：実 IdP でのブラウザ E2E、クラウド環境での TLS/リバースプロキシ/監視、オフサイトバックアップ自動化、未実施の仮説検証、ペネトレーションテスト。詳細は [docs/operations.md](docs/operations.md)。
- - Phase 1〜3 のうち、組織管理・通知・予実・分析レビュー・CSV移行（取引先/担当者/商談）・重複検知/統合・Excel向けCSV出力・確率/停滞日数の設定化・保持/匿名化・Webhook・読み取り専用APIトークン/MCP・議事録からのルールベース更新案・SCIMグループのオプトインロール同期まで実装済み。見積PDF/消費税/採用見積、外部カレンダー/メール、外部LLMによるAI更新案、業種テンプレートは未実装または顧客・同意待ちで見送り。詳細と残リスクは [docs/oss-integration.md](docs/oss-integration.md) 第8章以降。
+ - Phase 1〜3 のうち、組織管理・通知・予実・分析レビュー（ECharts＋GridStack.jsによるカスタマイズ可能なダッシュボードを含む）・CSV移行（取引先/担当者/商談）・重複検知/統合・Excel向けCSV出力・確率/停滞日数の設定化・保持/匿名化・Webhook・読み取り専用APIトークン/MCP・議事録からのルールベース更新案・SCIMグループのオプトインロール同期まで実装済み。見積PDF/消費税/採用見積、外部カレンダー/メール、外部LLMによるAI更新案、業種テンプレートは未実装または顧客・同意待ちで見送り。詳細と残リスクは [docs/oss-integration.md](docs/oss-integration.md) 第8章以降。
 - Draflow の既定台帳は SQLite。複数インスタンス運用では PostgreSQL 台帳を推奨。
 - カスタム項目・検索・CSV 取込・監査 API・SSO は本バージョンで追加したが、本番向けの総合的な監査・ペネトレーションテストは未実施。
 

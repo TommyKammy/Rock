@@ -43,16 +43,19 @@ test('minutes assistant suggests rules-based updates without writing; explicit a
   assert.equal(audit.detail.source, 'rules-v1'); assert.ok(audit.detail.fields.includes('stage')); assert.equal(JSON.stringify(audit.detail).includes('1,500万円'), false, 'minutes text is not stored in audit');
   assert.equal((await one("select count(*)::int as n from rock.outbox_event where aggregate_id=$1 and event_type='deal.updated'", [deal.id])).n, 0, 'suggestion writes no outbox event');
 
+  // Applying with a fingerprint from a different proposal/text is refused.
+  const tampered = await call(USER.aoki, 'POST', path + 'apply', { version: deal.version, text: minutesA + ' 受注しました', accept: ['stage'], fingerprint: suggested.body.fingerprint });
+  assert.equal(tampered.status, 409);
   // Stale version is rejected without applying anything.
-  const stale = await call(USER.aoki, 'POST', path + 'apply', { version: deal.version + 1, text: minutesA, accept: ['stage'] });
+  const stale = await call(USER.aoki, 'POST', path + 'apply', { version: deal.version + 1, text: minutesA, accept: ['stage'], fingerprint: suggested.body.fingerprint });
   assert.equal(stale.status, 409);
   assert.equal((await get(USER.aoki, '/deals/' + deal.id)).stage, 'discovery');
   // Unknown / non-suggested accepted fields are rejected before any update.
   for (const accept of [[], ['notAField'], ['lostReason'], ['management_note']]) {
-    assert.equal((await call(USER.aoki, 'POST', path + 'apply', { version: deal.version, text: minutesA, accept })).status, 422, JSON.stringify(accept));
+    assert.equal((await call(USER.aoki, 'POST', path + 'apply', { version: deal.version, text: minutesA, accept, fingerprint: suggested.body.fingerprint })).status, 422, JSON.stringify(accept));
   }
   // Apply chosen subset only.
-  const applied = await call(USER.aoki, 'POST', path + 'apply', { version: deal.version, text: minutesA, accept: ['stage', 'amount', 'nextStep', 'nextStepDueDate'] });
+  const applied = await call(USER.aoki, 'POST', path + 'apply', { version: deal.version, text: minutesA, accept: ['stage', 'amount', 'nextStep', 'nextStepDueDate'], fingerprint: suggested.body.fingerprint });
   assert.equal(applied.status, 200, JSON.stringify(applied.body));
   assert.deepEqual(applied.body.applied.sort(), ['amount', 'nextStep', 'nextStepDueDate', 'stage']);
   const after = applied.body.deal;
@@ -62,7 +65,7 @@ test('minutes assistant suggests rules-based updates without writing; explicit a
   assert.ok(after.events.some((e: any) => e.kind === 'next_step' && e.new_value === '2027-02-05'));
   assert.ok((await one("select count(*)::int as n from rock.audit_event where action='deal.update' and object_id=$1", [deal.id])).n >= 1);
   // Applying again with the old version is a conflict.
-  assert.equal((await call(USER.aoki, 'POST', path + 'apply', { version: deal.version, text: minutesA, accept: ['stage'] })).status, 409);
+  assert.equal((await call(USER.aoki, 'POST', path + 'apply', { version: deal.version, text: minutesA, accept: ['stage'], fingerprint: suggested.body.fingerprint })).status, 409);
   // Another user cannot even suggest on this deal; a manager can suggest on a rep deal.
   const west = await one('select id from rock.deal where owner_id=$1 and archived_at is null limit 1', [USER.koyanagi]);
   assert.equal((await call(USER.aoki, 'POST', '/deals/' + west.id + '/assistant/suggestions', { text: '受注' })).status, 404);
@@ -81,11 +84,11 @@ test('minutes assistant handles lost (requires lost reason) and won signals; val
   const lostMap = Object.fromEntries(lostSug.body.suggestions.map((s: any) => [s.field, s.suggested]));
   assert.equal(lostMap.stage, 'lost'); assert.equal(lostMap.lostReason, '予算が確保できなかった');
   // Applying stage=lost alone fails validation and leaves the deal untouched.
-  const noReason = await call(USER.aoki, 'POST', path + 'apply', { version: dealtVersion(deal), text: lostText, accept: ['stage'] });
+  const noReason = await call(USER.aoki, 'POST', path + 'apply', { version: dealtVersion(deal), text: lostText, accept: ['stage'], fingerprint: lostSug.body.fingerprint });
   assert.equal(noReason.status, 422); assert.ok(noReason.body.error.includes('失注理由'));
   assert.equal((await get(USER.aoki, '/deals/' + deal.id)).stage, 'negotiation');
   // Applying both stage and lostReason succeeds.
-  const lost = await call(USER.aoki, 'POST', path + 'apply', { version: dealtVersion(deal), text: lostText, accept: ['stage', 'lostReason'] });
+  const lost = await call(USER.aoki, 'POST', path + 'apply', { version: dealtVersion(deal), text: lostText, accept: ['stage', 'lostReason'], fingerprint: lostSug.body.fingerprint });
   assert.equal(lost.status, 200, JSON.stringify(lost.body));
   assert.deepEqual([lost.body.deal.stage, lost.body.deal.lost_reason], ['lost', '予算が確保できなかった']);
 
@@ -93,7 +96,9 @@ test('minutes assistant handles lost (requires lost reason) and won signals; val
   const created2 = await call(USER.aoki, 'POST', '/deals', { name: '議事録アシスタント検証3', accountId: accounts[0].id, amount: 100_000, closeDate: today, stage: 'negotiation' });
   assert.equal(created2.status, 201);
   const wonText = '条件面で合意し、契約締結となりました。受注金額は2,000,000円。';
-  const won = await call(USER.aoki, 'POST', '/deals/' + created2.body.id + '/assistant/apply', { version: created2.body.version, text: wonText, accept: ['stage', 'amount'] });
+  const wonSug = await call(USER.aoki, 'POST', '/deals/' + created2.body.id + '/assistant/suggestions', { text: wonText });
+  assert.equal(wonSug.status, 200, JSON.stringify(wonSug.body));
+  const won = await call(USER.aoki, 'POST', '/deals/' + created2.body.id + '/assistant/apply', { version: created2.body.version, text: wonText, accept: ['stage', 'amount'], fingerprint: wonSug.body.fingerprint });
   assert.equal(won.status, 200, JSON.stringify(won.body));
   assert.deepEqual([won.body.deal.stage, won.body.deal.amount], ['won', 2_000_000]);
 

@@ -1,4 +1,5 @@
 import type { Hono } from 'hono';
+import { createHash } from 'node:crypto';
 import type { Db } from '@rock/db';
 import { HttpError, type Ctx } from '../access.ts';
 import { recordAudit } from '../audit.ts';
@@ -113,6 +114,7 @@ function parseBody(b: any): string {
   if (text.length > FIELD_LIMIT) throw new HttpError(422, '議事録テキストは5000文字以内にしてください。');
   return text;
 }
+function fingerprintOf(suggestions: Suggestion[]): string { return createHash('sha256').update(JSON.stringify(suggestions)).digest('hex'); }
 
 export function mountAssistant(app: Hono<AppEnv>, db: Db): void {
   app.post('/deals/:id/assistant/suggestions', async (c) => {
@@ -125,14 +127,15 @@ export function mountAssistant(app: Hono<AppEnv>, db: Db): void {
     writable.add('nextStepDueDate'); // host metadata validated by updateDeal, same as manual edits
     const suggestions = propose(deal, text, today, writable);
     await db.write(async (q) => { await recordAudit(q, ctx, { action: 'deal.assistant_suggested', objectType: 'deal', objectId: id, detail: { source: 'rules-v1', fields: suggestions.map((s) => s.field), count: suggestions.length } }); });
-    return c.json({ source: 'rules-v1', dealId: id, version: deal.version, generatedAt: new Date().toISOString(), suggestions, notice: 'この更新案はサーバー内のルールで作成しました。外部のAIサービスへ議事録は送信していません。内容を確認し、必要な項目だけを選んで適用してください。' });
+    return c.json({ source: 'rules-v1', dealId: id, version: deal.version, generatedAt: new Date().toISOString(), suggestions, fingerprint: fingerprintOf(suggestions), notice: 'この更新案はサーバー内のルールで作成しました。外部のAIサービスへ議事録は送信していません。内容を確認し、必要な項目だけを選んで適用してください。' });
   });
 
   app.post('/deals/:id/assistant/apply', async (c) => {
     const ctx = c.var.ctx; const id = requireId(c.req.param('id'), '商談');
-    const b = only(await readJson(c), ['version', 'text', 'accept']);
+    const b = only(await readJson(c), ['version', 'text', 'accept', 'fingerprint']);
     if (typeof b.version !== 'number' || !Number.isInteger(b.version) || b.version < 1) throw new HttpError(422, 'versionを指定してください。');
     const text = parseBody(b);
+    if (typeof b.fingerprint !== 'string' || !/^[0-9a-f]{64}$/.test(b.fingerprint)) throw new HttpError(422, '更新案を作成し直してから適用してください（fingerprintが必要です）。');
     if (!Array.isArray(b.accept) || b.accept.length === 0 || b.accept.length > 10) throw new HttpError(422, '適用する項目を1つ以上指定してください。');
     const deal = await getDeal(db, ctx, id) as any;
     if (deal.version !== b.version) throw new HttpError(409, '古い版です。ほかの人が先に更新しました。最新の内容を読み直してください。');
@@ -140,6 +143,7 @@ export function mountAssistant(app: Hono<AppEnv>, db: Db): void {
     const decision = check(ctx, 'Deal', 'update');
     const writable = new Set(decision.allow ? decision.fields.map(String) : []); writable.add('nextStepDueDate');
     const suggestions = propose(deal, text, today, writable);
+    if (fingerprintOf(suggestions) !== b.fingerprint) throw new HttpError(409, '表示した更新案と内容が一致しません。議事録を確認して更新案を作成し直してください。');
     const accepted = Array.from(new Set(b.accept.map(String)));
     for (const field of accepted) if (!suggestions.some((s) => s.field === field)) throw new HttpError(422, '選択された項目「' + field.slice(0, 40) + '」に適用できる更新案がありません。');
     const map: Record<string, string> = { stage: 'stage', amount: 'amount', closeDate: 'closeDate', nextStep: 'nextStep', nextStepDueDate: 'nextStepDueDate', lostReason: 'lostReason' };

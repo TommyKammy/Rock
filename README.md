@@ -69,7 +69,7 @@ node apps/server/src/main.ts
 | バックアップ復元（訓練は検証用 DB へ） | `./scripts/restore.sh <backup.dump> rock_mvp_test_restore_check` |
 | mock-idp を起動（ID 連携テスト用） | `docker run --rm -d --name rock-mock-idp -p 127.0.0.1:7070:7070 --add-host=host.docker.internal:host-gateway -e MOCKIDP_BASE_URL=http://127.0.0.1:7070 ghcr.io/ssojet/mock-idp@sha256:d92068e81b94fe465953dc198080ce9005a53518a3e1637bb953349deab76f14` |
 
- `pnpm test` は `packages/db/test/*.test.ts`（移行・RLS・監査追記専用の5テスト）と `apps/server/test/*.test.ts`（153テスト）を順に実行します（合計 **158テスト**）。OIDC / SAML / SCIM のテストは `127.0.0.1:7070` の mock-idp に接続します。Docker Desktop では mock-idp コンテナからホストの SCIM 受信サーバーへ `host.docker.internal` で届くよう `--add-host=host.docker.internal:host-gateway` を付けます。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）でも同じイメージを digest 固定でサービスとして起動します。
+ `pnpm test` は `packages/db/test/*.test.ts`（移行・RLS・監査追記専用の5テスト）と `apps/server/test/*.test.ts`（175テスト）を順に実行します（合計 **180テスト**）。OIDC / SAML / SCIM のテストは `127.0.0.1:7070` の mock-idp に接続します。Docker Desktop では mock-idp コンテナからホストの SCIM 受信サーバーへ `host.docker.internal` で届くよう `--add-host=host.docker.internal:host-gateway` を付けます。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）でも同じイメージを digest 固定でサービスとして起動します。
 
 mise をシェルで有効にしていない場合は、`pnpm` の前に `mise exec --` を付けます。テストを並列で走らせる場合は `ROCK_DB=rock_mvp_test_<slug>` を指定すると専用 DB を使えます。
 
@@ -91,7 +91,7 @@ mise をシェルで有効にしていない場合は、`pnpm` の前に `mise e
  - 監査ログは `rock_app` の UPDATE/DELETE/TRUNCATE 権限剥奪＋トリガーで追記専用。ただし同一テナント内の権限変更と読み取りの直列化（固定 epoch）や監査の完全網羅性・改ざん検知は未実装。
  - テナント RLS は業務22表に適用（コンテキストなしは0行、越境書込み拒否）。ログイン解決用の `tenant` / `sales_role` / `app_user` はディレクトリ表として対象外で、アプリ層のテナント条件に依存。
 - 限定パイロット前の残課題：実 IdP でのブラウザ E2E、クラウド環境での TLS/リバースプロキシ/監視、オフサイトバックアップ自動化、未実施の仮説検証、ペネトレーションテスト。詳細は [docs/operations.md](docs/operations.md)。
- - Phase 1〜3 は一部実装（組織管理・通知・予実・分析レビューまで）。CSV 移行（取引先/担当者/商談）・重複統合・見積PDF/消費税/採用見積・確率/停滞日数の設定化・保持削除・公開 Webhook・外部カレンダー/メール・AI 更新案・読み取り専用 MCP は未実装または見送り。詳細は [docs/oss-integration.md](docs/oss-integration.md) 第9章。
+ - Phase 1〜3 のうち、組織管理・通知・予実・分析レビュー・CSV移行（取引先/担当者/商談）・重複検知/統合・Excel向けCSV出力・確率/停滞日数の設定化・保持/匿名化・Webhook・読み取り専用APIトークン/MCP・議事録からのルールベース更新案・SCIMグループのオプトインロール同期まで実装済み。見積PDF/消費税/採用見積、外部カレンダー/メール、外部LLMによるAI更新案、業種テンプレートは未実装または顧客・同意待ちで見送り。詳細と残リスクは [docs/oss-integration.md](docs/oss-integration.md) 第8章以降。
 - Draflow の既定台帳は SQLite。複数インスタンス運用では PostgreSQL 台帳を推奨。
 - カスタム項目・検索・CSV 取込・監査 API・SSO は本バージョンで追加したが、本番向けの総合的な監査・ペネトレーションテストは未実施。
 

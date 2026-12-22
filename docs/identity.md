@@ -330,8 +330,8 @@ jobs:
 - **SCIM の氏名分割**: `app_user.name` 1 列から `givenName`/`familyName` を先頭スペースで分割している。複数語の姓などは完全なラウンドトリップにならない。
 - **SCIM の `meta.lastModified`（User）**: `app_user` に更新日時列が無いため `created_at` を返す。Group は `updated_at` を返す。
 - **SCIM tombstone**: DELETE 後も `app_user` 行とメールは残る。同じメールでの再作成は 409。完全削除・匿名化は未実装。
-- **SCIM グループと権限**: グループ membership は台帳のみで、`app_user.role_id` や AccessKit の権限には自動反映されない。
+- **SCIM グループと権限**: 既定ではグループ membership は台帳のみで、`app_user.role_id` には自動反映されない。管理者が `GET/PUT /api/admin/scim-settings`（Settingsの管理者パネル）でロール同期を有効にした場合のみ、`displayName` と完全一致する管理者以外のロールをメンバーへ反映する。管理者は降格せず、管理者が手動変更したロールは `scim_role_override` により上書きしない。複数グループで競合する利用者は変更せず監査ログを残す。ロール変更時はセッションを失効する。
 - **SSO のテナント**: SSO ログインは `ROCK_TENANT_ID` の単一テナント。複数テナントの IdP ルーティングは未実装。SCIM はトークンごとに複数テナント対応。
 - **静的 SCIM トークン**: ローテーション・期限・スコープは未実装。環境変数で管理し、漏洩時は差し替える。
 - **dev モード**: 既定の `dev` は従来の `x-rock-user` で認証しない。本番・公開環境では必ず `ROCK_AUTH_MODE=sso` と HTTPS を使う。
-- **型検査**: 所有ファイル（auth/scim/request-auth/app.ts・新規テスト）は型エラーなし。リポジトリ全体の `tsc --noEmit` は他エージェント作業中のファイルに既存の型エラーがあり、現時点で全体は通らない（本タスクの所有外のため未修正）。
+- **型検査・テスト**: リポジトリ全体の `pnpm typecheck`・`pnpm build` が成功し、`pnpm test` は DB 5件＋サーバー175件（合計180件）が合格する。追加画面の実ブラウザ操作と実IdP環境での通し確認は未実施のため、本番前に実施すること。

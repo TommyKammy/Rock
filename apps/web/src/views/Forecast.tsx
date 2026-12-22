@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Building2, Calendar, CalendarCheck, TrendingUp, Trophy, type LucideIcon } from 'lucide-react';
+import { Building2, Calendar, CalendarCheck, Target, TrendingUp, Trophy, type LucideIcon } from 'lucide-react';
 import type { ViewProps } from '@/App';
 import { api, useData } from '@/lib/api';
 import { day, money, stageLabel, when } from '@/lib/format';
@@ -76,6 +76,7 @@ export function Forecast({ me, rev, say }: ViewProps) {
         {showAmount && <SummaryCard label="加重予測額" value={yen(summary.weighted_amount)} icon={Trophy} accent />}
       </dl>
       <p className="mt-2 text-xs leading-5 text-fu-muted">加重予測額は、商談ごとに「金額 × ステージ確率」を四捨五入して合計した値です。受注・失注・アーカイブ済みの商談は進行中の集計に含めません。</p>
+      <div className="mt-4"><QuotaPanel me={me} rev={rev} say={say} /></div>
 
       <div className="mt-4 grid items-start gap-4 xl:grid-cols-2">
         <Card title="ステージ別の見通し" note="ステージ確率と、その確率で加重した金額">
@@ -225,3 +226,85 @@ function SummaryCard({ label, value, icon, accent }: { label: string; value: str
     </div>
   );
 }
+type QuotaRow = { owner_id: string; owner_name: string; quota_amount: number | null; won_amount: number; won_count: number; weighted_open: number; open_count: number; landing_amount: number; gap_amount: number | null };
+type QuotaData = { month: string; rows: QuotaRow[]; totals: { quota_amount: number; quota_owners: number; won_amount: number; weighted_open: number; landing_amount: number; gap_amount: number | null } };
+
+function QuotaPanel({ me, rev, say }: { me: ViewProps['me']; rev: number; say: ViewProps['say'] }) {
+  const [month, setMonth] = useState('');
+  const { data, error, reload } = useData<QuotaData>('/quotas' + (month ? '?month=' + encodeURIComponent(month) : ''));
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState('');
+  useEffect(() => { if (rev) reload(); }, [rev, reload]);
+  useEffect(() => { setDrafts({}); }, [data?.month]);
+  const canEdit = Boolean(me.isManager || me.isAdmin);
+  if (!data) return <Loading error={error} />;
+  const save = async (row: QuotaRow) => {
+    const raw = drafts[row.owner_id]; const textValue = raw === undefined ? (row.quota_amount === null ? '' : String(row.quota_amount / 10_000)) : raw.trim();
+    let amount: number | null = null;
+    if (textValue !== '') {
+      const man = Number(textValue);
+      if (!Number.isFinite(man) || man < 0) { say('目標は0以上の金額を入力してください。', true); return; }
+      amount = Math.round(man * 10_000);
+    }
+    setBusy(row.owner_id);
+    try {
+      await api('PUT', '/quotas', { month: data.month, ownerId: row.owner_id, amount });
+      setDrafts((d) => { const n = { ...d }; delete n[row.owner_id]; return n; });
+      reload(); say(row.owner_name + 'の' + periodLabel(data.month) + '目標を' + (amount === null ? '未設定にしました。' : '更新しました。'));
+    } catch (e) { say((e as Error).message, true); }
+    finally { setBusy(''); }
+  };
+  const totalGap = data.totals.gap_amount;
+  return (
+    <Card title="目標と着地見込み（予実）" note="対象月の受注済み金額（完了予定日ベース）＋進行中の加重予測を着地見込みとし、目標との差額を表示します">
+      <div className="mb-3 flex flex-wrap items-end justify-between gap-2">
+        <label className="text-xs text-fu-muted">対象月 <input aria-label="目標の対象月" type="month" value={month || data.month} onChange={(e) => setMonth(e.target.value)} className={cn(inputClass, 'ml-2 w-auto')} /></label>
+        {month && <Button size="sm" onClick={() => setMonth('')}>今月に戻す</Button>}
+      </div>
+      <Stale error={error} />
+      {data.rows.length === 0 ? <Empty>対象となる担当者がいません。</Empty> : (
+        <div className={table.wrap}><table className={cn(table.table, 'min-w-[820px]')}>
+          <thead><tr className={table.head}>
+            <th className={table.th}>担当者</th><th className={cn(table.th, 'text-right')}>目標</th><th className={cn(table.th, 'text-right')}>受注済み</th><th className={cn(table.th, 'text-right')}>進行中 加重</th><th className={cn(table.th, 'text-right')}>着地見込み</th><th className={cn(table.th, 'text-right')}>差額</th>
+          </tr></thead>
+          <tbody>
+            {data.rows.map((r) => {
+              const editing = canEdit;
+              const draft = drafts[r.owner_id] ?? (r.quota_amount === null ? '' : String(r.quota_amount / 10_000));
+              const dirty = drafts[r.owner_id] !== undefined;
+              const gap = r.gap_amount;
+              return (
+                <tr key={r.owner_id} className={table.row}>
+                  <td className={table.td}><span className="flex items-center gap-2 font-medium"><Avatar id={r.owner_id} name={r.owner_name} />{r.owner_name}</span></td>
+                  <td className={cn(table.td, 'text-right')}>
+                    {editing ? (
+                      <span className="inline-flex items-center justify-end gap-1">
+                        <input aria-label={r.owner_name + 'の目標（万円）'} type="number" min={0} step="any" inputMode="decimal" value={draft} onChange={(e) => setDrafts((d) => ({ ...d, [r.owner_id]: e.target.value }))} placeholder="未設定" className={cn(inputClass, 'w-28 text-right tabular-nums')} />万円
+                        {dirty && <Button size="sm" variant="primary" disabled={busy === r.owner_id} onClick={() => void save(r)}>{busy === r.owner_id ? '保存中' : '保存'}</Button>}
+                      </span>
+                    ) : (r.quota_amount === null ? '—' : money(r.quota_amount))}
+                  </td>
+                  <td className={cn(table.td, 'text-right tabular-nums')}>{money(r.won_amount)}<span className="ml-1 text-xs text-fu-muted">({r.won_count}件)</span></td>
+                  <td className={cn(table.td, 'text-right tabular-nums')}>{money(r.weighted_open)}<span className="ml-1 text-xs text-fu-muted">({r.open_count}件)</span></td>
+                  <td className={cn(table.td, 'text-right font-medium tabular-nums')}>{money(r.landing_amount)}</td>
+                  <td className={cn(table.td, 'text-right font-medium tabular-nums', gap === null ? 'text-fu-muted' : gap < 0 ? 'text-fu-negative-text' : 'text-fu-positive-text')}>{gap === null ? '—' : (gap > 0 ? '+' : '') + money(gap)}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+          <tfoot><tr className="border-t border-fu-line-strong bg-fu-sunken/60">
+            <td className={cn(table.td, 'font-medium')}>合計{data.totals.quota_owners ? '（目標設定 ' + data.totals.quota_owners + '名）' : ''}</td>
+            <td className={cn(table.td, 'text-right font-medium tabular-nums')}>{data.totals.quota_owners ? money(data.totals.quota_amount) : '—'}</td>
+            <td className={cn(table.td, 'text-right tabular-nums')}>{money(data.totals.won_amount)}</td>
+            <td className={cn(table.td, 'text-right tabular-nums')}>{money(data.totals.weighted_open)}</td>
+            <td className={cn(table.td, 'text-right font-medium tabular-nums')}>{money(data.totals.landing_amount)}</td>
+            <td className={cn(table.td, 'text-right font-medium tabular-nums', totalGap === null ? 'text-fu-muted' : totalGap < 0 ? 'text-fu-negative-text' : 'text-fu-positive-text')}>{totalGap === null ? '—' : (totalGap > 0 ? '+' : '') + money(totalGap)}</td>
+          </tr></tfoot>
+        </table></div>
+      )}
+      <p className="mt-2 text-xs leading-5 text-fu-muted">目標はマネージャー以上が自分の表示範囲（自分と部下）の担当者ごとに設定できます。受注済みは当月に完了予定日がある受注商談、進行中 加重は当月に完了予定日がある進行中商談のステージ確率による加重額です。差額がマイナスなら目標に対して不足です。</p>
+    </Card>
+  );
+}
+
+

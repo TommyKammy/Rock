@@ -6,7 +6,7 @@ export type Capabilities = Record<string, Record<string, boolean>>;
 export type Me = { user: Person; team: Person[]; isManager: boolean; isAdmin: boolean; stallDays: number; capabilities: Capabilities };
 export type Deal = {
   id: string; name: string; account_id: string; account_name: string; owner_id: string; owner_name: string; stage: Stage; amount: number;
-  close_date: string; next_step: string; stage_since: string; touched_at: string; last_contact_at: string | null; version: number;
+  close_date: string; next_step: string; next_step_due_date: string | null; is_next_step_overdue?: boolean; stage_since: string; touched_at: string; last_contact_at: string | null; version: number;
   primary_contact_id: string | null; lost_reason: string; management_note?: string; custom?: Record<string, unknown>;
   is_open: boolean; is_stalled: boolean; is_overdue: boolean; quiet_days: number;
 };

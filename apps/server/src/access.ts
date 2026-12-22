@@ -20,6 +20,7 @@ export const VISIBLE_DEALS = `v as (
     greatest(0, extract(day from now() - coalesce(d.last_contact_at, d.created_at)))::int as quiet_days,
     (d.stage in ${OPEN} and coalesce(d.last_contact_at, d.created_at) < now() - interval '${STALL_DAYS} days') as is_stalled,
     (d.stage in ${OPEN} and d.close_date < current_date) as is_overdue
+    ,(d.stage in ${OPEN} and d.next_step_due_date is not null and d.next_step_due_date < current_date) as is_next_step_overdue
   from rock.deal d
   join rock.account a on a.id = d.account_id
   join rock.app_user u on u.id = d.owner_id

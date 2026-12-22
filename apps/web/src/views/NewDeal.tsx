@@ -14,7 +14,7 @@ export function NewDeal({ me, onClose, onCreated, say }: { me: Me; onClose: () =
     e.preventDefault(); const f = e.currentTarget; if (!formOk(f)) return;
     const v = new FormData(f); setBusy(true); setError('');
     try {
-      const d = await api<DealDetail>('POST', '/deals', { name: v.get('name'), accountId: account, amount: Math.round(Number(v.get('amount')) * 10_000), closeDate: v.get('closeDate'), stage: v.get('stage'), nextStep: v.get('nextStep'), ...(me.isManager ? { ownerId: v.get('ownerId') } : {}) });
+      const d = await api<DealDetail>('POST', '/deals', { name: v.get('name'), accountId: account, amount: Math.round(Number(v.get('amount')) * 10_000), closeDate: v.get('closeDate'), stage: v.get('stage'), nextStep: v.get('nextStep'), nextStepDueDate: v.get('nextStepDueDate') || null, ...(me.isManager ? { ownerId: v.get('ownerId') } : {}) });
       say(`「${d.name}」を追加しました。`); onCreated(d.id);
     } catch (x) { setError((x as Error).message); setBusy(false); }
   };
@@ -30,6 +30,7 @@ export function NewDeal({ me, onClose, onCreated, say }: { me: Me; onClose: () =
           <Field label="ステージ">{(p) => <select {...p} name="stage" className={inputClass}>{OPEN_STAGES.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}</select>}</Field>
           {me.isManager && <Field label="担当者">{(p) => <select {...p} name="ownerId" defaultValue={me.user.id} className={inputClass}>{me.team.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}</select>}</Field>}
           <div className="sm:col-span-2"><Field label="次の一手（任意）">{(p) => <input {...p} name="nextStep" maxLength={200} className={inputClass} />}</Field></div>
+          <div className="sm:col-span-2"><Field label="次の一手の期限（任意）">{(p) => <input {...p} name="nextStepDueDate" type="date" className={inputClass} />}</Field></div>
         </div>
         <FormFooter error={error} busy={busy} submit="追加" onCancel={onClose} />
       </form>

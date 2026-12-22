@@ -15,6 +15,7 @@ import { mountForecast } from './modules/forecast.ts';
 import { mountAdmin } from './modules/admin.ts';
 import { mountOrg } from './modules/org.ts';
 import { mountNotifications } from './modules/notifications.ts';
+import { mountQuotas } from './modules/quotas.ts';
 import { mountAuth } from './modules/auth.ts';
 import { mountScim } from './modules/scim.ts';
 import { authMiddleware } from './request-auth.ts';
@@ -66,5 +67,6 @@ export function createApp(ownerDb: Db) {
   mountAdmin(app, db);
   mountOrg(app, db);
   mountNotifications(app, db);
+  mountQuotas(app, db);
   return app;
 }

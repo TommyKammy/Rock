@@ -35,6 +35,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
     const put = (k: string, now: unknown, was: unknown) => { if (now !== was) out[k] = now; };
     put('name', String(v.get('name')).trim(), base.name); put('amount', Math.round(Number(v.get('amount')) * 10_000), base.amount);
     put('closeDate', v.get('closeDate'), base.close_date); put('nextStep', String(v.get('nextStep')).trim(), base.next_step);
+    put('nextStepDueDate', (v.get('nextStepDueDate') || null), base.next_step_due_date);
     put('lostReason', String(v.get('lostReason') ?? '').trim(), base.lost_reason);
     put('primaryContactId', (v.get('primaryContactId') || null), base.primary_contact_id);
     if (base.management_note !== undefined && v.has('managementNote')) put('managementNote', String(v.get('managementNote') ?? '').trim(), base.management_note);
@@ -83,7 +84,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
         <header className="flex items-start gap-3 border-b border-fu-line px-5 py-4">
           <div className="min-w-0 flex-1">
             <p className="text-xs text-fu-muted">{deal?.account_name ?? ' '}</p><h2 className="text-lg leading-6 font-medium tracking-[-0.02em]">{deal?.name ?? '読み込んでいます…'}</h2>
-            {deal && <p className="mt-2 flex flex-wrap items-center gap-2 text-[13px] text-fu-body"><Avatar id={deal.owner_id} name={deal.owner_name} />{deal.owner_name}<span className="font-medium text-fu-ink">{money(deal.amount)}</span>{deal.is_stalled && <Badge tone="red">{deal.quiet_days}日顧客接点なし</Badge>}{deal.is_overdue && <Badge tone="yellow">完了予定日を超過</Badge>}<span className="text-xs text-fu-muted">最終顧客接点: {deal.last_contact_at ? when(deal.last_contact_at) : '記録なし'}</span></p>}
+            {deal && <p className="mt-2 flex flex-wrap items-center gap-2 text-[13px] text-fu-body"><Avatar id={deal.owner_id} name={deal.owner_name} />{deal.owner_name}<span className="font-medium text-fu-ink">{money(deal.amount)}</span>{deal.is_stalled && <Badge tone="red">{deal.quiet_days}日顧客接点なし</Badge>}{deal.is_overdue && <Badge tone="yellow">完了予定日を超過</Badge>}{deal.is_next_step_overdue && <Badge tone="yellow">次の一手の期限超過</Badge>}<span className="text-xs text-fu-muted">最終顧客接点: {deal.last_contact_at ? when(deal.last_contact_at) : '記録なし'}</span></p>}
           </div>
           <Button size="sm" onClick={() => setShowDocs(true)}><FileText className="size-3.5" />議事録</Button>
           <CloseButton onClick={() => { if (canClose()) onClose(); }} />
@@ -103,6 +104,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
 
             <form key={fresh} ref={form} noValidate onSubmit={save} className="mt-3 grid grid-cols-2 gap-x-3 gap-y-4 border-t border-fu-line pt-4">
               <div className="col-span-2"><Field label="次の一手">{(p) => <input {...p} name="nextStep" maxLength={500} defaultValue={deal.next_step} placeholder="例：木曜に見積の前提を電話で確認" className={inputClass} />}</Field></div>
+              <div className="col-span-2"><Field label="次の一手の期限（任意・期限切れは要注意）">{(p) => <input {...p} name="nextStepDueDate" type="date" defaultValue={deal.next_step_due_date ?? ''} className={inputClass} />}</Field></div>
               <Field label="金額（万円）" error="0 以上の数字を入力してください。">{(p) => <input {...p} name="amount" type="number" required min={0} max={100_000_000} step="any" inputMode="decimal" defaultValue={deal.amount / 10_000} className={inputClass} />}</Field>
               <Field label="完了予定日" error="日付を入力してください。">{(p) => <input {...p} name="closeDate" type="date" required defaultValue={deal.close_date} className={inputClass} />}</Field>
               <div className={me.isManager ? '' : 'col-span-2'}><Field label="商談名" error="商談名を入力してください。">{(p) => <input {...p} name="name" required maxLength={100} pattern=".*\S.*" defaultValue={deal.name} className={inputClass} />}</Field></div>

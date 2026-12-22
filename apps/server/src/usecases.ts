@@ -2,7 +2,7 @@ import { type Ctx, HttpError, VISIBLE_DEALS, STALL_DAYS, assertAssignable, dealF
 import { emitEvent, recordAudit, writeWithDeniedAudit } from './audit.ts';
 import { assertAllowed, capabilitiesFor, check, dealAccessValues, projectRow, validatePatch } from './authz.ts';
 import { customFieldDefs, normalizeCustomValues } from './modules/admin.ts';
-import { amount, bad, day, oneOf, only, text, uuid } from './validation.ts';
+import { amount, bad, day, oneOf, only, optionalDay, text, uuid } from './validation.ts';
 import type { Db, Q } from '@rock/db';
 
 export const STAGES = ['contact', 'discovery', 'proposal', 'negotiation', 'won', 'lost'] as const;
@@ -11,9 +11,9 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const dealId = (v: string) => { if (!UUID.test(v)) throw new HttpError(404, '商談が見つかりません。'); return v; };
 
 const P = (ctx: Ctx, ...rest: unknown[]) => [ctx.tenantId, ctx.userId, ...rest];
-export const DEAL_COLS = `id, name, account_id, account_name, owner_id, owner_name, stage, amount, close_date, next_step,
+export const DEAL_COLS = `id, name, account_id, account_name, owner_id, owner_name, stage, amount, close_date, next_step, next_step_due_date,
   primary_contact_id, lost_reason, management_note, custom, stage_since, touched_at, last_contact_at,
-  version, is_open, is_stalled, is_overdue, quiet_days`;
+  version, is_open, is_stalled, is_overdue, is_next_step_overdue, quiet_days`;
 
 /** Layer-1 projection of a deal row: fields the caller's roles may not read disappear from the DTO. */
 function readDealDto(ctx: Ctx, row: Record<string, any>): Record<string, any> {
@@ -106,7 +106,7 @@ const DEAL_API_TO_DB: Record<string, string> = {
 };
 
 export const createDeal = (db: Db, ctx: Ctx, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'deal.create', objectType: 'deal' }, async (q) => {
-  const b = only(body, ['name', 'accountId', 'amount', 'closeDate', 'stage', 'ownerId', 'nextStep', 'primaryContactId', 'lostReason', 'managementNote', 'custom']);
+  const b = only(body, ['name', 'accountId', 'amount', 'closeDate', 'stage', 'ownerId', 'nextStep', 'nextStepDueDate', 'primaryContactId', 'lostReason', 'managementNote', 'custom']);
   const fields = assertAllowed(ctx, 'Deal', 'create');
   const allowed = new Set(fields);
   for (const apiKey of Object.keys(DEAL_API_TO_DB)) {
@@ -121,14 +121,15 @@ export const createDeal = (db: Db, ctx: Ctx, body: unknown) => writeWithDeniedAu
   const amt = amount(b.amount);
   const closeDate = day(b.closeDate);
   const nextStep = text(b.nextStep ?? '', '次の一手', 500, false);
+  const nextStepDueDate = optionalDay(b.nextStepDueDate, '次の一手の期限');
   const managementNote = text(b.managementNote ?? '', '上長メモ', 1000, false);
   const customJson = JSON.stringify(normalizeCustomValues(await customFieldDefs(q, ctx.tenantId, 'deal'), b.custom ?? {}, {}, { partial: false }));
   await assertAssignable(q, ctx, ownerId);
   if (!(await q('select 1 from rock.account where id = $1 and tenant_id = $2 and archived_at is null', [accountId, ctx.tenantId])).rowCount) throw bad('取引先を選んでください。');
   const contactId = await primaryContact(q, ctx, accountId, b.primaryContactId);
   const id = (await q(
-    `insert into rock.deal (tenant_id, account_id, owner_id, name, stage, amount, close_date, next_step, primary_contact_id, lost_reason, management_note, custom) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb) returning id`,
-    [ctx.tenantId, accountId, ownerId, name, stage, amt, closeDate, nextStep, contactId, lostReason, managementNote, customJson])).rows[0].id;
+    `insert into rock.deal (tenant_id, account_id, owner_id, name, stage, amount, close_date, next_step, primary_contact_id, lost_reason, management_note, custom, next_step_due_date) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13::date) returning id`,
+    [ctx.tenantId, accountId, ownerId, name, stage, amt, closeDate, nextStep, contactId, lostReason, managementNote, customJson, nextStepDueDate])).rows[0].id;
   await addEvent(q, ctx, id, 'created', '');
   await recordAudit(q, ctx, { action: 'deal.create', objectType: 'deal', objectId: id, detail: { stage } });
   await emitEvent(q, ctx, { type: 'deal.created', aggregateType: 'deal', aggregateId: id, payload: { stage, ownerId } });
@@ -137,7 +138,7 @@ export const createDeal = (db: Db, ctx: Ctx, body: unknown) => writeWithDeniedAu
 
 /** Every change to a deal: stage moves on the board, edits in the drawer, handing over to someone else. */
 export const updateDeal = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'deal.update', objectType: 'deal', objectId: id }, async (q) => {
-  const b = only(body, ['version', 'name', 'stage', 'amount', 'closeDate', 'nextStep', 'ownerId', 'primaryContactId', 'lostReason', 'managementNote', 'custom']);
+  const b = only(body, ['version', 'name', 'stage', 'amount', 'closeDate', 'nextStep', 'nextStepDueDate', 'ownerId', 'primaryContactId', 'lostReason', 'managementNote', 'custom']);
   const cur = await dealForUpdate(q, ctx, id);
   if (b.version !== cur.version) throw new HttpError(409, 'ほかの人が先に更新しました。最新の内容を読み直してください。');
   // Domain validation first: AccessKit's validateWrite checks allowed fields and scalar types, not enums/ranges.
@@ -147,6 +148,9 @@ export const updateDeal = (db: Db, ctx: Ctx, id: string, body: unknown) => write
   if (b.amount !== undefined) raw.amount = amount(b.amount);
   if (b.closeDate !== undefined) raw.close_date = day(b.closeDate);
   if (b.nextStep !== undefined) raw.next_step = text(b.nextStep, '次の一手', 500, false);
+  // Structured next step due date: host metadata like custom values, not part of AccessKit's static Deal contract.
+  const nextDue = b.nextStepDueDate === undefined ? (cur.next_step_due_date ?? null) : optionalDay(b.nextStepDueDate, '次の一手の期限');
+  const nextDueChanged = b.nextStepDueDate !== undefined && (nextDue ?? null) !== (cur.next_step_due_date ?? null);
   if (b.ownerId !== undefined) raw.owner_id = uuid(b.ownerId, '担当者');
   if (b.primaryContactId !== undefined) raw.primary_contact_id = b.primaryContactId === null || b.primaryContactId === '' ? '' : uuid(b.primaryContactId, '主な担当者');
   if (b.lostReason !== undefined) raw.lost_reason = text(b.lostReason, '失注理由', 500, false);
@@ -165,6 +169,7 @@ export const updateDeal = (db: Db, ctx: Ctx, id: string, body: unknown) => write
   const next: Record<string, any> = { ...cur };
   for (const [k, val] of Object.entries(checked)) next[k] = val;
   next.primary_contact_id = next.primary_contact_id === '' ? null : next.primary_contact_id;
+  next.next_step_due_date = nextDue;
   const kinds = {
     name: 'name', stage: 'stage', amount: 'amount', close_date: 'close_date', next_step: 'next_step',
     owner_id: 'owner', primary_contact_id: 'contact', lost_reason: 'lost_reason', management_note: 'management_note',
@@ -172,13 +177,13 @@ export const updateDeal = (db: Db, ctx: Ctx, id: string, body: unknown) => write
   const changed = (Object.keys(kinds) as (keyof typeof kinds)[]).filter((k) => next[k] !== cur[k]);
   if (next.stage === 'lost' && !next.lost_reason) throw bad('失注のときは失注理由を入力してください。');
   if (changed.includes('primary_contact_id')) next.primary_contact_id = await primaryContact(q, ctx, cur.account_id, next.primary_contact_id);
-  if (changed.length || customChanged) {
+  if (changed.length || customChanged || nextDueChanged) {
     if (changed.includes('owner_id')) await assertAssignable(q, ctx, next.owner_id);
     await q(
       `update rock.deal set name = $2, stage = $3, amount = $4, close_date = $5, next_step = $6, owner_id = $7,
-         primary_contact_id = $8, lost_reason = $9, management_note = $10, custom = $11::jsonb, version = version + 1, touched_at = now(), updated_at = now(),
-         stage_since = case when stage <> $3 then now() else stage_since end where id = $1`,
-      [id, next.name, next.stage, next.amount, next.close_date, next.next_step, next.owner_id, next.primary_contact_id, next.lost_reason, next.management_note, nextCustomJson]);
+         primary_contact_id = $8, lost_reason = $9, management_note = $10, custom = $11::jsonb, next_step_due_date = $12::date, version = version + 1, touched_at = now(), updated_at = now(),
+        stage_since = case when stage <> $3 then now() else stage_since end where id = $1`,
+      [id, next.name, next.stage, next.amount, next.close_date, next.next_step, next.owner_id, next.primary_contact_id, next.lost_reason, next.management_note, nextCustomJson, nextDue]);
     for (const k of changed) {
       let before = cur[k] === null || cur[k] === undefined ? '' : String(cur[k]);
       let after = next[k] === null || next[k] === undefined ? '' : String(next[k]);
@@ -186,7 +191,8 @@ export const updateDeal = (db: Db, ctx: Ctx, id: string, body: unknown) => write
       await addEvent(q, ctx, id, kinds[k], '', before, after);
     }
     if (customChanged) await addEvent(q, ctx, id, 'custom', 'カスタム項目を更新', JSON.stringify(cur.custom ?? {}), nextCustomJson);
-    const allFields = [...changed.map((k) => kinds[k]), ...(customChanged ? ['custom'] : [])];
+    if (nextDueChanged) await addEvent(q, ctx, id, 'next_step', '次の一手の期限', cur.next_step_due_date ?? '', nextDue ?? '');
+    const allFields = [...changed.map((k) => kinds[k]), ...(customChanged ? ['custom'] : []), ...(nextDueChanged ? ['next_step_due_date'] : [])];
     await recordAudit(q, ctx, { action: 'deal.update', objectType: 'deal', objectId: id, detail: { fields: allFields } });
     if (changed.includes('stage')) await emitEvent(q, ctx, { type: next.stage === 'won' ? 'opportunity.closed_won' : 'deal.stage_changed', aggregateType: 'deal', aggregateId: id, payload: { from: cur.stage, to: next.stage, ownerId: next.owner_id } });
     else await emitEvent(q, ctx, { type: 'deal.updated', aggregateType: 'deal', aggregateId: id, payload: { fields: allFields } });
@@ -307,7 +313,7 @@ export const overview = (db: Db, ctx: Ctx) => db.read(async (q) => {
        count(*) filter (where is_stalled)::int as stalled_count, max(touched_at) as last_touched
      from v where is_open group by owner_id, owner_name, stage`, P(ctx))).rows;
   const attention = (await q(
-    `with ${VISIBLE_DEALS} select ${DEAL_COLS} from v where is_stalled or is_overdue
+    `with ${VISIBLE_DEALS} select ${DEAL_COLS} from v where is_stalled or is_overdue or is_next_step_overdue
       order by is_stalled desc, quiet_days desc, amount desc, id limit 50`, P(ctx))).rows.map((r) => readDealDto(ctx, r));
   const moves = (await q(
     `with ${VISIBLE_DEALS} select e.id, e.kind, e.old_value, e.new_value, e.created_at, v.id as deal_id, v.name, v.account_name, v.owner_name, v.amount

@@ -13,6 +13,7 @@ import { mountDocuments } from './modules/documents.ts';
 import { mountTimeline } from './modules/timeline.ts';
 import { mountForecast } from './modules/forecast.ts';
 import { mountAdmin } from './modules/admin.ts';
+import { mountOrg } from './modules/org.ts';
 import { mountAuth } from './modules/auth.ts';
 import { mountScim } from './modules/scim.ts';
 import { authMiddleware } from './request-auth.ts';
@@ -62,5 +63,6 @@ export function createApp(ownerDb: Db) {
   mountTimeline(app, db);
   mountForecast(app, db);
   mountAdmin(app, db);
+  mountOrg(app, db);
   return app;
 }

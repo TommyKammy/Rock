@@ -1,4 +1,4 @@
-import { Download, FileUp, RefreshCw, ShieldCheck, SlidersHorizontal, Users } from 'lucide-react';
+import { ArrowRightLeft, Download, FileUp, Pencil, RefreshCw, ShieldCheck, SlidersHorizontal, UserPlus, Users } from 'lucide-react';
 import { type FormEvent, useEffect, useState } from 'react';
 import type { ViewProps } from '@/App';
 import { api, currentUser, useData } from '@/lib/api';
@@ -104,7 +104,7 @@ function AdminPanels({ rev, changed, say }: { rev: number; changed: () => void; 
   return (<>
     <CustomFieldsPanel rev={rev} changed={changed} say={say} />
     <AuditPanel rev={rev} />
-    <UsersPanel rev={rev} />
+    <UsersPanel rev={rev} changed={changed} say={say} />
   </>);
 }
 
@@ -208,27 +208,129 @@ function AuditPanel({ rev }: { rev: number }) {
   );
 }
 
-function UsersPanel({ rev }: { rev: number }) {
-  const { data, error, reload } = useData<AdminUser[]>('/admin/users');
+type OrgRole = { id: string; name: string; parent_id: string | null; is_admin: boolean; sort: number; user_count: number };
+type OrgUser = { id: string; name: string; email: string | null; title: string; role_id: string; role: string; is_admin: boolean; active: boolean; sort: number };
+type HandoverCounts = { deals: number; accounts: number; contacts: number; leads: number; tasks: number };
+const HANDOVER_RESOURCES: { id: keyof HandoverCounts; label: string }[] = [
+  { id: 'deals', label: '商談' }, { id: 'accounts', label: '取引先' }, { id: 'contacts', label: '担当者' }, { id: 'leads', label: 'リード' }, { id: 'tasks', label: '未完了タスク' },
+];
+
+function UsersPanel({ rev, changed, say }: { rev: number; changed: () => void; say: (m: string, bad?: boolean) => void }) {
+  const { data, error, reload } = useData<OrgUser[]>('/admin/org/users');
+  const roles = useData<OrgRole[]>('/admin/roles');
+  const [edit, setEdit] = useState<OrgUser | 'new' | null>(null);
+  const [busy, setBusy] = useState('');
   useEffect(() => { if (rev) reload(); }, [rev, reload]);
+  const toggle = async (u: OrgUser) => {
+    setBusy(u.id);
+    try { await api('PATCH', '/admin/users/' + u.id, { active: !u.active }); await reload(); changed(); say(u.name + 'を' + (u.active ? '無効にしました。' : '有効にしました。')); }
+    catch (e) { say((e as Error).message, true); }
+    finally { setBusy(''); }
+  };
+  return (
+    <>
+      <section className={cn(cardClass, 'p-5')}>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div><h2 className="flex items-center gap-2 text-base font-medium tracking-[-0.01em]"><Users className="size-4" />利用者とロール</h2><p className="mt-1 text-[13px] text-fu-muted">利用者の追加・氏名・役職・ロール・有効/無効を管理者が変更できます。ロール変更や無効化ではセッションを失効し、自分自身と最後の管理者は変更できません。</p></div>
+          <div className="flex gap-2"><Button size="sm" onClick={() => { void reload(); void roles.reload(); }}><RefreshCw className="size-3.5" />読み直す</Button><Button size="sm" variant="primary" onClick={() => setEdit('new')}><UserPlus className="size-3.5" />利用者を追加</Button></div>
+        </div>
+        {error && <Stale error={error} />}
+        {roles.error && <Stale error={roles.error} />}
+        {!data ? <Loading /> : (
+          <div className={cn(table.wrap, 'mt-4')}><table className={cn(table.table, 'min-w-[760px]')}>
+            <thead><tr className={table.head}><th className={table.th}>氏名</th><th className={table.th}>役職</th><th className={table.th}>ロール</th><th className={table.th}>メール</th><th className={table.th}>状態</th><th className={table.th}><span className="sr-only">操作</span></th></tr></thead>
+            <tbody>{data.map((u) => (<tr key={u.id} className={table.row}>
+              <td className={cn(table.td, 'font-medium')}>{u.name}{u.is_admin && <span className="ml-2"><Badge tone="blue">管理者</Badge></span>}</td>
+              <td className={table.td}>{u.title || '—'}</td>
+              <td className={table.td}>{u.role}</td>
+              <td className={cn(table.td, 'text-fu-muted')}>{u.email ?? '未設定'}</td>
+              <td className={table.td}>{u.active ? <Badge tone="green">有効</Badge> : <Badge tone="red">無効</Badge>}</td>
+              <td className={cn(table.td, 'text-right whitespace-nowrap')}><Button size="sm" onClick={() => setEdit(u)}><Pencil className="size-3.5" />編集</Button>{' '}<Button size="sm" disabled={busy === u.id} onClick={() => void toggle(u)}>{u.active ? '無効化' : '有効化'}</Button></td>
+            </tr>))}</tbody>
+          </table></div>
+        )}
+        {edit && roles.data && <OrgUserForm user={edit === 'new' ? null : edit} roles={roles.data} onClose={() => setEdit(null)} onSaved={async (u, verb) => { setEdit(null); await Promise.all([reload(), roles.reload()]); changed(); say('利用者「' + u.name + '」を' + verb + 'ました。'); }} />}
+      </section>
+      {data && <HandoverPanel users={data} onDone={async (summary) => { await reload(); changed(); say(summary); }} />}
+    </>
+  );
+}
+
+function OrgUserForm({ user, roles, onClose, onSaved }: { user: OrgUser | null; roles: OrgRole[]; onClose: () => void; onSaved: (u: OrgUser, verb: string) => void | Promise<void> }) {
+  const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
+  const submit = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault(); e.stopPropagation(); const f = e.currentTarget; if (!formOk(f)) return;
+    const v = new FormData(f); const name = String(v.get('name') ?? '').trim(); const title = String(v.get('title') ?? '').trim(); const roleId = String(v.get('roleId') ?? '');
+    setBusy(true); setError('');
+    try {
+      if (user) {
+        const updated = await api<OrgUser>('PATCH', '/admin/users/' + user.id, { name, title, roleId, active: v.get('active') === 'on' });
+        await onSaved(updated, '更新し');
+      } else {
+        const email = String(v.get('email') ?? '').trim();
+        const created = await api<OrgUser>('POST', '/admin/org/users', { name, title, email, roleId });
+        await onSaved(created, '追加し');
+      }
+    } catch (x) { setError((x as Error).message); setBusy(false); }
+  };
+  return (
+    <Modal label={user ? '利用者を編集' : '利用者を追加'} onClose={onClose}>
+      <form noValidate onSubmit={submit}>
+        <div className="flex items-center justify-between px-5 pt-5 pb-4"><h2 className="text-base font-medium tracking-[-0.01em]">{user ? '利用者を編集' : '利用者を追加'}</h2><CloseButton onClick={onClose} /></div>
+        <div className="grid gap-4 px-5 pb-5 sm:grid-cols-2">
+          <Field label="氏名" error="氏名を入力してください。">{(p) => <input {...p} name="name" required maxLength={100} defaultValue={user?.name ?? ''} className={inputClass} />}</Field>
+          <Field label="役職（任意）">{(p) => <input {...p} name="title" maxLength={100} defaultValue={user?.title ?? ''} className={inputClass} />}</Field>
+          <Field label="ロール">{(p) => <select {...p} name="roleId" defaultValue={user?.role_id ?? roles.find((r) => !r.is_admin)?.id ?? roles[0]?.id} className={inputClass}>{roles.map((r) => <option key={r.id} value={r.id}>{r.name}{r.is_admin ? '（管理者）' : ''}</option>)}</select>}</Field>
+          {user ? (
+            <div className="flex items-end pb-2"><label className="flex items-center gap-2 text-sm"><input type="checkbox" name="active" defaultChecked={user.active} />有効にする（無効化でセッション失効）</label></div>
+          ) : (
+            <Field label="メールアドレス（ログイン照合に使用）" error="メールアドレスを入力してください。">{(p) => <input {...p} name="email" type="email" required maxLength={254} placeholder="例: taro@example.co.jp" className={inputClass} />}</Field>
+          )}
+          <p className="text-xs leading-5 text-fu-muted sm:col-span-2">ロール変更・無効化は既存のログインセッションを失効させます。自分自身の無効化・ロール変更はできません。</p>
+        </div>
+        <FormFooter error={error} busy={busy} submit={user ? '保存' : '追加'} onCancel={onClose} />
+      </form>
+    </Modal>
+  );
+}
+
+function HandoverPanel({ users, onDone }: { users: OrgUser[]; onDone: (summary: string) => void | Promise<void> }) {
+  const [fromUserId, setFrom] = useState(''); const [toUserId, setTo] = useState('');
+  const [selected, setSelected] = useState<Record<keyof HandoverCounts, boolean>>({ deals: true, accounts: true, contacts: true, leads: true, tasks: true });
+  const [preview, setPreview] = useState<{ counts: HandoverCounts; resources: (keyof HandoverCounts)[] } | null>(null);
+  const [error, setError] = useState(''); const [busy, setBusy] = useState('');
+  const resources = HANDOVER_RESOURCES.filter((r) => selected[r.id]).map((r) => r.id);
+  const reset = () => setPreview(null);
+  const runPreview = async () => {
+    setError(''); setBusy('preview');
+    try { setPreview(await api('POST', '/admin/handover/preview', { fromUserId, toUserId, resources })); }
+    catch (e) { setError((e as Error).message); setPreview(null); }
+    finally { setBusy(''); }
+  };
+  const execute = async () => {
+    setError(''); setBusy('execute');
+    try {
+      const r = await api<{ counts: HandoverCounts }>('POST', '/admin/handover', { fromUserId, toUserId, resources });
+      const total = Object.values(r.counts).reduce((a, b) => a + b, 0);
+      setPreview(null);
+      await onDone('担当を一括移管しました（' + total + '件）。');
+    } catch (e) { setError((e as Error).message); }
+    finally { setBusy(''); }
+  };
   return (
     <section className={cn(cardClass, 'p-5')}>
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div><h2 className="flex items-center gap-2 text-base font-medium tracking-[-0.01em]"><Users className="size-4" />利用者とロール</h2><p className="mt-1 text-[13px] text-fu-muted">このテナントの利用者です。ロールと有効状態はSCIMプロビジョニングや監査の確認に使います（この画面からは変更できません）。</p></div>
-        <Button size="sm" onClick={() => void reload()}><RefreshCw className="size-3.5" />読み直す</Button>
+      <h2 className="flex items-center gap-2 text-base font-medium tracking-[-0.01em]"><ArrowRightLeft className="size-4" />担当の一括移管（異動・退職時）</h2>
+      <p className="mt-1 text-[13px] text-fu-muted">移管元の担当者から、非アーカイブの商談・取引先・担当者・リードと未完了タスクを、指定した有効な利用者へまとめて移します。実行前に件数を確認できます（プレビューは変更しません）。</p>
+      <div className="mt-4 grid gap-4 sm:grid-cols-2">
+        <Field label="移管元">{(p) => <select {...p} value={fromUserId} onChange={(e) => { setFrom(e.target.value); reset(); }} className={inputClass}><option value="">選択してください</option>{users.map((u) => <option key={u.id} value={u.id}>{u.name}{u.active ? '' : '（無効）'}</option>)}</select>}</Field>
+        <Field label="移管先（有効な利用者）">{(p) => <select {...p} value={toUserId} onChange={(e) => { setTo(e.target.value); reset(); }} className={inputClass}><option value="">選択してください</option>{users.filter((u) => u.active).map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}</select>}</Field>
       </div>
-      {error && <Stale error={error} />}
-      {!data ? <Loading /> : (
-        <div className={cn(table.wrap, 'mt-4')}><table className={cn(table.table, 'min-w-[620px]')}>
-          <thead><tr className={table.head}><th className={table.th}>氏名</th><th className={table.th}>ロール</th><th className={table.th}>メール</th><th className={table.th}>状態</th></tr></thead>
-          <tbody>{data.map((u) => (<tr key={u.id} className={table.row}>
-            <td className={cn(table.td, 'font-medium')}>{u.name}{u.is_admin && <span className="ml-2"><Badge tone="blue">管理者</Badge></span>}</td>
-            <td className={table.td}>{u.role}</td>
-            <td className={cn(table.td, 'text-fu-muted')}>{u.email ?? '未設定'}</td>
-            <td className={table.td}>{u.active ? <Badge tone="green">有効</Badge> : <Badge tone="red">無効</Badge>}</td>
-          </tr>))}</tbody>
-        </table></div>
-      )}
+      <fieldset className="mt-4"><legend className="text-xs font-medium text-fu-muted">移管するもの</legend><div className="mt-2 flex flex-wrap gap-4">{HANDOVER_RESOURCES.map((r) => <label key={r.id} className="flex items-center gap-2 text-sm"><input type="checkbox" checked={selected[r.id]} onChange={(e) => { setSelected((s) => ({ ...s, [r.id]: e.target.checked })); reset(); }} />{r.label}</label>)}</div></fieldset>
+      {error && <p role="alert" className="mt-3 rounded-fu-md bg-fu-negative-soft px-3 py-2 text-xs text-fu-negative-text">{error}</p>}
+      <div className="mt-4 flex flex-wrap items-center gap-2">
+        <Button size="sm" disabled={Boolean(busy) || !fromUserId || !toUserId || resources.length === 0} onClick={() => void runPreview()}>{busy === 'preview' ? '確認中…' : '件数を確認'}</Button>
+        {preview && <><span className="text-[13px] text-fu-body">{HANDOVER_RESOURCES.filter((r) => preview.resources.includes(r.id)).map((r) => r.label + ' ' + preview.counts[r.id] + '件').join(' / ')}</span><Button size="sm" variant="primary" disabled={Boolean(busy)} onClick={() => void execute()}>{busy === 'execute' ? '移管中…' : 'この内容で移管する'}</Button></>}
+      </div>
     </section>
   );
 }

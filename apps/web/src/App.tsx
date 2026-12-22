@@ -1,4 +1,4 @@
-import { Building2, Contact as ContactIcon, LineChart, type LucideIcon, Mountain, Plus, SquareKanban, Table2, Target, TrendingUp } from 'lucide-react';
+import { Building2, Contact as ContactIcon, LineChart, ListTodo, type LucideIcon, Mountain, Plus, Receipt, SquareKanban, Table2, Target, TrendingUp } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { type Me, type Person, api, currentUser, switchUser, useData } from '@/lib/api';
 import { cn } from '@/lib/utils';
@@ -10,6 +10,8 @@ import { DealsTable } from '@/views/DealsTable';
 import { Contacts } from '@/views/Contacts';
 import { Forecast } from '@/views/Forecast';
 import { Leads } from '@/views/Leads';
+import { Quotes } from '@/views/Quotes';
+import { Tasks } from '@/views/Tasks';
 import { NewDeal } from '@/views/NewDeal';
 import { Overview } from '@/views/Overview';
 
@@ -20,6 +22,8 @@ const PAGES = {
   accounts: { label: '取引先', icon: Building2, note: '取引先は全員に見え、金額は自分に見える商談だけの合計です' },
   contacts: { label: '担当者', icon: ContactIcon, note: '取引先の担当者。自分と部下の範囲だけが見えます' },
   leads: { label: 'リード', icon: Target, note: '見込み客を評価し、取引先・担当者・商談へ変換します' },
+  tasks: { label: 'タスク', icon: ListTodo, note: '自分とチームのToDo・電話・打合せ・メール。完了すると商談の経緯に残ります' },
+  quotes: { label: '見積', icon: Receipt, note: '明細から見積を作成。値引きが基準を超えると上長の承認が必要です' },
   forecast: { label: '予測', icon: LineChart, note: '確率で加重した見込みと、過去の予測スナップショット' },
 } satisfies Record<string, { label: string; icon: LucideIcon; note: string }>;
 export type PageId = keyof typeof PAGES;
@@ -72,7 +76,7 @@ function Shell({ pick }: { pick: (id: string | null) => void }) {
   const at: PageId = page ?? (me.isManager ? 'overview' : 'board');
   const go = (p: PageId) => { location.hash = `/${p}`; };
   const view: ViewProps = { me, owner, setOwner, open: setDeal, go, rev, changed, say };
-  const View = { overview: Overview, board: Board, deals: DealsTable, accounts: Accounts, contacts: Contacts, leads: Leads, forecast: Forecast }[at];
+  const View = { overview: Overview, board: Board, deals: DealsTable, accounts: Accounts, contacts: Contacts, leads: Leads, tasks: Tasks, quotes: Quotes, forecast: Forecast }[at];
   return (
     <div className="min-h-dvh lg:pl-60">
       <aside className="flex flex-wrap items-center gap-3 border-b border-fu-line bg-fu-surface p-3 lg:fixed lg:inset-y-0 lg:left-0 lg:w-60 lg:flex-col lg:items-stretch lg:gap-5 lg:border-r lg:border-b-0">

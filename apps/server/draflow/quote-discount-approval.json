@@ -1,0 +1,146 @@
+{
+  "schema": "draflow/v1",
+  "id": "quote-discount-approval",
+  "name": "Quote discount approval",
+  "settings": {},
+  "nodes": [
+    {
+      "id": "quote-submitted",
+      "name": "Quote submitted",
+      "type": "draflow.manualTrigger",
+      "typeVersion": 1,
+      "position": {
+        "x": 0,
+        "y": 0
+      },
+      "parameters": {}
+    },
+    {
+      "id": "discount-approval",
+      "name": "Discount approval",
+      "type": "draflow.approval",
+      "typeVersion": 1,
+      "position": {
+        "x": 240,
+        "y": 0
+      },
+      "parameters": {
+        "operationId": "={{ $json.operationId }}",
+        "approvalStepId": "discount",
+        "policyId": "rock-quote-discount",
+        "policyRevision": 1
+      }
+    },
+    {
+      "id": "approved",
+      "name": "Approved",
+      "type": "draflow.noOp",
+      "typeVersion": 1,
+      "position": {
+        "x": 500,
+        "y": -150
+      },
+      "parameters": {}
+    },
+    {
+      "id": "rejected",
+      "name": "Rejected",
+      "type": "draflow.noOp",
+      "typeVersion": 1,
+      "position": {
+        "x": 500,
+        "y": -50
+      },
+      "parameters": {}
+    },
+    {
+      "id": "expired",
+      "name": "Expired",
+      "type": "draflow.noOp",
+      "typeVersion": 1,
+      "position": {
+        "x": 500,
+        "y": 50
+      },
+      "parameters": {}
+    },
+    {
+      "id": "canceled",
+      "name": "Canceled",
+      "type": "draflow.noOp",
+      "typeVersion": 1,
+      "position": {
+        "x": 500,
+        "y": 150
+      },
+      "parameters": {}
+    }
+  ],
+  "connections": [
+    {
+      "id": "c1",
+      "from": {
+        "node": "quote-submitted",
+        "port": "main",
+        "index": 0
+      },
+      "to": {
+        "node": "discount-approval",
+        "port": "main",
+        "index": 0
+      }
+    },
+    {
+      "id": "c-approved",
+      "from": {
+        "node": "discount-approval",
+        "port": "main",
+        "index": 0
+      },
+      "to": {
+        "node": "approved",
+        "port": "main",
+        "index": 0
+      }
+    },
+    {
+      "id": "c-rejected",
+      "from": {
+        "node": "discount-approval",
+        "port": "main",
+        "index": 1
+      },
+      "to": {
+        "node": "rejected",
+        "port": "main",
+        "index": 0
+      }
+    },
+    {
+      "id": "c-expired",
+      "from": {
+        "node": "discount-approval",
+        "port": "main",
+        "index": 2
+      },
+      "to": {
+        "node": "expired",
+        "port": "main",
+        "index": 0
+      }
+    },
+    {
+      "id": "c-canceled",
+      "from": {
+        "node": "discount-approval",
+        "port": "main",
+        "index": 3
+      },
+      "to": {
+        "node": "canceled",
+        "port": "main",
+        "index": 0
+      }
+    }
+  ]
+}

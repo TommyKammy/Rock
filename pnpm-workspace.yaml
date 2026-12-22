@@ -1,6 +1,13 @@
 packages:
   - apps/*
   - packages/*
+  - vendor/draflow/server
 
 overrides:
   '@timelinekit/core': 'file:./vendor/timelinekit/timelinekit-core-0.5.1.tgz'
+  '@draflow/core': 'file:./vendor/draflow/tarballs/draflow-core-0.1.0.tgz'
+  '@draflow/host-command': 'file:./vendor/draflow/tarballs/draflow-host-command-0.1.0.tgz'
+  '@draflow/human-task': 'file:./vendor/draflow/tarballs/draflow-human-task-0.1.0.tgz'
+  '@draflow/nodes': 'file:./vendor/draflow/tarballs/draflow-nodes-0.1.0.tgz'
+  '@draflow/runtime': 'file:./vendor/draflow/tarballs/draflow-runtime-0.1.0.tgz'
+  '@draflow/storage': 'file:./vendor/draflow/tarballs/draflow-storage-0.1.0.tgz'

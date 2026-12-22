@@ -1,8 +1,297 @@
 import type { Hono } from 'hono';
-import type { Db } from '@rock/db';
+import type { Db, Q } from '@rock/db';
 import type { AppEnv } from '../env.ts';
+import { type Ctx, HttpError, assertAssignable } from '../access.ts';
+import { assertAllowed, validatePatch } from '../authz.ts';
+import { emitEvent, recordAudit, writeWithDeniedAudit } from '../audit.ts';
+import { day, isUuid, oneOf, only, optionalDay, optionalUuid, text, uuid } from '../validation.ts';
+import { readJson } from '../http.ts';
 
-// Placeholder mount point. The feature module fills this in.
+// Activities (ToDo / call / meeting / email) in the Activities tab.
+// Layer 1 (what a role may do) is AccessKit via authz.ts. Layer 2 (which rows exist for the caller) is the
+// VISIBLE_TASK predicate below: a task is visible only when it is assigned to a user the caller can see AND
+// every linked record is still alive and visible to the caller. Anything else looks exactly like a missing id (404).
+
+const TASK_KINDS = ['todo', 'call', 'meeting', 'email'] as const;
+const TASK_PRIORITIES = ['low', 'normal', 'high'] as const;
+const TASK_STATUSES = ['open', 'done'] as const;
+const DUE_FILTERS = ['overdue', 'today', 'upcoming'] as const;
+const TASK_NOT_FOUND = 'タスクが見つかりません。';
+const TASK_STALE = 'ほかの人が先に更新しました。最新の内容を読み直してください。';
+
+/** Layer 2: exactly the tasks this caller may see. $1 = tenant, $2 = caller. */
+const VISIBLE_TASK = `t.tenant_id = $1 and t.archived_at is null
+  and t.assignee_id in (select user_id from rock.visible_users($1, $2))
+  and (t.deal_id is null or exists (
+    select 1 from rock.deal vd where vd.id = t.deal_id and vd.tenant_id = $1 and vd.archived_at is null
+      and vd.owner_id in (select user_id from rock.visible_users($1, $2))))
+  and (t.contact_id is null or exists (
+    select 1 from rock.contact vc where vc.id = t.contact_id and vc.tenant_id = $1 and vc.archived_at is null
+      and vc.owner_id in (select user_id from rock.visible_users($1, $2))))
+  and (t.lead_id is null or exists (
+    select 1 from rock.lead vl where vl.id = t.lead_id and vl.tenant_id = $1 and vl.archived_at is null
+      and vl.owner_id in (select user_id from rock.visible_users($1, $2))))
+  and (t.account_id is null or exists (
+    select 1 from rock.account va where va.id = t.account_id and va.tenant_id = $1 and va.archived_at is null))`;
+
+// Names are joined only while the linked record is alive and visible to the caller; otherwise they come back null.
+const TASK_SELECT = `select t.id, t.title, t.kind, t.status, t.priority, t.due_date, t.notes,
+    t.assignee_id, au.name as assignee_name, t.created_by,
+    t.deal_id, d.name as deal_name,
+    t.account_id, a.name as account_name,
+    t.contact_id, c.name as contact_name,
+    t.lead_id, l.company_name as lead_company,
+    t.completed_at, t.version, t.created_at, t.updated_at
+  from rock.task t
+  join rock.app_user au on au.id = t.assignee_id and au.tenant_id = t.tenant_id
+  left join rock.deal d on d.id = t.deal_id and d.tenant_id = t.tenant_id and d.archived_at is null
+    and d.owner_id in (select user_id from rock.visible_users($1, $2))
+  left join rock.account a on a.id = t.account_id and a.tenant_id = t.tenant_id and a.archived_at is null
+  left join rock.contact c on c.id = t.contact_id and c.tenant_id = t.tenant_id and c.archived_at is null
+    and c.owner_id in (select user_id from rock.visible_users($1, $2))
+  left join rock.lead l on l.id = t.lead_id and l.tenant_id = t.tenant_id and l.archived_at is null
+    and l.owner_id in (select user_id from rock.visible_users($1, $2))`;
+
+const TASK_ORDER = `order by (t.status = 'open') desc, t.due_date asc nulls last, t.id`;
+
+type TaskLinks = { dealId: string | null; accountId: string | null; contactId: string | null; leadId: string | null };
+
+const LINK_MESSAGES = {
+  deal: 'この商談は担当者が参照できないため、リンクできません。',
+  account: '指定した取引先は選べません。',
+  contact: 'この先方担当者は担当者が参照できないため、リンクできません。',
+  lead: 'このリードは担当者が参照できないため、リンクできません。',
+} as const;
+
+/** A link is valid only when it is alive in this tenant and visible to the assignee who is going to work on the task. */
+async function assertLinkVisibleToAssignee(q: Q, ctx: Ctx, assigneeId: string, kind: keyof typeof LINK_MESSAGES, id: string): Promise<void> {
+  let ok: boolean;
+  if (kind === 'account') {
+    ok = Boolean((await q('select 1 from rock.account where id = $1 and tenant_id = $2 and archived_at is null', [id, ctx.tenantId])).rowCount);
+  } else {
+    const table = kind === 'deal' ? 'rock.deal' : kind === 'contact' ? 'rock.contact' : 'rock.lead';
+    ok = Boolean((await q(
+      `select 1 from ${table} where id = $1 and tenant_id = $2 and archived_at is null
+         and owner_id in (select user_id from rock.visible_users($2, $3))`, [id, ctx.tenantId, assigneeId])).rowCount);
+  }
+  if (!ok) throw new HttpError(422, LINK_MESSAGES[kind]);
+}
+
+async function assertLinksForAssignee(q: Q, ctx: Ctx, assigneeId: string, links: TaskLinks): Promise<void> {
+  if (links.dealId) await assertLinkVisibleToAssignee(q, ctx, assigneeId, 'deal', links.dealId);
+  if (links.accountId) await assertLinkVisibleToAssignee(q, ctx, assigneeId, 'account', links.accountId);
+  if (links.contactId) await assertLinkVisibleToAssignee(q, ctx, assigneeId, 'contact', links.contactId);
+  if (links.leadId) await assertLinkVisibleToAssignee(q, ctx, assigneeId, 'lead', links.leadId);
+}
+
+async function readTask(q: Q, ctx: Ctx, id: string) {
+  if (!isUuid(id)) throw new HttpError(404, TASK_NOT_FOUND);
+  const row = (await q(`${TASK_SELECT} where ${VISIBLE_TASK} and t.id = $3`, [ctx.tenantId, ctx.userId, id])).rows[0];
+  if (!row) throw new HttpError(404, TASK_NOT_FOUND);
+  return row;
+}
+
+/** Locks one visible task for writing. Invisible, archived and missing tasks give the same 404. */
+async function lockVisibleTask(q: Q, ctx: Ctx, id: string) {
+  if (!isUuid(id)) throw new HttpError(404, TASK_NOT_FOUND);
+  const row = (await q(`select t.* from rock.task t where ${VISIBLE_TASK} and t.id = $3 for update`, [ctx.tenantId, ctx.userId, id])).rows[0];
+  if (!row) throw new HttpError(404, TASK_NOT_FOUND);
+  return row;
+}
+
+// ---- reads
+export type TaskQuery = Record<string, string | undefined>;
+
+export const listTasks = (db: Db, ctx: Ctx, query: TaskQuery = {}) => db.read(async (q) => {
+  const params: unknown[] = [ctx.tenantId, ctx.userId];
+  const bind = (value: unknown) => { params.push(value); return `$${params.length}`; };
+  const where: string[] = [VISIBLE_TASK];
+
+  const status = (query.status ?? '').trim();
+  if (status) where.push(`t.status = ${bind(oneOf(status, TASK_STATUSES, '状態'))}`);
+
+  const assigneeId = (query.assigneeId ?? '').trim();
+  if (assigneeId) where.push(`t.assignee_id = ${bind(uuid(assigneeId, '担当者'))}`);
+  const dealId = (query.dealId ?? '').trim();
+  if (dealId) where.push(`t.deal_id = ${bind(uuid(dealId, '商談'))}`);
+  const accountId = (query.accountId ?? '').trim();
+  if (accountId) where.push(`t.account_id = ${bind(uuid(accountId, '取引先'))}`);
+  const contactId = (query.contactId ?? '').trim();
+  if (contactId) where.push(`t.contact_id = ${bind(uuid(contactId, '先方担当者'))}`);
+  const leadId = (query.leadId ?? '').trim();
+  if (leadId) where.push(`t.lead_id = ${bind(uuid(leadId, 'リード'))}`);
+
+  const due = (query.due ?? '').trim();
+  if (due) {
+    const kind = oneOf(due, DUE_FILTERS, '期限');
+    if (kind === 'overdue') where.push("t.status = 'open' and t.due_date < current_date");
+    else if (kind === 'today') where.push('t.due_date = current_date');
+    else where.push("t.status = 'open' and t.due_date > current_date");
+  }
+
+  const keyword = (query.q ?? '').trim();
+  if (keyword) {
+    const pattern = bind('%' + keyword.replace(/[!%_]/g, (ch) => '!' + ch) + '%');
+    where.push(`(t.title ilike ${pattern} escape '!' or t.notes ilike ${pattern} escape '!')`);
+  }
+
+  const rows = (await q(`${TASK_SELECT} where ${where.join(' and ')} ${TASK_ORDER}`, params)).rows;
+  return rows;
+});
+
+export const getTask = (db: Db, ctx: Ctx, id: string) => db.read((q) => readTask(q, ctx, id));
+
+// ---- create
+const CREATE_API_TO_DB: Record<string, string> = {
+  title: 'title', kind: 'kind', priority: 'priority', dueDate: 'due_date', notes: 'notes',
+  assigneeId: 'assignee_id', dealId: 'deal_id', accountId: 'account_id', contactId: 'contact_id', leadId: 'lead_id',
+};
+const CREATE_KEYS = Object.keys(CREATE_API_TO_DB);
+
+export const createTask = (db: Db, ctx: Ctx, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'task.create', objectType: 'task' }, async (q) => {
+  const b = only(body, CREATE_KEYS);
+  const allowed = new Set(assertAllowed(ctx, 'Task', 'create'));
+  for (const [apiKey, dbKey] of Object.entries(CREATE_API_TO_DB)) {
+    if (b[apiKey] !== undefined && !allowed.has(dbKey)) throw new HttpError(422, 'この項目を指定する権限がありません。', 'FIELD_NOT_ALLOWED');
+  }
+  const title = text(b.title, 'タイトル', 150);
+  const kind = b.kind === undefined ? 'todo' : oneOf(b.kind, TASK_KINDS, '種類');
+  const priority = b.priority === undefined ? 'normal' : oneOf(b.priority, TASK_PRIORITIES, '優先度');
+  const dueDate = optionalDay(b.dueDate, '期限');
+  const notes = text(b.notes === undefined ? '' : b.notes, 'メモ', 2000, false);
+  const assigneeId = b.assigneeId === undefined ? ctx.userId : uuid(b.assigneeId, '担当者');
+  const links: TaskLinks = {
+    dealId: optionalUuid(b.dealId, '商談'), accountId: optionalUuid(b.accountId, '取引先'),
+    contactId: optionalUuid(b.contactId, '先方担当者'), leadId: optionalUuid(b.leadId, 'リード'),
+  };
+  await assertAssignable(q, ctx, assigneeId);
+  await assertLinksForAssignee(q, ctx, assigneeId, links);
+  const id = (await q(
+    `insert into rock.task (tenant_id, title, kind, priority, due_date, notes, assignee_id, created_by, deal_id, account_id, contact_id, lead_id)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) returning id`,
+    [ctx.tenantId, title, kind, priority, dueDate, notes, assigneeId, ctx.userId, links.dealId, links.accountId, links.contactId, links.leadId],
+  )).rows[0].id;
+  const dto = await readTask(q, ctx, id);
+  await recordAudit(q, ctx, { action: 'task.create', objectType: 'task', objectId: id, detail: { kind, priority, assigneeId, dealId: links.dealId } });
+  await emitEvent(q, ctx, { type: 'task.created', aggregateType: 'task', aggregateId: id, payload: { kind, priority, assigneeId, dealId: links.dealId, dueDate } });
+  return dto;
+});
+
+// ---- update
+const PATCH_API_TO_DB: Record<string, string> = {
+  title: 'title', kind: 'kind', priority: 'priority', dueDate: 'due_date', notes: 'notes',
+  assigneeId: 'assignee_id', dealId: 'deal_id', accountId: 'account_id', contactId: 'contact_id', leadId: 'lead_id',
+};
+const PATCH_KEYS = ['version', ...Object.keys(PATCH_API_TO_DB)];
+// Canonical (column) names used in audit details and outbox payloads.
+const TASK_MUTABLE = ['title', 'kind', 'priority', 'due_date', 'notes', 'assignee_id', 'deal_id', 'account_id', 'contact_id', 'lead_id'] as const;
+const LINK_COLUMNS = ['deal_id', 'account_id', 'contact_id', 'lead_id'] as const;
+const NULLABLE_COLUMNS = new Set<string>(['due_date', 'deal_id', 'account_id', 'contact_id', 'lead_id']);
+const asLink = (v: unknown) => (v === null || v === undefined ? null : String(v));
+const toLinks = (row: Record<string, any>): TaskLinks => ({ dealId: asLink(row.deal_id), accountId: asLink(row.account_id), contactId: asLink(row.contact_id), leadId: asLink(row.lead_id) });
+
+export const updateTask = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'task.update', objectType: 'task', objectId: id }, async (q) => {
+  if (!isUuid(id)) throw new HttpError(404, TASK_NOT_FOUND);
+  // status, completed_at and every other unknown key are refused here (422), so completion only goes through /complete.
+  const b = only(body, PATCH_KEYS);
+  const cur = await lockVisibleTask(q, ctx, id);
+  if (b.version !== cur.version) throw new HttpError(409, TASK_STALE);
+
+  // Domain validation and API -> column mapping. Nullable columns use '' as the "clear" sentinel because AccessKit
+  // Task scalars are strings; the sentinel is turned back into SQL NULL after validatePatch has accepted it.
+  const raw: Record<string, unknown> = {};
+  if (b.title !== undefined) raw.title = text(b.title, 'タイトル', 150);
+  if (b.kind !== undefined) raw.kind = oneOf(b.kind, TASK_KINDS, '種類');
+  if (b.priority !== undefined) raw.priority = oneOf(b.priority, TASK_PRIORITIES, '優先度');
+  if (b.dueDate !== undefined) raw.due_date = b.dueDate === null || b.dueDate === '' ? '' : day(b.dueDate, '期限');
+  if (b.notes !== undefined) raw.notes = text(b.notes, 'メモ', 2000, false);
+  if (b.assigneeId !== undefined) raw.assignee_id = uuid(b.assigneeId, '担当者'); // never nullable
+  if (b.dealId !== undefined) raw.deal_id = b.dealId === null || b.dealId === '' ? '' : uuid(b.dealId, '商談');
+  if (b.accountId !== undefined) raw.account_id = b.accountId === null || b.accountId === '' ? '' : uuid(b.accountId, '取引先');
+  if (b.contactId !== undefined) raw.contact_id = b.contactId === null || b.contactId === '' ? '' : uuid(b.contactId, '先方担当者');
+  if (b.leadId !== undefined) raw.lead_id = b.leadId === null || b.leadId === '' ? '' : uuid(b.leadId, 'リード');
+
+  let checked: Record<string, unknown> = {};
+  if (Object.keys(raw).length) checked = validatePatch(ctx, 'Task', cur, raw);
+  else assertAllowed(ctx, 'Task', 'update', cur); // version-only / no-op update: action check only (validatePatch refuses an empty patch)
+
+  const next: Record<string, any> = { ...cur };
+  for (const [k, v] of Object.entries(checked)) next[k] = NULLABLE_COLUMNS.has(k) && v === '' ? null : v;
+  const changed = TASK_MUTABLE.filter((k) => next[k] !== cur[k]);
+
+  const assigneeChanged = next.assignee_id !== cur.assignee_id;
+  if (assigneeChanged) await assertAssignable(q, ctx, next.assignee_id);
+  const links = toLinks(next);
+  if (assigneeChanged || LINK_COLUMNS.some((k) => next[k] !== cur[k])) await assertLinksForAssignee(q, ctx, next.assignee_id, links);
+
+  const updated = await q(
+    `update rock.task set title = $2, kind = $3, priority = $4, due_date = $5, notes = $6, assignee_id = $7,
+        deal_id = $8, account_id = $9, contact_id = $10, lead_id = $11, version = version + 1, updated_at = now()
+      where id = $1 and version = $12`,
+    [cur.id, next.title, next.kind, next.priority, next.due_date, next.notes, next.assignee_id, links.dealId, links.accountId, links.contactId, links.leadId, cur.version],
+  );
+  if (!updated.rowCount) throw new HttpError(409, TASK_STALE);
+  const dto = await readTask(q, ctx, id);
+  await recordAudit(q, ctx, { action: 'task.update', objectType: 'task', objectId: id, detail: { fields: changed } });
+  await emitEvent(q, ctx, { type: 'task.updated', aggregateType: 'task', aggregateId: id, payload: { fields: changed } });
+  return dto;
+});
+
+// ---- complete
+const DEAL_EVENT_KIND: Record<string, string> = { todo: 'task', call: 'call', meeting: 'meeting', email: 'email' };
+
+export const completeTask = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'task.complete', objectType: 'task', objectId: id }, async (q) => {
+  if (!isUuid(id)) throw new HttpError(404, TASK_NOT_FOUND);
+  const b = only(body, ['version']);
+  const cur = await lockVisibleTask(q, ctx, id);
+  if (b.version !== cur.version) throw new HttpError(409, TASK_STALE);
+  assertAllowed(ctx, 'Task', 'complete', cur);
+  // Already done: honour the retry, but do not bump the version, touch the deal or write another event/audit.
+  if (cur.status === 'done') return readTask(q, ctx, id);
+
+  await q("update rock.task set status = 'done', completed_at = now(), version = version + 1, updated_at = now() where id = $1 and version = $2", [cur.id, cur.version]);
+  let eventDealId: string | null = null;
+  if (cur.deal_id) {
+    // Completing an activity is activity on the deal: add its history entry and reset the stall clock. The deal
+    // version is deliberately left alone so a task completion never conflicts with an edit open on screen.
+    const deal = (await q(
+      `select d.id from rock.deal d where d.id = $3 and d.tenant_id = $1 and d.archived_at is null
+         and d.owner_id in (select user_id from rock.visible_users($1, $2)) for update`, [ctx.tenantId, ctx.userId, cur.deal_id])).rows[0];
+    if (deal) {
+      await q('insert into rock.deal_event (tenant_id, deal_id, actor_id, kind, body) values ($1, $2, $3, $4, $5)',
+        [ctx.tenantId, deal.id, ctx.userId, DEAL_EVENT_KIND[cur.kind] ?? 'task', `${cur.title} を完了`]);
+      await q('update rock.deal set touched_at = now(), updated_at = now() where id = $1', [deal.id]);
+      eventDealId = deal.id;
+    }
+  }
+  const dto = await readTask(q, ctx, id);
+  await recordAudit(q, ctx, { action: 'task.complete', objectType: 'task', objectId: id, detail: eventDealId ? { dealId: eventDealId } : {} });
+  await emitEvent(q, ctx, {
+    type: 'task.completed', aggregateType: 'task', aggregateId: id,
+    payload: { kind: cur.kind, assigneeId: cur.assignee_id, ...(eventDealId ? { dealId: eventDealId } : {}) },
+  });
+  return dto;
+});
+
+// ---- archive
+export const archiveTask = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'task.archive', objectType: 'task', objectId: id }, async (q) => {
+  if (!isUuid(id)) throw new HttpError(404, TASK_NOT_FOUND);
+  const b = only(body, ['version']);
+  const cur = await lockVisibleTask(q, ctx, id);
+  if (b.version !== cur.version) throw new HttpError(409, TASK_STALE);
+  assertAllowed(ctx, 'Task', 'archive', cur);
+  const updated = await q('update rock.task set archived_at = now(), version = version + 1, updated_at = now() where id = $1 and version = $2', [cur.id, cur.version]);
+  if (!updated.rowCount) throw new HttpError(409, TASK_STALE);
+  await recordAudit(q, ctx, { action: 'task.archive', objectType: 'task', objectId: id, detail: {} });
+  await emitEvent(q, ctx, { type: 'task.archived', aggregateType: 'task', aggregateId: id, payload: { assigneeId: cur.assignee_id, dealId: cur.deal_id } });
+  return { id: cur.id, archived: true };
+});
+
 export function mountTasks(app: Hono<AppEnv>, db: Db): void {
-  void app; void db;
+  app.get('/tasks', async (c) => c.json(await listTasks(db, c.var.ctx, c.req.query())));
+  app.post('/tasks', async (c) => c.json(await createTask(db, c.var.ctx, await readJson(c)), 201));
+  app.get('/tasks/:id', async (c) => c.json(await getTask(db, c.var.ctx, c.req.param('id'))));
+  app.patch('/tasks/:id', async (c) => c.json(await updateTask(db, c.var.ctx, c.req.param('id'), await readJson(c))));
+  app.post('/tasks/:id/complete', async (c) => c.json(await completeTask(db, c.var.ctx, c.req.param('id'), await readJson(c))));
+  app.post('/tasks/:id/archive', async (c) => c.json(await archiveTask(db, c.var.ctx, c.req.param('id'), await readJson(c))));
 }

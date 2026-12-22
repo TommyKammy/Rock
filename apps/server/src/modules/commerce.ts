@@ -1,8 +1,802 @@
+// CPQ-lite commerce module: product catalog, quotes with snapshot pricing, and discount approvals.
+// Business data lives in Rock PostgreSQL. Draflow (when ROCK_APPROVAL_ENGINE=draflow) only coordinates the wait;
+// Rock's own approval record, content hash and recalculation decide whether a quote may be confirmed.
 import type { Hono } from 'hono';
-import type { Db } from '@rock/db';
+import { createHash } from 'node:crypto';
+import type { Db, Q } from '@rock/db';
 import type { AppEnv } from '../env.ts';
+import { HttpError, dealForUpdate, type Ctx } from '../access.ts';
+import { emitEvent, recordAudit, recordDenied, writeWithDeniedAudit } from '../audit.ts';
+import { assertAllowed, validatePatch } from '../authz.ts';
+import { bad, bool, integer, isUuid, oneOf, only, optionalDay, text, uuid } from '../validation.ts';
+import { readJson, requireId } from '../http.ts';
+import {
+  approvalEngine, cancelDraflowRun, deliverDraflowDecision, startDraflowApproval,
+  type ApprovalEngine, type ApprovalRow,
+} from '../draflow.ts';
 
-// Placeholder mount point. The feature module fills this in.
+type Row = Record<string, any> & { id: string; version: number; tenant_id: string };
+export const QUOTE_STATUSES = ['draft', 'pending_approval', 'approved', 'rejected', 'confirmed', 'cancelled'] as const;
+export const APPROVAL_STATUSES = ['pending_dispatch', 'pending', 'approved', 'rejected', 'superseded', 'failed'] as const;
+const OPEN_DEAL_STAGES = ['contact', 'discovery', 'proposal', 'negotiation'];
+const OPEN_APPROVAL_SQL = "('pending_dispatch', 'pending')";
+const DEFAULT_THRESHOLD_BP = 1000;
+const MAX_MONEY = 1_000_000_000_000n;
+
+const cloneValue = <T,>(v: T): T => structuredClone(v);
+
+function isManagerOrAdmin(ctx: Ctx): boolean {
+  const roles = ctx.roles ?? [];
+  return roles.includes('manager') || roles.includes('admin');
+}
+
+/** Approval threshold in basis points: 1000 = 10%. Invalid values fall back to 1000. */
+export function discountThresholdBp(): number {
+  const raw = process.env.ROCK_DISCOUNT_APPROVAL_THRESHOLD_BP;
+  if (raw === undefined || raw.trim() === '') return DEFAULT_THRESHOLD_BP;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 0 && n <= 10000 ? n : DEFAULT_THRESHOLD_BP;
+}
+
+/** Policy identity includes the threshold and the decision formula so any policy change invalidates old approvals. */
+export function discountPolicyVersion(thresholdBp = discountThresholdBp()): string {
+  return `rock-discount-v1:threshold_bp=${thresholdBp};rule=(free_form_line||discount_total*10000>subtotal*${thresholdBp})`;
+}
+
+type PricedLine = {
+  line_no: number; product_id: string | null; description: string; quantity: number;
+  list_unit_price: number; unit_price: number; discount_bp: number;
+  gross_amount: number; discount_amount: number; net_amount: number;
+};
+type QuoteFields = { quote_number: string; title: string; valid_until: string | null; notes: string; content_revision: number };
+
+/** SHA-256 of the canonical quote header + ordered lines. Any header or line change changes this digest. */
+export function quoteContentHash(fields: QuoteFields, lines: PricedLine[]): string {
+  const ordered = [...lines].sort((a, b) => a.line_no - b.line_no);
+  const payload = {
+    quote: {
+      quote_number: fields.quote_number, title: fields.title, validUntil: fields.valid_until ?? null,
+      notes: fields.notes, content_revision: fields.content_revision,
+    },
+    lines: ordered.map((l) => [
+      l.line_no, l.product_id, l.description, l.quantity, l.list_unit_price, l.unit_price,
+      l.discount_bp, l.gross_amount, l.discount_amount, l.net_amount,
+    ]),
+  };
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
+type QuoteSummary = {
+  subtotal: number; discount_total: number; total: number; requires_approval: boolean;
+  policy_version: string; content_hash: string; threshold_bp: number;
+};
+
+export function summarizeQuote(fields: QuoteFields, lines: PricedLine[], thresholdBp = discountThresholdBp()): QuoteSummary {
+  let gross = 0n; let net = 0n; let discount = 0n;
+  for (const l of lines) {
+    gross += BigInt(l.gross_amount);
+    net += BigInt(l.net_amount);
+    discount += BigInt(l.discount_amount);
+  }
+  if (gross > MAX_MONEY || net > MAX_MONEY || discount > MAX_MONEY) throw new HttpError(422, '金額の上限（1兆円）を超えています。');
+  const hasFreeForm = lines.some((l) => l.product_id === null);
+  const requires = hasFreeForm || discount * 10000n > gross * BigInt(thresholdBp);
+  return {
+    subtotal: Number(gross), discount_total: Number(discount), total: Number(net), requires_approval: requires,
+    policy_version: discountPolicyVersion(thresholdBp), content_hash: quoteContentHash(fields, lines), threshold_bp: thresholdBp,
+  };
+}
+
+function roundBpPercent(value: unknown): number {
+  const p = value === undefined ? 0 : value;
+  if (typeof p !== 'number' || !Number.isFinite(p) || p < 0 || p > 100) throw bad('値引き率は 0〜100 の数値で入力してください。');
+  const bp = Math.round(p * 100);
+  if (Math.abs(p * 100 - bp) > 1e-6) throw bad('値引き率は小数2桁まで指定できます。');
+  return bp;
+}
+
+function money(v: unknown, label: string): number {
+  if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 0 || v > 1e12) throw bad(`${label}は 0 以上の整数（円）で入力してください。`);
+  return v;
+}
+
+async function validateLines(q: Q, tenantId: string, rawLines: unknown): Promise<PricedLine[]> {
+  if (!Array.isArray(rawLines) || rawLines.length < 1 || rawLines.length > 200) throw bad('明細は1〜200行で指定してください。');
+  const out: PricedLine[] = [];
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const raw = only(rawLines[i], ['productId', 'description', 'quantity', 'unitPrice', 'discountPercent']);
+    const label = `明細${i + 1}`;
+    const quantity = integer(raw.quantity, `${label}の数量`, 1, 1_000_000);
+    let product: Row | undefined;
+    let productId: string | null = null;
+    if (raw.productId !== undefined && raw.productId !== null && raw.productId !== '') {
+      productId = uuid(raw.productId, `${label}の商品`);
+      product = (await q('select id, code, name, unit_price, active from rock.product where id = $1 and tenant_id = $2', [productId, tenantId])).rows[0];
+      if (!product) throw bad(`${label}の商品が見つかりません。`);
+      if (!product.active) throw bad(`${label}の商品はアーカイブ済みのため選択できません。`);
+    }
+    let description: string;
+    if (product) {
+      const provided = raw.description === undefined || raw.description === null ? '' : text(raw.description, `${label}の説明`, 200, false);
+      description = provided || String(product.name);
+    } else {
+      if (raw.description === undefined || raw.description === null) throw bad(`自由明細（${label}）には説明を入力してください。`);
+      description = text(raw.description, `${label}の説明`, 200, true);
+    }
+    let listUnitPrice: number;
+    let unitPrice: number;
+    if (product) {
+      listUnitPrice = Number(product.unit_price);
+      unitPrice = raw.unitPrice === undefined ? listUnitPrice : money(raw.unitPrice, `${label}の販売単価`);
+    } else {
+      if (raw.unitPrice === undefined || raw.unitPrice === null) throw bad(`自由明細（${label}）には販売単価を入力してください。`);
+      unitPrice = money(raw.unitPrice, `${label}の販売単価`);
+      listUnitPrice = unitPrice;
+    }
+    const discountBp = roundBpPercent(raw.discountPercent);
+    const gross = BigInt(listUnitPrice) * BigInt(quantity);
+    const net = (BigInt(unitPrice) * BigInt(quantity) * BigInt(10000 - discountBp) + 5000n) / 10000n;
+    if (net > gross) throw bad(`${label}の販売単価と値引き率が定価を上回っています。`);
+    const discountAmount = gross - net;
+    if (gross > MAX_MONEY || net > MAX_MONEY || discountAmount > MAX_MONEY) throw new HttpError(422, '金額の上限（1兆円）を超えています。');
+    out.push({
+      line_no: i + 1, product_id: productId, description, quantity,
+      list_unit_price: listUnitPrice, unit_price: unitPrice, discount_bp: discountBp,
+      gross_amount: Number(gross), discount_amount: Number(discountAmount), net_amount: Number(net),
+    });
+  }
+  return out;
+}
+
+function linesEqual(a: PricedLine[], b: PricedLine[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i]!; const y = b[i]!;
+    if (x.product_id !== y.product_id || x.description !== y.description || x.quantity !== y.quantity
+      || x.list_unit_price !== y.list_unit_price || x.unit_price !== y.unit_price || x.discount_bp !== y.discount_bp
+      || x.gross_amount !== y.gross_amount || x.discount_amount !== y.discount_amount || x.net_amount !== y.net_amount) return false;
+  }
+  return true;
+}
+
+async function loadLines(q: Q, tenantId: string, quoteId: string): Promise<PricedLine[]> {
+  const rows = (await q(
+    `select line_no, product_id, description, quantity, list_unit_price, unit_price, discount_bp, gross_amount, discount_amount, net_amount
+       from rock.quote_line where quote_id = $1 and tenant_id = $2 order by line_no`, [quoteId, tenantId])).rows;
+  return rows.map((r) => ({
+    line_no: Number(r.line_no), product_id: r.product_id ?? null, description: String(r.description), quantity: Number(r.quantity),
+    list_unit_price: Number(r.list_unit_price), unit_price: Number(r.unit_price), discount_bp: Number(r.discount_bp),
+    gross_amount: Number(r.gross_amount), discount_amount: Number(r.discount_amount), net_amount: Number(r.net_amount),
+  }));
+}
+
+async function insertLines(q: Q, tenantId: string, quoteId: string, lines: PricedLine[]): Promise<void> {
+  for (const l of lines) {
+    await q(
+      `insert into rock.quote_line (tenant_id, quote_id, line_no, product_id, description, quantity, list_unit_price, unit_price, discount_bp, gross_amount, discount_amount, net_amount)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+      [tenantId, quoteId, l.line_no, l.product_id, l.description, l.quantity, l.list_unit_price, l.unit_price, l.discount_bp, l.gross_amount, l.discount_amount, l.net_amount],
+    );
+  }
+}
+
+// ---- visibility helpers. Invisible/archived deals look exactly like missing quotes (404). ----
+
+async function quoteForUpdate(q: Q, ctx: Ctx, id: string): Promise<Row> {
+  const r = await q(
+    `select q.* from rock.quote q join rock.deal d on d.id = q.deal_id and d.tenant_id = q.tenant_id
+      where q.id = $3 and q.tenant_id = $1 and d.archived_at is null
+        and d.owner_id in (select user_id from rock.visible_users($1, $2))
+      for update of q`,
+    [ctx.tenantId, ctx.userId, id],
+  );
+  if (!r.rows[0]) throw new HttpError(404, '見積が見つかりません。');
+  return r.rows[0];
+}
+
+const QUOTE_LINE_COLUMNS = 'id, line_no, product_id, description, quantity, list_unit_price, unit_price, discount_bp, discount_amount, gross_amount, net_amount';
+
+async function readQuote(q: Q, ctx: Ctx, id: string): Promise<Row> {
+  const row = (await q(
+    `select q.*, d.name as deal_name, d.owner_id as deal_owner_id, d.stage as deal_stage,
+       ou.name as owner_name, cu.name as creator_name
+       from rock.quote q join rock.deal d on d.id = q.deal_id and d.tenant_id = q.tenant_id
+       join rock.app_user ou on ou.id = d.owner_id join rock.app_user cu on cu.id = q.created_by
+      where q.id = $3 and q.tenant_id = $1 and d.archived_at is null
+        and d.owner_id in (select user_id from rock.visible_users($1, $2))`,
+    [ctx.tenantId, ctx.userId, id],
+  )).rows[0];
+  if (!row) throw new HttpError(404, '見積が見つかりません。');
+  const lines = (await q(`select ${QUOTE_LINE_COLUMNS} from rock.quote_line where quote_id = $1 and tenant_id = $2 order by line_no`, [id, ctx.tenantId])).rows;
+  const approvals = (await q(
+    `select a.*, ru.name as requested_by_name, du.name as decided_by_name
+       from rock.quote_approval a join rock.app_user ru on ru.id = a.requested_by
+       left join rock.app_user du on du.id = a.decided_by
+      where a.quote_id = $1 and a.tenant_id = $2 order by a.requested_at desc, a.id desc`,
+    [id, ctx.tenantId],
+  )).rows;
+  return {
+    ...row, lines, approvals, approval_history: approvals, latest_approval: approvals[0] ?? null,
+    linesCount: lines.length, lines_count: lines.length,
+  };
+}
+
+// ---- products ----
+
+const PRODUCT_COLUMNS = 'id, code, name, category, unit, unit_price, description, active, version, created_at, updated_at';
+
+function productDto(row: Row): Row {
+  return {
+    id: row.id, tenant_id: row.tenant_id, code: row.code, name: row.name, category: row.category, unit: row.unit,
+    unit_price: Number(row.unit_price), description: row.description, active: Boolean(row.active),
+    version: Number(row.version), created_at: row.created_at, updated_at: row.updated_at,
+  };
+}
+
+const PRODUCT_LIMITS = { code: 40, name: 120, category: 40, unit: 20, description: 1000 } as const;
+
+async function listProducts(db: Db, ctx: Ctx, query: Record<string, string | undefined>): Promise<Row[]> {
+  return db.read(async (q) => {
+    const where = ['tenant_id = $1']; const params: unknown[] = [ctx.tenantId];
+    const activeParam = query.active; const includeInactive = query.includeInactive === 'true' || query.includeInactive === '1';
+    let activeMode: 'true' | 'false' | 'all' = 'true';
+    if (includeInactive) activeMode = 'all';
+    else if (activeParam !== undefined && activeParam !== '') {
+      const v = activeParam.toLowerCase();
+      if (v === 'all') activeMode = 'all';
+      else if (v === 'true' || v === '1') activeMode = 'true';
+      else if (v === 'false' || v === '0') activeMode = 'false';
+      else throw bad('active は true / false / all のいずれかを指定してください。');
+    }
+    if (activeMode !== 'all') { params.push(activeMode === 'true'); where.push(`active = $${params.length}`); }
+    if (query.category) { params.push(String(query.category)); where.push(`category = $${params.length}`); }
+    const search = (query.search ?? query.q ?? '').trim();
+    if (search) {
+      if (search.length > 100) throw bad('検索語は100文字までです。');
+      params.push(`%${search}%`); where.push(`(code ilike $${params.length} or name ilike $${params.length} or description ilike $${params.length})`);
+    }
+    return (await q(`select ${PRODUCT_COLUMNS} from rock.product where ${where.join(' and ')} order by code, id`, params)).rows.map(productDto);
+  });
+}
+
+async function getProduct(db: Db, ctx: Ctx, id: string): Promise<Row> {
+  return db.read(async (q) => {
+    const row = (await q(`select ${PRODUCT_COLUMNS} from rock.product where id = $1 and tenant_id = $2`, [id, ctx.tenantId])).rows[0];
+    if (!row) throw new HttpError(404, '商品が見つかりません。');
+    return productDto(row);
+  });
+}
+
+export async function createProduct(db: Db, ctx: Ctx, body: unknown): Promise<Row> {
+  return writeWithDeniedAudit(db, ctx, { action: 'product.create', objectType: 'product' }, async (q) => {
+    const b = only(body, ['code', 'name', 'category', 'unit', 'unitPrice', 'description', 'active']);
+    assertAllowed(ctx, 'Product', 'create');
+    const code = text(b.code, '商品コード', PRODUCT_LIMITS.code);
+    const name = text(b.name, '商品名', PRODUCT_LIMITS.name);
+    const category = text(b.category ?? '', 'カテゴリ', PRODUCT_LIMITS.category, false);
+    const unit = text(b.unit ?? '式', '単位', PRODUCT_LIMITS.unit, false) || '式';
+    const unitPrice = money(b.unitPrice, '定価');
+    const description = text(b.description ?? '', '説明', PRODUCT_LIMITS.description, false);
+    const active = b.active === undefined ? true : bool(b.active, '有効');
+    const exists = await q('select 1 from rock.product where tenant_id = $1 and code = $2', [ctx.tenantId, code]);
+    if (exists.rowCount) throw new HttpError(409, '同じ商品コードが既に登録されています。');
+    const row = (await q(
+      `insert into rock.product (tenant_id, code, name, category, unit, unit_price, description, active) values ($1,$2,$3,$4,$5,$6,$7,$8)
+       on conflict (tenant_id, code) do nothing returning ${PRODUCT_COLUMNS}`,
+      [ctx.tenantId, code, name, category, unit, unitPrice, description, active],
+    )).rows[0];
+    if (!row) throw new HttpError(409, '同じ商品コードが既に登録されています。');
+    await recordAudit(q, ctx, { action: 'product.create', objectType: 'product', objectId: row.id, detail: {} });
+    return productDto(row);
+  });
+}
+
+export async function updateProduct(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Row> {
+  return writeWithDeniedAudit(db, ctx, { action: 'product.update', objectType: 'product', objectId: id }, async (q) => {
+    const b = only(body, ['version', 'code', 'name', 'category', 'unit', 'unitPrice', 'description', 'active']);
+    const cur = (await q(`select * from rock.product where id = $1 and tenant_id = $2 for update`, [id, ctx.tenantId])).rows[0];
+    if (!cur) throw new HttpError(404, '商品が見つかりません。');
+    if (b.version !== cur.version) throw new HttpError(409, 'ほかの人が先に更新しました。最新の内容を読み直してください。');
+    const raw: Record<string, unknown> = {};
+    if (b.code !== undefined) raw.code = text(b.code, '商品コード', PRODUCT_LIMITS.code);
+    if (b.name !== undefined) raw.name = text(b.name, '商品名', PRODUCT_LIMITS.name);
+    if (b.category !== undefined) raw.category = text(b.category, 'カテゴリ', PRODUCT_LIMITS.category, false);
+    if (b.unit !== undefined) raw.unit = text(b.unit, '単位', PRODUCT_LIMITS.unit, false) || '式';
+    if (b.unitPrice !== undefined) raw.unit_price = money(b.unitPrice, '定価');
+    if (b.description !== undefined) raw.description = text(b.description, '説明', PRODUCT_LIMITS.description, false);
+    if (b.active !== undefined) raw.active = bool(b.active, '有効');
+    if (Object.keys(raw).length === 0) { assertAllowed(ctx, 'Product', 'update', cur); return productDto(cur); }
+    const checked = validatePatch(ctx, 'Product', cur, raw);
+    const next: Row = { ...cur, ...checked };
+    const changed = Object.keys(checked).filter((k) => next[k] !== cur[k]);
+    if (changed.length === 0) return productDto(cur);
+    if (changed.includes('code')) {
+      const dup = await q('select 1 from rock.product where tenant_id = $1 and code = $2 and id <> $3', [ctx.tenantId, next.code, id]);
+      if (dup.rowCount) throw new HttpError(409, '同じ商品コードが既に登録されています。');
+    }
+    try {
+      const updated = (await q(
+        `update rock.product set code=$2, name=$3, category=$4, unit=$5, unit_price=$6, description=$7, active=$8,
+           version = version + 1, updated_at = now() where id = $1 returning ${PRODUCT_COLUMNS}`,
+        [id, next.code, next.name, next.category, next.unit, Number(next.unit_price), next.description, Boolean(next.active)],
+      )).rows[0];
+      await recordAudit(q, ctx, { action: 'product.update', objectType: 'product', objectId: id, detail: { fields: changed } });
+      return productDto(updated);
+    } catch (e) {
+      if ((e as { code?: string }).code === '23505') throw new HttpError(409, '同じ商品コードが既に登録されています。');
+      throw e;
+    }
+  });
+}
+
+export async function archiveProduct(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Row> {
+  return writeWithDeniedAudit(db, ctx, { action: 'product.archive', objectType: 'product', objectId: id }, async (q) => {
+    const b = only(body, ['version']);
+    const cur = (await q('select * from rock.product where id = $1 and tenant_id = $2 for update', [id, ctx.tenantId])).rows[0];
+    if (!cur) throw new HttpError(404, '商品が見つかりません。');
+    if (b.version !== cur.version) throw new HttpError(409, 'ほかの人が先に更新しました。最新の内容を読み直してください。');
+    assertAllowed(ctx, 'Product', 'archive', cur);
+    if (!cur.active) return productDto(cur);
+    const updated = (await q(`update rock.product set active = false, version = version + 1, updated_at = now() where id = $1 returning ${PRODUCT_COLUMNS}`, [id])).rows[0];
+    await recordAudit(q, ctx, { action: 'product.archive', objectType: 'product', objectId: id, detail: {} });
+    return productDto(updated);
+  });
+}
+
+// ---- quotes ----
+
+export async function listQuotes(db: Db, ctx: Ctx, query: Record<string, string | undefined>): Promise<Row[]> {
+  const dealIdFilter = query.dealId;
+  if (dealIdFilter !== undefined && dealIdFilter !== '' && !isUuid(dealIdFilter)) throw bad('商談の指定が正しくありません。');
+  return db.read(async (q) => {
+    const params: unknown[] = [ctx.tenantId, ctx.userId];
+    let dealClause = '';
+    if (dealIdFilter) { params.push(dealIdFilter); dealClause = 'and q.deal_id = $3'; }
+    const rows = (await q(
+      `select q.*, d.name as deal_name, d.owner_id as deal_owner_id, ou.name as owner_name, cu.name as creator_name,
+         (select count(*)::int from rock.quote_line l where l.quote_id = q.id and l.tenant_id = q.tenant_id) as "linesCount",
+         la.latest_approval
+         from rock.quote q
+         join rock.deal d on d.id = q.deal_id and d.tenant_id = q.tenant_id
+         join rock.app_user ou on ou.id = d.owner_id join rock.app_user cu on cu.id = q.created_by
+         left join lateral (
+           select jsonb_build_object(
+             'id', a.id, 'quote_id', a.quote_id, 'content_revision', a.content_revision, 'content_hash', a.content_hash,
+             'policy_version', a.policy_version, 'engine', a.engine, 'run_id', a.run_id, 'status', a.status,
+             'requested_by', a.requested_by, 'requested_by_name', ru.name, 'requested_at', a.requested_at,
+             'decided_by', a.decided_by, 'decided_by_name', du.name, 'decided_at', a.decided_at,
+             'decision_note', a.decision_note, 'updated_at', a.updated_at) as latest_approval
+           from rock.quote_approval a join rock.app_user ru on ru.id = a.requested_by left join rock.app_user du on du.id = a.decided_by
+           where a.quote_id = q.id and a.tenant_id = q.tenant_id order by a.requested_at desc, a.id desc limit 1
+         ) la on true
+         where q.tenant_id = $1 and d.archived_at is null
+           and d.owner_id in (select user_id from rock.visible_users($1, $2)) ${dealClause}
+         order by q.updated_at desc, q.created_at desc, q.id`, params)).rows;
+    return rows.map((r) => ({ ...r, lines_count: Number(r.linesCount), latest_approval: r.latest_approval ?? null }));
+  });
+}
+
+export async function getQuote(db: Db, ctx: Ctx, id: string): Promise<Row> {
+  return db.read((q) => readQuote(q, ctx, id));
+}
+
+export async function createQuote(db: Db, ctx: Ctx, body: unknown): Promise<Row> {
+  return writeWithDeniedAudit(db, ctx, { action: 'quote.create', objectType: 'quote' }, async (q) => {
+    const b = only(body, ['dealId', 'title', 'validUntil', 'notes', 'lines']);
+    assertAllowed(ctx, 'Quote', 'create');
+    const dealId = uuid(b.dealId, '商談');
+    await dealForUpdate(q, ctx, dealId);
+    const title = text(b.title ?? '', '見積タイトル', 200, false);
+    const validUntil = optionalDay(b.validUntil ?? null, '有効期限');
+    const notes = text(b.notes ?? '', '備考', 4000, false);
+    const lines = await validateLines(q, ctx.tenantId, b.lines);
+    const thresholdBp = discountThresholdBp();
+    const totals = summarizeQuote({ quote_number: '', title, valid_until: validUntil, notes, content_revision: 1 }, lines, thresholdBp);
+    const year = new Date().getFullYear();
+    const prefix = `Q-${year}-`;
+    let quoteId = ''; let quoteNumber = '';
+    for (let attempt = 0; attempt < 25 && !quoteId; attempt += 1) {
+      const last = (await q('select quote_number from rock.quote where tenant_id = $1 and quote_number like $2 order by quote_number desc limit 1', [ctx.tenantId, `${prefix}%`])).rows[0];
+      const m = last ? /(\d+)$/.exec(String(last.quote_number)) : null;
+      const nextNumber = (m ? Number(m[1]) : 0) + 1;
+      quoteNumber = `${prefix}${String(nextNumber).padStart(4, '0')}`;
+      const inserted = await q(
+        `insert into rock.quote (tenant_id, deal_id, quote_number, title, status, valid_until, notes, subtotal, discount_total, total, requires_approval, content_revision, version, created_by)
+         values ($1,$2,$3,$4,'draft',$5,$6,$7,$8,$9,$10,1,1,$11)
+         on conflict (tenant_id, quote_number) do nothing returning id`,
+        [ctx.tenantId, dealId, quoteNumber, title, validUntil, notes, totals.subtotal, totals.discount_total, totals.total, totals.requires_approval, ctx.userId],
+      );
+      if (inserted.rows[0]) quoteId = inserted.rows[0].id;
+    }
+    if (!quoteId) throw new HttpError(409, '見積番号の採番に失敗しました。もう一度お試しください。');
+    await insertLines(q, ctx.tenantId, quoteId, lines);
+    await recordAudit(q, ctx, { action: 'quote.create', objectType: 'quote', objectId: quoteId, detail: { lineCount: lines.length, requires_approval: totals.requires_approval } });
+    await emitEvent(q, ctx, { type: 'quote.created', aggregateType: 'quote', aggregateId: quoteId, payload: { dealId, requiresApproval: totals.requires_approval } });
+    return readQuote(q, ctx, quoteId);
+  });
+}
+
+export async function updateQuote(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Row> {
+  return writeWithDeniedAudit(db, ctx, { action: 'quote.update', objectType: 'quote', objectId: id }, async (q) => {
+    const b = only(body, ['version', 'title', 'validUntil', 'notes', 'lines']);
+    const cur = await quoteForUpdate(q, ctx, id);
+    if (b.version !== cur.version) throw new HttpError(409, 'ほかの人が先に更新しました。最新の内容を読み直してください。');
+    if (cur.status !== 'draft' && cur.status !== 'rejected') {
+      const msg = cur.status === 'pending_approval' ? '承認待ちの見積は編集できません。'
+        : cur.status === 'approved' ? '承認済みの見積は編集できません。'
+        : cur.status === 'confirmed' ? '確定済みの見積は編集できません。' : 'この状態の見積は編集できません。';
+      throw new HttpError(409, msg);
+    }
+    const raw: Record<string, unknown> = {};
+    if (b.title !== undefined) raw.title = text(b.title, '見積タイトル', 200, false);
+    if (b.validUntil !== undefined) raw.valid_until = optionalDay(b.validUntil, '有効期限') ?? '';
+    if (b.notes !== undefined) raw.notes = text(b.notes, '備考', 4000, false);
+    let checked: Record<string, unknown> = {};
+    if (Object.keys(raw).length > 0) checked = validatePatch(ctx, 'Quote', cur, raw);
+    else assertAllowed(ctx, 'Quote', 'update', cur);
+    const nextTitle = checked.title !== undefined ? String(checked.title) : cur.title;
+    const nextValidUntil = checked.valid_until !== undefined ? (String(checked.valid_until) === '' ? null : String(checked.valid_until)) : cur.valid_until;
+    const nextNotes = checked.notes !== undefined ? String(checked.notes) : cur.notes;
+    const existingLines = await loadLines(q, ctx.tenantId, id);
+    let nextLines = existingLines; let linesChanged = false;
+    if (b.lines !== undefined) {
+      nextLines = await validateLines(q, ctx.tenantId, b.lines);
+      linesChanged = !linesEqual(existingLines, nextLines);
+    }
+    const headerChanged = nextTitle !== cur.title || (nextValidUntil ?? null) !== (cur.valid_until ?? null) || nextNotes !== cur.notes;
+    if (!headerChanged && !linesChanged) {
+      if (cur.status === 'rejected') throw new HttpError(409, '却下された見積を下書きに戻すには内容を変更してください。');
+      return readQuote(q, ctx, id);
+    }
+    const nextRevision = Number(cur.content_revision) + 1;
+    const summary = summarizeQuote({ quote_number: cur.quote_number, title: nextTitle, valid_until: nextValidUntil, notes: nextNotes, content_revision: nextRevision }, nextLines);
+    if (linesChanged) {
+      await q('delete from rock.quote_line where quote_id = $1 and tenant_id = $2', [id, ctx.tenantId]);
+      await insertLines(q, ctx.tenantId, id, nextLines);
+    }
+    await q(
+      `update rock.quote set title=$2, valid_until=$3, notes=$4, subtotal=$5, discount_total=$6, total=$7, requires_approval=$8,
+         content_revision=$9, status='draft', version=version+1, updated_at=now() where id=$1`,
+      [id, nextTitle, nextValidUntil, nextNotes, summary.subtotal, summary.discount_total, summary.total, summary.requires_approval, nextRevision],
+    );
+    const fields: string[] = [];
+    if (nextTitle !== cur.title) fields.push('title');
+    if ((nextValidUntil ?? null) !== (cur.valid_until ?? null)) fields.push('valid_until');
+    if (nextNotes !== cur.notes) fields.push('notes');
+    if (linesChanged) fields.push('lines');
+    if (cur.status === 'rejected') fields.push('status');
+    await recordAudit(q, ctx, { action: 'quote.update', objectType: 'quote', objectId: id, detail: { fields } });
+    await emitEvent(q, ctx, { type: 'quote.updated', aggregateType: 'quote', aggregateId: id, payload: { fields } });
+    return readQuote(q, ctx, id);
+  });
+}
+
+async function waitForApprovalStatus(db: Db, approvalId: string, statuses: string[], timeoutMs = 500): Promise<string | null> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const r = await db.read((q) => q('select status from rock.quote_approval where id = $1', [approvalId]));
+    const status = r.rows[0]?.status ?? null;
+    if (status && statuses.includes(status)) return status;
+    if (Date.now() >= deadline) return status;
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 15));
+  }
+}
+
+export async function submitQuote(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Row> {
+  const b = only(body, ['version']);
+  const engine: ApprovalEngine = approvalEngine();
+  const result = await writeWithDeniedAudit(db, ctx, { action: 'quote.submit', objectType: 'quote', objectId: id }, async (q) => {
+    const cur = await quoteForUpdate(q, ctx, id);
+    assertAllowed(ctx, 'Quote', 'submit', cur);
+    if (b.version !== cur.version) throw new HttpError(409, 'ほかの人が先に更新しました。最新の内容を読み直してください。');
+    if (cur.status !== 'draft') throw new HttpError(409, '下書きの見積だけが承認を申請できます。');
+    const lines = await loadLines(q, ctx.tenantId, id);
+    const summary = summarizeQuote({ quote_number: cur.quote_number, title: cur.title, valid_until: cur.valid_until, notes: cur.notes, content_revision: Number(cur.content_revision) }, lines);
+    if (!summary.requires_approval) throw new HttpError(422, 'この見積は承認が不要です。そのまま確定してください。');
+    const open = await q(`select id from rock.quote_approval where quote_id = $1 and tenant_id = $2 and status in ${OPEN_APPROVAL_SQL}`, [id, ctx.tenantId]);
+    if (open.rowCount) throw new HttpError(409, 'この見積には未完了の承認申請があります。');
+    const updated = (await q(
+      `update rock.quote set status = 'pending_approval', version = version + 1, updated_at = now(),
+         subtotal = $2, discount_total = $3, total = $4, requires_approval = true where id = $1 returning *`,
+      [id, summary.subtotal, summary.discount_total, summary.total],
+    )).rows[0];
+    const approvalStatus = engine === 'host' ? 'pending' : 'pending_dispatch';
+    const approval = (await q(
+      `insert into rock.quote_approval (tenant_id, quote_id, content_revision, content_hash, policy_version, engine, status, requested_by, requested_at, updated_at)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,now(),now()) returning *`,
+      [ctx.tenantId, id, updated.content_revision, summary.content_hash, summary.policy_version, engine, approvalStatus, ctx.userId],
+    )).rows[0] as ApprovalRow;
+    await recordAudit(q, ctx, { action: 'quote.submit', objectType: 'quote', objectId: id, detail: { approvalId: approval.id, engine } });
+    await emitEvent(q, ctx, { type: 'quote.approval_requested', aggregateType: 'quote', aggregateId: id, payload: { approvalId: approval.id, engine } });
+    return { approval, detail: await readQuote(q, ctx, id) };
+  });
+  if (engine === 'draflow') {
+    try {
+      await startDraflowApproval(db, ctx.tenantId, result.approval);
+      await waitForApprovalStatus(db, result.approval.id, ['pending'], 500);
+    } catch (e) {
+      console.error('draflow approval start failed:', (e as Error).message);
+    }
+    return db.read((q) => readQuote(q, ctx, id));
+  }
+  return result.detail;
+}
+
+export async function withdrawQuote(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Row> {
+  const b = only(body, ['version']);
+  const result = await writeWithDeniedAudit(db, ctx, { action: 'quote.approval_withdrawn', objectType: 'quote', objectId: id }, async (q) => {
+    const cur = await quoteForUpdate(q, ctx, id);
+    assertAllowed(ctx, 'Quote', 'withdraw_approval', cur);
+    if (b.version !== cur.version) throw new HttpError(409, 'ほかの人が先に更新しました。最新の内容を読み直してください。');
+    if (!['pending_approval', 'approved', 'rejected'].includes(cur.status)) throw new HttpError(409, 'この状態の見積は下書きに戻せません。');
+    const open = (await q(`select * from rock.quote_approval where quote_id = $1 and tenant_id = $2 and status in ${OPEN_APPROVAL_SQL} for update`, [id, ctx.tenantId])).rows as ApprovalRow[];
+    const approvalIds: string[] = []; const runIds: string[] = [];
+    for (const a of open) {
+      await q("update rock.quote_approval set status = 'superseded', updated_at = now() where id = $1", [a.id]);
+      approvalIds.push(a.id);
+      if (a.engine === 'draflow' && a.run_id) runIds.push(a.run_id);
+    }
+    await q("update rock.quote set status = 'draft', version = version + 1, updated_at = now() where id = $1", [id]);
+    await recordAudit(q, ctx, { action: 'quote.approval_withdrawn', objectType: 'quote', objectId: id, detail: { approvalIds } });
+    await emitEvent(q, ctx, { type: 'quote.approval_withdrawn', aggregateType: 'quote', aggregateId: id, payload: { approvalIds } });
+    return { detail: await readQuote(q, ctx, id), runIds };
+  });
+  for (const runId of result.runIds) await cancelDraflowRun(db, ctx.tenantId, runId);
+  return result.detail;
+}
+
+export async function cancelQuote(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Row> {
+  const b = only(body, ['version']);
+  const result = await writeWithDeniedAudit(db, ctx, { action: 'quote.cancel', objectType: 'quote', objectId: id }, async (q) => {
+    const cur = await quoteForUpdate(q, ctx, id);
+    assertAllowed(ctx, 'Quote', 'cancel', cur);
+    if (cur.status === 'cancelled') return { detail: await readQuote(q, ctx, id), runIds: [] as string[] };
+    if (b.version !== cur.version) throw new HttpError(409, 'ほかの人が先に更新しました。最新の内容を読み直してください。');
+    if (cur.status === 'confirmed') throw new HttpError(409, '確定済みの見積は取消できません。');
+    const open = (await q(`select * from rock.quote_approval where quote_id = $1 and tenant_id = $2 and status in ${OPEN_APPROVAL_SQL} for update`, [id, ctx.tenantId])).rows as ApprovalRow[];
+    const approvalIds: string[] = []; const runIds: string[] = [];
+    for (const a of open) {
+      await q("update rock.quote_approval set status = 'superseded', updated_at = now() where id = $1", [a.id]);
+      approvalIds.push(a.id);
+      if (a.engine === 'draflow' && a.run_id) runIds.push(a.run_id);
+    }
+    await q("update rock.quote set status = 'cancelled', version = version + 1, updated_at = now() where id = $1", [id]);
+    await recordAudit(q, ctx, { action: 'quote.cancel', objectType: 'quote', objectId: id, detail: { approvalIds } });
+    await emitEvent(q, ctx, { type: 'quote.cancelled', aggregateType: 'quote', aggregateId: id, payload: { approvalIds } });
+    return { detail: await readQuote(q, ctx, id), runIds };
+  });
+  for (const runId of result.runIds) await cancelDraflowRun(db, ctx.tenantId, runId);
+  return result.detail;
+}
+
+export async function confirmQuote(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Row> {
+  const b = only(body, ['version']);
+  return writeWithDeniedAudit(db, ctx, { action: 'quote.confirm', objectType: 'quote', objectId: id }, async (q) => {
+    const cur = await quoteForUpdate(q, ctx, id);
+    assertAllowed(ctx, 'Quote', 'confirm', cur);
+    if (cur.status === 'confirmed') return readQuote(q, ctx, id);
+    if (b.version !== cur.version) throw new HttpError(409, 'ほかの人が先に更新しました。最新の内容を読み直してください。');
+    const lines = await loadLines(q, ctx.tenantId, id);
+    const summary = summarizeQuote({ quote_number: cur.quote_number, title: cur.title, valid_until: cur.valid_until, notes: cur.notes, content_revision: Number(cur.content_revision) }, lines);
+    let approvalId: string | null = null;
+    if (cur.status === 'draft') {
+      if (summary.requires_approval) throw new HttpError(422, 'この見積には値引き承認が必要です。先に承認を申請してください。');
+    } else if (cur.status === 'approved') {
+      const latest = (await q('select * from rock.quote_approval where quote_id = $1 and tenant_id = $2 order by requested_at desc, id desc limit 1', [id, ctx.tenantId])).rows[0] as ApprovalRow | undefined;
+      if (!latest || latest.status !== 'approved' || Number(latest.content_revision) !== Number(cur.content_revision)
+        || latest.content_hash !== summary.content_hash || latest.policy_version !== summary.policy_version
+        || latest.engine !== approvalEngine()) {
+        throw new HttpError(409, '承認記録が現在の見積内容と一致しないため確定できません。');
+      }
+      approvalId = latest.id;
+    } else if (cur.status === 'pending_approval') {
+      throw new HttpError(409, '承認待ちのため確定できません。');
+    } else if (cur.status === 'rejected') {
+      throw new HttpError(409, '却下された見積は確定できません。内容を修正して再申請してください。');
+    } else if (cur.status === 'cancelled') {
+      throw new HttpError(409, '取消済みの見積は確定できません。');
+    } else {
+      throw new HttpError(409, 'この状態の見積は確定できません。');
+    }
+    const updated = (await q(
+      `update rock.quote set status = 'confirmed', confirmed_by = $2, confirmed_at = now(), version = version + 1, updated_at = now(),
+         subtotal = $3, discount_total = $4, total = $5, requires_approval = $6 where id = $1 returning *`,
+      [id, ctx.userId, summary.subtotal, summary.discount_total, summary.total, summary.requires_approval],
+    )).rows[0];
+    // Keep an open deal's amount in sync with the confirmed quote total.
+    const deal = (await q('select * from rock.deal where id = $1 and tenant_id = $2 and archived_at is null for update', [cur.deal_id, ctx.tenantId])).rows[0];
+    if (deal && OPEN_DEAL_STAGES.includes(deal.stage) && Number(deal.amount) !== Number(updated.total)) {
+      await q('update rock.deal set amount = $2, version = version + 1, updated_at = now(), touched_at = now() where id = $1', [deal.id, updated.total]);
+      await q("insert into rock.deal_event (tenant_id, deal_id, actor_id, kind, body, old_value, new_value) values ($1,$2,$3,'amount','',$4,$5)",
+        [ctx.tenantId, deal.id, ctx.userId, String(deal.amount), String(updated.total)]);
+      await q("insert into rock.deal_event (tenant_id, deal_id, actor_id, kind, body, old_value, new_value) values ($1,$2,$3,'quote',$4,$5,$6)",
+        [ctx.tenantId, deal.id, ctx.userId, `見積 ${cur.quote_number} を確定しました。`, null, cur.quote_number]);
+      await recordAudit(q, ctx, { action: 'deal.update', objectType: 'deal', objectId: deal.id, detail: { fields: ['amount'] } });
+      await emitEvent(q, ctx, { type: 'deal.updated', aggregateType: 'deal', aggregateId: deal.id, payload: { fields: ['amount'] } });
+    }
+    await recordAudit(q, ctx, { action: 'quote.confirm', objectType: 'quote', objectId: id, detail: { approvalId } });
+    await emitEvent(q, ctx, { type: 'quote.confirmed', aggregateType: 'quote', aggregateId: id, payload: { dealId: cur.deal_id } });
+    return readQuote(q, ctx, id);
+  });
+}
+
+// ---- approvals ----
+
+function approvalDto(row: Row): Row {
+  const subtotal = Number(row.subtotal ?? 0); const discount = Number(row.discount_total ?? 0);
+  return {
+    ...row,
+    subtotal, discount_total: discount, total: Number(row.total ?? 0),
+    effective_discount_bp: subtotal > 0 ? Math.round((discount * 10000) / subtotal) : 0,
+    threshold_bp: discountThresholdBp(),
+  };
+}
+
+const APPROVAL_JOIN_SELECT = `a.*, ru.name as requester_name, du.name as decider_name,
+  q.quote_number, q.title as quote_title, q.status as quote_status, q.subtotal, q.discount_total, q.total,
+  q.requires_approval, q.valid_until, q.deal_id, q.content_revision as quote_content_revision, q.version as quote_version,
+  d.name as deal_name, d.owner_id as deal_owner_id, d.stage as deal_stage, ou.name as deal_owner_name,
+  (select count(*)::int from rock.quote_line l where l.quote_id = q.id and l.tenant_id = q.tenant_id) as line_count`;
+const APPROVAL_JOIN_FROM = `from rock.quote_approval a
+  join rock.quote q on q.id = a.quote_id and q.tenant_id = a.tenant_id
+  join rock.deal d on d.id = q.deal_id and d.tenant_id = q.tenant_id
+  join rock.app_user ru on ru.id = a.requested_by
+  left join rock.app_user du on du.id = a.decided_by
+  join rock.app_user ou on ou.id = d.owner_id`;
+
+async function readApprovalDetail(q: Q, id: string): Promise<Row | undefined> {
+  const row = (await q(`select ${APPROVAL_JOIN_SELECT} ${APPROVAL_JOIN_FROM} where a.id = $1`, [id])).rows[0];
+  if (!row) return undefined;
+  const lines = (await q(`select ${QUOTE_LINE_COLUMNS} from rock.quote_line where quote_id = $1 and tenant_id = $2 order by line_no`, [row.quote_id, row.tenant_id])).rows;
+  return { ...approvalDto(row), lines };
+}
+
+export async function listApprovals(db: Db, ctx: Ctx, query: Record<string, string | undefined>): Promise<Row[]> {
+  if (!isManagerOrAdmin(ctx)) throw new HttpError(403, '承認一覧は上長以上の権限が必要です。');
+  assertAllowed(ctx, 'Quote', 'approve');
+  const statusParam = (query.status ?? '').trim();
+  const statuses: readonly string[] = APPROVAL_STATUSES;
+  let statusClause = `and a.status in ${OPEN_APPROVAL_SQL}`;
+  if (statusParam === 'open' || statusParam === '') statusClause = `and a.status in ${OPEN_APPROVAL_SQL}`;
+  else if (statusParam === 'all') statusClause = '';
+  else if (statuses.includes(statusParam)) { statusClause = 'and a.status = $3'; }
+  else throw bad('status の指定が正しくありません。');
+  const isAdmin = ctx.isAdmin === true || (ctx.roles ?? []).includes('admin');
+  return db.read(async (q) => {
+    const params: unknown[] = [ctx.tenantId, ctx.userId];
+    if (statusClause.includes('$3')) params.push(statusParam);
+    const rows = (await q(
+      `select ${APPROVAL_JOIN_SELECT} ${APPROVAL_JOIN_FROM}
+        where a.tenant_id = $1 and d.archived_at is null
+          and d.owner_id in (select user_id from rock.visible_users($1, $2))
+          ${statusClause}
+          ${isAdmin ? '' : 'and a.requested_by <> $2'}
+        order by a.requested_at desc, a.id desc`, params)).rows;
+    return rows.map(approvalDto);
+  });
+}
+
+export async function getApproval(db: Db, ctx: Ctx, id: string): Promise<Row> {
+  return db.read(async (q) => {
+    const row = (await q(
+      `select ${APPROVAL_JOIN_SELECT} ${APPROVAL_JOIN_FROM}
+        where a.id = $3 and a.tenant_id = $1 and d.archived_at is null
+          and d.owner_id in (select user_id from rock.visible_users($1, $2))`,
+      [ctx.tenantId, ctx.userId, id],
+    )).rows[0];
+    if (!row) throw new HttpError(404, '承認申請が見つかりません。');
+    if (!isManagerOrAdmin(ctx) && row.requested_by !== ctx.userId) throw new HttpError(403, 'この承認申請を閲覧する権限がありません。');
+    const lines = (await q(`select ${QUOTE_LINE_COLUMNS} from rock.quote_line where quote_id = $1 and tenant_id = $2 order by line_no`, [row.quote_id, ctx.tenantId])).rows;
+    return { ...approvalDto(row), lines };
+  });
+}
+
+const APPROVAL_DECISION_ACTIONS = new Set(['SELF_APPROVAL', 'NOT_APPROVER', 'DEAL_NOT_VISIBLE', 'APPROVAL_NOT_OPEN', 'STALE_CONTENT']);
+
+export async function decideApproval(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Row> {
+  const b = only(body, ['decision', 'note']);
+  const decision = oneOf(b.decision, ['approved', 'rejected'] as const, '承認結果');
+  const note = text(b.note ?? '', 'コメント', 2000, false);
+  const action = decision === 'approved' ? 'quote.approve' : 'quote.reject';
+  try {
+    const result = await writeWithDeniedAudit(db, ctx, { action, objectType: 'quote_approval', objectId: id }, async (q) => {
+      const pre = (await q('select id, quote_id from rock.quote_approval where id = $1 and tenant_id = $2', [id, ctx.tenantId])).rows[0];
+      if (!pre) throw new HttpError(404, '承認申請が見つかりません。');
+      const quote = (await q('select * from rock.quote where id = $1 and tenant_id = $2 for update', [pre.quote_id, ctx.tenantId])).rows[0];
+      const approval = (await q('select * from rock.quote_approval where id = $1 and tenant_id = $2 for update', [id, ctx.tenantId])).rows[0] as ApprovalRow | undefined;
+      if (!quote || !approval || approval.quote_id !== quote.id) throw new HttpError(404, '承認申請が見つかりません。');
+      if (approval.status === 'pending_dispatch') throw new HttpError(409, '承認申請はまだ準備中です。しばらくしてからお試しください。', 'APPROVAL_NOT_READY');
+      if (approval.status !== 'pending') throw new HttpError(409, 'この承認申請は既に処理済みです。', 'APPROVAL_NOT_OPEN');
+      if (approval.requested_by === ctx.userId) throw new HttpError(403, '自分の申請は承認・却下できません。', 'SELF_APPROVAL');
+      if (!isManagerOrAdmin(ctx)) throw new HttpError(403, '承認・却下は上長以上の権限が必要です。', 'NOT_APPROVER');
+      const visible = await q(
+        `select 1 from rock.deal d where d.id = $3 and d.tenant_id = $1 and d.archived_at is null
+           and d.owner_id in (select user_id from rock.visible_users($1, $2))`,
+        [ctx.tenantId, ctx.userId, quote.deal_id],
+      );
+      if (!visible.rowCount) throw new HttpError(403, 'この見積の承認権限がありません。', 'DEAL_NOT_VISIBLE');
+      assertAllowed(ctx, 'Quote', decision === 'approved' ? 'approve' : 'reject', quote);
+      const lines = await loadLines(q, ctx.tenantId, quote.id);
+      const summary = summarizeQuote({ quote_number: quote.quote_number, title: quote.title, valid_until: quote.valid_until, notes: quote.notes, content_revision: Number(quote.content_revision) }, lines);
+      if (quote.status !== 'pending_approval' || Number(quote.content_revision) !== Number(approval.content_revision)
+        || summary.content_hash !== approval.content_hash || summary.policy_version !== approval.policy_version) {
+        throw new HttpError(409, '見積の内容が承認申請時と一致しないため、この申請では判断できません。', 'STALE_CONTENT');
+      }
+      const updated = (await q(
+        `update rock.quote_approval set status = $2, decided_by = $3, decided_at = now(), decision_note = $4, updated_at = now() where id = $1 returning *`,
+        [approval.id, decision, ctx.userId, note],
+      )).rows[0] as ApprovalRow;
+      await q('update rock.quote set status = $2, version = version + 1, updated_at = now() where id = $1', [quote.id, decision]);
+      await recordAudit(q, ctx, { action, objectType: 'quote', objectId: quote.id, detail: { approvalId: approval.id } });
+      await emitEvent(q, ctx, { type: 'quote.approval_decided', aggregateType: 'quote', aggregateId: quote.id, payload: { approvalId: approval.id, decision } });
+      const detail = await readApprovalDetail(q, approval.id);
+      return { approval: updated, detail };
+    });
+    let delivery: unknown = null;
+    if (result.approval.engine === 'draflow') delivery = await deliverDraflowDecision(db, ctx.tenantId, result.approval);
+    return { ...(result.detail as Row), draflow_delivery: delivery };
+  } catch (e) {
+    if (e instanceof HttpError && e.code && APPROVAL_DECISION_ACTIONS.has(e.code) && ![401, 404].includes(e.status)) {
+      await recordDenied(db, ctx, action, 'quote_approval', id, { reason: e.code });
+    }
+    throw e;
+  }
+}
+
+export async function retryApproval(db: Db, ctx: Ctx, id: string): Promise<Row> {
+  try {
+    const target = await writeWithDeniedAudit(db, ctx, { action: 'quote.approval_retry', objectType: 'quote', objectId: id }, async (q) => {
+      const quote = await quoteForUpdate(q, ctx, id);
+      if (!isManagerOrAdmin(ctx)) throw new HttpError(403, '承認の再試行は上長以上の権限が必要です。', 'NOT_APPROVER');
+      assertAllowed(ctx, 'Quote', 'approve', quote);
+      const latest = (await q('select * from rock.quote_approval where quote_id = $1 and tenant_id = $2 order by requested_at desc, id desc limit 1', [id, ctx.tenantId])).rows[0] as ApprovalRow | undefined;
+      if (!latest) throw new HttpError(409, '再試行する承認申請がありません。');
+      if (latest.engine !== 'draflow') throw new HttpError(409, 'この承認申請はDraflowを使用していません。');
+      if (latest.status === 'pending_dispatch' || latest.status === 'approved' || latest.status === 'rejected' || latest.status === 'pending') {
+        return { approval: latest, mode: latest.status === 'pending_dispatch' ? 'start' : latest.status === 'pending' ? 'none' : 'deliver' } as const;
+      }
+      throw new HttpError(409, 'この承認申請は再試行できません。');
+    });
+    if (target.mode === 'start') {
+      try {
+        await startDraflowApproval(db, ctx.tenantId, target.approval);
+        await waitForApprovalStatus(db, target.approval.id, ['pending'], 500);
+      } catch (e) {
+        throw new HttpError(503, `Draflow承認サービスを起動できませんでした: ${(e as Error).message}`);
+      }
+    } else if (target.mode === 'deliver') {
+      const delivery = await deliverDraflowDecision(db, ctx.tenantId, target.approval);
+      if (!delivery.delivered) throw new HttpError(503, `Draflowへの承認結果の配送に失敗しました: ${delivery.error ?? 'unknown error'}`);
+    }
+    return db.read((q) => readQuote(q, ctx, id));
+  } catch (e) {
+    if (e instanceof HttpError && e.status === 403 && e.code === 'NOT_APPROVER') {
+      await recordDenied(db, ctx, 'quote.approval_retry', 'quote', id, { reason: e.code });
+    }
+    throw e;
+  }
+}
+
+// ---- HTTP mounting ----
+
 export function mountCommerce(app: Hono<AppEnv>, db: Db): void {
-  void app; void db;
+  app.get('/products', async (c) => c.json(await listProducts(db, c.var.ctx, c.req.query())));
+  app.get('/products/:id', async (c) => c.json(await getProduct(db, c.var.ctx, requireId(c.req.param('id'), '商品が見つかりません。'))));
+  app.post('/products', async (c) => c.json(await createProduct(db, c.var.ctx, await readJson(c)), 201));
+  app.patch('/products/:id', async (c) => c.json(await updateProduct(db, c.var.ctx, requireId(c.req.param('id'), '商品が見つかりません。'), await readJson(c))));
+  app.post('/products/:id/archive', async (c) => c.json(await archiveProduct(db, c.var.ctx, requireId(c.req.param('id'), '商品が見つかりません。'), await readJson(c))));
+
+  app.get('/quotes', async (c) => c.json(await listQuotes(db, c.var.ctx, c.req.query())));
+  app.get('/quotes/:id', async (c) => c.json(await getQuote(db, c.var.ctx, requireId(c.req.param('id'), '見積が見つかりません。'))));
+  app.post('/quotes', async (c) => c.json(await createQuote(db, c.var.ctx, await readJson(c)), 201));
+  app.patch('/quotes/:id', async (c) => c.json(await updateQuote(db, c.var.ctx, requireId(c.req.param('id'), '見積が見つかりません。'), await readJson(c))));
+  app.post('/quotes/:id/submit', async (c) => c.json(await submitQuote(db, c.var.ctx, requireId(c.req.param('id'), '見積が見つかりません。'), await readJson(c))));
+  app.post('/quotes/:id/confirm', async (c) => c.json(await confirmQuote(db, c.var.ctx, requireId(c.req.param('id'), '見積が見つかりません。'), await readJson(c))));
+  app.post('/quotes/:id/withdraw', async (c) => c.json(await withdrawQuote(db, c.var.ctx, requireId(c.req.param('id'), '見積が見つかりません。'), await readJson(c))));
+  app.post('/quotes/:id/cancel', async (c) => c.json(await cancelQuote(db, c.var.ctx, requireId(c.req.param('id'), '見積が見つかりません。'), await readJson(c))));
+  app.post('/quotes/:id/retry-approval', async (c) => c.json(await retryApproval(db, c.var.ctx, requireId(c.req.param('id'), '見積が見つかりません。'))));
+
+  app.get('/approvals', async (c) => c.json(await listApprovals(db, c.var.ctx, c.req.query())));
+  app.get('/approvals/:id', async (c) => c.json(await getApproval(db, c.var.ctx, requireId(c.req.param('id'), '承認申請が見つかりません。'))));
+  app.post('/approvals/:id/decide', async (c) => c.json(await decideApproval(db, c.var.ctx, requireId(c.req.param('id'), '承認申請が見つかりません。'), await readJson(c))));
 }

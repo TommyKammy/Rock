@@ -1,0 +1,19 @@
+{
+  "name": "@rock/draflow-server",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Vendored Draflow v0.1.0 NodeHost build (src: apps/server/dist from TommyKammy/Draflow@028e57c)",
+  "dependencies": {
+    "@draflow/core": "file:../tarballs/draflow-core-0.1.0.tgz",
+    "@draflow/host-command": "file:../tarballs/draflow-host-command-0.1.0.tgz",
+    "@draflow/human-task": "file:../tarballs/draflow-human-task-0.1.0.tgz",
+    "@draflow/nodes": "file:../tarballs/draflow-nodes-0.1.0.tgz",
+    "@draflow/runtime": "file:../tarballs/draflow-runtime-0.1.0.tgz",
+    "@draflow/storage": "file:../tarballs/draflow-storage-0.1.0.tgz",
+    "@js-temporal/polyfill": "^0.5.1"
+  },
+  "optionalDependencies": {
+    "pg": "^8.23.1"
+  }
+}

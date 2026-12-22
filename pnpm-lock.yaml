@@ -194,12 +194,27 @@ importers:
 
   apps/server:
     dependencies:
+      '@accesskit/contract':
+        specifier: file:../../vendor/accesskit/accesskit-contract-0.1.0.tgz
+        version: file:vendor/accesskit/accesskit-contract-0.1.0.tgz
+      '@accesskit/core':
+        specifier: file:../../vendor/accesskit/accesskit-core-0.1.0.tgz
+        version: file:vendor/accesskit/accesskit-core-0.1.0.tgz
+      '@accesskit/protector-json':
+        specifier: file:../../vendor/accesskit/accesskit-protector-json-0.1.0.tgz
+        version: file:vendor/accesskit/accesskit-protector-json-0.1.0.tgz(@accesskit/core@file:vendor/accesskit/accesskit-core-0.1.0.tgz)
+      '@accesskit/provider-casl':
+        specifier: file:../../vendor/accesskit/accesskit-provider-casl-0.1.0.tgz
+        version: file:vendor/accesskit/accesskit-provider-casl-0.1.0.tgz(@accesskit/core@file:vendor/accesskit/accesskit-core-0.1.0.tgz)
       '@hono/node-server':
         specifier: ^2.1.13
         version: 2.1.13(hono@5.0.4)
       '@rock/db':
         specifier: workspace:*
         version: link:../../packages/db
+      '@sinclair/typebox':
+        specifier: 0.34.52
+        version: 0.34.52
       hono:
         specifier: ^5.0.4
         version: 5.0.4
@@ -255,6 +270,33 @@ importers:
         version: 8.23.1
 
 packages:
+
+  '@accesskit/contract@file:vendor/accesskit/accesskit-contract-0.1.0.tgz':
+    resolution: {integrity: sha512-hrW7LUuPrmdDXNGo+2yw+OU+d82iin2cAs0n54aB4Ci+vllKemj/oeK2p2c6K4t3qOwGSd8gsiVOtHpbEZTC/g==, tarball: file:vendor/accesskit/accesskit-contract-0.1.0.tgz}
+    version: 0.1.0
+    engines: {node: '>=26.13.0 <27'}
+
+  '@accesskit/core@file:vendor/accesskit/accesskit-core-0.1.0.tgz':
+    resolution: {integrity: sha512-s465JrKYIIFz0EQ1cD2/iqS5eV0PyqPVgE/Xw9td/d3Rzio/tlIpuxvlyDgp2BvSvpwn/XBfzNjte7SGedMw/Q==, tarball: file:vendor/accesskit/accesskit-core-0.1.0.tgz}
+    version: 0.1.0
+    engines: {node: '>=26.13.0 <27'}
+
+  '@accesskit/protector-json@file:vendor/accesskit/accesskit-protector-json-0.1.0.tgz':
+    resolution: {integrity: sha512-8GfSiCaP5LSuqFswTuYOXQX2ahxx4j61B7oOufP6GUijqNJV46V3J292DhoMIfbwq1jH+436DPsMTyDQuuztlg==, tarball: file:vendor/accesskit/accesskit-protector-json-0.1.0.tgz}
+    version: 0.1.0
+    engines: {node: '>=26.13.0 <27'}
+    peerDependencies:
+      '@accesskit/core': 0.1.0
+
+  '@accesskit/provider-casl@file:vendor/accesskit/accesskit-provider-casl-0.1.0.tgz':
+    resolution: {integrity: sha512-crFCSk9wsSo0gEkmM1PD/tYiEtfreUFrOxZI3QtFT9fE6NiMTXEUDftrZok60TavLOXl9jPP6XCJImg0OpzlSA==, tarball: file:vendor/accesskit/accesskit-provider-casl-0.1.0.tgz}
+    version: 0.1.0
+    engines: {node: '>=26.13.0 <27'}
+    peerDependencies:
+      '@accesskit/core': 0.1.0
+
+  '@casl/ability@7.1.3':
+    resolution: {integrity: sha512-4V7ER1Q7r0be9dwpJQuSA99Cazk6gnFEpYpiCV1MCSkBoLAycMgrpXjsrFR06OHBtWlTeGKAhARXQKg+pw3fbg==}
 
   '@fontsource-variable/geist@5.3.1':
     resolution: {integrity: sha512-s87HOQJ5W0CjbcUleorSPFCZHs/P8i/a3Pl/OWU6U0LAKJAY01HuwVe2JRshu0agZCQnuf8SYDZDp0RuBWN38w==}
@@ -387,6 +429,9 @@ packages:
 
   '@rolldown/pluginutils@1.1.2':
     resolution: {integrity: sha512-9r1cDtD0TxNBF9lVoW3Xj29xy+K+6581w4SN++wpqCDp+PG7i6hL1iU6H3pxy0ULkApALahn4s8uvN/AsKAIWA==}
+
+  '@sinclair/typebox@0.34.52':
+    resolution: {integrity: sha512-XiMQh7qqVlxZzcVD+kkGMNGMzcTrDMLWI7S4x7z1MkCkbDPrekpZXEUK0eZqZFMuHQg2a2DZOcDIh9o5v3Gonw==}
 
   '@tailwindcss/node@4.3.5':
     resolution: {integrity: sha512-yT53FzV4ke0cr/BguDxhWMpm5MJu1O2muzk+tKw6lKHjODAsYArBbWwFbJiaksfzFv1tpkO9QHGzmfs1hJT66g==}
@@ -620,6 +665,18 @@ packages:
     engines: {node: '>=16.20.0'}
     cpu: [x64]
     os: [win32]
+
+  '@ucast/core@2.0.0':
+    resolution: {integrity: sha512-4XVx6LzPXZGvnZO5jp39cm/G4UvuwvEdtmg+9+4+zl6uFkCcB7UJacvtMYeBE56GJVT99Zqy6Pii7dGJq3Kz9Q==}
+
+  '@ucast/js@4.0.1':
+    resolution: {integrity: sha512-9O5xPBvwEWQk2WvO69Eh2WJB8QljVZ2vRVdFvfnKjlZwWXcYxp1lqLBhwXBU1AtuSgCvKhJPkXdjKJggUmAmQQ==}
+
+  '@ucast/mongo2js@2.0.0':
+    resolution: {integrity: sha512-vNBZzRnsfLr/TSxEoxz6W6hHQ5tmWsfEeC0nCq5z8RezC1AqIRy3cfHm8AGvlGtcn+cTSFQcZremfqnz6wm+nQ==}
+
+  '@ucast/mongo@3.0.0':
+    resolution: {integrity: sha512-kwuSH+kdB4GCR0LGhy/PEDm4PCflur89AlK82kNiYD0FvsA8A/p+0sx7m+/R8mMFAlmlkAd3VXp7sM/cLLYWYg==}
 
   '@vitejs/plugin-react@6.3.1':
     resolution: {integrity: sha512-kYc/mQZ8hnpFXNJXdrbm6kUbLya+V+Q5o3V2j06tR+4lVSyY9Pgx0eBw+eYTVseNUiMY2hr/3PM/EHVOYNKuHw==}
@@ -931,6 +988,25 @@ packages:
 
 snapshots:
 
+  '@accesskit/contract@file:vendor/accesskit/accesskit-contract-0.1.0.tgz':
+    dependencies:
+      '@sinclair/typebox': 0.34.52
+
+  '@accesskit/core@file:vendor/accesskit/accesskit-core-0.1.0.tgz': {}
+
+  '@accesskit/protector-json@file:vendor/accesskit/accesskit-protector-json-0.1.0.tgz(@accesskit/core@file:vendor/accesskit/accesskit-core-0.1.0.tgz)':
+    dependencies:
+      '@accesskit/core': file:vendor/accesskit/accesskit-core-0.1.0.tgz
+
+  '@accesskit/provider-casl@file:vendor/accesskit/accesskit-provider-casl-0.1.0.tgz(@accesskit/core@file:vendor/accesskit/accesskit-core-0.1.0.tgz)':
+    dependencies:
+      '@accesskit/core': file:vendor/accesskit/accesskit-core-0.1.0.tgz
+      '@casl/ability': 7.1.3
+
+  '@casl/ability@7.1.3':
+    dependencies:
+      '@ucast/mongo2js': 2.0.0
+
   '@fontsource-variable/geist@5.3.1': {}
 
   '@hono/node-server@2.1.13(hono@5.0.4)':
@@ -1009,6 +1085,8 @@ snapshots:
     optional: true
 
   '@rolldown/pluginutils@1.1.2': {}
+
+  '@sinclair/typebox@0.34.52': {}
 
   '@tailwindcss/node@4.3.5':
     dependencies:
@@ -1158,6 +1236,22 @@ snapshots:
 
   '@typescript/typescript-win32-x64@7.1.2':
     optional: true
+
+  '@ucast/core@2.0.0': {}
+
+  '@ucast/js@4.0.1':
+    dependencies:
+      '@ucast/core': 2.0.0
+
+  '@ucast/mongo2js@2.0.0':
+    dependencies:
+      '@ucast/core': 2.0.0
+      '@ucast/js': 4.0.1
+      '@ucast/mongo': 3.0.0
+
+  '@ucast/mongo@3.0.0':
+    dependencies:
+      '@ucast/core': 2.0.0
 
   '@vitejs/plugin-react@6.3.1(vite@8.4.5(@types/node@26.6.12)(jiti@2.7.0))':
     dependencies:

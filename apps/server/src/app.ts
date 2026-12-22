@@ -3,6 +3,7 @@ import { bodyLimit } from 'hono/body-limit';
 import { type Ctx, HttpError } from './access.ts';
 import type { Db } from '@rock/db';
 import * as uc from './usecases.ts';
+import { isUuid } from './validation.ts';
 
 type Env = { Variables: { ctx: Ctx } };
 
@@ -21,9 +22,10 @@ export function createApp(db: Db) {
 
   // NOT real authentication: the browser says who it is. Fine for a synthetic-data trial on one machine, nothing else.
   app.use(async (c, next) => {
-    const user = (await uc.listUsers(db)).find((u) => u.id === c.req.header('x-rock-user'));
-    if (!user) throw new HttpError(401, '利用者を選んでください。');
-    c.set('ctx', { tenantId: user.tenant_id, userId: user.id });
+    const id = c.req.header('x-rock-user');
+    const ctx = isUuid(id) ? await uc.resolveUser(db, id) : undefined;
+    if (!ctx) throw new HttpError(401, '利用者を選んでください。');
+    c.set('ctx', ctx);
     await next();
   });
 

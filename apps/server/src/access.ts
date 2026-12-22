@@ -1,11 +1,12 @@
-// The single door to deals. No other file may write "from rock.deal" without going through here.
+// The single door to deals and other owner-scoped records. No other file may write "from rock.deal" without going through here.
 // Before real customer data is used, locks and permission re-checks must be added behind these same functions.
 import type { Q } from '@rock/db';
 
-export type Ctx = { tenantId: string; userId: string };
+export type Ctx = { tenantId: string; userId: string; name?: string; roleId?: string; roleName?: string; isAdmin?: boolean; roles?: string[] };
 export class HttpError extends Error {
   status: number;
-  constructor(status: number, message: string) { super(message); this.status = status; }
+  code?: string;
+  constructor(status: number, message: string, code?: string) { super(message); this.status = status; this.code = code; }
 }
 export const STALL_DAYS = 14;
 export const OPEN = `('contact', 'discovery', 'proposal', 'negotiation')`;
@@ -20,12 +21,12 @@ export const VISIBLE_DEALS = `v as (
   from rock.deal d
   join rock.account a on a.id = d.account_id
   join rock.app_user u on u.id = d.owner_id
-  where d.tenant_id = $1 and d.owner_id in (select user_id from rock.visible_users($1, $2)))`;
+  where d.tenant_id = $1 and d.archived_at is null and d.owner_id in (select user_id from rock.visible_users($1, $2)))`;
 
 /** Locks and returns a deal for writing. Invisible and missing deals give the same 404. */
 export async function dealForUpdate(q: Q, ctx: Ctx, id: string) {
   const r = await q(
-    `select d.* from rock.deal d where d.id = $3 and d.tenant_id = $1
+    `select d.* from rock.deal d where d.id = $3 and d.tenant_id = $1 and d.archived_at is null
        and d.owner_id in (select user_id from rock.visible_users($1, $2)) for update`, [ctx.tenantId, ctx.userId, id]);
   if (!r.rows[0]) throw new HttpError(404, '商談が見つかりません。');
   return r.rows[0];
@@ -33,6 +34,19 @@ export async function dealForUpdate(q: Q, ctx: Ctx, id: string) {
 
 /** Deals may only be given to people the caller can see (themselves or below). */
 export async function assertAssignable(q: Q, ctx: Ctx, ownerId: string) {
-  const r = await q('select 1 from rock.visible_users($1, $2) where user_id = $3', [ctx.tenantId, ctx.userId, ownerId]);
+  const r = await q('select 1 from rock.assignable_users($1, $2) where user_id = $3', [ctx.tenantId, ctx.userId, ownerId]);
   if (!r.rowCount) throw new HttpError(422, 'その人を担当者にすることはできません。');
+}
+
+/** True when userId is the caller or someone in a role below them (same tenant). */
+export async function canSeeUser(q: Q, ctx: Ctx, userId: string): Promise<boolean> {
+  return Boolean((await q('select 1 from rock.visible_users($1, $2) where user_id = $3', [ctx.tenantId, ctx.userId, userId])).rowCount);
+}
+
+export async function canAssignUser(q: Q, ctx: Ctx, userId: string): Promise<boolean> {
+  return Boolean((await q('select 1 from rock.assignable_users($1, $2) where user_id = $3', [ctx.tenantId, ctx.userId, userId])).rowCount);
+}
+
+export function assertAdmin(ctx: Ctx) {
+  if (!ctx.isAdmin) throw new HttpError(403, 'この操作には管理者の権限が必要です。');
 }

@@ -33,7 +33,7 @@ export async function seed(q: Q): Promise<void> {
   const pick = <T,>(xs: T[]) => xs[int(0, xs.length - 1)];
 
   await q('insert into rock.tenant values ($1, $2)', [TENANT, 'デモ株式会社']);
-  for (const [n, parent, name] of ROLES) await q('insert into rock.sales_role values ($1, $2, $3, $4)', [id(2, n), TENANT, parent && id(2, parent), name]);
+  for (const [n, parent, name] of ROLES) await q('insert into rock.sales_role (id, tenant_id, parent_id, name, is_admin) values ($1, $2, $3, $4, $5)', [id(2, n), TENANT, parent && id(2, parent), name, n === 1]);
   for (const [i, [role, name]] of PEOPLE.entries()) await q('insert into rock.app_user values ($1, $2, $3, $4, $5)', [id(3, i + 1), TENANT, id(2, role), name, i]);
 
   const reps = [4, 5, 6, 7, 8, 9].map((n) => id(3, n));

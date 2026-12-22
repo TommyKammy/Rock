@@ -275,3 +275,17 @@ Phase 1 のうち組織・通知・目標・レビュー/分析を追加し、Ph
 **検証**：`pnpm typecheck`・`pnpm build` 成功、`pnpm test` **172 tests / 172 pass / 0 fail**（DB 5 + サーバー167）。デモDB `rock_mvp` はデータ保持で001〜008まで移行済み、最新サーバーを再起動。追加UI（保持ポリシー画面）の実ブラウザ通しは未実施。
 
 **未実装の残り**：公開APIトークン、SCIMグループのロール反映（顧客IdP設計待ち）、読み取り専用MCP・AI議事録更新案・業種テンプレート（エージェント権限設計・実績データ・同意待ち）。
+
+## 13. 追加実装（2026-12-23 第4ラウンド、公開APIトークン＋読み取り専用MCP）
+
+- `afda596` **管理者発行の読み取り専用APIトークンとMCP（JSON-RPC 2.0 over HTTP）**
+  - migration 009: `rock.api_token`（テナント・利用者・名前・SHA-256トークンハッシュ・末尾プレフィックス・スコープ`["mcp:read"]`・有効期限・失効日時・最終使用日時・発行者）。RLS＋tenant_isolation付き。平文トークンは保存しない。
+  - 管理API（管理者のみ、拒否は監査）: `GET /api/tokens`（メタデータのみ、ハッシュ/平文/シークレットは返さない）、`POST /api/tokens`（対象の有効な利用者・トークン名・有効日数1〜365日、既定90日。平文トークンは発行時のみ返却）、`DELETE /api/tokens/:id`（即時失効）。監査ログにはトークン文字列を保存しない。トークン形式は `rock_pat_<tenantId>.<秘密>`。
+  - MCPエンドポイント `POST /api/mcp`（Bearerトークンのみ、セッション/x-rock-userでは認証不可、本文64KB上限）。JSON-RPC 2.0の `initialize`・`notifications/initialized`・`ping`・`tools/list`・`tools/call` に対応。ツール呼び出しはトークン紐づけ利用者のロール・可視範囲・AccessKit項目権限で実行し、監査ログ `mcp.tool_call` と `last_used_at` を記録。
+  - 公開ツール（すべて読み取り専用、書き込み系ツールなし）: `get_current_user`、`list_deals`（検索・ステージ・担当者・進行中のみ・上限50件）、`get_deal`（可視性・項目権限を適用。部下トークンには上長メモとその履歴を返さない）、`get_overview`、`list_accounts`、`get_forecast`（設定済みステージ確率を反映）。
+  - Settingsの管理者パネルにAPIトークン管理UI（発行・利用者選択・有効日数・ワンタイム表示・末尾表示・有効/失効状態・最終使用・失効ボタン）を追加。
+  - テスト: `apps/server/test/tokens.test.ts` 2件（管理者限定・入力検証・ハッシュ保存・平文非保存・失効即時・期限切れ拒否、Bearer専用・ツール一覧が読み取り専用のみ・可視範囲・上長メモ非漏えい・監査記録・MCP応答と既存APIの数値一致）。
+
+**検証**：`pnpm typecheck`・`pnpm build` 成功、`pnpm test` **174 tests / 174 pass / 0 fail**（DB 5 + サーバー169）。デモDB `rock_mvp` はデータ保持で001〜009まで移行済み、最新サーバーを再起動。トークン管理UI・MCPクライアント実機（stdioブリッジ等）のブラウザ/外部クライアント通しは未実施。
+
+**未実装の残り**：SCIMグループのロール反映（顧客IdP設計待ち）、AI議事録更新案（同意・実績データ待ち）、業種テンプレート、MCPのstdioランチャー/本格クライアント設定例。

@@ -1,9 +1,11 @@
-import { ArrowRight, Mail, Phone, StickyNote, Users } from 'lucide-react';
+import { FileText, Mail, Phone, StickyNote, Users } from 'lucide-react';
 import { type FormEvent, useEffect, useRef, useState } from 'react';
 import { type ApiError, type DealDetail, type Me, type Stage, api } from '@/lib/api';
-import { STAGES, change, money, when } from '@/lib/format';
+import { STAGES, money } from '@/lib/format';
 import { cn } from '@/lib/utils';
-import { Avatar, Badge, Button, CloseButton, Field, Modal, Segments, Tile, formOk, inputClass } from '@/ui/kit';
+import { Avatar, Badge, Button, CloseButton, Field, Modal, Segments, formOk, inputClass } from '@/ui/kit';
+import { TimelineFeed } from '@/ui/TimelineFeed';
+import { DocumentsDialog } from '@/ui/DocumentsDialog';
 
 const NOTE = { note: ['メモ', StickyNote], call: ['電話', Phone], meeting: ['面談', Users], email: ['メール', Mail] } as const;
 type ContactRow = { id: string; name: string; title: string; department: string; email: string; phone: string };
@@ -13,6 +15,8 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
   const [fresh, setFresh] = useState(0); // a new key resets the form after a save or a reload
   const [kind, setKind] = useState<keyof typeof NOTE>('note'); const [note, setNote] = useState('');
   const [contacts, setContacts] = useState<ContactRow[]>([]);
+  const [feedRev, setFeedRev] = useState(0);
+  const [showDocs, setShowDocs] = useState(false);
   const form = useRef<HTMLFormElement>(null);
   const load = () => api<DealDetail>('GET', `/deals/${id}`).then((d) => {
     setDeal(d); setFresh((x) => x + 1);
@@ -36,7 +40,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
   const canClose = () => { if (!unsaved()) return true; setError('保存していない内容があります。保存するか、「破棄して閉じる」を押してください。'); return false; };
   const run = async (fn: () => Promise<DealDetail>, done: string) => {
     setBusy(true); setError('');
-    try { const d = await fn(); setDeal(d); changed(); say(done); return true; }
+    try { const d = await fn(); setDeal(d); changed(); setFeedRev((x) => x + 1); say(done); return true; }
     catch (e) { setError((e as Error).message + ((e as ApiError).status === 409 ? '（「読み直す」を押すと、入力中の内容は消えます）' : '')); return false; }
     finally { setBusy(false); }
   };
@@ -59,6 +63,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
   const addNote = async (e: FormEvent) => { e.preventDefault(); if (!note.trim()) return; if (await run(() => api('POST', `/deals/${id}/notes`, { kind, body: note }), '記録しました。')) setNote(''); };
 
   return (
+    <>
     <Modal drawer label={deal ? `商談 ${deal.name}` : '商談'} onClose={onClose} canClose={canClose}>
       <div className="flex h-full flex-col">
         <header className="flex items-start gap-3 border-b border-fu-line px-5 py-4">
@@ -66,6 +71,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
             <p className="text-xs text-fu-muted">{deal?.account_name ?? ' '}</p><h2 className="text-lg leading-6 font-medium tracking-[-0.02em]">{deal?.name ?? '読み込んでいます…'}</h2>
             {deal && <p className="mt-2 flex flex-wrap items-center gap-2 text-[13px] text-fu-body"><Avatar id={deal.owner_id} name={deal.owner_name} />{deal.owner_name}<span className="font-medium text-fu-ink">{money(deal.amount)}</span>{deal.is_stalled && <Badge tone="red">{deal.quiet_days}日動きなし</Badge>}{deal.is_overdue && <Badge tone="yellow">完了予定日を超過</Badge>}</p>}
           </div>
+          <Button size="sm" onClick={() => setShowDocs(true)}><FileText className="size-3.5" />議事録</Button>
           <CloseButton onClick={() => { if (canClose()) onClose(); }} />
         </header>
         {error && <div role="alert" className="flex items-center gap-2 bg-fu-negative-soft px-5 py-2.5 text-[13px] text-fu-negative-text"><span className="flex-1">{error}</span>{deal && error.includes('読み直') && <Button size="sm" onClick={() => { setError(''); void load(); }}>読み直す</Button>}{deal && error.includes('破棄') && <Button size="sm" onClick={onClose}>破棄して閉じる</Button>}</div>}
@@ -93,16 +99,13 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
               <div className="col-span-2 flex justify-end"><Button type="submit" variant="primary" disabled={busy}>変更を保存</Button></div>
             </form>
 
-            <h3 className="mt-3 border-t border-fu-line pt-4 text-sm font-medium">これまでの経緯</h3>
-            <ol className="mt-1">{deal.events.map((e) => { const icon = e.kind in NOTE ? NOTE[e.kind as keyof typeof NOTE][1] : ArrowRight; return (
-              <li key={e.id} className="flex gap-3 border-b border-fu-line py-3 last:border-0">
-                <Tile icon={icon} />
-                <div className="min-w-0 flex-1"><p className="text-[13px] leading-5 break-words whitespace-pre-wrap">{e.kind in NOTE ? e.body : change(e.kind, e.old_value, e.new_value)}</p><p className="mt-0.5 text-xs text-fu-muted">{e.actor}・{when(e.created_at)}</p></div>
-              </li>
-            ); })}</ol>
+            <h3 className="mt-3 border-t border-fu-line pt-4 text-sm font-medium">活動と経緯</h3>
+            <div className="mt-1"><TimelineFeed key={`${id}-${feedRev}`} dealId={id} onChanged={() => changed()} /></div>
           </div>
         )}
       </div>
     </Modal>
+    {showDocs && deal && <DocumentsDialog parentType="deal" parentId={id} me={me} onClose={() => setShowDocs(false)} onChanged={() => { changed(); setFeedRev((x) => x + 1); }} />}
+    </>
   );
 }

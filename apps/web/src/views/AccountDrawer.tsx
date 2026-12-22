@@ -1,8 +1,9 @@
-import { Building2, CalendarDays, ExternalLink, Mail, Phone, UsersRound } from 'lucide-react';
+import { Building2, CalendarDays, ExternalLink, FileText, Mail, Phone, UsersRound } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { type Deal, type Me, api } from '@/lib/api';
 import { day, money, stageLabel } from '@/lib/format';
 import { Avatar, Badge, Button, CloseButton, Empty, Modal, Tile } from '@/ui/kit';
+import { DocumentsDialog } from '@/ui/DocumentsDialog';
 
 type ContactRow = { id: string; name: string; title: string; department: string; email: string; phone: string; mobile: string };
 type AccountDetail = {
@@ -11,10 +12,11 @@ type AccountDetail = {
   created_at: string; updated_at: string; contacts: ContactRow[]; open_count: number; open_amount: number; stalled_count: number;
 };
 
-export function AccountDrawer({ accountId, open, onClose }: { accountId: string; open: (id: string) => void; onClose: () => void; me?: Me }) {
+export function AccountDrawer({ accountId, open, onClose, onChanged, me }: { accountId: string; open: (id: string) => void; onClose: () => void; onChanged?: () => void; me?: Me }) {
   const [account, setAccount] = useState<AccountDetail>();
   const [deals, setDeals] = useState<Deal[]>([]);
   const [error, setError] = useState('');
+  const [showDocs, setShowDocs] = useState(false);
   useEffect(() => {
     let live = true;
     Promise.all([api<AccountDetail>('GET', `/accounts/${accountId}`), api<Deal[]>('GET', '/deals').catch(() => [] as Deal[])])
@@ -23,6 +25,7 @@ export function AccountDrawer({ accountId, open, onClose }: { accountId: string;
   }, [accountId]);
   const a = account;
   return (
+    <>
     <Modal drawer label={a ? `取引先 ${a.name}` : '取引先'} onClose={onClose}>
       <div className="flex h-full flex-col">
         <header className="flex items-start gap-3 border-b border-fu-line px-5 py-4">
@@ -32,6 +35,7 @@ export function AccountDrawer({ accountId, open, onClose }: { accountId: string;
             <h2 className="text-lg leading-6 font-medium tracking-[-0.02em]">{a?.name ?? '読み込んでいます…'}</h2>
             {a && <p className="mt-2 flex flex-wrap items-center gap-2 text-[13px] text-fu-body"><Avatar id={a.owner_id} name={a.owner_name} />{a.owner_name}{a.stalled_count > 0 && <Badge tone="red">停滞 {a.stalled_count}件</Badge>}</p>}
           </div>
+          <Button size="sm" onClick={() => setShowDocs(true)}><FileText className="size-3.5" />議事録</Button>
           <CloseButton onClick={onClose} />
         </header>
         {error && <p role="alert" className="bg-fu-negative-soft px-5 py-2.5 text-[13px] text-fu-negative-text">{error}</p>}
@@ -73,5 +77,7 @@ export function AccountDrawer({ accountId, open, onClose }: { accountId: string;
         )}
       </div>
     </Modal>
+    {showDocs && a && <DocumentsDialog parentType="account" parentId={accountId} me={me} onClose={() => setShowDocs(false)} onChanged={onChanged} />}
+    </>
   );
 }

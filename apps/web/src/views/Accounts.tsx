@@ -35,7 +35,7 @@ export function Accounts({ rev, changed, say, open }: ViewProps) {
           ))}</tbody>
         </table></div>
       )}
-      {detail && <AccountDrawer accountId={detail.id} open={open} onClose={() => setDetail(null)} />}
+      {detail && <AccountDrawer accountId={detail.id} open={open} onClose={() => setDetail(null)} onChanged={changed} />}
       {edit && <AccountForm account={edit === 'new' ? null : edit} onClose={() => setEdit(null)} onSaved={(name) => { setEdit(null); changed(); say(`「${name}」を保存しました。`); }} />}
     </>
   );

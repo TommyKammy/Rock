@@ -1,18 +1,23 @@
-import { ArrowRight, Phone, StickyNote, Users } from 'lucide-react';
+import { ArrowRight, Mail, Phone, StickyNote, Users } from 'lucide-react';
 import { type FormEvent, useEffect, useRef, useState } from 'react';
 import { type ApiError, type DealDetail, type Me, type Stage, api } from '@/lib/api';
 import { STAGES, change, money, when } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { Avatar, Badge, Button, CloseButton, Field, Modal, Segments, Tile, formOk, inputClass } from '@/ui/kit';
 
-const NOTE = { note: ['メモ', StickyNote], call: ['電話', Phone], meeting: ['面談', Users] } as const;
+const NOTE = { note: ['メモ', StickyNote], call: ['電話', Phone], meeting: ['面談', Users], email: ['メール', Mail] } as const;
+type ContactRow = { id: string; name: string; title: string; department: string; email: string; phone: string };
 
 export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: Me; onClose: () => void; changed: () => void; say: (m: string, bad?: boolean) => void }) {
   const [deal, setDeal] = useState<DealDetail>(); const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
   const [fresh, setFresh] = useState(0); // a new key resets the form after a save or a reload
   const [kind, setKind] = useState<keyof typeof NOTE>('note'); const [note, setNote] = useState('');
+  const [contacts, setContacts] = useState<ContactRow[]>([]);
   const form = useRef<HTMLFormElement>(null);
-  const load = () => api<DealDetail>('GET', `/deals/${id}`).then((d) => { setDeal(d); setFresh((x) => x + 1); }, (e) => setError(e.message));
+  const load = () => api<DealDetail>('GET', `/deals/${id}`).then((d) => {
+    setDeal(d); setFresh((x) => x + 1);
+    api<ContactRow[]>('GET', `/contacts?accountId=${d.account_id}`).then(setContacts, () => setContacts([]));
+  }, (e) => setError(e.message));
   useEffect(() => { void load(); }, []);
 
   const edits = () => {
@@ -21,6 +26,9 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
     const put = (k: string, now: unknown, was: unknown) => { if (now !== was) out[k] = now; };
     put('name', String(v.get('name')).trim(), deal.name); put('amount', Math.round(Number(v.get('amount')) * 10_000), deal.amount);
     put('closeDate', v.get('closeDate'), deal.close_date); put('nextStep', String(v.get('nextStep')).trim(), deal.next_step);
+    put('lostReason', String(v.get('lostReason') ?? '').trim(), deal.lost_reason);
+    put('primaryContactId', (v.get('primaryContactId') || null), deal.primary_contact_id);
+    if (deal.management_note !== undefined && v.has('managementNote')) put('managementNote', String(v.get('managementNote') ?? '').trim(), deal.management_note);
     if (v.get('ownerId')) put('ownerId', v.get('ownerId'), deal.owner_id);
     return out;
   };
@@ -37,7 +45,17 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
     const b = edits(); if (!Object.keys(b).length) { say('変更はありません。'); return; }
     if (await run(() => api('PATCH', `/deals/${id}`, { version: deal.version, ...b }), '保存しました。')) setFresh((x) => x + 1);
   };
-  const setStage = (stage: Stage) => deal && stage !== deal.stage && run(() => api('PATCH', `/deals/${id}`, { version: deal.version, stage }), `${STAGES.find((s) => s.id === stage)!.label}に移しました。`);
+  const setStage = (stage: Stage) => {
+    if (!deal || stage === deal.stage) return;
+    if (stage === 'lost') {
+      const typed = form.current ? String(new FormData(form.current).get('lostReason') ?? '').trim() : '';
+      if (!typed && !deal.lost_reason) { setError('失注にするときは、フォームの「失注理由」を入力してから「失注」を押してください。'); return; }
+      const lostReason = typed || deal.lost_reason;
+      void run(() => api('PATCH', `/deals/${id}`, { version: deal.version, stage, ...(lostReason ? { lostReason } : {}) }), '失注に移しました。');
+      return;
+    }
+    void run(() => api('PATCH', `/deals/${id}`, { version: deal.version, stage }), `${STAGES.find((s) => s.id === stage)!.label}に移しました。`);
+  };
   const addNote = async (e: FormEvent) => { e.preventDefault(); if (!note.trim()) return; if (await run(() => api('POST', `/deals/${id}/notes`, { kind, body: note }), '記録しました。')) setNote(''); };
 
   return (
@@ -64,11 +82,14 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
             </form>
 
             <form key={fresh} ref={form} noValidate onSubmit={save} className="mt-3 grid grid-cols-2 gap-x-3 gap-y-4 border-t border-fu-line pt-4">
-              <div className="col-span-2"><Field label="次の一手">{(p) => <input {...p} name="nextStep" maxLength={200} defaultValue={deal.next_step} placeholder="例：木曜に見積の前提を電話で確認" className={inputClass} />}</Field></div>
+              <div className="col-span-2"><Field label="次の一手">{(p) => <input {...p} name="nextStep" maxLength={500} defaultValue={deal.next_step} placeholder="例：木曜に見積の前提を電話で確認" className={inputClass} />}</Field></div>
               <Field label="金額（万円）" error="0 以上の数字を入力してください。">{(p) => <input {...p} name="amount" type="number" required min={0} max={100_000_000} step="any" inputMode="decimal" defaultValue={deal.amount / 10_000} className={inputClass} />}</Field>
               <Field label="完了予定日" error="日付を入力してください。">{(p) => <input {...p} name="closeDate" type="date" required defaultValue={deal.close_date} className={inputClass} />}</Field>
               <div className={me.isManager ? '' : 'col-span-2'}><Field label="商談名" error="商談名を入力してください。">{(p) => <input {...p} name="name" required maxLength={100} pattern=".*\S.*" defaultValue={deal.name} className={inputClass} />}</Field></div>
               {me.isManager && <Field label="担当者">{(p) => <select {...p} name="ownerId" defaultValue={deal.owner_id} className={inputClass}>{me.team.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}</select>}</Field>}
+              <div className={me.isManager ? '' : 'col-span-2'}><Field label="主な担当者（任意）">{(p) => <select {...p} name="primaryContactId" defaultValue={deal.primary_contact_id ?? ''} className={inputClass}><option value="">未設定</option>{contacts.map((c) => <option key={c.id} value={c.id}>{c.name}{c.title ? `（${c.title}）` : ''}</option>)}</select>}</Field></div>
+              <div className={me.isManager ? '' : 'col-span-2'}><Field label="失注理由（失注のときは必須）">{(p) => <input {...p} name="lostReason" maxLength={500} defaultValue={deal.lost_reason} placeholder="例：競合が価格面で優位だった" className={inputClass} />}</Field></div>
+              {deal.management_note !== undefined && <div className="col-span-2"><Field label="上長メモ（上長だけが読み書きできます）">{(p) => <textarea {...p} name="managementNote" rows={2} maxLength={1000} defaultValue={deal.management_note} placeholder="上長向けの内部メモ" className={`${inputClass} block h-auto resize-y py-2 leading-5`} />}</Field></div>}
               <div className="col-span-2 flex justify-end"><Button type="submit" variant="primary" disabled={busy}>変更を保存</Button></div>
             </form>
 

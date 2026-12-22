@@ -26,5 +26,12 @@ export const change = (kind: string, a: string | null, b: string | null): string
   if (kind === 'owner') return `担当者 ${a} → ${b}`;
   if (kind === 'next_step') return b ? `次の一手「${b}」` : '次の一手を消去';
   if (kind === 'name') return `商談名を「${b}」に変更`;
+  if (kind === 'contact') return b ? `主な担当者を「${b || '未設定'}」に変更` : '主な担当者を解除';
+  if (kind === 'lost_reason') return b ? `失注理由「${b}」` : '失注理由を消去';
+  if (kind === 'management_note') return '上長メモを更新';
+  if (kind === 'quote') return b || '見積を更新';
+  if (kind === 'document') return b || '議事録を更新';
+  if (kind === 'task' || kind === 'email') return b || (kind === 'task' ? 'タスクを完了' : 'メールを記録');
+  if (kind === 'custom') return b || 'カスタム項目を更新';
   return kind === 'created' ? '商談を作成' : '';
 };

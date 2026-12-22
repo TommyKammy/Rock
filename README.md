@@ -9,7 +9,7 @@
 
 ## できること
 
-- **案件の状況・ボード・商談一覧・予測**：停滞・期限超過・加重予測（ステージ確率）、月別／担当者別の見込み（EChartsのグラフと表で確認可能）、予測スナップショット
+- **案件の状況・ボード・商談一覧・予測**：停滞・期限超過・加重予測（ステージ確率）、月別／担当者別の見込み（EChartsのグラフと表で確認可能）、予測スナップショット。商談一覧の担当者名から、閲覧範囲内の社内メンバーのプロフィールと担当商談を読み取り専用ドロワーで確認可能
  - **商談**：次の一手、金額、完了予定日、担当者、主な担当者、失注理由、上長メモ（上長だけが読み書き）。変更はすべて経緯に残る。停滞は最終顧客接点（電話・面談・メールの活動または該当タスク完了）から14日で判定し、管理編集や社内メモでは解除しない
 - **取引先・担当者**：取引先のプロフィール（Web、電話、住所、説明、従業員数などのカスタム項目）、担当者名簿、取引先詳細ドロワー、アーカイブ
  - **リード**：見込み客の評価・検索、取引先＋担当者＋商談への1トランザクション変換（再送しても重複しない）。既存の取引先・担当者を選んで再利用でき、重複作成を防ぐ
@@ -69,7 +69,7 @@ node apps/server/src/main.ts
 | バックアップ復元（訓練は検証用 DB へ） | `./scripts/restore.sh <backup.dump> rock_mvp_test_restore_check` |
 | mock-idp を起動（ID 連携テスト用） | `docker run --rm -d --name rock-mock-idp -p 127.0.0.1:7070:7070 --add-host=host.docker.internal:host-gateway -e MOCKIDP_BASE_URL=http://127.0.0.1:7070 ghcr.io/ssojet/mock-idp@sha256:d92068e81b94fe465953dc198080ce9005a53518a3e1637bb953349deab76f14` |
 
- `pnpm test` は `packages/db/test/*.test.ts`（移行・RLS・監査追記専用の5テスト）と `apps/server/test/*.test.ts`（181テスト）を順に実行します（合計 **186テスト**）。OIDC / SAML / SCIM のテストは `127.0.0.1:7070` の mock-idp に接続します。Docker Desktop では mock-idp コンテナからホストの SCIM 受信サーバーへ `host.docker.internal` で届くよう `--add-host=host.docker.internal:host-gateway` を付けます。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）でも同じイメージを digest 固定でサービスとして起動します。
+ `pnpm test` は `packages/db/test/*.test.ts`（移行・RLS・監査追記専用の5テスト）と `apps/server/test/*.test.ts`（182テスト）を順に実行します（合計 **187テスト**）。OIDC / SAML / SCIM のテストは `127.0.0.1:7070` の mock-idp に接続します。Docker Desktop では mock-idp コンテナからホストの SCIM 受信サーバーへ `host.docker.internal` で届くよう `--add-host=host.docker.internal:host-gateway` を付けます。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）でも同じイメージを digest 固定でサービスとして起動します。
 
 mise をシェルで有効にしていない場合は、`pnpm` の前に `mise exec --` を付けます。テストを並列で走らせる場合は `ROCK_DB=rock_mvp_test_<slug>` を指定すると専用 DB を使えます。
 

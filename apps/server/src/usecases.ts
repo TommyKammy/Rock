@@ -56,6 +56,21 @@ export const me = (db: Db, ctx: Ctx) => db.read(async (q) => {
 });
 
 // ---- deals
+/** Read-only sales member profile scoped to the caller's visible_users. Admin/SCIM/session fields are never exposed here. */
+export const getMemberProfile = (db: Db, ctx: Ctx, rawId: string) => {
+  if (!UUID.test(rawId)) throw new HttpError(404, '担当者が見つかりません。');
+  return db.read(async (q) => {
+    const row = (await q(
+      `select u.id, u.name, coalesce(u.title, '') as title, coalesce(u.email, '') as email, r.name as role
+         from rock.app_user u join rock.sales_role r on r.id = u.role_id
+        where u.id = $3 and u.tenant_id = $1 and u.active
+          and u.id in (select user_id from rock.visible_users($1, $2))`,
+      [ctx.tenantId, ctx.userId, rawId])).rows[0];
+    if (!row) throw new HttpError(404, '担当者が見つかりません。');
+    return row;
+  });
+};
+
 export const listDeals = (db: Db, ctx: Ctx) => db.read(async (q) => (await q(
   `with ${VISIBLE_DEALS} select ${DEAL_COLS} from v
     where is_open or stage_since > now() - interval '90 days' order by close_date, id`, P(ctx))).rows.map((r) => readDealDto(ctx, r)));

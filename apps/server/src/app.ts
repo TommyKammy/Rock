@@ -56,6 +56,7 @@ export function createApp(ownerDb: Db) {
   app.get('/users', async (c) => c.json((await uc.listUsers(db, c.get('ctx'))).map(({ tenant_id: _, ...u }) => u)));
 
   app.get('/me', async (c) => c.json(await uc.me(db, c.var.ctx)));
+  app.get('/members/:id', async (c) => c.json(await uc.getMemberProfile(db, c.var.ctx, c.req.param('id'))));
   app.get('/overview', async (c) => c.json(await uc.overview(db, c.var.ctx)));
   app.get('/deals', async (c) => c.json(await uc.listDeals(db, c.var.ctx)));
   app.post('/deals', async (c) => c.json(await uc.createDeal(db, c.var.ctx, await json(c)), 201));

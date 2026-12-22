@@ -14,10 +14,11 @@ process.env.ROCK_DB = DB;
 let db: ReturnType<typeof openDb>; let app: ReturnType<typeof createApp>;
 let server: http.Server; let port = 0; let nextStatus = 200;
 let received: { headers: http.IncomingHttpHeaders; body: string }[] = [];
+let delayMs = 0;
 before(async () => {
   await setup(DB, true); db = openDb(DB); app = createApp(db);
   await dispatchOutbox(db.app!);
-  server = http.createServer((req, res) => { const chunks: Buffer[] = []; req.on('data', (c) => chunks.push(c)); req.on('end', () => { received.push({ headers: req.headers, body: Buffer.concat(chunks).toString('utf8') }); res.writeHead(nextStatus, { 'content-type': 'text/plain' }); res.end('ok'); }); });
+  server = http.createServer((req, res) => { const chunks: Buffer[] = []; req.on('data', (c) => chunks.push(c)); req.on('end', () => { received.push({ headers: req.headers, body: Buffer.concat(chunks).toString('utf8') }); const reply = () => { res.writeHead(nextStatus, { 'content-type': 'text/plain' }); res.end('ok'); }; if (delayMs > 0) setTimeout(reply, delayMs); else reply(); }); });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   port = (server.address() as any).port;
 });
@@ -174,4 +175,29 @@ test('event filters and inactive endpoints suppress deliveries; retries back off
   assert.ok((await one("select count(*)::int as n from rock.audit_event where action='webhook.delete'"))?.n >= 1);
   // Reps/admins of another tenant are out of scope by RLS; at least unauth/rep denied and no secret appears in logs API.
   assert.equal((await call(USER.director, 'GET', '/webhooks/' + filtered.body.id + '/deliveries?limit=5')).status, 200);
+});
+
+test('two-phase delivery: in-flight rows are claimed as processing and not resent by a concurrent worker; stale claims recover', async () => {
+  const ep = await call(USER.director, 'POST', '/webhooks', { name: '並行配信', url: hookUrl('/concurrent'), events: ['webhook.ping'] });
+  assert.equal(ep.status, 201);
+  await call(USER.director, 'POST', '/webhooks/' + ep.body.id + '/test', {});
+  received = []; nextStatus = 200; delayMs = 150;
+  const firstRun = deliverWebhookDeliveries(db.app!);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const mid = await one('select status, claimed_at from rock.webhook_delivery where endpoint_id=$1 order by id desc limit 1', [ep.body.id]);
+  assert.equal(mid.status, 'processing'); assert.ok(mid.claimed_at);
+  const concurrent = await deliverWebhookDeliveries(db.app!);
+  assert.equal(concurrent.delivered + concurrent.pending + concurrent.failed, 0, 'a concurrent worker skips in-flight processing rows');
+  const first = await firstRun;
+  assert.equal(first.delivered, 1); assert.equal(received.length, 1);
+  delayMs = 0;
+  // A row stranded in processing (crash simulation) is recovered after the stale threshold and delivered exactly once.
+  await call(USER.director, 'POST', '/webhooks/' + ep.body.id + '/test', {});
+  const stuck = await one('select id from rock.webhook_delivery where endpoint_id=$1 order by id desc limit 1', [ep.body.id]);
+  await db.write((q) => q("update rock.webhook_delivery set status='processing', claimed_at=now()-interval '20 minutes' where id=$1", [stuck.id]));
+  received = [];
+  const recovered = await deliverWebhookDeliveries(db.app!);
+  assert.equal(recovered.delivered, 1); assert.equal(received.length, 1);
+  const done = await one('select status, attempts, claimed_at from rock.webhook_delivery where id=$1', [stuck.id]);
+  assert.deepEqual([done.status, done.attempts, done.claimed_at], ['delivered', 1, null]);
 });

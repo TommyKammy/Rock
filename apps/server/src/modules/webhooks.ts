@@ -79,55 +79,58 @@ export async function enqueueWebhookDeliveries(q: Q, tenantId: string, ev: { eve
   return rows.length;
 }
 
-/** Sends due webhook deliveries across tenants and records outcomes in the app-role RLS context. */
+/** Sends due webhook deliveries across tenants. Claiming, network I/O and outcome recording use separate short transactions. */
 export async function deliverWebhookDeliveries(db: Db, options: { limit?: number } = {}): Promise<{ delivered: number; failed: number; pending: number }> {
   const limit = Math.min(Math.max(Math.trunc(options.limit ?? 50), 1), 200);
   const tenants = (await db.read((q) => q('select id from rock.tenant order by id'))).rows.map((r) => r.id as string);
   let delivered = 0, failed = 0, pending = 0;
   for (const tenantId of tenants) {
+    let claimed: DeliveryRow[] = [];
     try {
-      const result = await runWithTenant(tenantId, async () => db.write(async (q) => {
-        let d = 0, f = 0, p = 0;
-        // Lock the tenant's due deliveries for this transaction while attempting network calls (short timeout).
-        await q('select pg_advisory_xact_lock(hashtext($1))', ['rock-webhooks:' + tenantId]);
+      claimed = await runWithTenant(tenantId, () => db.write(async (q) => {
+        // Recover deliveries stranded in 'processing' by a crashed worker; then claim a bounded batch and commit immediately.
+        await q("update rock.webhook_delivery set status = 'pending', claimed_at = null where tenant_id = $1 and status = 'processing' and claimed_at < now() - interval '10 minutes'", [tenantId]);
         const due = (await q(
           `select dl.*, w.url, w.secret from rock.webhook_delivery dl join rock.webhook_endpoint w on w.id = dl.endpoint_id and w.tenant_id = dl.tenant_id
              where dl.tenant_id = $1 and dl.status = 'pending' and w.active and (dl.next_attempt_at is null or dl.next_attempt_at <= now())
              order by dl.id limit $2 for update of dl skip locked`, [tenantId, limit])).rows as DeliveryRow[];
-        for (const row of due) {
-          const attempt = row.attempts + 1;
-          const body = JSON.stringify({ id: Number(row.id), type: row.event_type, createdAt: row.created_at, attempt, data: row.payload });
-          let responseStatus: number | null = null; let error: string | null = null;
-          try {
-            const url = validateWebhookUrl(row.url);
-            const res = await fetch(url, {
-              method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(5000),
-              headers: { 'Content-Type': 'application/json', 'User-Agent': 'Rock-Webhook/1.0', 'X-Rock-Delivery-Id': String(row.id), 'X-Rock-Event-Type': row.event_type, 'X-Rock-Attempt': String(attempt), 'X-Rock-Signature': sign(row.secret, body) },
-              body,
-            });
-            responseStatus = res.status;
-            await res.body?.cancel().catch(() => undefined);
-            if (res.status < 200 || res.status >= 300) error = 'HTTP ' + res.status;
-          } catch (e) { error = (e as Error).name === 'TimeoutError' ? 'タイムアウト（5秒）' : String((e as Error).message ?? e).slice(0, 300); }
+        if (due.length) await q("update rock.webhook_delivery set status = 'processing', claimed_at = now() where tenant_id = $1 and id = any($2::bigint[])", [tenantId, due.map((r) => r.id)]);
+        return due;
+      }));
+    } catch (e) { console.error('webhook worker claim failed for tenant ' + tenantId + ':', (e as Error).message); failed += 1; continue; }
+    for (const row of claimed) {
+      const attempt = row.attempts + 1;
+      const body = JSON.stringify({ id: Number(row.id), type: row.event_type, createdAt: row.created_at, attempt, data: row.payload });
+      let responseStatus: number | null = null; let error: string | null = null;
+      try {
+        const url = validateWebhookUrl(row.url);
+        const res = await fetch(url, {
+          method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(5000),
+          headers: { 'Content-Type': 'application/json', 'User-Agent': 'Rock-Webhook/1.0', 'X-Rock-Delivery-Id': String(row.id), 'X-Rock-Event-Type': row.event_type, 'X-Rock-Attempt': String(attempt), 'X-Rock-Signature': sign(row.secret, body) },
+          body,
+        });
+        responseStatus = res.status;
+        await res.body?.cancel().catch(() => undefined);
+        if (res.status < 200 || res.status >= 300) error = 'HTTP ' + res.status;
+      } catch (e) { error = (e as Error).name === 'TimeoutError' ? 'タイムアウト（5秒）' : String((e as Error).message ?? e).slice(0, 300); }
+      try {
+        await runWithTenant(tenantId, () => db.write(async (q) => {
           if (!error) {
-            await q("update rock.webhook_delivery set status = 'delivered', attempts = $2, response_status = $3, last_error = null, delivered_at = now(), next_attempt_at = null where id = $1 and tenant_id = $4", [row.id, attempt, responseStatus, tenantId]);
-            d += 1;
+            const r = await q("update rock.webhook_delivery set status = 'delivered', attempts = $2, response_status = $3, last_error = null, delivered_at = now(), next_attempt_at = null, claimed_at = null where id = $1 and tenant_id = $4 and status = 'processing'", [row.id, attempt, responseStatus, tenantId]);
+            if (r.rowCount) delivered += 1;
           } else {
             const permanent = attempt >= MAX_ATTEMPTS;
             const backoff = Math.min(21600, 60 * 2 ** Math.min(attempt - 1, 9));
-            await q("update rock.webhook_delivery set status = $2, attempts = $3, response_status = $4, last_error = $5, next_attempt_at = case when $2 = 'failed' then null else now() + make_interval(secs => $6::int) end where id = $1 and tenant_id = $7",
+            await q("update rock.webhook_delivery set status = $2, attempts = $3, response_status = $4, last_error = $5, next_attempt_at = case when $2 = 'failed' then null else now() + make_interval(secs => $6::int) end, claimed_at = null where id = $1 and tenant_id = $7 and status = 'processing'",
               [row.id, permanent ? 'failed' : 'pending', attempt, responseStatus, error.slice(0, 500), backoff, tenantId]);
-            if (permanent) f += 1; else p += 1;
+            if (permanent) failed += 1; else pending += 1;
           }
-        }
-        return { d, f, p };
-      }));
-      delivered += result.d; failed += result.f; pending += result.p;
-    } catch (e) { console.error('webhook worker tenant ' + tenantId + ':', (e as Error).message); failed += 1; }
+        }));
+      } catch (e) { console.error('webhook worker result recording failed for delivery ' + row.id + ':', (e as Error).message); failed += 1; }
+    }
   }
   return { delivered, failed, pending };
 }
-
 function endpointDto(row: any) {
   return { id: row.id, name: row.name, url: row.url, events: row.events, active: row.active, created_at: row.created_at, updated_at: row.updated_at, created_by_name: row.created_by_name ?? null, last_delivery: row.last_delivery ?? null };
 }

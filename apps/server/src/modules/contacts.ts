@@ -1,8 +1,237 @@
 import type { Hono } from 'hono';
-import type { Db } from '@rock/db';
+import type { Db, Q } from '@rock/db';
 import type { AppEnv } from '../env.ts';
+import { OPEN, type Ctx, HttpError, VISIBLE_DEALS, assertAssignable } from '../access.ts';
+import { emitEvent, recordAudit, writeWithDeniedAudit } from '../audit.ts';
+import { assertAllowed, projectRow, validatePatch } from '../authz.ts';
+import { readJson, requireId } from '../http.ts';
+import { bad, bool, email, only, text, uuid } from '../validation.ts';
 
-// Placeholder mount point. The feature module fills this in.
+// Contacts (取引先担当者) and account profile / archive use cases.
+// Layer 2: a contact (PII included) is visible only to its owner and the roles above that owner,
+// in the same tenant and while not archived. Invisible and missing contacts return the same 404.
+// Account profiles are shared across the tenant, but their embedded contacts are filtered the same way.
+
+const CONTACT_NOT_FOUND = '担当者が見つかりません。';
+const ACCOUNT_NOT_FOUND = '取引先が見つかりません。';
+const STALE_VERSION = '古い版です。ほかの人が先に更新しました。最新の内容を読み直してください。';
+const ACCOUNT_READONLY = 'この取引先は、担当者とその上長だけが編集できます。';
+
+const CONTACT_SELECT = `select c.id, c.tenant_id, c.account_id, a.name as account_name, c.owner_id, u.name as owner_name,
+    c.name, c.title, c.department, c.email, c.phone, c.mobile, c.is_primary, c.custom, c.version
+  from rock.contact c
+  join rock.account a on a.id = c.account_id and a.tenant_id = c.tenant_id
+  join rock.app_user u on u.id = c.owner_id and u.tenant_id = c.tenant_id`;
+
+/** Layer 2 predicate. $1 = tenant, $2 = caller. */
+const VISIBLE_CONTACT = `c.tenant_id = $1 and c.archived_at is null
+  and c.owner_id in (select user_id from rock.visible_users($1, $2))`;
+
+const CONTACT_LIMITS = { name: 100, title: 60, department: 60, email: 254, phone: 40, mobile: 40 } as const;
+
+const CONTACT_CREATE_API_TO_DB: Record<string, string> = {
+  name: 'name', accountId: 'account_id', title: 'title', department: 'department', email: 'email',
+  phone: 'phone', mobile: 'mobile', isPrimary: 'is_primary', ownerId: 'owner_id',
+};
+
+/** AccessKit sees only the contract fields; account_name / owner_name / custom / version are host data. */
+function contactAccessValues(row: Record<string, any>): Record<string, unknown> {
+  return {
+    id: String(row.id), account_id: String(row.account_id), name: String(row.name),
+    title: String(row.title ?? ''), department: String(row.department ?? ''), email: String(row.email ?? ''),
+    phone: String(row.phone ?? ''), mobile: String(row.mobile ?? ''), is_primary: Boolean(row.is_primary),
+    owner_id: String(row.owner_id),
+  };
+}
+
+/** Contact DTO: only fields AccessKit allows the caller to read, plus host-computed columns. */
+function contactDto(ctx: Ctx, row: Record<string, any>): Record<string, any> {
+  const projected = projectRow(
+    ctx, 'Contact',
+    { id: row.id, version: row.version, tenant_id: row.tenant_id ?? ctx.tenantId },
+    contactAccessValues(row),
+  );
+  if (!projected) throw new HttpError(403, 'この担当者を読む権限がありません。', 'NO_GRANT');
+  return {
+    id: projected.id, account_id: projected.account_id, account_name: row.account_name,
+    owner_id: projected.owner_id, owner_name: row.owner_name,
+    name: projected.name, title: projected.title, department: projected.department,
+    email: projected.email, phone: projected.phone, mobile: projected.mobile,
+    is_primary: projected.is_primary, custom: row.custom ?? {}, version: row.version,
+  };
+}
+
+function escapeLike(s: string): string {
+  return s.replace(/[\\%_]/g, '\\$&');
+}
+
+/** Locks a visible, non-archived contact for writing. Invisible, archived and missing ids all give the same 404. */
+async function contactForUpdate(q: Q, ctx: Ctx, id: string): Promise<Record<string, any> & { id: string; version: number; tenant_id: string; account_id: string }> {
+  const r = await q(
+    `select c.* from rock.contact c where c.id = $3 and ${VISIBLE_CONTACT} for update`,
+    [ctx.tenantId, ctx.userId, id],
+  );
+  if (!r.rows[0]) throw new HttpError(404, CONTACT_NOT_FOUND);
+  return r.rows[0];
+}
+
+async function readContact(q: Q, ctx: Ctx, id: string): Promise<Record<string, any>> {
+  const row = (await q(`${CONTACT_SELECT} where c.id = $3 and ${VISIBLE_CONTACT}`, [ctx.tenantId, ctx.userId, id])).rows[0];
+  if (!row) throw new HttpError(404, CONTACT_NOT_FOUND);
+  return contactDto(ctx, row);
+}
+
+// ---- contacts
+
+export const listContacts = (db: Db, ctx: Ctx, filter: { accountId?: string | null; q?: string | null } = {}) => db.read(async (q) => {
+  assertAllowed(ctx, 'Contact', 'read');
+  const params: unknown[] = [ctx.tenantId, ctx.userId];
+  let where = VISIBLE_CONTACT;
+  const accountId = (filter.accountId ?? '').trim();
+  if (accountId) {
+    params.push(uuid(accountId, '取引先'));
+    where += ` and c.account_id = $${params.length}`;
+  }
+  const term = (filter.q ?? '').trim();
+  if (term) {
+    params.push(`%${escapeLike(term)}%`);
+    const p = `$${params.length}`;
+    where += ` and (c.name ilike ${p} escape '\\' or c.email ilike ${p} escape '\\' or c.department ilike ${p} escape '\\' or a.name ilike ${p} escape '\\')`;
+  }
+  const rows = (await q(`${CONTACT_SELECT} where ${where} order by a.name, c.is_primary desc, c.name, c.id`, params)).rows;
+  return rows.map((row) => contactDto(ctx, row));
+});
+
+export const getContact = (db: Db, ctx: Ctx, id: string) => db.read((q) => readContact(q, ctx, id));
+
+export const createContact = (db: Db, ctx: Ctx, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'contact.create', objectType: 'contact' }, async (q) => {
+  const b = only(body, ['name', 'accountId', 'title', 'department', 'email', 'phone', 'mobile', 'isPrimary', 'ownerId']);
+  const allowed = new Set(assertAllowed(ctx, 'Contact', 'create'));
+  for (const [apiKey, dbKey] of Object.entries(CONTACT_CREATE_API_TO_DB)) {
+    if (b[apiKey] !== undefined && !allowed.has(dbKey)) throw new HttpError(422, 'この項目を指定する権限がありません。', 'FIELD_NOT_ALLOWED');
+  }
+  const accountId = uuid(b.accountId, '取引先');
+  const ownerId = b.ownerId === undefined ? ctx.userId : uuid(b.ownerId, '担当者');
+  const name = text(b.name, '氏名', CONTACT_LIMITS.name);
+  const title = text(b.title ?? '', '役職', CONTACT_LIMITS.title, false);
+  const department = text(b.department ?? '', '部署', CONTACT_LIMITS.department, false);
+  const emailAddress = email(b.email, 'メールアドレス');
+  const phone = text(b.phone ?? '', '電話番号', CONTACT_LIMITS.phone, false);
+  const mobile = text(b.mobile ?? '', '携帯電話', CONTACT_LIMITS.mobile, false);
+  const isPrimary = b.isPrimary === undefined ? false : bool(b.isPrimary, '主担当');
+  if (b.ownerId !== undefined) await assertAssignable(q, ctx, ownerId);
+  const account = (await q('select 1 from rock.account where id = $1 and tenant_id = $2 and archived_at is null', [accountId, ctx.tenantId])).rowCount;
+  if (!account) throw bad('取引先を選んでください。');
+  const id = (await q(
+    `insert into rock.contact (tenant_id, account_id, owner_id, name, title, department, email, phone, mobile, is_primary)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) returning id`,
+    [ctx.tenantId, accountId, ownerId, name, title, department, emailAddress, phone, mobile, isPrimary])).rows[0].id;
+  await recordAudit(q, ctx, { action: 'contact.create', objectType: 'contact', objectId: id, detail: { accountId } });
+  await emitEvent(q, ctx, { type: 'contact.created', aggregateType: 'contact', aggregateId: id, payload: { accountId, ownerId, isPrimary } });
+  return readContact(q, ctx, id);
+});
+
+export const updateContact = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'contact.update', objectType: 'contact', objectId: id }, async (q) => {
+  const cur = await contactForUpdate(q, ctx, id);
+  const b = only(body, ['version', 'name', 'title', 'department', 'email', 'phone', 'mobile', 'isPrimary', 'ownerId']);
+  if (b.version !== cur.version) throw new HttpError(409, STALE_VERSION);
+  // Refuse fields the caller's role may not write before looking at their values (denied attempts are audited).
+  const allowed = new Set(assertAllowed(ctx, 'Contact', 'update', cur));
+  for (const [apiKey, dbKey] of Object.entries(CONTACT_CREATE_API_TO_DB)) {
+    if (b[apiKey] !== undefined && !allowed.has(dbKey)) throw new HttpError(422, 'この項目を変更する権限がありません。', 'FIELD_NOT_ALLOWED');
+  }
+  const raw: Record<string, unknown> = {};
+  if (b.name !== undefined) raw.name = text(b.name, '氏名', CONTACT_LIMITS.name);
+  if (b.title !== undefined) raw.title = text(b.title ?? '', '役職', CONTACT_LIMITS.title, false);
+  if (b.department !== undefined) raw.department = text(b.department ?? '', '部署', CONTACT_LIMITS.department, false);
+  if (b.email !== undefined) raw.email = email(b.email, 'メールアドレス');
+  if (b.phone !== undefined) raw.phone = text(b.phone ?? '', '電話番号', CONTACT_LIMITS.phone, false);
+  if (b.mobile !== undefined) raw.mobile = text(b.mobile ?? '', '携帯電話', CONTACT_LIMITS.mobile, false);
+  if (b.isPrimary !== undefined) raw.is_primary = bool(b.isPrimary, '主担当');
+  if (b.ownerId !== undefined) raw.owner_id = uuid(b.ownerId, '担当者');
+  // AccessKit: rep may not touch owner_id (FIELD_NOT_ALLOWED); managers/admins may. No raw fields is a plain action check.
+  let checked: Record<string, unknown> = {};
+  if (Object.keys(raw).length) checked = validatePatch(ctx, 'Contact', cur, raw);
+  else assertAllowed(ctx, 'Contact', 'update', cur);
+  const next: Record<string, any> = { ...cur, ...checked };
+  if (checked.owner_id !== undefined && checked.owner_id !== cur.owner_id) await assertAssignable(q, ctx, String(checked.owner_id));
+  const changed = Object.keys(checked).filter((k) => next[k] !== cur[k]);
+  await q(
+    `update rock.contact set name = $2, title = $3, department = $4, email = $5, phone = $6, mobile = $7,
+       is_primary = $8, owner_id = $9, version = version + 1, updated_at = now()
+     where id = $1 and tenant_id = $10`,
+    [id, next.name, next.title, next.department, next.email, next.phone, next.mobile, next.is_primary, next.owner_id, ctx.tenantId]);
+  await recordAudit(q, ctx, { action: 'contact.update', objectType: 'contact', objectId: id, detail: { fields: changed } });
+  await emitEvent(q, ctx, { type: 'contact.updated', aggregateType: 'contact', aggregateId: id, payload: { fields: changed, accountId: cur.account_id } });
+  return readContact(q, ctx, id);
+});
+
+export const archiveContact = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'contact.archive', objectType: 'contact', objectId: id }, async (q) => {
+  const cur = await contactForUpdate(q, ctx, id);
+  const b = only(body, ['version']);
+  if (b.version !== cur.version) throw new HttpError(409, STALE_VERSION);
+  assertAllowed(ctx, 'Contact', 'archive', cur);
+  await q(
+    'update rock.contact set archived_at = now(), updated_at = now(), version = version + 1 where id = $1 and tenant_id = $2',
+    [id, ctx.tenantId]);
+  await recordAudit(q, ctx, { action: 'contact.archive', objectType: 'contact', objectId: id, detail: { accountId: cur.account_id } });
+  await emitEvent(q, ctx, { type: 'contact.archived', aggregateType: 'contact', aggregateId: id, payload: { accountId: cur.account_id } });
+  return { id, archived: true };
+});
+
+// ---- account detail and archive (PATCH /accounts/:id stays in usecases.ts)
+
+export const getAccountDetail = (db: Db, ctx: Ctx, id: string) => db.read(async (q) => {
+  const row = (await q(
+    `with ${VISIBLE_DEALS}
+     select a.id, a.name, a.industry, a.website, a.phone, a.address, a.description, a.custom,
+       a.owner_id, u.name as owner_name, a.version,
+       (a.owner_id in (select user_id from rock.visible_users($1, $2))) as can_edit,
+       a.created_at, a.updated_at,
+       count(v.id) filter (where v.is_open)::int as open_count,
+       coalesce(sum(v.amount) filter (where v.is_open), 0)::bigint as open_amount,
+       count(v.id) filter (where v.is_stalled)::int as stalled_count
+     from rock.account a
+     join rock.app_user u on u.id = a.owner_id
+     left join v on v.account_id = a.id
+     where a.id = $3 and a.tenant_id = $1 and a.archived_at is null
+     group by a.id, u.name`, [ctx.tenantId, ctx.userId, id])).rows[0];
+  if (!row) throw new HttpError(404, ACCOUNT_NOT_FOUND);
+  assertAllowed(ctx, 'Contact', 'read');
+  const contacts = (await q(
+    `${CONTACT_SELECT} where ${VISIBLE_CONTACT} and c.account_id = $3 order by c.is_primary desc, c.name, c.id`,
+    [ctx.tenantId, ctx.userId, id])).rows.map((c) => contactDto(ctx, c));
+  return { ...row, contacts };
+});
+
+export const archiveAccount = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'account.archive', objectType: 'account', objectId: id }, async (q) => {
+  const cur = (await q(
+    `select a.*, (a.owner_id in (select user_id from rock.visible_users($1, $2))) as can_edit
+       from rock.account a where a.id = $3 and a.tenant_id = $1 and a.archived_at is null for update`,
+    [ctx.tenantId, ctx.userId, id])).rows[0];
+  if (!cur) throw new HttpError(404, ACCOUNT_NOT_FOUND);
+  if (!cur.can_edit) throw new HttpError(403, ACCOUNT_READONLY);
+  const b = only(body, ['version']);
+  if (b.version !== cur.version) throw new HttpError(409, STALE_VERSION);
+  assertAllowed(ctx, 'Account', 'archive', cur);
+  const openDeal = (await q(
+    `select 1 from rock.deal d where d.tenant_id = $1 and d.account_id = $2 and d.archived_at is null and d.stage in ${OPEN} limit 1`,
+    [ctx.tenantId, id])).rowCount;
+  if (openDeal) throw new HttpError(409, '進行中の商談がある取引先はアーカイブできません。');
+  await q(
+    'update rock.account set archived_at = now(), updated_at = now(), version = version + 1 where id = $1 and tenant_id = $2',
+    [id, ctx.tenantId]);
+  await recordAudit(q, ctx, { action: 'account.archive', objectType: 'account', objectId: id, detail: { name: cur.name } });
+  await emitEvent(q, ctx, { type: 'account.archived', aggregateType: 'account', aggregateId: id, payload: { name: cur.name } });
+  return { id, archived: true };
+});
+
 export function mountContacts(app: Hono<AppEnv>, db: Db): void {
-  void app; void db;
+  app.get('/contacts', async (c) => c.json(await listContacts(db, c.var.ctx, { accountId: c.req.query('accountId'), q: c.req.query('q') })));
+  app.post('/contacts', async (c) => c.json(await createContact(db, c.var.ctx, await readJson(c)), 201));
+  app.get('/contacts/:id', async (c) => c.json(await getContact(db, c.var.ctx, requireId(c.req.param('id'), CONTACT_NOT_FOUND))));
+  app.patch('/contacts/:id', async (c) => c.json(await updateContact(db, c.var.ctx, requireId(c.req.param('id'), CONTACT_NOT_FOUND), await readJson(c))));
+  app.post('/contacts/:id/archive', async (c) => c.json(await archiveContact(db, c.var.ctx, requireId(c.req.param('id'), CONTACT_NOT_FOUND), await readJson(c))));
+  app.get('/accounts/:id', async (c) => c.json(await getAccountDetail(db, c.var.ctx, requireId(c.req.param('id'), ACCOUNT_NOT_FOUND))));
+  app.post('/accounts/:id/archive', async (c) => c.json(await archiveAccount(db, c.var.ctx, requireId(c.req.param('id'), ACCOUNT_NOT_FOUND), await readJson(c))));
 }

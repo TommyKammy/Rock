@@ -1,0 +1,242 @@
+import { Plus } from 'lucide-react';
+import { type FormEvent, useEffect, useState } from 'react';
+import type { ViewProps } from '@/App';
+import { type Me, api, useData } from '@/lib/api';
+import { STAGES, money, stageLabel, when } from '@/lib/format';
+import { cn } from '@/lib/utils';
+import { Avatar, Badge, Button, CloseButton, Empty, Field, FormFooter, Loading, Modal, SearchBox, Stale, cardClass, formOk, inputClass, selectClass, table, type Tone } from '@/ui/kit';
+
+type LeadSource = 'web' | 'referral' | 'event' | 'outbound' | 'phone' | 'other';
+type LeadStatus = 'new' | 'working' | 'qualified' | 'unqualified' | 'converted';
+type Lead = {
+  id: string; company_name: string; contact_name: string; title: string; email: string; phone: string; source: LeadSource; status: LeadStatus;
+  estimated_amount: number; notes: string; custom: Record<string, unknown>; owner_id: string; owner_name: string;
+  converted_at: string | null; converted_account_id: string | null; converted_contact_id: string | null; converted_deal_id: string | null;
+  version: number; created_at: string; updated_at: string; touched_at: string;
+};
+type ConvertedAccount = { id: string; name: string; industry: string; owner_id: string; owner_name: string };
+type ConvertedContact = { id: string; account_id: string; name: string; title: string; email: string; phone: string; owner_id: string; owner_name: string; is_primary: boolean };
+type ConvertedDeal = { id: string; name: string; account_id: string; account_name: string; owner_id: string; owner_name: string; stage: string; amount: number; close_date: string };
+type ConvertResult = { lead: Lead; account: ConvertedAccount; contact: ConvertedContact; deal: ConvertedDeal; converted: true; alreadyConverted?: true };
+
+const STATUSES: { id: LeadStatus; label: string; tone: Tone }[] = [
+  { id: 'new', label: '新規', tone: 'blue' },
+  { id: 'working', label: '対応中', tone: 'yellow' },
+  { id: 'qualified', label: '有望', tone: 'green' },
+  { id: 'unqualified', label: '対象外', tone: 'plain' },
+  { id: 'converted', label: '変換済み', tone: 'green' },
+];
+const EDITABLE_STATUSES = STATUSES.filter((s) => s.id !== 'converted');
+const SOURCES: { id: LeadSource; label: string }[] = [
+  { id: 'web', label: 'Web' }, { id: 'referral', label: '紹介' }, { id: 'event', label: 'イベント' },
+  { id: 'outbound', label: 'アウトバウンド' }, { id: 'phone', label: '電話' }, { id: 'other', label: 'その他' },
+];
+const statusMeta = (s: LeadStatus) => STATUSES.find((x) => x.id === s) ?? { id: s, label: s, tone: 'plain' as Tone };
+const sourceLabel = (s: LeadSource) => SOURCES.find((x) => x.id === s)?.label ?? s;
+const searchable = (l: Lead, term: string) => [l.company_name, l.contact_name, l.email, l.notes].some((v) => String(v).toLowerCase().includes(term));
+
+/** Leads (見込み客): search/filter, create/edit, archive, and one-step conversion into an account, contact and deal. */
+export function Leads({ me, rev, changed, say, open }: ViewProps) {
+  const { data, error, reload } = useData<Lead[]>('/leads');
+  const [text, setText] = useState(''); const [status, setStatus] = useState(''); const [owner, setOwner] = useState('');
+  const [edit, setEdit] = useState<Lead | 'new' | null>(null);
+  const [converting, setConverting] = useState<Lead | null>(null);
+  const [archiving, setArchiving] = useState<Lead | null>(null);
+  const [result, setResult] = useState<ConvertResult | null>(null);
+  useEffect(() => { if (rev) reload(); }, [rev, reload]);
+
+  if (!data) return <Loading error={error} />;
+  const term = text.trim().toLowerCase();
+  const rows = data.filter((l) => (!status || l.status === status) && (!owner || l.owner_id === owner) && (!term || searchable(l, term)));
+  const filtered = Boolean(term || status || owner);
+  return (
+    <>
+      <Stale error={error} />
+      <div className="mb-4 flex flex-wrap items-center gap-2.5">
+        <SearchBox label="リードを探す" placeholder="会社・担当者・メール・メモ" value={text} onChange={setText} />
+        <select aria-label="状態で絞り込む" value={status} onChange={(e) => setStatus(e.target.value)} className={selectClass}>
+          <option value="">状態：すべて</option>
+          {STATUSES.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
+        </select>
+        {me.team.length > 1 && (
+          <select aria-label="担当者で絞り込む" value={owner} onChange={(e) => setOwner(e.target.value)} className={selectClass}>
+            <option value="">担当者：全員</option>
+            {me.team.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
+          </select>
+        )}
+        <div className="ml-auto flex items-center gap-2">
+          {filtered && <Button size="sm" onClick={() => { setText(''); setStatus(''); setOwner(''); }}>絞り込みを解除</Button>}
+          <Button onClick={() => setEdit('new')}><Plus />リードを追加</Button>
+        </div>
+      </div>
+      {!rows.length ? (
+        <div className={cn(cardClass, 'p-4')}><Empty>{data.length ? '条件に合うリードはありません。' : 'まだリードはありません。「リードを追加」から登録できます。'}</Empty></div>
+      ) : (
+        <div className={table.wrap}>
+          <table className={cn(table.table, 'min-w-[960px]')}>
+            <thead>
+              <tr className={table.head}>
+                <th className={table.th}>会社・メモ</th><th className={table.th}>担当者</th><th className={table.th}>状態</th>
+                <th className={cn(table.th, 'text-right')}>見込み金額</th><th className={table.th}>流入元</th><th className={table.th}>営業担当</th><th className={table.th}><span className="sr-only">操作</span></th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((l) => (
+                <tr key={l.id} className={table.row}>
+                  <td className={table.td}>
+                    <p className="font-medium">{l.company_name}</p>
+                    <p className="mt-0.5 max-w-[280px] truncate text-xs text-fu-muted" title={l.notes}>{l.notes || 'メモなし'}</p>
+                  </td>
+                  <td className={cn(table.td, 'whitespace-nowrap')}>
+                    <p>{l.contact_name || '担当者未記入'}</p>
+                    <p className="mt-0.5 text-xs text-fu-muted">{l.title || '—'}</p>
+                  </td>
+                  <td className={table.td}>
+                    <Badge tone={statusMeta(l.status).tone}>{statusMeta(l.status).label}</Badge>
+                    {l.status === 'converted' && l.converted_at && <p className="mt-1 text-[11px] whitespace-nowrap text-fu-muted">{when(l.converted_at)} に変換</p>}
+                  </td>
+                  <td className={cn(table.td, 'text-right font-medium whitespace-nowrap tabular-nums')}>{money(l.estimated_amount)}</td>
+                  <td className={cn(table.td, 'whitespace-nowrap text-fu-muted')}>{sourceLabel(l.source)}</td>
+                  <td className={cn(table.td, 'whitespace-nowrap')}><span className="flex items-center gap-2"><Avatar id={l.owner_id} name={l.owner_name} />{l.owner_name}</span></td>
+                  <td className={table.td}>
+                    <div className="flex justify-end gap-1.5">
+                      {l.status === 'converted' ? (
+                        l.converted_deal_id ? <Button size="sm" onClick={() => open(l.converted_deal_id!)}>作成済みの商談を開く</Button> : <span className="text-xs text-fu-muted">変換済み</span>
+                      ) : (
+                        <>
+                          <Button size="sm" onClick={() => setConverting(l)} aria-label={`${l.company_name}をコンバート`}>変換</Button>
+                          <Button size="sm" onClick={() => setEdit(l)} aria-label={`${l.company_name}を編集`}>編集</Button>
+                          <Button size="sm" className="text-fu-negative-text" onClick={() => setArchiving(l)} aria-label={`${l.company_name}をアーカイブ`}>アーカイブ</Button>
+                        </>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {edit && <LeadForm key={edit === 'new' ? 'new' : edit.id} lead={edit === 'new' ? null : edit} me={me} onClose={() => setEdit(null)} onSaved={(saved, created) => { setEdit(null); changed(); say(created ? `「${saved.company_name}」をリードに追加しました。` : `「${saved.company_name}」を保存しました。`); }} />}
+      {converting && <ConvertForm key={converting.id} lead={converting} onClose={() => setConverting(null)} onDone={(r) => { setConverting(null); setResult(r); changed(); say(r.alreadyConverted ? 'このリードはすでに変換済みです。作成済みの商談を表示しています。' : `「${r.deal.name}」を作成しました。`); }} />}
+      {archiving && <ArchiveDialog key={archiving.id} lead={archiving} onClose={() => setArchiving(null)} onDone={(l) => { setArchiving(null); changed(); say(`「${l.company_name}」をアーカイブしました。`); }} />}
+      {result && <ConvertResultDialog result={result} onClose={() => setResult(null)} onOpenDeal={() => { const id = result.deal.id; setResult(null); open(id); }} />}
+    </>
+  );
+}
+
+function LeadForm({ lead, me, onClose, onSaved }: { lead: Lead | null; me: Me; onClose: () => void; onSaved: (lead: Lead, created: boolean) => void }) {
+  const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
+  const submit = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault(); e.stopPropagation(); const f = e.currentTarget; if (!formOk(f)) return;
+    const v = new FormData(f);
+    const amountMan = Number(v.get('estimatedAmount') ?? 0);
+    const body: Record<string, unknown> = {
+      companyName: v.get('companyName'), contactName: v.get('contactName'), title: v.get('title'), email: v.get('email'), phone: v.get('phone'),
+      source: v.get('source'), status: v.get('status'), estimatedAmount: Math.round(amountMan * 10_000), notes: v.get('notes'),
+    };
+    if (me.isManager) body.ownerId = v.get('ownerId');
+    setBusy(true); setError('');
+    try {
+      const saved = lead
+        ? await api<Lead>('PATCH', `/leads/${lead.id}`, { version: lead.version, ...body })
+        : await api<Lead>('POST', '/leads', body);
+      onSaved(saved, !lead);
+    } catch (x) { setError((x as Error).message); setBusy(false); }
+  };
+  const title = lead ? 'リードを編集' : 'リードを追加';
+  return (
+    <Modal label={title} onClose={onClose}>
+      <form noValidate onSubmit={submit}>
+        <div className="flex items-center justify-between px-5 pt-5 pb-4"><h2 className="text-base font-medium tracking-[-0.01em]">{title}</h2><CloseButton onClick={onClose} /></div>
+        <div className="grid gap-4 px-5 pb-5 sm:grid-cols-2">
+          <div className="sm:col-span-2"><Field label="会社名" error="会社名を入力してください。">{(p) => <input {...p} name="companyName" required maxLength={120} pattern=".*\S.*" defaultValue={lead?.company_name} autoFocus className={inputClass} />}</Field></div>
+          <Field label="担当者名（任意）">{(p) => <input {...p} name="contactName" maxLength={100} defaultValue={lead?.contact_name} className={inputClass} />}</Field>
+          <Field label="役職（任意）">{(p) => <input {...p} name="title" maxLength={100} defaultValue={lead?.title} className={inputClass} />}</Field>
+          <Field label="メールアドレス（任意）" error="メールアドレスの形式が正しくありません。">{(p) => <input {...p} name="email" type="email" maxLength={254} defaultValue={lead?.email} className={inputClass} />}</Field>
+          <Field label="電話番号（任意）">{(p) => <input {...p} name="phone" maxLength={40} defaultValue={lead?.phone} className={inputClass} />}</Field>
+          <Field label="流入元">{(p) => <select {...p} name="source" defaultValue={lead?.source ?? 'other'} className={inputClass}>{SOURCES.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}</select>}</Field>
+          <Field label="状態">{(p) => <select {...p} name="status" defaultValue={lead?.status ?? 'new'} className={inputClass}>{EDITABLE_STATUSES.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}</select>}</Field>
+          <Field label="見込み金額（万円）" error="0 以上の数字を入力してください。">{(p) => <input {...p} name="estimatedAmount" type="number" required min={0} max={100_000_000} step="any" inputMode="decimal" defaultValue={lead ? String(lead.estimated_amount / 10_000) : '0'} className={inputClass} />}</Field>
+          {me.isManager && (
+            <Field label="営業担当">{(p) => <select {...p} name="ownerId" defaultValue={lead?.owner_id ?? me.user.id} className={inputClass}>{me.team.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}</select>}</Field>
+          )}
+          <div className="sm:col-span-2"><Field label="メモ（任意）">{(p) => <textarea {...p} name="notes" maxLength={4000} rows={3} defaultValue={lead?.notes} className={cn(inputClass, 'h-auto resize-y py-2')} />}</Field></div>
+          <p className="text-xs leading-5 text-fu-muted sm:col-span-2">「変換済み」への変更やコンバートは一覧の「変換」から行います。</p>
+        </div>
+        <FormFooter error={error} busy={busy} submit={lead ? '保存' : '追加'} onCancel={onClose} />
+      </form>
+    </Modal>
+  );
+}
+
+function ConvertForm({ lead, onClose, onDone }: { lead: Lead; onClose: () => void; onDone: (r: ConvertResult) => void }) {
+  const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
+  const submit = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault(); e.stopPropagation(); const f = e.currentTarget; if (!formOk(f)) return;
+    const v = new FormData(f);
+    const body: Record<string, unknown> = {};
+    const dealName = String(v.get('dealName') ?? '').trim(); if (dealName) body.dealName = dealName;
+    const amountRaw = String(v.get('amount') ?? '').trim(); if (amountRaw !== '') body.amount = Math.round(Number(amountRaw) * 10_000);
+    const closeDate = String(v.get('closeDate') ?? ''); if (closeDate) body.closeDate = closeDate;
+    const stage = String(v.get('stage') ?? ''); if (stage) body.stage = stage;
+    setBusy(true); setError('');
+    try { onDone(await api<ConvertResult>('POST', `/leads/${lead.id}/convert`, body)); }
+    catch (x) { setError((x as Error).message); setBusy(false); }
+  };
+  return (
+    <Modal label="リードをコンバート" onClose={onClose}>
+      <form noValidate onSubmit={submit}>
+        <div className="flex items-center justify-between px-5 pt-5 pb-4"><h2 className="text-base font-medium tracking-[-0.01em]">リードをコンバート</h2><CloseButton onClick={onClose} /></div>
+        <div className="px-5 pb-4">
+          <p className="rounded-fu-md bg-fu-sunken px-3 py-2.5 text-[13px] leading-5 text-fu-body"><span className="font-medium">{lead.company_name}</span> の取引先・担当者・商談を同時に作成し、リードを「変換済み」にします。</p>
+          <p className="mt-1.5 text-xs leading-5 text-fu-muted">空欄の項目は既定値を使います。作成後の取り消しはできません。</p>
+        </div>
+        <div className="grid gap-4 px-5 pb-5 sm:grid-cols-2">
+          <div className="sm:col-span-2"><Field label="商談名（任意）">{(p) => <input {...p} name="dealName" maxLength={100} placeholder={`${lead.company_name} 案件`} className={inputClass} />}</Field></div>
+          <Field label="金額（万円・任意）" error="0 以上の数字を入力してください。">{(p) => <input {...p} name="amount" type="number" min={0} max={100_000_000} step="any" inputMode="decimal" placeholder={String(lead.estimated_amount / 10_000)} className={inputClass} />}</Field>
+          <Field label="完了予定日（任意）">{(p) => <input {...p} name="closeDate" type="date" className={inputClass} />}</Field>
+          <Field label="ステージ">{(p) => <select {...p} name="stage" defaultValue="discovery" className={inputClass}>{STAGES.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}</select>}</Field>
+          <p className="self-end text-xs leading-5 text-fu-muted">金額・完了予定日・ステージを空のままにすると、リードの見込み金額・30日後・ヒアリングを使います。</p>
+        </div>
+        <FormFooter error={error} busy={busy} submit="変換する" onCancel={onClose} />
+      </form>
+    </Modal>
+  );
+}
+
+function ArchiveDialog({ lead, onClose, onDone }: { lead: Lead; onClose: () => void; onDone: (l: Lead) => void }) {
+  const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
+  const archive = async () => {
+    setBusy(true); setError('');
+    try { onDone(await api<Lead>('POST', `/leads/${lead.id}/archive`, { version: lead.version })); }
+    catch (x) { setError((x as Error).message); setBusy(false); }
+  };
+  return (
+    <Modal label="リードをアーカイブ" onClose={onClose}>
+      <div className="flex items-center justify-between px-5 pt-5 pb-4"><h2 className="text-base font-medium tracking-[-0.01em]">リードをアーカイブ</h2><CloseButton onClick={onClose} /></div>
+      <div className="px-5 pb-5"><p className="text-sm leading-6 text-fu-body">「{lead.company_name}」をアーカイブしますか？ アーカイブしたリードは一覧に表示されなくなります。</p>{error && <p role="alert" className="mt-3 rounded-fu-md bg-fu-negative-soft px-3 py-2 text-xs text-fu-negative-text">{error}</p>}</div>
+      <div className="flex items-center justify-end gap-2 border-t border-fu-line px-5 py-4"><Button onClick={onClose}>やめる</Button><Button variant="primary" disabled={busy} onClick={archive} className="bg-fu-negative text-fu-accent-ink hover:brightness-110">アーカイブする</Button></div>
+    </Modal>
+  );
+}
+
+function ConvertResultDialog({ result, onClose, onOpenDeal }: { result: ConvertResult; onClose: () => void; onOpenDeal: () => void }) {
+  return (
+    <Modal label="コンバート結果" onClose={onClose}>
+      <div className="flex items-center justify-between px-5 pt-5 pb-4"><h2 className="text-base font-medium tracking-[-0.01em]">{result.alreadyConverted ? '変換済みのリードです' : 'コンバートしました'}</h2><CloseButton onClick={onClose} /></div>
+      <div className="px-5 pb-5">
+        <p role="status" className="rounded-fu-md bg-fu-positive-soft px-3 py-2.5 text-[13px] leading-5 text-fu-positive-text">
+          {result.alreadyConverted ? 'このリードはすでに変換済みでした。新しく作成せず、作成済みの取引先・担当者・商談を表示しています。' : `「${result.lead.company_name}」を取引先・担当者・商談に変換しました。`}
+        </p>
+        <dl className="mt-4 grid grid-cols-[5.5rem_1fr] gap-x-3 gap-y-2.5 rounded-fu-lg border border-fu-line bg-fu-sunken/60 p-4 text-[13px]">
+          <dt className="text-fu-muted">取引先</dt><dd className="font-medium">{result.account.name}</dd>
+          <dt className="text-fu-muted">担当者</dt><dd>{result.contact.name}{result.contact.title ? `（${result.contact.title}）` : ''}</dd>
+          <dt className="text-fu-muted">商談</dt><dd><span className="font-medium">{result.deal.name}</span><span className="ml-2 text-fu-muted">{stageLabel(result.deal.stage)} ・ {money(result.deal.amount)} ・ 完了予定 {result.deal.close_date}</span></dd>
+          <dt className="text-fu-muted">営業担当</dt><dd>{result.deal.owner_name}</dd>
+        </dl>
+      </div>
+      <div className="flex items-center justify-end gap-2 border-t border-fu-line px-5 py-4"><Button onClick={onClose}>閉じる</Button><Button variant="primary" onClick={onOpenDeal}>商談を開く</Button></div>
+    </Modal>
+  );
+}

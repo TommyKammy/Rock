@@ -57,15 +57,15 @@ let accountId = '';
 let accountDocId = '';
 let dealDocV1: any;
 
-test('a rep creates a deal document: full DTO, deal event, touched_at/stalled cleared, audit and outbox', async () => {
+test('a rep creates a deal document: full DTO, deal event, touched_at refreshed but customer-contact stall unchanged, audit and outbox', async () => {
   const deals = await get(USER.aoki, '/deals');
   const aokiDeals = deals.filter((d: any) => d.owner_id === USER.aoki && d.is_open);
   assert.ok(aokiDeals.length > 0);
   const chosen = aokiDeals[0];
   dealId = chosen.id;
 
-  // Make the chosen open deal quiet enough to be stalled before the document is created.
-  await db.write((q) => q(`update rock.deal set touched_at = now() - interval '30 days' where id = $1 and tenant_id = $2`, [dealId, TENANT]));
+  // Make the chosen open deal quiet enough to be stalled before the document is created (no customer contact for 30 days).
+  await db.write((q) => q(`update rock.deal set touched_at = now() - interval '30 days', last_contact_at = now() - interval '30 days' where id = $1 and tenant_id = $2`, [dealId, TENANT]));
   const before = await get(USER.aoki, `/deals/${dealId}`);
   assert.equal(before.is_stalled, true);
   assert.ok(before.quiet_days >= 29, `quiet_days=${before.quiet_days}`);
@@ -100,8 +100,10 @@ test('a rep creates a deal document: full DTO, deal event, touched_at/stalled cl
   assert.deepEqual(row.doc, initialDoc);
 
   const after = await get(USER.aoki, `/deals/${dealId}`);
-  assert.equal(after.is_stalled, false);
-  assert.equal(after.quiet_days, 0);
+  // Authoring an internal document is not customer contact: the stall clock stays where it was.
+  assert.equal(after.is_stalled, true);
+  assert.ok(after.quiet_days >= 29, `quiet_days=${after.quiet_days}`);
+  assert.equal(new Date(after.last_contact_at).getTime(), new Date(before.last_contact_at).getTime());
   assert.ok(new Date(after.touched_at).getTime() > new Date(before.touched_at).getTime());
   assert.equal(after.version, before.version, 'document activity must not bump deal.version');
   assert.equal(after.events.length, before.events.length + 1);
@@ -125,7 +127,7 @@ test('a rep creates a deal document: full DTO, deal event, touched_at/stalled cl
   assert.deepEqual(fetched, dealDoc);
 
   const overview = await get(USER.aoki, '/overview');
-  assert.ok(overview.attention.every((d: any) => d.id !== dealId || d.is_stalled === false), 'created document leaves no stalled attention entry');
+  assert.ok(overview.attention.some((d: any) => d.id === dealId && d.is_stalled === true), 'document creation alone does not hide a stalled deal from attention');
 });
 
 test('a manager can read and edit a subordinate\'s document; doc-only update skips validatePatch; updated_by/title/deal_event are tracked', async () => {
@@ -133,10 +135,11 @@ test('a manager can read and edit a subordinate\'s document; doc-only update ski
   assert.ok(listed.some((d: any) => d.id === dealDocId));
   assert.equal((await call(USER.east, 'GET', `/documents/${dealDocId}`)).status, 200);
 
-  // Make the deal quiet again: a document update must touch it and clear stalled.
-  await db.write((q) => q(`update rock.deal set touched_at = now() - interval '30 days' where id = $1 and tenant_id = $2`, [dealId, TENANT]));
+  // Updating the document touches the record but, without customer contact, the deal stays stalled.
+  await db.write((q) => q(`update rock.deal set touched_at = now() - interval '30 days', last_contact_at = now() - interval '30 days' where id = $1 and tenant_id = $2`, [dealId, TENANT]));
   const beforeDocUpdate = await get(USER.aoki, `/deals/${dealId}`);
   assert.equal(beforeDocUpdate.is_stalled, true);
+  const contactBeforeUpdate = beforeDocUpdate.last_contact_at;
   const eventCountBefore = beforeDocUpdate.events.length;
 
   const docV2 = noteDoc('初回商談メモ', '上長が追記：見積条件は 12/24 の技術検証後に確定。');
@@ -152,8 +155,10 @@ test('a manager can read and edit a subordinate\'s document; doc-only update ski
   assert.equal(docOnly.body.updated_by_name, '白石 悠');
 
   const dealAfterDocOnly = await get(USER.aoki, `/deals/${dealId}`);
-  assert.equal(dealAfterDocOnly.is_stalled, false);
-  assert.equal(dealAfterDocOnly.quiet_days, 0);
+  assert.equal(dealAfterDocOnly.is_stalled, true);
+  assert.ok(dealAfterDocOnly.quiet_days >= 29);
+  assert.equal(new Date(dealAfterDocOnly.last_contact_at).getTime(), new Date(contactBeforeUpdate).getTime());
+  assert.ok(new Date(dealAfterDocOnly.touched_at).getTime() > new Date(beforeDocUpdate.touched_at).getTime());
   assert.equal(dealAfterDocOnly.events.length, eventCountBefore + 1);
   assert.equal(dealAfterDocOnly.events[0].kind, 'document');
   assert.equal(dealAfterDocOnly.events[0].body, '議事録『初回商談メモ』を更新');

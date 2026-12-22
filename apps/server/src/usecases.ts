@@ -12,7 +12,7 @@ export const dealId = (v: string) => { if (!UUID.test(v)) throw new HttpError(40
 
 const P = (ctx: Ctx, ...rest: unknown[]) => [ctx.tenantId, ctx.userId, ...rest];
 export const DEAL_COLS = `id, name, account_id, account_name, owner_id, owner_name, stage, amount, close_date, next_step,
-  primary_contact_id, lost_reason, management_note, custom, stage_since, touched_at,
+  primary_contact_id, lost_reason, management_note, custom, stage_since, touched_at, last_contact_at,
   version, is_open, is_stalled, is_overdue, quiet_days`;
 
 /** Layer-1 projection of a deal row: fields the caller's roles may not read disappear from the DTO. */
@@ -200,7 +200,14 @@ export const addNote = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWit
   const cur = await dealForUpdate(q, ctx, id);
   assertAllowed(ctx, 'Deal', 'update', cur);
   await addEvent(q, ctx, id, kind, t);
-  await q('update rock.deal set touched_at = now() where id = $1', [id]); // no version bump: a note never conflicts with an edit
+  // No version bump: a note never conflicts with an edit. Only customer-facing contact kinds move the stall clock;
+  // internal memos (note) still appear in history and touch the record, but do not make a silent deal look active.
+  await q(
+    `update rock.deal set touched_at = now(),
+       last_contact_at = case when $2::text in ('call', 'meeting', 'email') then now() else last_contact_at end
+     where id = $1`,
+    [id, kind],
+  );
   await recordAudit(q, ctx, { action: 'activity.logged', objectType: 'deal', objectId: id, detail: { kind } });
   await emitEvent(q, ctx, { type: 'activity.logged', aggregateType: 'deal', aggregateId: id, payload: { kind } });
   return readDeal(q, ctx, id);

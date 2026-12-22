@@ -9,6 +9,8 @@
   },
   "scripts": {
     "setup-db": "node src/setup.ts",
+    "migrate": "node src/migrate.ts",
+    "test": "node --test --test-concurrency=1 --test-reporter=spec 'test/*.test.ts'",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

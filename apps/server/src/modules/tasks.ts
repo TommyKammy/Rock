@@ -252,15 +252,19 @@ export const completeTask = (db: Db, ctx: Ctx, id: string, body: unknown) => wri
   await q("update rock.task set status = 'done', completed_at = now(), version = version + 1, updated_at = now() where id = $1 and version = $2", [cur.id, cur.version]);
   let eventDealId: string | null = null;
   if (cur.deal_id) {
-    // Completing an activity is activity on the deal: add its history entry and reset the stall clock. The deal
-    // version is deliberately left alone so a task completion never conflicts with an edit open on screen.
+    // Completing an activity adds history and touches the record. Only call/meeting/email tasks count as customer contact
+    // and reset the stall clock; completing an internal todo does not. The deal version is deliberately left alone.
     const deal = (await q(
       `select d.id from rock.deal d where d.id = $3 and d.tenant_id = $1 and d.archived_at is null
          and d.owner_id in (select user_id from rock.visible_users($1, $2)) for update`, [ctx.tenantId, ctx.userId, cur.deal_id])).rows[0];
     if (deal) {
       await q('insert into rock.deal_event (tenant_id, deal_id, actor_id, kind, body) values ($1, $2, $3, $4, $5)',
         [ctx.tenantId, deal.id, ctx.userId, DEAL_EVENT_KIND[cur.kind] ?? 'task', `${cur.title} を完了`]);
-      await q('update rock.deal set touched_at = now(), updated_at = now() where id = $1', [deal.id]);
+      const isCustomerContact = cur.kind === 'call' || cur.kind === 'meeting' || cur.kind === 'email';
+      await q(
+        `update rock.deal set touched_at = now(), updated_at = now()${isCustomerContact ? ', last_contact_at = now()' : ''} where id = $1`,
+        [deal.id],
+      );
       eventDealId = deal.id;
     }
   }

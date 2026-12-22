@@ -110,7 +110,7 @@ function Attention({ deals, total, me, open }: { deals: Deal[]; total: Data['kpi
             <span className="min-w-0 flex-1">
               <span className="flex items-start justify-between gap-2 text-[13px] leading-[18px] font-medium"><span className="min-w-0">{d.account_name}・{d.name}</span><span className="shrink-0 tabular-nums">{money(d.amount)}</span></span>
               <span className="mt-1 block text-xs text-fu-muted">{d.owner_name}・{stageLabel(d.stage)}・完了予定 <span className={d.is_overdue ? 'text-fu-warning-text' : ''}>{day(d.close_date)}{d.is_overdue && '（超過）'}</span></span>
-              <span className="mt-2 flex items-center gap-2.5"><Meter value={Math.min(1, d.quiet_days / 30)} tone={d.is_stalled ? 'red' : 'yellow'} /><span className={cn('text-xs font-medium', d.is_stalled ? 'text-fu-negative-text' : 'text-fu-muted')}>{d.quiet_days ? `${d.quiet_days}日動きなし` : '今日更新'}</span></span>
+              <span className="mt-2 flex items-center gap-2.5"><Meter value={Math.min(1, d.quiet_days / 30)} tone={d.is_stalled ? 'red' : 'yellow'} /><span className={cn('text-xs font-medium', d.is_stalled ? 'text-fu-negative-text' : 'text-fu-muted')}>{d.quiet_days ? `${d.quiet_days}日顧客接点なし` : '今日更新'}</span></span>
               <span className="mt-1.5 block truncate text-xs text-fu-muted">{d.next_step ? `次の一手：${d.next_step}` : '次の一手が未記入'}</span>
             </span>
           </button>

@@ -637,7 +637,7 @@ test('layer 2: a task whose linked deal/contact/lead is archived or no longer vi
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
-test('complete: marks done, records deal_event for the activity kind, touches the deal without bumping its version, clears stalled, audits and emits', async () => {
+test('complete: marks done, records deal_event for the activity kind, touches the deal without bumping its version; only call/meeting/email clear stalled; audits and emits', async () => {
   const dealBefore = await one('select version, touched_at, updated_at from rock.deal where id = $1', [FX.dealStall]);
   const eventsBefore = await count('select count(*)::int as n from rock.deal_event where deal_id = $1', [FX.dealStall]);
   const overviewBefore = await get(USER.aoki, '/overview');
@@ -682,8 +682,15 @@ test('complete: marks done, records deal_event for the activity kind, touches th
     const apiAfter = await get(USER.aoki, '/deals/' + FX.dealStall);
     assert.ok(apiAfter.events.some((e: any) => e.id === evs[0].id && e.kind === s.eventKind && e.body === s.title + ' を完了' && e.actor === '青木 陽'));
     assert.equal(apiAfter.version, 5, 'completion must not bump the deal version');
-    assert.equal(apiAfter.is_stalled, false);
-    assert.equal(apiAfter.quiet_days, 0);
+    if (s.kind === 'todo') {
+      assert.equal(apiAfter.is_stalled, true, 'internal todo completion is not customer contact');
+      assert.ok(apiAfter.quiet_days >= 14);
+      assert.equal(apiAfter.last_contact_at, null);
+    } else {
+      assert.equal(apiAfter.is_stalled, false);
+      assert.equal(apiAfter.quiet_days, 0);
+      assert.ok(apiAfter.last_contact_at && Date.now() - new Date(apiAfter.last_contact_at).getTime() < 60_000);
+    }
     assert.ok(Date.parse(apiAfter.touched_at) > dealBefore.touched_at.getTime(), 'touched_at is refreshed');
     const dealRowNow = await one('select version, touched_at, updated_at from rock.deal where id = $1', [FX.dealStall]);
     assert.equal(dealRowNow.version, 5);

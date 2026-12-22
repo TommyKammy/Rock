@@ -1,0 +1,113 @@
+// Versioned schema migrations for Rock. The original schema.sql is the frozen v0.2 baseline (001);
+// every later structural change lives in packages/db/migrations/NNN_name.sql and is applied once, in order.
+import { createHash } from 'node:crypto';
+import { readdirSync, readFileSync } from 'node:fs';
+import pg from 'pg';
+import { dbUrl } from './index.ts';
+
+type Client = pg.Client | pg.PoolClient;
+export type MigrationResult = { applied: string[]; versions: string[] };
+
+const MIGRATIONS_URL = new URL('../migrations/', import.meta.url);
+const BASELINE_VERSION = '001_v0_2_baseline';
+const REQUIRED_BASELINE_TABLES = [
+  'rock.tenant', 'rock.app_user', 'rock.sales_role', 'rock.deal', 'rock.quote_approval',
+  'rock.note_document', 'rock.custom_field_def', 'rock.user_session', 'rock.outbox_event', 'rock.audit_event',
+];
+const DB_NAME_RE = /^rock_mvp(_test(_[a-z0-9_]+)?)?$/;
+
+const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
+
+type Migration = { version: string; sql: string; checksum: string };
+
+/** Numbered SQL migrations after the frozen baseline, ordered by filename. */
+export function listMigrations(): Migration[] {
+  return readdirSync(MIGRATIONS_URL, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && /^\d{3}_[a-z0-9_]+\.sql$/.test(entry.name))
+    .map((entry) => {
+      const version = entry.name.replace(/\.sql$/, '');
+      const sql = readFileSync(new URL(entry.name, MIGRATIONS_URL), 'utf8');
+      return { version, sql, checksum: sha256(sql) };
+    })
+    .sort((a, b) => a.version.localeCompare(b.version));
+}
+
+function baselineMigration(): Migration {
+  const sql = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
+  return { version: BASELINE_VERSION, sql, checksum: sha256(sql) };
+}
+
+async function hasBaselineTables(client: Client): Promise<boolean> {
+  for (const table of REQUIRED_BASELINE_TABLES) {
+    const r = await client.query('select to_regclass($1) as name', [table]);
+    if (!r.rows[0]?.name) return false;
+  }
+  return true;
+}
+
+/**
+ * Applies pending migrations inside the caller's open transaction. Used by setup (fresh DB) and migrateClient (existing DB).
+ * - The first time, an already-present v0.2 schema is recorded as baseline 001 without re-running schema.sql.
+ * - Each applied checksum is verified later, so editing a released migration fails closed.
+ */
+export async function migrateInTransaction(client: Client): Promise<MigrationResult> {
+  await client.query("select pg_advisory_xact_lock(hashtext('rock_schema_migrations'))");
+  const hasTable = await client.query("select to_regclass('rock.schema_migration') as name");
+  if (!hasTable.rows[0]?.name) {
+    if (!(await hasBaselineTables(client))) {
+      throw new Error('Rock baseline schema was not found. Run a fresh db:setup --reset (this database is not a v0.2 baseline).');
+    }
+    await client.query(`create table rock.schema_migration (
+      version text primary key,
+      name text not null,
+      checksum text not null,
+      applied_at timestamptz not null default now()
+    )`);
+  }
+  const migrations = [baselineMigration(), ...listMigrations()];
+  const appliedRows = (await client.query('select version, checksum from rock.schema_migration order by version')).rows as { version: string; checksum: string }[];
+  const applied = new Map(appliedRows.map((row) => [row.version, row.checksum]));
+  for (const migration of migrations) {
+    const recorded = applied.get(migration.version);
+    if (recorded !== undefined && recorded !== migration.checksum) {
+      throw new Error(`Migration checksum mismatch for ${migration.version}; released migrations must not be edited.`);
+    }
+  }
+  const newlyApplied: string[] = [];
+  for (const migration of migrations) {
+    if (applied.has(migration.version)) continue;
+    if (migration.version === BASELINE_VERSION) {
+      // setup has just executed schema.sql into this transaction, or this is an existing v0.2 database.
+      await client.query('insert into rock.schema_migration (version, name, checksum) values ($1, $2, $3)', [migration.version, 'schema.sql (v0.2 baseline)', migration.checksum]);
+    } else {
+      await client.query(migration.sql);
+      await client.query('insert into rock.schema_migration (version, name, checksum) values ($1, $2, $3)', [migration.version, migration.version, migration.checksum]);
+    }
+    newlyApplied.push(migration.version);
+  }
+  return { applied: newlyApplied, versions: migrations.map((m) => m.version) };
+}
+
+/** Applies pending migrations to an existing database in its own transaction. */
+export async function applyMigrations(name = process.env.ROCK_DB ?? 'rock_mvp'): Promise<MigrationResult> {
+  if (!DB_NAME_RE.test(name)) throw new Error(`refusing to manage database ${name}`);
+  const client = new pg.Client({ connectionString: dbUrl(name), options: '-c timezone=Asia/Tokyo' });
+  await client.connect();
+  try {
+    await client.query('begin');
+    const result = await migrateInTransaction(client);
+    await client.query('commit');
+    return result;
+  } catch (e) {
+    await client.query('rollback').catch(() => undefined);
+    throw e;
+  } finally {
+    await client.end();
+  }
+}
+
+if (import.meta.main) {
+  const name = process.env.ROCK_DB ?? 'rock_mvp';
+  const result = await applyMigrations(name);
+  console.log(result.applied.length ? `適用した移行: ${result.applied.join(', ')}` : 'すべての移行は適用済みです。');
+}

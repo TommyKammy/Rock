@@ -15,8 +15,10 @@ export const OPEN = `('contact', 'discovery', 'proposal', 'negotiation')`;
 export const VISIBLE_DEALS = `v as (
   select d.*, a.name as account_name, u.name as owner_name,
     (d.stage in ${OPEN}) as is_open,
-    greatest(0, extract(day from now() - d.touched_at))::int as quiet_days,
-    (d.stage in ${OPEN} and d.touched_at < now() - interval '${STALL_DAYS} days') as is_stalled,
+    -- Stall is measured from the last customer-facing contact, falling back to creation when there has been none.
+    -- Record edits (manager notes, amount/date changes, internal comments) update touched_at but never last_contact_at.
+    greatest(0, extract(day from now() - coalesce(d.last_contact_at, d.created_at)))::int as quiet_days,
+    (d.stage in ${OPEN} and coalesce(d.last_contact_at, d.created_at) < now() - interval '${STALL_DAYS} days') as is_stalled,
     (d.stage in ${OPEN} and d.close_date < current_date) as is_overdue
   from rock.deal d
   join rock.account a on a.id = d.account_id

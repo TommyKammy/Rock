@@ -36,7 +36,7 @@ export function DealsTable({ owner, open, rev }: ViewProps) {
               <td className={table.td}><Badge tone={d.stage === 'won' ? 'green' : d.stage === 'lost' ? 'plain' : 'blue'}>{stageLabel(d.stage)}</Badge></td>
               <td className={cn(table.td, 'text-right font-medium whitespace-nowrap tabular-nums')}>{money(d.amount)}</td>
               <td className={cn(table.td, 'whitespace-nowrap tabular-nums', d.is_overdue && 'font-medium text-fu-warning-text')}>{day(d.close_date)}{d.is_overdue && '（超過）'}</td>
-              <td className={cn(table.td, 'whitespace-nowrap text-fu-muted')}>{d.is_stalled ? <Badge tone="red">{d.quiet_days}日動きなし</Badge> : ago(d.touched_at)}</td>
+              <td className={cn(table.td, 'whitespace-nowrap text-fu-muted')}>{d.is_stalled ? <Badge tone="red">{d.quiet_days}日顧客接点なし</Badge> : ago(d.touched_at)}</td>
               <td className={cn(table.td, 'max-w-60 truncate text-fu-muted')}>{d.next_step || '未記入'}</td>
             </tr>
           ))}</tbody>

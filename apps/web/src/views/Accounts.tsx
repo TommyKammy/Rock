@@ -5,10 +5,11 @@ import { type Account, api, useData } from '@/lib/api';
 import { ago, money } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { Avatar, Badge, Button, CloseButton, Empty, Field, FormFooter, Loading, Modal, SearchBox, Stale, cardClass, formOk, inputClass, table } from '@/ui/kit';
+import { AccountDrawer } from './AccountDrawer';
 
-export function Accounts({ rev, changed, say }: ViewProps) {
+export function Accounts({ rev, changed, say, open }: ViewProps) {
   const { data, error, reload } = useData<Account[]>('/accounts');
-  const [text, setText] = useState(''); const [edit, setEdit] = useState<Account | 'new' | null>(null);
+  const [text, setText] = useState(''); const [edit, setEdit] = useState<Account | 'new' | null>(null); const [detail, setDetail] = useState<Account | null>(null);
   useEffect(() => { if (rev) reload(); }, [rev, reload]);
   if (!data) return <Loading error={error} />;
   const t = text.trim().toLowerCase(); const rows = data.filter((a) => !t || `${a.name} ${a.industry} ${a.owner_name}`.toLowerCase().includes(t));
@@ -24,7 +25,7 @@ export function Accounts({ rev, changed, say }: ViewProps) {
           <thead><tr className={table.head}><th className={table.th}>取引先</th><th className={table.th}>担当者</th><th className={cn(table.th, 'text-right')}>進行中の商談</th><th className={cn(table.th, 'text-right')}>金額</th><th className={table.th}>最後の更新</th><th className={table.th}><span className="sr-only">操作</span></th></tr></thead>
           <tbody>{rows.map((a) => (
             <tr key={a.id} className={table.row}>
-              <td className={table.td}><p className="font-medium">{a.name}</p><p className="mt-0.5 text-xs text-fu-muted">{a.industry || '業種未記入'}</p></td>
+              <td className={table.td}><button type="button" onClick={() => setDetail(a)} className="text-left font-medium underline-offset-4 hover:underline">{a.name}</button><p className="mt-0.5 text-xs text-fu-muted">{a.industry || '業種未記入'}</p></td>
               <td className={cn(table.td, 'whitespace-nowrap')}><span className="flex items-center gap-2"><Avatar id={a.owner_id} name={a.owner_name} />{a.owner_name}</span></td>
               <td className={cn(table.td, 'text-right whitespace-nowrap tabular-nums')}>{a.stalled_count > 0 && <span className="mr-2"><Badge tone="red">停滞 {a.stalled_count}</Badge></span>}{a.open_count}件</td>
               <td className={cn(table.td, 'text-right font-medium whitespace-nowrap tabular-nums')}>{money(a.open_amount)}</td>
@@ -34,6 +35,7 @@ export function Accounts({ rev, changed, say }: ViewProps) {
           ))}</tbody>
         </table></div>
       )}
+      {detail && <AccountDrawer accountId={detail.id} open={open} onClose={() => setDetail(null)} />}
       {edit && <AccountForm account={edit === 'new' ? null : edit} onClose={() => setEdit(null)} onSaved={(name) => { setEdit(null); changed(); say(`「${name}」を保存しました。`); }} />}
     </>
   );
@@ -43,7 +45,7 @@ export function AccountForm({ account, onClose, onSaved }: { account: Account | 
   const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
   const submit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault(); e.stopPropagation(); const f = e.currentTarget; if (!formOk(f)) return;
-    const v = new FormData(f); const body = { name: v.get('name'), industry: v.get('industry') };
+    const v = new FormData(f); const body = { name: v.get('name'), industry: v.get('industry'), website: v.get('website'), phone: v.get('phone'), address: v.get('address'), description: v.get('description') };
     setBusy(true); setError('');
     try { const r = await (account ? api<{ id: string; name: string }>('PATCH', `/accounts/${account.id}`, { ...body, version: account.version }) : api<{ id: string; name: string }>('POST', '/accounts', body)); onSaved(r.name, r.id); }
     catch (x) { setError((x as Error).message); setBusy(false); }
@@ -56,6 +58,10 @@ export function AccountForm({ account, onClose, onSaved }: { account: Account | 
         <div className="grid gap-4 px-5 pb-5 sm:grid-cols-2">
           <Field label="取引先名" error="取引先名を入力してください。">{(p) => <input {...p} name="name" required maxLength={100} pattern=".*\S.*" defaultValue={account?.name} className={inputClass} />}</Field>
           <Field label="業種（任意）">{(p) => <input {...p} name="industry" maxLength={40} defaultValue={account?.industry} className={inputClass} />}</Field>
+          <Field label="Webサイト（任意）">{(p) => <input {...p} name="website" maxLength={300} defaultValue={account?.website} placeholder="https://example.example" className={inputClass} />}</Field>
+          <Field label="電話番号（任意）">{(p) => <input {...p} name="phone" maxLength={40} defaultValue={account?.phone} placeholder="03-0000-0000" className={inputClass} />}</Field>
+          <div className="sm:col-span-2"><Field label="所在地（任意）">{(p) => <input {...p} name="address" maxLength={300} defaultValue={account?.address} className={inputClass} />}</Field></div>
+          <div className="sm:col-span-2"><Field label="説明（任意）">{(p) => <textarea {...p} name="description" maxLength={4000} rows={2} defaultValue={account?.description} className={`${inputClass} block h-auto resize-y py-2 leading-5`} />}</Field></div>
         </div>
         <FormFooter error={error} busy={busy} submit="保存" onCancel={onClose} />
       </form>

@@ -141,8 +141,9 @@ export function NobitaEditor({
   }, [doc, savedTitle]);
 
   const locked = Boolean(readOnly);
-  const viewOnly = locked || preview;
   const pending = busy || Boolean(saving);
+  // Freeze the editor while a save is in flight: the server copy that arrives on success must not overwrite keypresses.
+  const viewOnly = locked || preview || pending;
   const normalizedTitle = draftTitle.trim();
   const titleMissing = normalizedTitle.length === 0;
   const titleDirty = normalizedTitle !== savedTitle;

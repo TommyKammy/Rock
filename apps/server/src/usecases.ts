@@ -27,8 +27,11 @@ function readDealDto(ctx: Ctx, row: Record<string, any>): Record<string, any> {
 }
 
 // ---- people
-export const listUsers = (db: Db) => db.read(async (q) => (await q(
-  'select u.id, u.tenant_id, u.name, r.name as role from rock.app_user u join rock.sales_role r on r.id = u.role_id where u.active order by u.sort')).rows);
+// The dev sign-in picker has no request context and lists every active synthetic user.
+// In SSO mode a session always supplies ctx, and the directory must stay inside that tenant.
+export const listUsers = (db: Db, ctx?: Ctx) => db.read(async (q) => ctx
+  ? (await q('select u.id, u.tenant_id, u.name, r.name as role from rock.app_user u join rock.sales_role r on r.id = u.role_id where u.active and u.tenant_id = $1 order by u.sort', [ctx.tenantId])).rows
+  : (await q('select u.id, u.tenant_id, u.name, r.name as role from rock.app_user u join rock.sales_role r on r.id = u.role_id where u.active order by u.sort')).rows);
 
 /** Resolves an authenticated user id to the full request context (role and admin flag included). */
 export const resolveUser = (db: Db, id: string): Promise<Ctx | undefined> => db.read(async (q) => {

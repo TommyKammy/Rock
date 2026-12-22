@@ -82,3 +82,30 @@ test('a new required custom field applies to creates and partial updates', async
   // editing an unrelated field works without resending custom
   assert.equal((await call(USER.aoki, 'PATCH', `/deals/${created.body.id}`, { version: created.body.version, nextStep: '見積送付' })).status, 200);
 });
+
+test('contacts and leads accept custom values validated against their own definitions', async () => {
+  const tagDef = await call(USER.director, 'POST', '/custom-fields', { objectType: 'contact', key: 'contact_tag', label: '担当者タグ', type: 'text' });
+  assert.equal(tagDef.status, 201);
+  const gradeDef = await call(USER.director, 'POST', '/custom-fields', { objectType: 'lead', key: 'lead_grade', label: 'リード評価', type: 'select', options: ['A', 'B'], required: true });
+  assert.equal(gradeDef.status, 201);
+  const accounts = (await call(USER.aoki, 'GET', '/accounts')).body;
+  const badContact = await call(USER.aoki, 'POST', '/contacts', { accountId: accounts[0].id, name: '未知タグ担当者', custom: { nope: 'x' } });
+  assert.equal(badContact.status, 422);
+  const contact = await call(USER.aoki, 'POST', '/contacts', { accountId: accounts[0].id, name: 'カスタム担当者', custom: { contact_tag: '決裁関与' } });
+  assert.equal(contact.status, 201);
+  assert.deepEqual(contact.body.custom, { contact_tag: '決裁関与' });
+  const contactUpd = await call(USER.aoki, 'PATCH', '/contacts/' + contact.body.id, { version: 1, custom: { contact_tag: '技術窓口' } });
+  assert.equal(contactUpd.status, 200);
+  assert.deepEqual(contactUpd.body.custom, { contact_tag: '技術窓口' });
+  // required custom field on leads: create without it is refused, valid value is stored, clearing it is refused
+  assert.equal((await call(USER.aoki, 'POST', '/leads', { companyName: 'カスタムリード必須なし' })).status, 422);
+  assert.equal((await call(USER.aoki, 'POST', '/leads', { companyName: 'カスタムリード不正値', custom: { lead_grade: 'C' } })).status, 422);
+  const lead = await call(USER.aoki, 'POST', '/leads', { companyName: 'カスタムリード', custom: { lead_grade: 'A' } });
+  assert.equal(lead.status, 201);
+  assert.deepEqual(lead.body.custom, { lead_grade: 'A' });
+  const cleared = await call(USER.aoki, 'PATCH', '/leads/' + lead.body.id, { version: 1, custom: { lead_grade: '' } });
+  assert.equal(cleared.status, 422);
+  const changed = await call(USER.aoki, 'PATCH', '/leads/' + lead.body.id, { version: 1, custom: { lead_grade: 'B' } });
+  assert.equal(changed.status, 200);
+  assert.deepEqual(changed.body.custom, { lead_grade: 'B' });
+});

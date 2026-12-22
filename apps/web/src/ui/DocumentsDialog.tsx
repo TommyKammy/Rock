@@ -28,7 +28,9 @@ export function DocumentsDialog({ parentType, parentId, me, onClose, onChanged }
   const [docs, setDocs] = useState<DocDto[] | null>(null);
   const [selected, setSelected] = useState<string | 'new' | null>(null);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const [dirty, setDirty] = useState(false);
+  const [reloadToken, setReloadToken] = useState(0);
   const newTitle = `議事録 ${new Intl.DateTimeFormat('ja-JP', { year: 'numeric', month: 'numeric', day: 'numeric' }).format(new Date())}`;
 
   const load = useCallback(async (prefer?: string | 'new') => {
@@ -54,12 +56,14 @@ export function DocumentsDialog({ parentType, parentId, me, onClose, onChanged }
   const choose = (id: string | 'new') => {
     if (id === selected) return;
     if (!confirmDiscard()) return;
-    setDirty(false); setError(''); setSelected(id);
+    setDirty(false); setError(''); setNotice(''); setSelected(id);
   };
   const close = () => { if (!confirmDiscard()) return; onClose(); };
   const refresh = async () => {
     if (!confirmDiscard()) return;
-    setDirty(false);
+    setDirty(false); setNotice('');
+    // Remount the editor so a discarded in-memory draft cannot survive a refresh of the same document/new-document slot.
+    setReloadToken((x) => x + 1);
     await load(selected === 'new' ? 'new' : typeof selected === 'string' ? selected : undefined);
   };
 
@@ -69,16 +73,16 @@ export function DocumentsDialog({ parentType, parentId, me, onClose, onChanged }
     try {
       if (selected === 'new') {
         const created = await api<DocDto>('POST', base, { title: v.title, doc: v.doc ?? newDoc(v.title) });
-        setDirty(false);
+        setDirty(false); setError(''); setNotice('保存しました。');
         await load(created.id);
         onChanged?.();
       } else if (current) {
         const body: Record<string, unknown> = { version: current.version };
         if (v.title !== current.title) body.title = v.title;
         if (v.doc !== null) body.doc = v.doc;
-        if (Object.keys(body).length === 1) { setDirty(false); return; }
+        if (Object.keys(body).length === 1) { setDirty(false); setNotice('変更はありません。'); return; }
         const updated = await api<DocDto>('PATCH', `/documents/${current.id}`, body);
-        setDirty(false);
+        setDirty(false); setError(''); setNotice('保存しました。');
         setDocs((list) => list?.map((d) => (d.id === updated.id ? updated : d)) ?? list);
         onChanged?.();
       } else {
@@ -104,6 +108,7 @@ export function DocumentsDialog({ parentType, parentId, me, onClose, onChanged }
           <CloseButton onClick={close} />
         </header>
         {error && <p role="alert" className="border-b border-fu-negative/20 bg-fu-negative-soft px-5 py-2 text-[13px] text-fu-negative-text">{error}</p>}
+        {notice && !error && <p role="status" className="border-b border-fu-positive/20 bg-fu-positive-soft px-5 py-2 text-[13px] text-fu-positive-text">{notice}</p>}
         <div className="flex min-h-0 flex-1">
           <aside className="flex w-56 shrink-0 flex-col border-r border-fu-line bg-fu-sunken">
             <div className="p-3">
@@ -123,10 +128,10 @@ export function DocumentsDialog({ parentType, parentId, me, onClose, onChanged }
           </aside>
           <main className="min-w-0 flex-1 overflow-y-auto bg-fu-sunken/50 p-4">
             {selected === 'new' && (
-              <NobitaEditor key="new" title={newTitle} doc={undefined} onSave={save} onDirtyChange={setDirty} />
+              <NobitaEditor key={`new-${reloadToken}`} title={newTitle} doc={undefined} onSave={save} onDirtyChange={(d) => { setDirty(d); if (d) setNotice(''); }} />
             )}
             {selected !== null && selected !== 'new' && current && (
-              <NobitaEditor key={`${current.id}-${current.version}`} title={current.title} doc={current.doc} onSave={save} onDirtyChange={setDirty} />
+              <NobitaEditor key={`${current.id}-${reloadToken}`} title={current.title} doc={current.doc} onSave={save} onDirtyChange={(d) => { setDirty(d); if (d) setNotice(''); }} />
             )}
             {selected !== null && selected !== 'new' && docs !== null && !current && <Empty>この議事録は表示できません。「読み直す」を押してください。</Empty>}
             {me && <p className="mt-2 px-1 text-[11px] text-fu-muted">編集中の画面: {me.user.name}。閲覧・編集できる範囲は、もとの商談または取引先の権限に従います。</p>}

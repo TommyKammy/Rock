@@ -33,7 +33,7 @@ export function createApp(db: Db) {
   app.use(authMiddleware(db));
   mountAuth(app, db);
   mountScim(app, db);
-  app.get('/users', async (c) => c.json((await uc.listUsers(db)).map(({ tenant_id: _, ...u }) => u)));
+  app.get('/users', async (c) => c.json((await uc.listUsers(db, c.get('ctx'))).map(({ tenant_id: _, ...u }) => u)));
 
   app.get('/me', async (c) => c.json(await uc.me(db, c.var.ctx)));
   app.get('/overview', async (c) => c.json(await uc.overview(db, c.var.ctx)));

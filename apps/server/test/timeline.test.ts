@@ -238,6 +238,9 @@ test('イベント写像: 作成・メモ・電話/面談/メール・項目変�
   const taskId = await insertEvent(deal.id, USER.aoki, 'task', 'タスク本文：デモ環境準備');
   const quoteId = await insertEvent(deal.id, USER.aoki, 'quote', '見積本文：Q-2026-0001 更新');
   const documentId = await insertEvent(deal.id, USER.aoki, 'document', '資料本文：提案書 v2');
+  const hugeOld = JSON.stringify({ long_text: '旧'.repeat(5000), unchanged: '同じ値', removed: '消える値' });
+  const hugeNew = JSON.stringify({ long_text: '新'.repeat(5000), unchanged: '同じ値', added: '追加値' });
+  await insertEvent(deal.id, USER.aoki, 'custom', '', hugeOld, hugeNew);
   await insertEvent(deal.id, USER.aoki, 'custom', '', '旧カスタム値', '新カスタム値');
 
   const all = await timeline(USER.aoki, deal.id, '?limit=100');
@@ -311,6 +314,18 @@ test('イベント写像: 作成・メモ・電話/面談/メール・項目変�
   assert.deepEqual(byKind('contact')[0].content.changes[0].after, { state: 'value', value: '佐藤 健' });
   assert.equal(byKind('custom')[0].content.changes[0].label, 'カスタム項目');
   assert.deepEqual(byKind('custom')[0].content.changes[0].after, { state: 'value', value: '新カスタム値' });
+  // Large custom snapshots are projected to changed keys only, with capped values, so one entry cannot exceed TimelineKit's page budget.
+  const hugeCustom = byKind('custom')[1];
+  assert.ok(hugeCustom);
+  const hugeChange = hugeCustom.content.changes[0];
+  assert.equal(hugeChange.before.state, 'value'); assert.equal(hugeChange.after.state, 'value');
+  assert.ok(hugeChange.before.value.includes('long_text: ' + '旧'.repeat(200) + '…'));
+  assert.ok(hugeChange.after.value.includes('long_text: ' + '新'.repeat(200) + '…'));
+  assert.ok(!hugeChange.before.value.includes('旧'.repeat(201)) && !hugeChange.after.value.includes('新'.repeat(201)));
+  assert.ok(!hugeChange.before.value.includes('unchanged') && !hugeChange.after.value.includes('unchanged'), 'unchanged keys are omitted');
+  assert.ok(hugeChange.before.value.includes('added: （なし）') && hugeChange.before.value.includes('removed: 消える値'));
+  assert.ok(hugeChange.after.value.includes('added: 追加値') && hugeChange.after.value.includes('removed: （なし）'));
+  assert.ok(Buffer.byteLength(JSON.stringify(hugeCustom), 'utf8') < 4096, 'large custom snapshot stays small');
   assert.ok(entries.some((entry) => entry.id === 'evt_' + taskId));
   assert.ok(entries.some((entry) => entry.id === 'evt_' + quoteId));
   assert.ok(entries.some((entry) => entry.id === 'evt_' + documentId));
@@ -326,7 +341,7 @@ test('イベント写像: 作成・メモ・電話/面談/メール・項目変�
   const onlyCreated = await timeline(USER.aoki, deal.id, '?eventType=record.created&limit=100');
   assert.deepEqual(onlyCreated.body.entries.map((entry: any) => entry.eventType), ['record.created']);
   const onlyChanges = await timeline(USER.aoki, deal.id, '?eventType=record.fieldsChanged&limit=100');
-  assert.equal(onlyChanges.body.entries.length, 9);
+  assert.equal(onlyChanges.body.entries.length, 10);
   assert.ok(onlyChanges.body.entries.every((entry: any) => entry.eventType === 'record.fieldsChanged'));
   const unknownFilter = await timeline(USER.aoki, deal.id, '?eventType=rock.doesNotExist&limit=100');
   assert.equal(unknownFilter.status, 200);

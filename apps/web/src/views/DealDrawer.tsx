@@ -13,6 +13,8 @@ type ContactRow = { id: string; name: string; title: string; department: string;
 
 export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: Me; onClose: () => void; changed: () => void; say: (m: string, bad?: boolean) => void }) {
   const [deal, setDeal] = useState<DealDetail>(); const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
+  // Snapshot the form was rendered from. Server refreshes caused by adding a note must not silently move the optimistic-lock version under unsaved edits.
+  const [base, setBase] = useState<DealDetail>(); const [commentDraft, setCommentDraft] = useState(false);
   const [fresh, setFresh] = useState(0); // a new key resets the form after a save or a reload
   const [kind, setKind] = useState<keyof typeof NOTE>('note'); const [note, setNote] = useState('');
   const [contacts, setContacts] = useState<ContactRow[]>([]);
@@ -21,44 +23,44 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
   const [defs, setDefs] = useState<CustomDef[] | null>(null);
   const form = useRef<HTMLFormElement>(null);
   const load = () => api<DealDetail>('GET', `/deals/${id}`).then((d) => {
-    setDeal(d); setFresh((x) => x + 1);
+    setDeal(d); setBase(d); setFresh((x) => x + 1);
     api<ContactRow[]>('GET', `/contacts?accountId=${d.account_id}`).then(setContacts, () => setContacts([]));
     api<CustomDef[]>('GET', '/custom-fields?objectType=deal').then(setDefs, () => setDefs([]));
   }, (e) => setError(e.message));
   useEffect(() => { void load(); }, []);
 
   const edits = () => {
-    const f = form.current; if (!f || !deal) return {};
+    const f = form.current; if (!f || !deal || !base) return {};
     const v = new FormData(f); const out: Record<string, unknown> = {};
     const put = (k: string, now: unknown, was: unknown) => { if (now !== was) out[k] = now; };
-    put('name', String(v.get('name')).trim(), deal.name); put('amount', Math.round(Number(v.get('amount')) * 10_000), deal.amount);
-    put('closeDate', v.get('closeDate'), deal.close_date); put('nextStep', String(v.get('nextStep')).trim(), deal.next_step);
-    put('lostReason', String(v.get('lostReason') ?? '').trim(), deal.lost_reason);
-    put('primaryContactId', (v.get('primaryContactId') || null), deal.primary_contact_id);
-    if (deal.management_note !== undefined && v.has('managementNote')) put('managementNote', String(v.get('managementNote') ?? '').trim(), deal.management_note);
-    if (v.get('ownerId')) put('ownerId', v.get('ownerId'), deal.owner_id);
+    put('name', String(v.get('name')).trim(), base.name); put('amount', Math.round(Number(v.get('amount')) * 10_000), base.amount);
+    put('closeDate', v.get('closeDate'), base.close_date); put('nextStep', String(v.get('nextStep')).trim(), base.next_step);
+    put('lostReason', String(v.get('lostReason') ?? '').trim(), base.lost_reason);
+    put('primaryContactId', (v.get('primaryContactId') || null), base.primary_contact_id);
+    if (base.management_note !== undefined && v.has('managementNote')) put('managementNote', String(v.get('managementNote') ?? '').trim(), base.management_note);
+    if (v.get('ownerId')) put('ownerId', v.get('ownerId'), base.owner_id);
     const custom = customFromForm(defs, v);
     if (custom !== undefined) {
       const activeKeys = (defs ?? []).filter((x) => x.active).map((x) => x.key);
       const canonical = (o: Record<string, unknown>) => JSON.stringify(Object.fromEntries(Object.entries(o).sort(([a], [b]) => a.localeCompare(b))));
       const cleaned = Object.fromEntries(Object.entries(custom).filter(([, val]) => val !== null && val !== ''));
-      const baseline = Object.fromEntries(activeKeys.map((k) => [k, deal.custom?.[k]]).filter(([, val]) => val !== undefined));
+      const baseline = Object.fromEntries(activeKeys.map((k) => [k, base.custom?.[k]]).filter(([, val]) => val !== undefined));
       if (canonical(cleaned) !== canonical(baseline)) out.custom = custom;
     }
     return out;
   };
-  const unsaved = () => Object.keys(edits()).length > 0 || note.trim() !== '';
+  const unsaved = () => Object.keys(edits()).length > 0 || note.trim() !== '' || commentDraft;
   const canClose = () => { if (!unsaved()) return true; setError('保存していない内容があります。保存するか、「破棄して閉じる」を押してください。'); return false; };
-  const run = async (fn: () => Promise<DealDetail>, done: string) => {
+  const run = async (fn: () => Promise<DealDetail>, done: string, syncBase = true) => {
     setBusy(true); setError('');
-    try { const d = await fn(); setDeal(d); changed(); setFeedRev((x) => x + 1); say(done); return true; }
+    try { const d = await fn(); setDeal(d); if (syncBase) setBase(d); changed(); setFeedRev((x) => x + 1); say(done); return true; }
     catch (e) { setError((e as Error).message + ((e as ApiError).status === 409 ? '（「読み直す」を押すと、入力中の内容は消えます）' : '')); return false; }
     finally { setBusy(false); }
   };
   const save = async (e: FormEvent<HTMLFormElement>) => {
-    e.preventDefault(); if (!deal || !formOk(e.currentTarget)) return;
+    e.preventDefault(); if (!deal || !base || !formOk(e.currentTarget)) return;
     const b = edits(); if (!Object.keys(b).length) { say('変更はありません。'); return; }
-    if (await run(() => api('PATCH', `/deals/${id}`, { version: deal.version, ...b }), '保存しました。')) setFresh((x) => x + 1);
+    if (await run(() => api('PATCH', `/deals/${id}`, { version: base.version, ...b }), '保存しました。')) setFresh((x) => x + 1);
   };
   const setStage = (stage: Stage) => {
     if (!deal || stage === deal.stage) return;
@@ -71,7 +73,8 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
     }
     void run(() => api('PATCH', `/deals/${id}`, { version: deal.version, stage }), `${STAGES.find((s) => s.id === stage)!.label}に移しました。`);
   };
-  const addNote = async (e: FormEvent) => { e.preventDefault(); if (!note.trim()) return; if (await run(() => api('POST', `/deals/${id}/notes`, { kind, body: note }), '記録しました。')) setNote(''); };
+  // A note does not bump the deal version and may return a copy containing someone else's edits. Keep the form baseline untouched.
+  const addNote = async (e: FormEvent) => { e.preventDefault(); if (!note.trim()) return; if (await run(() => api('POST', `/deals/${id}/notes`, { kind, body: note }), '記録しました。', false)) setNote(''); };
 
   return (
     <>
@@ -112,7 +115,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
             </form>
 
             <h3 className="mt-3 border-t border-fu-line pt-4 text-sm font-medium">活動と経緯</h3>
-            <div className="mt-1"><TimelineFeed key={`${id}-${feedRev}`} dealId={id} onChanged={() => changed()} /></div>
+            <div className="mt-1"><TimelineFeed dealId={id} refreshToken={feedRev} onDraftChange={setCommentDraft} onChanged={() => changed()} /></div>
           </div>
         )}
       </div>

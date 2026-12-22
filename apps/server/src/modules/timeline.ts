@@ -142,7 +142,63 @@ function displayValue(kind: string, raw: unknown): DisplayValue {
   if (kind === 'stage') return { state: 'value', value: STAGE_LABEL[text] ?? text };
   if (kind === 'amount') return { state: 'value', value: yen(text) };
   if (kind === 'close_date') return { state: 'value', value: text.replaceAll('-', '/') };
+  if (kind === 'custom' && text.startsWith('{')) {
+    // Custom field changes are stored as canonical JSON snapshots. Show a compact human-readable summary, not raw JSON braces.
+    const parsed = parseCustomSnapshot(text);
+    if (parsed) {
+      const entries = Object.entries(parsed);
+      if (!entries.length) return { state: 'absent' };
+      const shown = entries.slice(0, CUSTOM_DISPLAY_MAX_ITEMS);
+      const parts = shown.map(([key, value]) => `${key}: ${shortCustomValue(value)}`);
+      if (entries.length > shown.length) parts.push(`他${entries.length - shown.length}件`);
+      return { state: 'value', value: parts.join(' / ') };
+    }
+  }
   return { state: 'value', value: text };
+}
+
+// TimelineKit validates the whole page against a per-entry budget (64KiB). Custom field snapshots can be much larger,
+// so the projection shows only changed keys, caps their number, and truncates each value.
+const CUSTOM_DISPLAY_MAX_ITEMS = 20;
+const CUSTOM_DISPLAY_VALUE_CHARS = 200;
+
+function parseCustomSnapshot(raw: unknown): Record<string, unknown> | null {
+  if (typeof raw !== 'string' || !raw.startsWith('{')) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return isPlainObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function shortCustomValue(value: unknown): string {
+  const text = value === true ? 'はい' : value === false ? 'いいえ' : typeof value === 'string' ? value : JSON.stringify(value) ?? String(value);
+  const chars = Array.from(text);
+  return chars.length > CUSTOM_DISPLAY_VALUE_CHARS ? chars.slice(0, CUSTOM_DISPLAY_VALUE_CHARS).join('') + '…' : text;
+}
+
+/** Returns only keys whose values changed between two custom-field snapshots (null when either is not a JSON object). */
+function customDelta(oldRaw: unknown, newRaw: unknown): { before: DisplayValue; after: DisplayValue } | null {
+  const beforeObj = parseCustomSnapshot(oldRaw);
+  const afterObj = parseCustomSnapshot(newRaw);
+  if (!beforeObj || !afterObj) return null;
+  const keys = [...new Set([...Object.keys(beforeObj), ...Object.keys(afterObj)])]
+    .filter((key) => !Object.is(beforeObj[key], afterObj[key]) && JSON.stringify(beforeObj[key]) !== JSON.stringify(afterObj[key]));
+  if (!keys.length) return null;
+  const shown = keys.slice(0, CUSTOM_DISPLAY_MAX_ITEMS);
+  const more = keys.length - shown.length;
+  const format = (obj: Record<string, unknown>) => {
+    const parts = shown.map((key) => `${key}: ${Object.hasOwn(obj, key) ? shortCustomValue(obj[key]) : '（なし）'}`);
+    if (more > 0) parts.push(`他${more}件`);
+    return parts.join(' / ');
+  };
+  const beforeText = format(beforeObj);
+  const afterText = format(afterObj);
+  return {
+    before: beforeText ? { state: 'value', value: beforeText } : { state: 'absent' },
+    after: afterText ? { state: 'value', value: afterText } : { state: 'absent' },
+  };
 }
 
 /** Projects one deal_event row into a TimelineKit v1 Entry (already authorized). */
@@ -182,8 +238,12 @@ function toEntry(row: Record<string, any>, scope: ScopeDto): Record<string, any>
   }
   const change = CHANGE_META[kind];
   if (change) {
-    const before = displayValue(kind, row.old_value);
-    const after = displayValue(kind, row.new_value);
+    let before = displayValue(kind, row.old_value);
+    let after = displayValue(kind, row.new_value);
+    if (kind === 'custom') {
+      const delta = customDelta(row.old_value, row.new_value);
+      if (delta) { before = delta.before; after = delta.after; }
+    }
     const summary = kind === 'stage' && before.state === 'value' && after.state === 'value'
       ? 'ステージを「' + before.value + '」から「' + after.value + '」に変更しました'
       : change.summary;

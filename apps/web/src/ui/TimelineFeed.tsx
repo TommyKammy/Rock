@@ -3,6 +3,7 @@
 // context bootstrap, Japanese dictionary, host renderers and lifecycle.
 import { type CSSProperties, useEffect, useRef, useState } from 'react';
 import '@timelinekit/element/define';
+import type { TimelineKitElement } from '@timelinekit/element';
 import { cn } from '@/lib/utils';
 import {
   fetchTimelineContext,
@@ -23,6 +24,10 @@ export type TimelineFeedProps = {
   onChanged?: () => void;
   /** Initial page size; defaults to 8 and is capped at the API maximum (100). */
   pageSize?: number;
+  /** Increment to refresh entries in place (keeps the composer and any unsent draft). */
+  refreshToken?: number;
+  /** Reports whether the TimelineKit composer holds unsent text, so the host can warn before closing. */
+  onDraftChange?: (hasDraft: boolean) => void;
   className?: string;
 };
 
@@ -51,10 +56,13 @@ type ContextState =
   | { phase: 'ready'; context: TimelineContextResponse }
   | { phase: 'error'; message: string };
 
-export function TimelineFeed({ dealId, onChanged, pageSize = DEFAULT_PAGE_SIZE, className }: TimelineFeedProps) {
+export function TimelineFeed({ dealId, onChanged, pageSize = DEFAULT_PAGE_SIZE, refreshToken, onDraftChange, className }: TimelineFeedProps) {
   const hostRef = useRef<HTMLDivElement>(null);
+  const elementRef = useRef<TimelineKitElement | null>(null);
   const onChangedRef = useRef(onChanged);
   onChangedRef.current = onChanged;
+  const onDraftChangeRef = useRef(onDraftChange);
+  onDraftChangeRef.current = onDraftChange;
   const [state, setState] = useState<ContextState>({ phase: 'loading' });
   const size = Math.min(100, Math.max(1, Number.isFinite(pageSize) ? Math.trunc(pageSize) : DEFAULT_PAGE_SIZE));
 
@@ -93,6 +101,11 @@ export function TimelineFeed({ dealId, onChanged, pageSize = DEFAULT_PAGE_SIZE, 
       previousSubmissionPhase = nextPhase;
     };
     element.addEventListener('timeline-state-change', onStateChange);
+    const onDraftState: EventListener = (event) => {
+      const detail = (event as CustomEvent<{ hasDraft?: boolean } | null>).detail;
+      onDraftChangeRef.current?.(detail?.hasDraft === true);
+    };
+    element.addEventListener('timeline-draft-state', onDraftState);
 
     const provider = createRockTimelineProvider(dealId);
     element.configure({
@@ -109,15 +122,23 @@ export function TimelineFeed({ dealId, onChanged, pageSize = DEFAULT_PAGE_SIZE, 
       controls: { filter: true, refresh: true, details: false },
     });
     container.append(element);
+    elementRef.current = element;
     // Host renderer styles are adopted after connection because rows mount while detached.
     if (element.shadowRoot !== null) adoptRockTimelineStyles(element.shadowRoot);
 
     return () => {
+      elementRef.current = null;
       element.removeEventListener('timeline-state-change', onStateChange);
+      element.removeEventListener('timeline-draft-state', onDraftState);
       element.destroy();
       element.remove();
     };
   }, [dealId, tenantId, subjectType, subjectId, viewerKey, size]);
+
+  // Refresh in place instead of remounting <timeline-kit>: the element keeps the composer and unsent text.
+  useEffect(() => {
+    if (refreshToken !== undefined) elementRef.current?.refresh();
+  }, [refreshToken]);
 
   return (
     <section className={cn('rock-timeline-feed min-w-0', className)} aria-label="活動履歴">

@@ -260,12 +260,57 @@ function WebhooksPanel({ say }: { say: (m: string, bad?: boolean) => void }) {
   );
 }
 
+type RetentionData = { policy: { leadArchiveDays: number; contactAnonymizeDays: number; dealArchiveDays: number }; updatedAt: string | null; updatedBy: string | null; preview: { leads: number; contacts: number; deals: number } };
+
+function RetentionPanel({ say }: { say: (m: string, bad?: boolean) => void }) {
+  const { data, error, reload } = useData<RetentionData>('/retention');
+  const [lead, setLead] = useState('365'); const [contact, setContact] = useState('1095'); const [deal, setDeal] = useState('730');
+  const [busy, setBusy] = useState('');
+  useEffect(() => { if (!data) return; setLead(String(data.policy.leadArchiveDays)); setContact(String(data.policy.contactAnonymizeDays)); setDeal(String(data.policy.dealArchiveDays)); }, [data?.updatedAt]);
+  const save = async (e: FormEvent) => {
+    e.preventDefault(); setBusy('save');
+    try { await api('PUT', '/retention', { policy: { leadArchiveDays: Number(lead), contactAnonymizeDays: Number(contact), dealArchiveDays: Number(deal) } }); await reload(); say('データ保持ポリシーを保存しました。'); }
+    catch (x) { say((x as Error).message, true); } finally { setBusy(''); }
+  };
+  const run = async () => {
+    if (!data) return;
+    if (!window.confirm('保持ルールを今すぐ実行します。\n・未変換リード ' + data.preview.leads + '件をアーカイブ\n・対象担当者 ' + data.preview.contacts + '件の個人情報を匿名化\n・完了済み商談 ' + data.preview.deals + '件をアーカイブ\n\nこの操作は元に戻せません。よろしいですか？')) return;
+    setBusy('run');
+    try { const r = await api<{ counts: { leads: number; contacts: number; deals: number } }>('POST', '/retention/run', { confirm: true }); await reload(); say('保持ルールを実行しました：リード ' + r.counts.leads + '件・担当者 ' + r.counts.contacts + '件・商談 ' + r.counts.deals + '件。'); }
+    catch (x) { say((x as Error).message, true); } finally { setBusy(''); }
+  };
+  return (
+    <section className={cn(cardClass, 'p-5')}>
+      <h2 className="text-base font-medium tracking-[-0.01em]">データ保持・匿名化ポリシー</h2>
+      <p className="mt-1 text-[13px] text-fu-muted">保持期間を過ぎたデータを、削除ではなく「アーカイブ」または「個人情報の匿名化」で扱います。既定では何も自動実行しません。実行は管理者が内容を確認したうえで明示的に行います。監査ログ・outboxに件数のみ記録します（顧客の保存年限・法務判断に応じて設定してください）。</p>
+      <Stale error={error} />
+      {!data ? <Loading error={error} /> : (
+        <>
+          <form onSubmit={(e) => void save(e)} className="mt-4 grid gap-3 sm:grid-cols-4">
+            <label className="text-xs text-fu-muted">未変換リードのアーカイブ（日）<input aria-label="リード保持日数" type="number" min={30} max={3650} value={lead} onChange={(e) => setLead(e.target.value)} className={cn(inputClass, 'mt-1 w-full tabular-nums')} /></label>
+            <label className="text-xs text-fu-muted">担当者の匿名化（日）<input aria-label="担当者保持日数" type="number" min={180} max={3650} value={contact} onChange={(e) => setContact(e.target.value)} className={cn(inputClass, 'mt-1 w-full tabular-nums')} /></label>
+            <label className="text-xs text-fu-muted">完了商談のアーカイブ（日）<input aria-label="商談保持日数" type="number" min={90} max={3650} value={deal} onChange={(e) => setDeal(e.target.value)} className={cn(inputClass, 'mt-1 w-full tabular-nums')} /></label>
+            <div className="flex items-end"><Button type="submit" size="sm" variant="primary" disabled={Boolean(busy)}>{busy === 'save' ? '保存中…' : 'ポリシーを保存'}</Button></div>
+          </form>
+          <div className="mt-4 rounded-fu-md border border-fu-line bg-fu-sunken p-3">
+            <p className="text-sm font-medium">現在のポリシーでの対象件数（プレビュー・未実行）</p>
+            <div className="mt-2 flex flex-wrap gap-2 text-xs"><Badge tone="plain">リード {data.preview.leads}件</Badge><Badge tone="plain">担当者 {data.preview.contacts}件</Badge><Badge tone="plain">商談 {data.preview.deals}件</Badge></div>
+            <p className="mt-2 text-xs text-fu-muted">担当者の匿名化は、進行中の商談の主担当または未完了タスクに紐づく担当者を除外します。商談アーカイブは受注・失注済みのみが対象です。リードは未変換のみ対象です。{data.updatedAt ? '最終更新: ' + when(data.updatedAt) + '（' + (data.updatedBy ?? '管理者') + '）' : '未設定（既定値）'}</p>
+            <div className="mt-3"><Button size="sm" variant="outline" disabled={Boolean(busy) || (data.preview.leads + data.preview.contacts + data.preview.deals === 0)} onClick={() => void run()}>{busy === 'run' ? '実行中…' : '確認したうえで保持ルールを実行'}</Button></div>
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
 function AdminPanels({ rev, changed, say }: { rev: number; changed: () => void; say: (m: string, bad?: boolean) => void }) {
   return (<>
     <CustomFieldsPanel rev={rev} changed={changed} say={say} />
     <AuditPanel rev={rev} />
     <UsersPanel rev={rev} changed={changed} say={say} />
     <WebhooksPanel say={say} />
+    <RetentionPanel say={say} />
   </>);
 }
 

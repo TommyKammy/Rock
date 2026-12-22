@@ -1,9 +1,9 @@
-import { ArrowRightLeft, Download, FileUp, Pencil, RefreshCw, ShieldCheck, SlidersHorizontal, UserPlus, Users } from 'lucide-react';
-import { type FormEvent, useEffect, useState } from 'react';
+import { Archive, ArrowRightLeft, Copy, Download, FileSpreadsheet, FileUp, KeyRound, Link2, LockKeyhole, Pencil, RefreshCw, ShieldCheck, SlidersHorizontal, UserPlus, Users, Webhook, Workflow, type LucideIcon } from 'lucide-react';
+import { type FormEvent, type ReactNode, useEffect, useState } from 'react';
 import type { ViewProps } from '@/App';
 import { api, currentUser, useData } from '@/lib/api';
 import { stageLabel, when } from '@/lib/format';
-import { Badge, Button, CloseButton, Empty, Field, FormFooter, Loading, Modal, Stale, cardClass, formOk, inputClass, selectClass, table } from '@/ui/kit';
+import { Badge, Button, CloseButton, Empty, Field, FormFooter, Loading, Modal, Stale, formOk, inputClass, selectClass, table } from '@/ui/kit';
 import { cn } from '@/lib/utils';
 import type { CustomDef } from '@/ui/CustomFields';
 import { NobitaTextInput } from '@/ui/NobitaField';
@@ -17,20 +17,148 @@ type AuditRow = { id: number; occurred_at: string; actor_id: string | null; acto
 type AdminUser = { id: string; name: string; role: string; email: string | null; active: boolean; is_admin: boolean };
 type ImportResult = { total: number; imported: number; skipped: number; errors: { row: number; message: string }[] };
 
+/** Grouped settings navigation, modelled after Prood's settings stack: grouped rail, one category at a time. */
+type SettingsGroup = { label: string; items: { id: string; label: string; icon: LucideIcon }[] };
+const SETTINGS_GROUPS: SettingsGroup[] = [
+  { label: '営業設定', items: [
+    { id: 'sales-process', label: '営業プロセス', icon: Workflow },
+    { id: 'custom-fields', label: 'カスタム項目', icon: SlidersHorizontal },
+    { id: 'retention', label: 'データ保持・匿名化', icon: Archive },
+  ] },
+  { label: 'データ・連携', items: [
+    { id: 'data', label: 'データの入出力', icon: FileSpreadsheet },
+    { id: 'duplicates', label: '重複候補の統合', icon: Copy },
+    { id: 'webhooks', label: 'Webhook', icon: Webhook },
+    { id: 'tokens', label: 'APIトークン', icon: KeyRound },
+    { id: 'scim', label: 'SCIMロール同期', icon: Link2 },
+  ] },
+  { label: '組織・監査', items: [
+    { id: 'users', label: '利用者とロール', icon: Users },
+    { id: 'handover', label: '担当の一括移管', icon: ArrowRightLeft },
+    { id: 'audit', label: '監査ログ', icon: ShieldCheck },
+  ] },
+];
+const ADMIN_ONLY_NOTICE = 'カスタム項目の定義、監査ログ、利用者一覧は部長（管理者）だけが開けます。データのCSV出力・リード取込は部長と課長が使えます。';
+
+function SettingsHeader({ icon: Icon, title, description, actions }: { icon: LucideIcon; title: string; description: ReactNode; actions?: ReactNode }) {
+  return (
+    <header className="flex flex-wrap items-start justify-between gap-4 border-b border-fu-line px-5 py-5 sm:px-7">
+      <div className="flex min-w-[min(100%,280px)] flex-1 items-start gap-3">
+        <span className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-fu-sm border border-fu-accent/20 bg-fu-accent-soft text-fu-accent-text" aria-hidden="true"><Icon className="size-4" /></span>
+        <div className="min-w-0">
+          <h2 className="text-[17px] leading-6 font-medium tracking-[-0.01em] text-fu-ink">{title}</h2>
+          <div className="mt-1 max-w-3xl text-[13px] leading-6 text-fu-muted">{description}</div>
+        </div>
+      </div>
+      {actions && <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div>}
+    </header>
+  );
+}
+
+function SettingsBody({ children, className }: { children: ReactNode; className?: string }) {
+  return <div className={cn('px-5 py-5 sm:px-7 sm:py-6', className)}>{children}</div>;
+}
+
 export function Settings({ me, rev, changed, say }: ViewProps) {
   const canExport = Boolean(me.capabilities.Deal?.export);
   const canImport = Boolean(me.capabilities.Lead?.import) || Boolean(me.isManager);
+  const allowed = new Set<string>();
+  if (me.isManager || me.isAdmin) allowed.add('sales-process');
+  if (me.isAdmin) { allowed.add('custom-fields'); allowed.add('retention'); allowed.add('webhooks'); allowed.add('tokens'); allowed.add('scim'); allowed.add('users'); allowed.add('handover'); allowed.add('audit'); }
+  if (canExport || canImport) allowed.add('data');
+  if (canImport) allowed.add('duplicates');
+  const groups = SETTINGS_GROUPS.map((g) => ({ ...g, items: g.items.filter((i) => allowed.has(i.id)) })).filter((g) => g.items.length > 0);
+  const allItems = groups.flatMap((g) => g.items);
+  const fallbackId = allItems[0]?.id ?? '';
+  const [category, setCategory] = useState(() => {
+    try { const saved = sessionStorage.getItem('rock-settings-category'); return saved && allItems.some((i) => i.id === saved) ? saved : fallbackId; } catch { return fallbackId; }
+  });
+  const activeId = allItems.some((i) => i.id === category) ? category : fallbackId;
+  const [visited, setVisited] = useState<Set<string>>(() => new Set(activeId ? [activeId] : []));
+  useEffect(() => { if (!activeId) return; setVisited((prev) => (prev.has(activeId) ? prev : new Set(prev).add(activeId))); }, [activeId]);
+  const select = (id: string) => {
+    setCategory(id); setVisited((prev) => (prev.has(id) ? prev : new Set(prev).add(id)));
+    try { sessionStorage.setItem('rock-settings-category', id); } catch { /* private mode */ }
+  };
+  if (!allItems.length) {
+    return (
+      <div className="rounded-fu-lg border border-fu-line bg-fu-surface p-6 shadow-fu-card sm:p-8">
+        <div className="flex items-start gap-3">
+          <span className="flex size-9 shrink-0 items-center justify-center rounded-fu-md border border-fu-line bg-fu-sunken text-fu-body"><ShieldCheck className="size-4" /></span>
+          <div><h2 className="text-base font-medium">管理者向けの設定は表示されていません</h2><p className="mt-1.5 max-w-2xl text-[13px] leading-6 text-fu-muted">{ADMIN_ONLY_NOTICE}</p></div>
+        </div>
+      </div>
+    );
+  }
+  const panelFor = (id: string) => {
+    switch (id) {
+      case 'sales-process': return <SalesProcessPanel changed={changed} say={say} />;
+      case 'custom-fields': return <CustomFieldsPanel rev={rev} changed={changed} say={say} />;
+      case 'retention': return <RetentionPanel say={say} />;
+      case 'data': return <DataPanel canExport={canExport} canImport={canImport} changed={changed} say={say} />;
+      case 'duplicates': return <DuplicatePanel changed={changed} say={say} />;
+      case 'webhooks': return <WebhooksPanel say={say} />;
+      case 'tokens': return <TokensPanel say={say} />;
+      case 'scim': return <ScimSettingsPanel changed={changed} say={say} />;
+      case 'users': return <UsersPanel rev={rev} changed={changed} say={say} />;
+      case 'handover': return <HandoverPage rev={rev} changed={changed} say={say} />;
+      case 'audit': return <AuditPanel rev={rev} />;
+      default: return null;
+    }
+  };
   return (
-    <div className="space-y-5">
-      {(me.isManager || me.isAdmin) && <SalesProcessPanel changed={changed} say={say} />}
-      {(canExport || canImport) && <DataPanel canExport={canExport} canImport={canImport} changed={changed} say={say} />}
-      {canImport && <DuplicatePanel changed={changed} say={say} />}
-      {me.isAdmin ? <AdminPanels rev={rev} changed={changed} say={say} /> : (
-        <div className={cn(cardClass, 'p-5')}><p className="flex items-center gap-2 text-sm font-medium"><ShieldCheck className="size-4" />管理者向けの設定は表示されていません</p><p className="mt-1 text-[13px] text-fu-muted">カスタム項目の定義、監査ログ、利用者一覧は部長（管理者）だけが開けます。データのCSV出力・リード取込は部長と課長が使えます。</p></div>
-      )}
+    <div className="grid gap-4 lg:grid-cols-[224px_minmax(0,1fr)] lg:items-start lg:gap-7">
+      <aside className="hidden lg:block">
+        <div className="sticky top-6 space-y-5">
+          <nav aria-label="設定メニュー" className="space-y-5">
+            {groups.map((group, index) => (
+              <div key={group.label} className={cn(index > 0 && 'border-t border-fu-line pt-4')}>
+                <p className="px-3 pb-1.5 text-[11px] font-medium tracking-[0.06em] text-fu-muted">{group.label}</p>
+                <ul className="space-y-0.5">
+                  {group.items.map((item) => {
+                    const Icon = item.icon; const on = item.id === activeId;
+                    return (
+                      <li key={item.id}>
+                        <button type="button" aria-current={on ? 'page' : undefined} onClick={() => select(item.id)}
+                          className={cn('flex w-full items-center gap-2.5 rounded-fu-md px-3 py-2 text-left text-[13px] leading-5 focus-visible:-outline-offset-2',
+                            on ? 'bg-fu-accent-soft font-semibold text-fu-accent-text shadow-[inset_3px_0_0_var(--fu-accent)]' : 'text-fu-body hover:bg-fu-hover hover:text-fu-ink')}>
+                          <Icon className="size-4 shrink-0" aria-hidden="true" /><span>{item.label}</span>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            ))}
+          </nav>
+          {!me.isAdmin && (
+            <div className="rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-2.5 text-xs leading-5 text-fu-muted">
+              <p className="flex items-center gap-1.5 font-medium text-fu-body"><LockKeyhole className="size-3.5" />管理者向けの設定</p>
+              <p className="mt-1">カスタム項目・監査ログ・利用者管理などは部長（管理者）だけに表示されます。</p>
+            </div>
+          )}
+        </div>
+      </aside>
+      <div className="min-w-0">
+        <label className="mb-3 block lg:hidden">
+          <span className="mb-1 block text-xs font-medium text-fu-muted">表示する設定</span>
+          <select aria-label="設定カテゴリ" value={activeId} onChange={(e) => select(e.target.value)} className={cn(selectClass, 'h-10 w-full rounded-fu-md')}>
+            {groups.map((g) => <optgroup key={g.label} label={g.label}>{g.items.map((i) => <option key={i.id} value={i.id}>{i.label}</option>)}</optgroup>)}
+          </select>
+        </label>
+        <div className="overflow-hidden rounded-fu-lg border border-fu-line bg-fu-surface shadow-fu-card">
+          {allItems.map((item) => (
+            <div key={item.id} hidden={item.id !== activeId}>{visited.has(item.id) ? panelFor(item.id) : null}</div>
+          ))}
+        </div>
+        {!me.isAdmin && (
+          <p className="mt-3 flex items-start gap-2 rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-2.5 text-xs leading-5 text-fu-muted lg:hidden"><LockKeyhole className="mt-0.5 size-3.5 shrink-0" />{ADMIN_ONLY_NOTICE}</p>
+        )}
+      </div>
     </div>
   );
 }
+
 
 function DataPanel({ canExport, canImport, changed, say }: { canExport: boolean; canImport: boolean; changed: () => void; say: (m: string, bad?: boolean) => void }) {
   const [busy, setBusy] = useState('');
@@ -71,44 +199,54 @@ function DataPanel({ canExport, canImport, changed, say }: { canExport: boolean;
   };
   const show = result ?? preview;
   return (
-    <section className={cn(cardClass, 'p-5')}>
-      <h2 className="text-base font-medium tracking-[-0.01em]">データの入出力（CSV）</h2>
-      <p className="mt-1 text-[13px] text-fu-muted">出力には、あなたが今見られる範囲のデータだけが入ります。出力・取込は監査ログに記録されます。</p>
-      {error && <p role="alert" className="mt-3 rounded-fu-md bg-fu-negative-soft px-3 py-2 text-[13px] text-fu-negative-text">{error}</p>}
-      {canExport && (
-        <div className="mt-4">
-          <h3 className="text-sm font-medium">エクスポート（Excel向け・日本語見出し・BOM付き）</h3>
-          <div className="mt-2 flex flex-wrap gap-2">
-            {([['deals', '商談'], ['accounts', '取引先'], ['contacts', '担当者'], ['leads', 'リード']] as const).map(([res, label]) => (
-              <Button key={res} size="sm" disabled={Boolean(busy)} onClick={() => void download(res, label)}><Download className="size-3.5" />{label}</Button>
-            ))}
-          </div>
-        </div>
-      )}
-      {canImport && (
-        <div className="mt-5 border-t border-fu-line pt-4">
-          <h3 className="flex items-center gap-2 text-sm font-medium"><FileUp className="size-4" />CSV取込（リード・取引先・担当者・商談）</h3>
-          <div className="mt-3 flex flex-wrap gap-2" role="tablist" aria-label="取り込むデータ">
-            {TARGETS.map(([id, label]) => <Button key={id} size="sm" variant={target === id ? 'primary' : 'outline'} onClick={() => { setTarget(id); setPreview(null); setResult(null); setError(''); }}>{label}</Button>)}
-          </div>
-          <p className="mt-2 text-xs text-fu-muted">{HINTS[target]} 1回500行・512KBまで。プレビュー（確認）では保存しません。</p>
-          <div className="mt-3 flex flex-wrap items-center gap-2">
-            <label className="inline-flex cursor-pointer items-center gap-2 rounded-fu-full border border-fu-line-strong bg-fu-surface px-3 py-1.5 text-xs font-medium hover:bg-fu-hover">
-              <FileUp className="size-3.5" />CSVファイルを選ぶ<input type="file" accept=".csv,text/csv,text/plain" className="sr-only" onChange={(e) => void pick(e.target.files?.[0])} />
-            </label>
-            {fileName && <span className="text-xs text-fu-muted">{fileName}{csv ? '（' + new Blob([csv]).size.toLocaleString('ja-JP') + ' バイト）' : ''}</span>}
-            <Button size="sm" disabled={Boolean(busy) || !csv} onClick={() => void runImport(true)}>{busy === 'dry' ? '確認中…' : '取込内容を確認'}</Button>
-            {preview && <Button size="sm" variant="primary" disabled={Boolean(busy) || preview.imported === 0} onClick={() => void runImport(false)}>{busy === 'import' ? '取込中…' : 'この内容で取り込む（' + preview.imported + '件）'}</Button>}
-          </div>
-          {show && (
-            <div className="mt-3 rounded-fu-md border border-fu-line bg-fu-sunken p-3 text-[13px]">
-              <p>{result ? '取り込み結果' : '確認結果（まだ取り込んでいません）'}：全{show.total}行・取り込{result ? show.imported : '可能 ' + show.imported}件・スキップ{show.skipped}件</p>
-              {show.errors.length > 0 && <ul className="mt-2 list-disc space-y-1 pl-5 text-xs text-fu-negative-text">{show.errors.map((e) => <li key={e.row}>{e.row}行目：{e.message}</li>)}</ul>}
-              {result && result.errors.length > 0 && <p className="mt-1 text-xs text-fu-muted">不正な行は取り込まず、残りの有効な行だけを取り込みました。</p>}
+    <section className="min-w-0">
+      <SettingsHeader icon={FileSpreadsheet} title="データの入出力" description="CSVのエクスポートと取込。出力には、あなたが今見られる範囲のデータだけが入ります。出力・取込は監査ログに記録されます。" />
+      <SettingsBody>
+        {error && <p role="alert" className="mb-4 rounded-fu-md bg-fu-negative-soft px-3 py-2 text-[13px] text-fu-negative-text">{error}</p>}
+        {canExport && (
+          <section aria-label="エクスポート" className="grid gap-4 md:grid-cols-[minmax(0,220px)_minmax(0,1fr)] md:gap-8">
+            <div>
+              <h3 className="text-sm font-medium">エクスポート</h3>
+              <p className="mt-1 text-xs leading-5 text-fu-muted">Excel向け・日本語見出し・BOM付き。カスタム項目も含まれます。</p>
             </div>
-          )}
-        </div>
-      )}
+            <div className="flex flex-wrap content-start gap-2">
+              {([['deals', '商談'], ['accounts', '取引先'], ['contacts', '担当者'], ['leads', 'リード']] as const).map(([res, label]) => (
+                <Button key={res} size="sm" disabled={Boolean(busy)} onClick={() => void download(res, label)}><Download className="size-3.5" />{label}</Button>
+              ))}
+            </div>
+          </section>
+        )}
+        {canExport && canImport && <hr className="my-6 border-fu-line" />}
+        {canImport && (
+          <section aria-label="CSV取込" className="grid gap-4 md:grid-cols-[minmax(0,220px)_minmax(0,1fr)] md:gap-8">
+            <div>
+              <h3 className="flex items-center gap-2 text-sm font-medium"><FileUp className="size-4" />CSV取込</h3>
+              <p className="mt-1 text-xs leading-5 text-fu-muted">リード・取引先・担当者・商談をCSVから取り込みます。1回500行・512KBまで。プレビュー（確認）では保存しません。</p>
+              <p className="mt-2 text-xs leading-5 text-fu-muted">{HINTS[target]}</p>
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap gap-2" role="tablist" aria-label="取り込むデータ">
+                {TARGETS.map(([id, label]) => <Button key={id} size="sm" variant={target === id ? 'primary' : 'outline'} onClick={() => { setTarget(id); setPreview(null); setResult(null); setError(''); }}>{label}</Button>)}
+              </div>
+              <div className="mt-4 flex flex-wrap items-center gap-2">
+                <label className="inline-flex cursor-pointer items-center gap-2 rounded-full border border-fu-line-strong bg-fu-surface px-3 py-1.5 text-xs font-medium hover:bg-fu-hover">
+                  <FileUp className="size-3.5" />CSVファイルを選ぶ<input type="file" accept=".csv,text/csv,text/plain" className="sr-only" onChange={(e) => void pick(e.target.files?.[0])} />
+                </label>
+                {fileName && <span className="text-xs text-fu-muted">{fileName}{csv ? '（' + new Blob([csv]).size.toLocaleString('ja-JP') + ' バイト）' : ''}</span>}
+                <Button size="sm" disabled={Boolean(busy) || !csv} onClick={() => void runImport(true)}>{busy === 'dry' ? '確認中…' : '取込内容を確認'}</Button>
+                {preview && <Button size="sm" variant="primary" disabled={Boolean(busy) || preview.imported === 0} onClick={() => void runImport(false)}>{busy === 'import' ? '取込中…' : 'この内容で取り込む（' + preview.imported + '件）'}</Button>}
+              </div>
+              {show && (
+                <div role="status" className="mt-4 rounded-fu-md border border-fu-line bg-fu-sunken p-3 text-[13px]">
+                  <p>{result ? '取り込み結果' : '確認結果（まだ取り込んでいません）'}：全{show.total}行・取り込{result ? show.imported : '可能 ' + show.imported}件・スキップ{show.skipped}件</p>
+                  {show.errors.length > 0 && <ul className="mt-2 list-disc space-y-1 pl-5 text-xs text-fu-negative-text">{show.errors.map((e) => <li key={e.row}>{e.row}行目：{e.message}</li>)}</ul>}
+                  {result && result.errors.length > 0 && <p className="mt-1 text-xs text-fu-muted">不正な行は取り込まず、残りの有効な行だけを取り込みました。</p>}
+                </div>
+              )}
+            </div>
+          </section>
+        )}
+      </SettingsBody>
     </section>
   );
 }
@@ -134,28 +272,32 @@ function DuplicatePanel({ changed, say }: { changed: () => void; say: (m: string
       await reload(); changed(); say(ENTITY[group.entity] + 'を統合しました。');
     } catch (e) { say((e as Error).message, true); } finally { setBusy(''); }
   };
-  if (!data) return null;
   return (
-    <section className={cn(cardClass, 'p-5')}>
-      <div className="flex flex-wrap items-center justify-between gap-2"><div><h2 className="text-base font-medium tracking-[-0.01em]">重複候補の検出と統合</h2><p className="mt-1 text-[13px] text-fu-muted">取引先（名称・Webドメイン）、担当者（メール・電話）、リード（メール・会社名＋担当者・電話）の重複候補です。統合は元に戻せませんが、重複側はアーカイブされ監査ログに残ります。</p></div><Button size="sm" onClick={() => void reload()}><RefreshCw className="size-3.5" />再検出</Button></div>
-      <Stale error={error} />
-      {data.groups.length === 0 ? <div className="mt-3"><Empty>重複候補は見つかりませんでした。</Empty></div> : (
-        <div className="mt-4 space-y-3">
-          {data.groups.map((group) => {
-            const gid = group.entity + ':' + group.match + ':' + group.key; const selected = picked[gid] ?? [];
-            return (
-              <div key={gid} className="rounded-fu-md border border-fu-line p-3">
-                <div className="flex flex-wrap items-center justify-between gap-2"><p className="text-sm font-medium"><Badge tone="yellow">{ENTITY[group.entity]}・{MATCH[group.match] ?? group.match}</Badge><span className="ml-2 text-xs font-normal text-fu-muted">{group.key}</span></p><Button size="sm" variant="primary" disabled={selected.length < 2 || busy === gid} onClick={() => void merge(group, gid)}>{busy === gid ? '統合中…' : '選択した' + selected.length + '件を統合（最初の1件を残す）'}</Button></div>
-                <ul className="mt-2 space-y-1">
-                  {group.records.map((r) => (
-                    <li key={r.id}><label className="flex flex-wrap items-center gap-2 text-[13px]"><input type="checkbox" checked={selected.includes(r.id)} onChange={() => toggle(gid, r.id)} /><span className="font-medium">{group.entity === 'lead' ? (r.company_name ?? '') + ' / ' + (r.contact_name ?? '') : r.name}</span><span className="text-xs text-fu-muted">{[r.email, r.phone, r.website, r.account_name, r.owner_name].filter(Boolean).join('・')} {selected.includes(r.id) ? (selected[0] === r.id ? '【統合先】' : '【アーカイブ】') : ''}</span></label></li>
-                  ))}
-                </ul>
-              </div>
-            );
-          })}
-        </div>
-      )}
+    <section className="min-w-0">
+      <SettingsHeader icon={Copy} title="重複候補の検出と統合" description="取引先（名称・Webドメイン）、担当者（メール・電話）、リード（メール・会社名＋担当者・電話）の重複候補です。統合は元に戻せませんが、重複側はアーカイブされ監査ログに残ります。" actions={<Button size="sm" onClick={() => void reload()}><RefreshCw className="size-3.5" />再検出</Button>} />
+      <SettingsBody>
+        <Stale error={error} />
+        {!data ? <Loading error={error} /> : data.groups.length === 0 ? <Empty>重複候補は見つかりませんでした。</Empty> : (
+          <div className="space-y-3">
+            {data.groups.map((group) => {
+              const gid = group.entity + ':' + group.match + ':' + group.key; const selected = picked[gid] ?? [];
+              return (
+                <div key={gid} className="overflow-hidden rounded-fu-md border border-fu-line">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-fu-line bg-fu-sunken px-3 py-2.5">
+                    <p className="text-sm font-medium"><Badge tone="yellow">{ENTITY[group.entity]}・{MATCH[group.match] ?? group.match}</Badge><span className="ml-2 text-xs font-normal text-fu-muted">{group.key}</span></p>
+                    <Button size="sm" variant="primary" disabled={selected.length < 2 || busy === gid} onClick={() => void merge(group, gid)}>{busy === gid ? '統合中…' : '選択した' + selected.length + '件を統合（最初の1件を残す）'}</Button>
+                  </div>
+                  <ul className="divide-y divide-fu-line px-3">
+                    {group.records.map((r) => (
+                      <li key={r.id} className="py-2.5"><label className="flex flex-wrap items-center gap-2 text-[13px]"><input type="checkbox" checked={selected.includes(r.id)} onChange={() => toggle(gid, r.id)} /><span className="font-medium">{group.entity === 'lead' ? (r.company_name ?? '') + ' / ' + (r.contact_name ?? '') : r.name}</span><span className="text-xs text-fu-muted">{[r.email, r.phone, r.website, r.account_name, r.owner_name].filter(Boolean).join('・')} {selected.includes(r.id) ? (selected[0] === r.id ? '【統合先】' : '【アーカイブ】') : ''}</span></label></li>
+                    ))}
+                  </ul>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </SettingsBody>
     </section>
   );
 }
@@ -184,30 +326,34 @@ function SalesProcessPanel({ changed, say }: { changed: () => void; say: (m: str
       await reload(); changed(); say('営業プロセス設定（ステージ確率・停滞日数）を更新しました。');
     } catch (x) { say((x as Error).message, true); } finally { setBusy(false); }
   };
-  if (!data) return error ? <section className={cn(cardClass, 'p-5')}><Stale error={error} /></section> : null;
+  if (!data) return (<section className="min-w-0"><SettingsHeader icon={Workflow} title="営業プロセス設定" description="予測の加重額・目標の着地見込み・予測ブリッジには、ここで設定したステージ確率を使います。" /><SettingsBody><Loading error={error} /></SettingsBody></section>);
   return (
-    <section className={cn(cardClass, 'p-5')}>
-      <h2 className="text-base font-medium tracking-[-0.01em]">営業プロセス設定（ステージ確率・停滞日数）</h2>
-      <p className="mt-1 text-[13px] text-fu-muted">予測の加重額・目標の着地見込み・予測ブリッジには、ここで設定したステージ確率を使います。過去の予測スナップショットは撮影時の確率を保持します。停滞日数は「最終顧客接点からの経過日数」がこの日数を超えた進行中商談を要注意として扱う基準です。</p>
-      <Stale error={error} />
-      <form onSubmit={(e) => void save(e)} className="mt-4">
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-          {([['contact', '初回接触'], ['discovery', 'ヒアリング'], ['proposal', '提案'], ['negotiation', '交渉']] as const).map(([key, label]) => (
-            <label key={key} className="text-xs text-fu-muted">{label}の確率（%）<input aria-label={label + 'の確率'} type="number" min={0} max={100} step={1} value={prob[key]} onChange={(e) => setProb((p) => ({ ...p, [key]: e.target.value }))} className={cn(inputClass, 'mt-1 w-full tabular-nums')} /></label>
-          ))}
-          <label className="text-xs text-fu-muted">停滞日数（日）<input aria-label="停滞日数" type="number" min={1} max={365} step={1} value={stall} onChange={(e) => setStall(e.target.value)} className={cn(inputClass, 'mt-1 w-full tabular-nums')} /></label>
+    <section className="min-w-0">
+      <SettingsHeader icon={Workflow} title="営業プロセス設定" description="予測の加重額・目標の着地見込み・予測ブリッジには、ここで設定したステージ確率を使います。過去の予測スナップショットは撮影時の確率を保持します。停滞日数は「最終顧客接点からの経過日数」がこの日数を超えた進行中商談を要注意として扱う基準です。" />
+      <SettingsBody>
+        <Stale error={error} />
+        <form onSubmit={(e) => void save(e)}>
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
+            {([['contact', '初回接触'], ['discovery', 'ヒアリング'], ['proposal', '提案'], ['negotiation', '交渉']] as const).map(([key, label]) => (
+              <label key={key} className="text-xs leading-5 text-fu-muted">{label}の確率（%）<input aria-label={label + 'の確率'} type="number" min={0} max={100} step={1} value={prob[key]} onChange={(e) => setProb((p) => ({ ...p, [key]: e.target.value }))} className={cn(inputClass, 'mt-1 w-full tabular-nums')} /></label>
+            ))}
+            <label className="text-xs leading-5 text-fu-muted">停滞日数（日）<input aria-label="停滞日数" type="number" min={1} max={365} step={1} value={stall} onChange={(e) => setStall(e.target.value)} className={cn(inputClass, 'mt-1 w-full tabular-nums')} /></label>
+          </div>
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+            <p className="text-xs leading-5 text-fu-muted">受注は100%・失注は0%として固定です。{data.updatedAt ? when(data.updatedAt) + 'に' + (data.updatedBy ?? '管理者') + 'が更新' : '未設定（既定値）'}</p>
+            <Button type="submit" variant="primary" size="sm" disabled={busy}>{busy ? '保存中…' : '設定を保存'}</Button>
+          </div>
+        </form>
+        <div className="mt-6 border-t border-fu-line pt-5">
+          <h3 className="text-sm font-medium">実績確率（参考値）</h3>
+          <p className="mt-1 text-xs leading-5 text-fu-muted">見える範囲の受注・失注済み {data.actual.sample_size}件（受注 {data.actual.won_count}件・失注 {data.actual.lost_count}件）、実績受注率 {data.actual.win_rate_pct === null ? '—' : data.actual.win_rate_pct + '%'}。{data.actual.note}</p>
+          <div className="mt-3 grid gap-2 sm:grid-cols-4">
+            {data.actual.byStage.map((x) => (
+              <div key={x.stage} className="rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-2.5"><p className="text-xs text-fu-muted">{stageLabel(x.stage)}</p><p className="mt-1 text-base font-medium tabular-nums">{x.rate_pct === null ? '—' : x.rate_pct + '%'}<span className="ml-1 text-xs font-normal text-fu-muted">（{x.won_count}/{x.decided_count}件）</span></p></div>
+            ))}
+          </div>
         </div>
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-2"><p className="text-xs text-fu-muted">受注は100%・失注は0%として固定です。{data.updatedAt ? when(data.updatedAt) + 'に' + (data.updatedBy ?? '管理者') + 'が更新' : '未設定（既定値）'}</p><Button type="submit" variant="primary" size="sm" disabled={busy}>{busy ? '保存中…' : '設定を保存'}</Button></div>
-      </form>
-      <div className="mt-4 border-t border-fu-line pt-4">
-        <h3 className="text-sm font-medium">実績確率（参考値）</h3>
-        <p className="mt-1 text-xs text-fu-muted">見える範囲の受注・失注済み {data.actual.sample_size}件（受注 {data.actual.won_count}件・失注 {data.actual.lost_count}件）、実績受注率 {data.actual.win_rate_pct === null ? '—' : data.actual.win_rate_pct + '%'}。{data.actual.note}</p>
-        <div className="mt-2 grid gap-2 sm:grid-cols-4">
-          {data.actual.byStage.map((x) => (
-            <div key={x.stage} className="rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-2"><p className="text-xs text-fu-muted">{stageLabel(x.stage)}</p><p className="mt-1 text-base font-medium tabular-nums">{x.rate_pct === null ? '—' : x.rate_pct + '%'}<span className="ml-1 text-xs font-normal text-fu-muted">（{x.won_count}/{x.decided_count}件）</span></p></div>
-          ))}
-        </div>
-      </div>
+      </SettingsBody>
     </section>
   );
 }
@@ -232,31 +378,37 @@ function WebhooksPanel({ say }: { say: (m: string, bad?: boolean) => void }) {
   const remove = async (ep: WebhookEndpoint) => { if (!window.confirm(ep.name + 'を削除しますか？ 配信履歴も削除されます。')) return; try { await api('DELETE', '/webhooks/' + ep.id); await reload(); say('Webhookを削除しました。'); } catch (x) { say((x as Error).message, true); } };
   const EVENT_JP: Record<string, string> = { '*': 'すべて', 'deal.created': '商談作成', 'deal.updated': '商談更新', 'deal.stage_changed': '商談ステージ変更', 'opportunity.closed_won': '受注', 'activity.logged': '活動記録', 'task.created': 'タスク作成', 'task.completed': 'タスク完了', 'webhook.ping': '接続テスト' };
   return (
-    <section className={cn(cardClass, 'p-5')}>
-      <h2 className="text-base font-medium tracking-[-0.01em]">Webhook（外部システム連携）</h2>
-      <p className="mt-1 text-[13px] text-fu-muted">商談・タスク等のイベントを、登録したhttps URLへPOSTします。各配信はHMAC-SHA256（<code>X-Rock-Signature: sha256=…</code>、本文に対して計算）で署名し、失敗時は最大8回まで指数バックオフで再試行します。テスト送信・配信履歴も確認できます。</p>
-      <Stale error={error} />
-      {secret && <div role="status" className="mt-3 rounded-fu-md border border-fu-line-strong bg-fu-sunken p-3 text-xs"><p className="font-medium">署名シークレット（この画面を離れると再表示できません）</p><p className="mt-1 break-all font-mono">{secret}</p></div>}
-      <form onSubmit={(e) => void create(e)} className="mt-4 grid gap-2 md:grid-cols-3">
-        <label className="text-xs text-fu-muted">名前<input aria-label="Webhook名" value={name} onChange={(e) => setName(e.target.value)} required maxLength={80} placeholder="例：社内通知連携" className={cn(inputClass, 'mt-1 w-full')} /></label>
-        <label className="text-xs text-fu-muted md:col-span-2">送信先URL<input aria-label="Webhook URL" value={url} onChange={(e) => setUrl(e.target.value)} required maxLength={2048} placeholder="https://example.com/rock-webhook" className={cn(inputClass, 'mt-1 w-full')} /></label>
-        <label className="text-xs text-fu-muted md:col-span-2">イベント（カンマ区切り。すべてなら *）<input aria-label="Webhookイベント" value={events} onChange={(e) => setEvents(e.target.value)} className={cn(inputClass, 'mt-1 w-full font-mono text-xs')} /></label>
-        <div className="flex items-end"><Button type="submit" variant="primary" size="sm" disabled={busy}>{busy ? '作成中…' : 'Webhookを追加'}</Button></div>
-      </form>
-      {data && data.endpoints.length === 0 ? <div className="mt-4"><Empty>登録されたWebhookはありません。</Empty></div> : data && (
-        <div className={cn(table.wrap, 'mt-4')}><table className={cn(table.table, 'min-w-[860px]')}>
-          <thead><tr className={table.head}><th className={table.th}>名前・送信先</th><th className={table.th}>イベント</th><th className={table.th}>状態</th><th className={table.th}>最新の配信</th><th className={table.th}>操作</th></tr></thead>
-          <tbody>{data.endpoints.map((ep) => (
-            <tr key={ep.id} className={table.row}>
-              <td className={table.td}><p className="font-medium">{ep.name}</p><p className="mt-0.5 max-w-[260px] truncate font-mono text-xs text-fu-muted" title={ep.url}>{ep.url}</p></td>
-              <td className={table.td}><div className="flex max-w-[220px] flex-wrap gap-1">{ep.events.slice(0, 4).map((ev) => <Badge key={ev} tone="plain">{EVENT_JP[ev] ?? ev}</Badge>)}{ep.events.length > 4 && <span className="text-xs text-fu-muted">+{ep.events.length - 4}</span>}</div></td>
-              <td className={table.td}><Badge tone={ep.active ? 'green' : 'plain'}>{ep.active ? '有効' : '停止中'}</Badge></td>
-              <td className={table.td}>{ep.last_delivery ? <span className="text-xs"><Badge tone={ep.last_delivery.status === 'delivered' ? 'green' : ep.last_delivery.status === 'failed' ? 'red' : 'yellow'}>{ep.last_delivery.status === 'delivered' ? '成功' : ep.last_delivery.status === 'failed' ? '失敗' : '待機/再試行'}</Badge><span className="ml-1 text-fu-muted">{ep.last_delivery.event_type}・{ep.last_delivery.response_status ? 'HTTP ' + ep.last_delivery.response_status + '・' : ''}{ep.last_delivery.attempts}回</span></span> : <span className="text-xs text-fu-muted">なし</span>}</td>
-              <td className={table.td}><div className="flex flex-wrap gap-1"><Button size="sm" onClick={() => void testPing(ep)}>テスト送信</Button><Button size="sm" onClick={() => void toggle(ep)}>{ep.active ? '停止' : '再開'}</Button><Button size="sm" onClick={() => void rotate(ep)}>署名再発行</Button><Button size="sm" variant="outline" onClick={() => void remove(ep)}>削除</Button></div></td>
-            </tr>
-          ))}</tbody>
-        </table></div>
-      )}
+    <section className="min-w-0">
+      <SettingsHeader icon={Webhook} title="Webhook" description={<>外部システム連携。商談・タスク等のイベントを、登録したhttps URLへPOSTします。各配信はHMAC-SHA256（<code>X-Rock-Signature: sha256=…</code>、本文に対して計算）で署名し、失敗時は最大8回まで指数バックオフで再試行します。テスト送信・配信履歴も確認できます。</>} />
+      <SettingsBody>
+        <Stale error={error} />
+        {secret && <div role="status" className="mb-4 rounded-fu-md border border-fu-line-strong bg-fu-sunken p-3 text-xs"><p className="font-medium">署名シークレット（この画面を離れると再表示できません）</p><p className="mt-1 break-all font-mono">{secret}</p></div>}
+        <section aria-label="Webhookを追加" className="grid gap-4 md:grid-cols-[minmax(0,220px)_minmax(0,1fr)] md:gap-8">
+          <div><h3 className="text-sm font-medium">Webhookを追加</h3><p className="mt-1 text-xs leading-5 text-fu-muted">送信先とイベントを登録します。署名シークレットは作成時に一度だけ表示されます。</p></div>
+          <form onSubmit={(e) => void create(e)} className="grid gap-3 rounded-fu-md border border-fu-line bg-fu-sunken/60 p-4 md:grid-cols-3">
+            <label className="text-xs text-fu-muted">名前<input aria-label="Webhook名" value={name} onChange={(e) => setName(e.target.value)} required maxLength={80} placeholder="例：社内通知連携" className={cn(inputClass, 'mt-1 w-full')} /></label>
+            <label className="text-xs text-fu-muted md:col-span-2">送信先URL<input aria-label="Webhook URL" value={url} onChange={(e) => setUrl(e.target.value)} required maxLength={2048} placeholder="https://example.com/rock-webhook" className={cn(inputClass, 'mt-1 w-full')} /></label>
+            <label className="text-xs text-fu-muted md:col-span-2">イベント（カンマ区切り。すべてなら *）<input aria-label="Webhookイベント" value={events} onChange={(e) => setEvents(e.target.value)} className={cn(inputClass, 'mt-1 w-full font-mono text-xs')} /></label>
+            <div className="flex items-end"><Button type="submit" variant="primary" size="sm" disabled={busy}>{busy ? '作成中…' : 'Webhookを追加'}</Button></div>
+          </form>
+        </section>
+        <div className="mt-6 border-t border-fu-line pt-5">
+          {!data ? <Loading error={error} /> : data.endpoints.length === 0 ? <Empty>登録されたWebhookはありません。</Empty> : (
+            <div className={cn(table.wrap)}><table className={cn(table.table, 'min-w-[860px]')}>
+              <thead><tr className={table.head}><th className={table.th}>名前・送信先</th><th className={table.th}>イベント</th><th className={table.th}>状態</th><th className={table.th}>最新の配信</th><th className={table.th}>操作</th></tr></thead>
+              <tbody>{data.endpoints.map((ep) => (
+                <tr key={ep.id} className={table.row}>
+                  <td className={table.td}><p className="font-medium">{ep.name}</p><p className="mt-0.5 max-w-[260px] truncate font-mono text-xs text-fu-muted" title={ep.url}>{ep.url}</p></td>
+                  <td className={table.td}><div className="flex max-w-[220px] flex-wrap gap-1">{ep.events.slice(0, 4).map((ev) => <Badge key={ev} tone="plain">{EVENT_JP[ev] ?? ev}</Badge>)}{ep.events.length > 4 && <span className="text-xs text-fu-muted">+{ep.events.length - 4}</span>}</div></td>
+                  <td className={table.td}><Badge tone={ep.active ? 'green' : 'plain'}>{ep.active ? '有効' : '停止中'}</Badge></td>
+                  <td className={table.td}>{ep.last_delivery ? <span className="text-xs"><Badge tone={ep.last_delivery.status === 'delivered' ? 'green' : ep.last_delivery.status === 'failed' ? 'red' : 'yellow'}>{ep.last_delivery.status === 'delivered' ? '成功' : ep.last_delivery.status === 'failed' ? '失敗' : '待機/再試行'}</Badge><span className="ml-1 text-fu-muted">{ep.last_delivery.event_type}・{ep.last_delivery.response_status ? 'HTTP ' + ep.last_delivery.response_status + '・' : ''}{ep.last_delivery.attempts}回</span></span> : <span className="text-xs text-fu-muted">なし</span>}</td>
+                  <td className={table.td}><div className="flex flex-wrap gap-1"><Button size="sm" onClick={() => void testPing(ep)}>テスト送信</Button><Button size="sm" onClick={() => void toggle(ep)}>{ep.active ? '停止' : '再開'}</Button><Button size="sm" onClick={() => void rotate(ep)}>署名再発行</Button><Button size="sm" variant="outline" onClick={() => void remove(ep)}>削除</Button></div></td>
+                </tr>
+              ))}</tbody>
+            </table></div>
+          )}
+        </div>
+      </SettingsBody>
     </section>
   );
 }
@@ -281,26 +433,31 @@ function RetentionPanel({ say }: { say: (m: string, bad?: boolean) => void }) {
     catch (x) { say((x as Error).message, true); } finally { setBusy(''); }
   };
   return (
-    <section className={cn(cardClass, 'p-5')}>
-      <h2 className="text-base font-medium tracking-[-0.01em]">データ保持・匿名化ポリシー</h2>
-      <p className="mt-1 text-[13px] text-fu-muted">保持期間を過ぎたデータを、削除ではなく「アーカイブ」または「個人情報の匿名化」で扱います。既定では何も自動実行しません。実行は管理者が内容を確認したうえで明示的に行います。監査ログ・outboxに件数のみ記録します（顧客の保存年限・法務判断に応じて設定してください）。</p>
-      <Stale error={error} />
-      {!data ? <Loading error={error} /> : (
-        <>
-          <form onSubmit={(e) => void save(e)} className="mt-4 grid gap-3 sm:grid-cols-4">
-            <label className="text-xs text-fu-muted">未変換リードのアーカイブ（日）<input aria-label="リード保持日数" type="number" min={30} max={3650} value={lead} onChange={(e) => setLead(e.target.value)} className={cn(inputClass, 'mt-1 w-full tabular-nums')} /></label>
-            <label className="text-xs text-fu-muted">担当者の匿名化（日）<input aria-label="担当者保持日数" type="number" min={180} max={3650} value={contact} onChange={(e) => setContact(e.target.value)} className={cn(inputClass, 'mt-1 w-full tabular-nums')} /></label>
-            <label className="text-xs text-fu-muted">完了商談のアーカイブ（日）<input aria-label="商談保持日数" type="number" min={90} max={3650} value={deal} onChange={(e) => setDeal(e.target.value)} className={cn(inputClass, 'mt-1 w-full tabular-nums')} /></label>
-            <div className="flex items-end"><Button type="submit" size="sm" variant="primary" disabled={Boolean(busy)}>{busy === 'save' ? '保存中…' : 'ポリシーを保存'}</Button></div>
-          </form>
-          <div className="mt-4 rounded-fu-md border border-fu-line bg-fu-sunken p-3">
-            <p className="text-sm font-medium">現在のポリシーでの対象件数（プレビュー・未実行）</p>
-            <div className="mt-2 flex flex-wrap gap-2 text-xs"><Badge tone="plain">リード {data.preview.leads}件</Badge><Badge tone="plain">担当者 {data.preview.contacts}件</Badge><Badge tone="plain">商談 {data.preview.deals}件</Badge></div>
-            <p className="mt-2 text-xs text-fu-muted">担当者の匿名化は、進行中の商談の主担当または未完了タスクに紐づく担当者を除外します。商談アーカイブは受注・失注済みのみが対象です。リードは未変換のみ対象です。{data.updatedAt ? '最終更新: ' + when(data.updatedAt) + '（' + (data.updatedBy ?? '管理者') + '）' : '未設定（既定値）'}</p>
-            <div className="mt-3"><Button size="sm" variant="outline" disabled={Boolean(busy) || (data.preview.leads + data.preview.contacts + data.preview.deals === 0)} onClick={() => void run()}>{busy === 'run' ? '実行中…' : '確認したうえで保持ルールを実行'}</Button></div>
-          </div>
-        </>
-      )}
+    <section className="min-w-0">
+      <SettingsHeader icon={Archive} title="データ保持・匿名化ポリシー" description="保持期間を過ぎたデータを、削除ではなく「アーカイブ」または「個人情報の匿名化」で扱います。既定では何も自動実行しません。実行は管理者が内容を確認したうえで明示的に行います。監査ログ・outboxに件数のみ記録します（顧客の保存年限・法務判断に応じて設定してください）。" />
+      <SettingsBody>
+        <Stale error={error} />
+        {!data ? <Loading error={error} /> : (
+          <>
+            <form onSubmit={(e) => void save(e)}>
+              <div className="grid gap-4 sm:grid-cols-3">
+                <label className="text-xs leading-5 text-fu-muted">未変換リードのアーカイブ（日）<input aria-label="リード保持日数" type="number" min={30} max={3650} value={lead} onChange={(e) => setLead(e.target.value)} className={cn(inputClass, 'mt-1 w-full tabular-nums')} /></label>
+                <label className="text-xs leading-5 text-fu-muted">担当者の匿名化（日）<input aria-label="担当者保持日数" type="number" min={180} max={3650} value={contact} onChange={(e) => setContact(e.target.value)} className={cn(inputClass, 'mt-1 w-full tabular-nums')} /></label>
+                <label className="text-xs leading-5 text-fu-muted">完了商談のアーカイブ（日）<input aria-label="商談保持日数" type="number" min={90} max={3650} value={deal} onChange={(e) => setDeal(e.target.value)} className={cn(inputClass, 'mt-1 w-full tabular-nums')} /></label>
+              </div>
+              <div className="mt-3 flex justify-end"><Button type="submit" size="sm" variant="primary" disabled={Boolean(busy)}>{busy === 'save' ? '保存中…' : 'ポリシーを保存'}</Button></div>
+            </form>
+            <div className="mt-5 rounded-fu-md border border-fu-line bg-fu-sunken p-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <p className="text-sm font-medium">現在のポリシーでの対象件数（プレビュー・未実行）</p>
+                <div className="flex flex-wrap gap-1.5 text-xs"><Badge tone="plain">リード {data.preview.leads}件</Badge><Badge tone="plain">担当者 {data.preview.contacts}件</Badge><Badge tone="plain">商談 {data.preview.deals}件</Badge></div>
+              </div>
+              <p className="mt-2 text-xs leading-5 text-fu-muted">担当者の匿名化は、進行中の商談の主担当または未完了タスクに紐づく担当者を除外します。商談アーカイブは受注・失注済みのみが対象です。リードは未変換のみ対象です。{data.updatedAt ? '最終更新: ' + when(data.updatedAt) + '（' + (data.updatedBy ?? '管理者') + '）' : '未設定（既定値）'}</p>
+              <div className="mt-3"><Button size="sm" variant="outline" disabled={Boolean(busy) || (data.preview.leads + data.preview.contacts + data.preview.deals === 0)} onClick={() => void run()}>{busy === 'run' ? '実行中…' : '確認したうえで保持ルールを実行'}</Button></div>
+            </div>
+          </>
+        )}
+      </SettingsBody>
     </section>
   );
 }
@@ -321,30 +478,36 @@ function TokensPanel({ say }: { say: (m: string, bad?: boolean) => void }) {
   };
   const revoke = async (t: ApiTokenRow) => { if (!window.confirm(t.name + 'を失効させますか？ このトークンを使う外部クライアントは直ちにアクセスできなくなります。')) return; try { await api('DELETE', '/tokens/' + t.id); await reload(); say('APIトークンを失効させました。'); } catch (x) { say((x as Error).message, true); } };
   return (
-    <section className={cn(cardClass, 'p-5')}>
-      <h2 className="text-base font-medium tracking-[-0.01em]">APIトークン（読み取り専用MCPエージェント用）</h2>
-      <p className="mt-1 text-[13px] text-fu-muted">発行したトークンは、紐づけた利用者の権限・閲覧範囲のまま <code>/api/mcp</code>（JSON-RPC 2.0、読み取り専用ツールのみ：現在の利用者・商談一覧/詳細・概要・取引先・予測）にアクセスできます。書き込みツールはありません。トークンはSHA-256ハッシュのみ保存し、平文は発行時に一度だけ表示します。</p>
-      <Stale error={error} />
-      {secret && <div role="status" className="mt-3 rounded-fu-md border border-fu-line-strong bg-fu-sunken p-3 text-xs"><p className="font-medium">APIトークン（この画面を離れると再表示できません）</p><p className="mt-1 break-all font-mono">{secret}</p><p className="mt-1 text-fu-muted">Authorization: Bearer &lt;トークン&gt; で /api/mcp にPOST（initialize → tools/list → tools/call）。</p></div>}
-      <form onSubmit={(e) => void create(e)} className="mt-4 grid gap-2 md:grid-cols-4">
-        <label className="text-xs text-fu-muted">トークン名<input aria-label="APIトークン名" value={name} onChange={(e) => setName(e.target.value)} required maxLength={80} placeholder="例：議事録アシスタント" className={cn(inputClass, 'mt-1 w-full')} /></label>
-        <label className="text-xs text-fu-muted">紐づける利用者<select aria-label="APIトークンの利用者" value={userId} onChange={(e) => setUserId(e.target.value)} className={cn(selectClass, 'mt-1 w-full')}><option value="">自分（管理者）</option>{users?.filter((u) => u.active).map((u) => <option key={u.id} value={u.id}>{u.name}（{u.role}）</option>)}</select></label>
-        <label className="text-xs text-fu-muted">有効日数（1〜365）<input aria-label="APIトークン有効日数" type="number" min={1} max={365} value={days} onChange={(e) => setDays(e.target.value)} className={cn(inputClass, 'mt-1 w-full tabular-nums')} /></label>
-        <div className="flex items-end"><Button type="submit" variant="primary" size="sm" disabled={Boolean(busy)}>{busy === 'create' ? '発行中…' : 'トークンを発行'}</Button></div>
-      </form>
-      {!data ? <Loading error={error} /> : data.items.length === 0 ? <div className="mt-4"><Empty>発行されたAPIトークンはありません。</Empty></div> : (
-        <div className={cn(table.wrap, 'mt-4')}><table className={cn(table.table, 'min-w-[760px]')}>
-          <thead><tr className={table.head}><th className={table.th}>名前</th><th className={table.th}>利用者</th><th className={table.th}>末尾</th><th className={table.th}>有効期限</th><th className={table.th}>最終使用</th><th className={table.th}>状態</th><th className={table.th}>操作</th></tr></thead>
-          <tbody>{data.items.map((t) => (
-            <tr key={t.id} className={table.row}>
-              <td className={cn(table.td, 'font-medium')}>{t.name}</td><td className={table.td}>{t.user_name}</td><td className={cn(table.td, 'font-mono text-xs')}>…{t.token_prefix}</td>
-              <td className={cn(table.td, 'whitespace-nowrap text-xs tabular-nums')}>{when(t.expires_at)}</td><td className={cn(table.td, 'whitespace-nowrap text-xs tabular-nums')}>{t.last_used_at ? when(t.last_used_at) : '未使用'}</td>
-              <td className={table.td}><Badge tone={t.active ? 'green' : t.revoked_at ? 'red' : 'yellow'}>{t.active ? '有効' : t.revoked_at ? '失効済み' : '期限切れ'}</Badge></td>
-              <td className={table.td}>{!t.revoked_at && <Button size="sm" variant="outline" onClick={() => void revoke(t)}>失効</Button>}</td>
-            </tr>
-          ))}</tbody>
-        </table></div>
-      )}
+    <section className="min-w-0">
+      <SettingsHeader icon={KeyRound} title="APIトークン" description={<>&#40;読み取り専用MCPエージェント用&#41; 発行したトークンは、紐づけた利用者の権限・閲覧範囲のまま <code>/api/mcp</code>（JSON-RPC 2.0、読み取り専用ツールのみ：現在の利用者・商談一覧/詳細・概要・取引先・予測）にアクセスできます。書き込みツールはありません。トークンはSHA-256ハッシュのみ保存し、平文は発行時に一度だけ表示します。</>} />
+      <SettingsBody>
+        <Stale error={error} />
+        {secret && <div role="status" className="mb-4 rounded-fu-md border border-fu-line-strong bg-fu-sunken p-3 text-xs"><p className="font-medium">APIトークン（この画面を離れると再表示できません）</p><p className="mt-1 break-all font-mono">{secret}</p><p className="mt-1 text-fu-muted">Authorization: Bearer &lt;トークン&gt; で /api/mcp にPOST（initialize → tools/list → tools/call）。</p></div>}
+        <section aria-label="APIトークンを発行" className="grid gap-4 md:grid-cols-[minmax(0,220px)_minmax(0,1fr)] md:gap-8">
+          <div><h3 className="text-sm font-medium">トークンを発行</h3><p className="mt-1 text-xs leading-5 text-fu-muted">用途と有効日数を指定して発行します。発行直後に一度だけ平文が表示されます。</p></div>
+          <form onSubmit={(e) => void create(e)} className="grid gap-3 rounded-fu-md border border-fu-line bg-fu-sunken/60 p-4 sm:grid-cols-2 lg:grid-cols-3">
+            <label className="text-xs text-fu-muted">トークン名<input aria-label="APIトークン名" value={name} onChange={(e) => setName(e.target.value)} required maxLength={80} placeholder="例：議事録アシスタント" className={cn(inputClass, 'mt-1 w-full')} /></label>
+            <label className="text-xs text-fu-muted">紐づける利用者<select aria-label="APIトークンの利用者" value={userId} onChange={(e) => setUserId(e.target.value)} className={cn(selectClass, 'mt-1 w-full rounded-fu-sm')}><option value="">自分（管理者）</option>{users?.filter((u) => u.active).map((u) => <option key={u.id} value={u.id}>{u.name}（{u.role}）</option>)}</select></label>
+            <label className="text-xs text-fu-muted">有効日数（1〜365）<input aria-label="APIトークン有効日数" type="number" min={1} max={365} value={days} onChange={(e) => setDays(e.target.value)} className={cn(inputClass, 'mt-1 w-full tabular-nums')} /></label>
+            <div className="sm:col-span-2 lg:col-span-3"><Button type="submit" variant="primary" size="sm" disabled={Boolean(busy)}>{busy === 'create' ? '発行中…' : 'トークンを発行'}</Button></div>
+          </form>
+        </section>
+        <div className="mt-6 border-t border-fu-line pt-5">
+          {!data ? <Loading error={error} /> : data.items.length === 0 ? <Empty>発行されたAPIトークンはありません。</Empty> : (
+            <div className={cn(table.wrap)}><table className={cn(table.table, 'min-w-[760px]')}>
+              <thead><tr className={table.head}><th className={table.th}>名前</th><th className={table.th}>利用者</th><th className={table.th}>末尾</th><th className={table.th}>有効期限</th><th className={table.th}>最終使用</th><th className={table.th}>状態</th><th className={table.th}>操作</th></tr></thead>
+              <tbody>{data.items.map((t) => (
+                <tr key={t.id} className={table.row}>
+                  <td className={cn(table.td, 'font-medium')}>{t.name}</td><td className={table.td}>{t.user_name}</td><td className={cn(table.td, 'font-mono text-xs')}>…{t.token_prefix}</td>
+                  <td className={cn(table.td, 'whitespace-nowrap text-xs tabular-nums')}>{when(t.expires_at)}</td><td className={cn(table.td, 'whitespace-nowrap text-xs tabular-nums')}>{t.last_used_at ? when(t.last_used_at) : '未使用'}</td>
+                  <td className={table.td}><Badge tone={t.active ? 'green' : t.revoked_at ? 'red' : 'yellow'}>{t.active ? '有効' : t.revoked_at ? '失効済み' : '期限切れ'}</Badge></td>
+                  <td className={table.td}>{!t.revoked_at && <Button size="sm" variant="outline" onClick={() => void revoke(t)}>失効</Button>}</td>
+                </tr>
+              ))}</tbody>
+            </table></div>
+          )}
+        </div>
+      </SettingsBody>
     </section>
   );
 }
@@ -361,37 +524,26 @@ function ScimSettingsPanel({ changed, say }: { changed: () => void; say: (m: str
     catch (x) { say((x as Error).message, true); } finally { setBusy(false); }
   };
   return (
-    <section className={cn(cardClass, 'p-5')}>
-      <h2 className="text-base font-medium tracking-[-0.01em]">SCIMグループのロール同期</h2>
-      <p className="mt-1 text-[13px] text-fu-muted">IdPのSCIMグループをRockの営業ロールへ反映するかを設定します。既定は無効で、グループを作成・更新してもグループ情報にロール名が記録されるだけで、利用者のロールは変わりません。対応付けは「SCIMグループのdisplayName＝管理者以外のロール名（例：東日本担当）」の完全一致です。管理者ロールは同期対象外です。競合時は変更せず監査ログを残します。</p>
-      <Stale error={error} />
-      {data && (
-        <>
-          <div className="mt-3 flex flex-wrap items-center gap-3 rounded-fu-md border border-fu-line bg-fu-sunken p-3">
-            <label className="flex items-center gap-2 text-sm font-medium"><input type="checkbox" checked={data.roleSyncEnabled} disabled={busy} onChange={(e) => void toggle(e.target.checked)} />SCIMグループのメンバーシップをロールへ同期する</label>
-            <Badge tone={data.roleSyncEnabled ? 'green' : 'plain'}>{data.roleSyncEnabled ? '有効' : '無効（既定）'}</Badge>
-            <span className="text-xs text-fu-muted">{data.updatedAt ? when(data.updatedAt) + 'に' + (data.updatedBy ?? '管理者') + 'が更新' : '未設定'}</span>
-          </div>
-          <div className="mt-3 grid gap-3 md:grid-cols-2">
-            <div><p className="text-xs font-medium text-fu-muted">対応付けられるRockのロール（管理者以外）</p><div className="mt-1 flex flex-wrap gap-1">{data.roles.map((r) => <Badge key={r.id} tone="plain">{r.name}</Badge>)}</div></div>
-            <div><p className="text-xs font-medium text-fu-muted">現在ロール名と一致しているSCIMグループ</p><p className="mt-1 text-xs text-fu-muted">{data.linkedGroups.length ? data.linkedGroups.map((g) => g.display_name).join('、') : 'なし'}</p></div>
-          </div>
-        </>
-      )}
+    <section className="min-w-0">
+      <SettingsHeader icon={Link2} title="SCIMグループのロール同期" description="IdPのSCIMグループをRockの営業ロールへ反映するかを設定します。既定は無効で、グループを作成・更新してもグループ情報にロール名が記録されるだけで、利用者のロールは変わりません。対応付けは「SCIMグループのdisplayName＝管理者以外のロール名（例：東日本担当）」の完全一致です。管理者ロールは同期対象外です。競合時は変更せず監査ログを残します。" />
+      <SettingsBody>
+        <Stale error={error} />
+        {!data ? <Loading error={error} /> : (
+          <>
+            <div className="flex flex-wrap items-center gap-3 rounded-fu-md border border-fu-line bg-fu-sunken p-4">
+              <label className="flex items-center gap-2 text-sm font-medium"><input type="checkbox" checked={data.roleSyncEnabled} disabled={busy} onChange={(e) => void toggle(e.target.checked)} />SCIMグループのメンバーシップをロールへ同期する</label>
+              <Badge tone={data.roleSyncEnabled ? 'green' : 'plain'}>{data.roleSyncEnabled ? '有効' : '無効（既定）'}</Badge>
+              <span className="text-xs text-fu-muted">{data.updatedAt ? when(data.updatedAt) + 'に' + (data.updatedBy ?? '管理者') + 'が更新' : '未設定'}</span>
+            </div>
+            <div className="mt-5 grid gap-5 border-t border-fu-line pt-5 md:grid-cols-2">
+              <div><p className="text-xs font-medium text-fu-muted">対応付けられるRockのロール（管理者以外）</p><div className="mt-2 flex flex-wrap gap-1.5">{data.roles.map((r) => <Badge key={r.id} tone="plain">{r.name}</Badge>)}</div></div>
+              <div><p className="text-xs font-medium text-fu-muted">現在ロール名と一致しているSCIMグループ</p><p className="mt-2 text-xs leading-5 text-fu-muted">{data.linkedGroups.length ? data.linkedGroups.map((g) => g.display_name).join('、') : 'なし'}</p></div>
+            </div>
+          </>
+        )}
+      </SettingsBody>
     </section>
   );
-}
-
-function AdminPanels({ rev, changed, say }: { rev: number; changed: () => void; say: (m: string, bad?: boolean) => void }) {
-  return (<>
-    <CustomFieldsPanel rev={rev} changed={changed} say={say} />
-    <AuditPanel rev={rev} />
-    <UsersPanel rev={rev} changed={changed} say={say} />
-    <WebhooksPanel say={say} />
-    <RetentionPanel say={say} />
-    <TokensPanel say={say} />
-    <ScimSettingsPanel changed={changed} say={say} />
-  </>);
 }
 
 function CustomFieldsPanel({ rev, changed, say }: { rev: number; changed: () => void; say: (m: string, bad?: boolean) => void }) {
@@ -403,28 +555,27 @@ function CustomFieldsPanel({ rev, changed, say }: { rev: number; changed: () => 
     catch (e) { say((e as Error).message, true); }
   };
   return (
-    <section className={cn(cardClass, 'p-5')}>
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div><h2 className="flex items-center gap-2 text-base font-medium tracking-[-0.01em]"><SlidersHorizontal className="size-4" />カスタム項目</h2><p className="mt-1 text-[13px] text-fu-muted">商談・取引先・担当者・リードに、定義した項目だけを追加できます。キーと種類は作成後に変えられません。無効にしても保存済みの値は残ります。</p></div>
-        <div className="flex gap-2"><Button size="sm" onClick={() => void reload()}><RefreshCw className="size-3.5" />読み直す</Button><Button size="sm" variant="primary" onClick={() => setEdit('new')}>＋ 項目を追加</Button></div>
-      </div>
-      {error && <Stale error={error} />}
-      {!data ? <Loading /> : data.length === 0 ? <div className="mt-4"><Empty>カスタム項目はまだありません。</Empty></div> : (
-        <div className={cn(table.wrap, 'mt-4')}><table className={cn(table.table, 'min-w-[760px]')}>
-          <thead><tr className={table.head}><th className={table.th}>対象</th><th className={table.th}>項目</th><th className={table.th}>キー</th><th className={table.th}>種類</th><th className={table.th}>必須</th><th className={table.th}>状態</th><th className={table.th}>並び</th><th className={table.th}><span className="sr-only">操作</span></th></tr></thead>
-          <tbody>{data.map((d) => (<tr key={d.id} className={table.row}>
-            <td className={table.td}><Badge tone="plain">{OBJECT_LABEL[d.object_type] ?? d.object_type}</Badge></td>
-            <td className={cn(table.td, 'font-medium')}>{d.label}{d.type === 'select' && <p className="mt-0.5 text-xs font-normal text-fu-muted">{d.options.join(' / ')}</p>}</td>
-            <td className={cn(table.td, 'font-mono text-xs text-fu-muted')}>{d.key}</td>
-            <td className={table.td}>{TYPE_LABEL[d.type] ?? d.type}</td>
-            <td className={table.td}>{d.required ? '必須' : '任意'}</td>
-            <td className={table.td}>{d.active ? <Badge tone="green">有効</Badge> : <Badge tone="plain">無効</Badge>}</td>
-            <td className={cn(table.td, 'tabular-nums')}>{d.sort}</td>
-            <td className={cn(table.td, 'text-right whitespace-nowrap')}><Button size="sm" onClick={() => setEdit(d)}>編集</Button> <Button size="sm" onClick={() => void toggle(d)}>{d.active ? '無効化' : '有効化'}</Button></td>
-          </tr>))}</tbody>
-        </table></div>
-      )}
-      {edit && <CustomFieldForm def={edit === 'new' ? null : edit} onClose={() => setEdit(null)} onSaved={async (d, verb) => { setEdit(null); await reload(); changed(); say('カスタム項目「' + (d.label ?? '') + '」を' + verb + 'ました。'); }} />}
+    <section className="min-w-0">
+      <SettingsHeader icon={SlidersHorizontal} title="カスタム項目" description="商談・取引先・担当者・リードに、定義した項目だけを追加できます。キーと種類は作成後に変えられません。無効にしても保存済みの値は残ります。" actions={<><Button size="sm" onClick={() => void reload()}><RefreshCw className="size-3.5" />読み直す</Button><Button size="sm" variant="primary" onClick={() => setEdit('new')}>＋ 項目を追加</Button></>} />
+      <SettingsBody>
+        {error && <Stale error={error} />}
+        {!data ? <Loading /> : data.length === 0 ? <Empty>カスタム項目はまだありません。</Empty> : (
+          <div className={cn(table.wrap)}><table className={cn(table.table, 'min-w-[760px]')}>
+            <thead><tr className={table.head}><th className={table.th}>対象</th><th className={table.th}>項目</th><th className={table.th}>キー</th><th className={table.th}>種類</th><th className={table.th}>必須</th><th className={table.th}>状態</th><th className={table.th}>並び</th><th className={table.th}><span className="sr-only">操作</span></th></tr></thead>
+            <tbody>{data.map((d) => (<tr key={d.id} className={table.row}>
+              <td className={table.td}><Badge tone="plain">{OBJECT_LABEL[d.object_type] ?? d.object_type}</Badge></td>
+              <td className={cn(table.td, 'font-medium')}>{d.label}{d.type === 'select' && <p className="mt-0.5 text-xs font-normal text-fu-muted">{d.options.join(' / ')}</p>}</td>
+              <td className={cn(table.td, 'font-mono text-xs text-fu-muted')}>{d.key}</td>
+              <td className={table.td}>{TYPE_LABEL[d.type] ?? d.type}</td>
+              <td className={table.td}>{d.required ? '必須' : '任意'}</td>
+              <td className={table.td}>{d.active ? <Badge tone="green">有効</Badge> : <Badge tone="plain">無効</Badge>}</td>
+              <td className={cn(table.td, 'tabular-nums')}>{d.sort}</td>
+              <td className={cn(table.td, 'text-right whitespace-nowrap')}><Button size="sm" onClick={() => setEdit(d)}>編集</Button> <Button size="sm" onClick={() => void toggle(d)}>{d.active ? '無効化' : '有効化'}</Button></td>
+            </tr>))}</tbody>
+          </table></div>
+        )}
+        {edit && <CustomFieldForm def={edit === 'new' ? null : edit} onClose={() => setEdit(null)} onSaved={async (d, verb) => { setEdit(null); await reload(); changed(); say('カスタム項目「' + (d.label ?? '') + '」を' + verb + 'ました。'); }} />}
+      </SettingsBody>
     </section>
   );
 }
@@ -467,29 +618,25 @@ function AuditPanel({ rev }: { rev: number }) {
   const { data, error, reload } = useData<AuditRow[]>('/audit?limit=100' + (outcome ? '&outcome=' + outcome : ''));
   useEffect(() => { if (rev) reload(); }, [rev, reload]);
   return (
-    <section className={cn(cardClass, 'p-5')}>
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div><h2 className="flex items-center gap-2 text-base font-medium tracking-[-0.01em]"><ShieldCheck className="size-4" />監査ログ</h2><p className="mt-1 text-[13px] text-fu-muted">更新・拒否・ログイン・取込などを新しい順に最大100件表示します。金額や入力値そのものは記録しません。</p></div>
-        <div className="flex flex-wrap items-center gap-2">
-          <select aria-label="結果で絞り込む" value={outcome} onChange={(e) => setOutcome(e.target.value)} className={selectClass}><option value="">すべての結果</option><option value="success">成功</option><option value="denied">拒否</option><option value="failure">失敗</option></select>
-          <Button size="sm" onClick={() => void reload()}><RefreshCw className="size-3.5" />読み直す</Button>
-        </div>
-      </div>
-      {error && <Stale error={error} />}
-      {!data ? <Loading /> : data.length === 0 ? <div className="mt-4"><Empty>条件に合う監査イベントはありません。</Empty></div> : (
-        <div className={cn(table.wrap, 'mt-4')}><table className={cn(table.table, 'min-w-[820px]')}>
-          <thead><tr className={table.head}><th className={table.th}>時刻</th><th className={table.th}>実行者</th><th className={table.th}>操作</th><th className={table.th}>対象</th><th className={table.th}>結果</th><th className={table.th}>補足</th></tr></thead>
-          <tbody>{data.map((a) => { const o = OUTCOME[a.outcome] ?? { label: a.outcome, tone: 'plain' as const }; const detail = a.detail && Object.keys(a.detail).length ? JSON.stringify(a.detail) : ''; return (
-            <tr key={a.id} className={table.td}>
-              <td className={cn(table.td, 'whitespace-nowrap text-xs text-fu-muted')}>{when(a.occurred_at)}</td>
-              <td className={cn(table.td, 'whitespace-nowrap')}>{a.actor_name ?? (a.actor_label || 'システム')}</td>
-              <td className={cn(table.td, 'font-mono text-xs')}>{a.action}</td>
-              <td className={cn(table.td, 'text-xs text-fu-muted')}>{a.object_type}{a.object_id ? ' ' + a.object_id.slice(0, 8) : ''}</td>
-              <td className={table.td}><Badge tone={o.tone}>{o.label}</Badge></td>
-              <td className={cn(table.td, 'max-w-[300px] break-all font-mono text-[11px] text-fu-muted')}>{detail}</td>
-            </tr>); })}</tbody>
-        </table></div>
-      )}
+    <section className="min-w-0">
+      <SettingsHeader icon={ShieldCheck} title="監査ログ" description="更新・拒否・ログイン・取込などを新しい順に最大100件表示します。金額や入力値そのものは記録しません。" actions={<><select aria-label="結果で絞り込む" value={outcome} onChange={(e) => setOutcome(e.target.value)} className={selectClass}><option value="">すべての結果</option><option value="success">成功</option><option value="denied">拒否</option><option value="failure">失敗</option></select><Button size="sm" onClick={() => void reload()}><RefreshCw className="size-3.5" />読み直す</Button></>} />
+      <SettingsBody>
+        {error && <Stale error={error} />}
+        {!data ? <Loading /> : data.length === 0 ? <Empty>条件に合う監査イベントはありません。</Empty> : (
+          <div className={cn(table.wrap)}><table className={cn(table.table, 'min-w-[820px]')}>
+            <thead><tr className={table.head}><th className={table.th}>時刻</th><th className={table.th}>実行者</th><th className={table.th}>操作</th><th className={table.th}>対象</th><th className={table.th}>結果</th><th className={table.th}>補足</th></tr></thead>
+            <tbody>{data.map((a) => { const o = OUTCOME[a.outcome] ?? { label: a.outcome, tone: 'plain' as const }; const detail = a.detail && Object.keys(a.detail).length ? JSON.stringify(a.detail) : ''; return (
+              <tr key={a.id} className="border-t border-fu-line align-top">
+                <td className={cn(table.td, 'py-2.5 whitespace-nowrap text-xs text-fu-muted')}>{when(a.occurred_at)}</td>
+                <td className={cn(table.td, 'py-2.5 whitespace-nowrap')}>{a.actor_name ?? (a.actor_label || 'システム')}</td>
+                <td className={cn(table.td, 'py-2.5 font-mono text-xs')}>{a.action}</td>
+                <td className={cn(table.td, 'py-2.5 text-xs text-fu-muted')}>{a.object_type}{a.object_id ? ' ' + a.object_id.slice(0, 8) : ''}</td>
+                <td className={cn(table.td, 'py-2.5')}><Badge tone={o.tone}>{o.label}</Badge></td>
+                <td className={cn(table.td, 'max-w-[300px] py-2.5 break-all font-mono text-[11px] text-fu-muted')}>{detail}</td>
+              </tr>); })}</tbody>
+          </table></div>
+        )}
+      </SettingsBody>
     </section>
   );
 }
@@ -514,16 +661,13 @@ function UsersPanel({ rev, changed, say }: { rev: number; changed: () => void; s
     finally { setBusy(''); }
   };
   return (
-    <>
-      <section className={cn(cardClass, 'p-5')}>
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div><h2 className="flex items-center gap-2 text-base font-medium tracking-[-0.01em]"><Users className="size-4" />利用者とロール</h2><p className="mt-1 text-[13px] text-fu-muted">利用者の追加・氏名・役職・ロール・有効/無効を管理者が変更できます。ロール変更や無効化ではセッションを失効し、自分自身と最後の管理者は変更できません。</p></div>
-          <div className="flex gap-2"><Button size="sm" onClick={() => { void reload(); void roles.reload(); }}><RefreshCw className="size-3.5" />読み直す</Button><Button size="sm" variant="primary" onClick={() => setEdit('new')}><UserPlus className="size-3.5" />利用者を追加</Button></div>
-        </div>
+    <section className="min-w-0">
+      <SettingsHeader icon={Users} title="利用者とロール" description="利用者の追加・氏名・役職・ロール・有効/無効を管理者が変更できます。ロール変更や無効化ではセッションを失効し、自分自身と最後の管理者は変更できません。" actions={<><Button size="sm" onClick={() => { void reload(); void roles.reload(); }}><RefreshCw className="size-3.5" />読み直す</Button><Button size="sm" variant="primary" onClick={() => setEdit('new')}><UserPlus className="size-3.5" />利用者を追加</Button></>} />
+      <SettingsBody>
         {error && <Stale error={error} />}
         {roles.error && <Stale error={roles.error} />}
         {!data ? <Loading /> : (
-          <div className={cn(table.wrap, 'mt-4')}><table className={cn(table.table, 'min-w-[760px]')}>
+          <div className={cn(table.wrap)}><table className={cn(table.table, 'min-w-[760px]')}>
             <thead><tr className={table.head}><th className={table.th}>氏名</th><th className={table.th}>役職</th><th className={table.th}>ロール</th><th className={table.th}>メール</th><th className={table.th}>状態</th><th className={table.th}><span className="sr-only">操作</span></th></tr></thead>
             <tbody>{data.map((u) => (<tr key={u.id} className={table.row}>
               <td className={cn(table.td, 'font-medium')}>{u.name}{u.is_admin && <span className="ml-2"><Badge tone="blue">管理者</Badge></span>}</td>
@@ -536,9 +680,8 @@ function UsersPanel({ rev, changed, say }: { rev: number; changed: () => void; s
           </table></div>
         )}
         {edit && roles.data && <OrgUserForm user={edit === 'new' ? null : edit} roles={roles.data} onClose={() => setEdit(null)} onSaved={async (u, verb) => { setEdit(null); await Promise.all([reload(), roles.reload()]); changed(); say('利用者「' + u.name + '」を' + verb + 'ました。'); }} />}
-      </section>
-      {data && <HandoverPanel users={data} onDone={async (summary) => { await reload(); changed(); say(summary); }} />}
-    </>
+      </SettingsBody>
+    </section>
   );
 }
 
@@ -580,6 +723,20 @@ function OrgUserForm({ user, roles, onClose, onSaved }: { user: OrgUser | null; 
   );
 }
 
+function HandoverPage({ rev, changed, say }: { rev: number; changed: () => void; say: (m: string, bad?: boolean) => void }) {
+  const { data: users, error, reload } = useData<OrgUser[]>('/admin/org/users');
+  useEffect(() => { if (rev) reload(); }, [rev, reload]);
+  return (
+    <section className="min-w-0">
+      <SettingsHeader icon={ArrowRightLeft} title="担当の一括移管" description="異動・退職時に、移管元の担当者から進行中の商談・取引先・担当者・リードと未完了タスクを、指定した有効な利用者へまとめて移します。受注・失注済みの商談は過去実績として残すため既定では移しません。実行前に件数を確認できます（プレビューは変更しません）。" />
+      <SettingsBody>
+        <Stale error={error} />
+        {!users ? <Loading error={error} /> : <HandoverPanel users={users} onDone={async (summary) => { await reload(); changed(); say(summary); }} />}
+      </SettingsBody>
+    </section>
+  );
+}
+
 function HandoverPanel({ users, onDone }: { users: OrgUser[]; onDone: (summary: string) => void | Promise<void> }) {
   const [fromUserId, setFrom] = useState(''); const [toUserId, setTo] = useState('');
   const [selected, setSelected] = useState<Record<keyof HandoverCounts, boolean>>({ deals: true, accounts: true, contacts: true, leads: true, tasks: true });
@@ -605,19 +762,21 @@ function HandoverPanel({ users, onDone }: { users: OrgUser[]; onDone: (summary: 
     finally { setBusy(''); }
   };
   return (
-    <section className={cn(cardClass, 'p-5')}>
-      <h2 className="flex items-center gap-2 text-base font-medium tracking-[-0.01em]"><ArrowRightLeft className="size-4" />担当の一括移管（異動・退職時）</h2>
-      <p className="mt-1 text-[13px] text-fu-muted">移管元の担当者から、進行中の商談・取引先・担当者・リードと未完了タスクを、指定した有効な利用者へまとめて移します。受注・失注済みの商談は過去実績として残すため既定では移しません。実行前に件数を確認できます（プレビューは変更しません）。</p>
-      <div className="mt-4 grid gap-4 sm:grid-cols-2">
+    <div className="max-w-3xl">
+      <div className="grid gap-4 sm:grid-cols-2">
         <Field label="移管元">{(p) => <select {...p} value={fromUserId} onChange={(e) => { setFrom(e.target.value); reset(); }} className={inputClass}><option value="">選択してください</option>{users.map((u) => <option key={u.id} value={u.id}>{u.name}{u.active ? '' : '（無効）'}</option>)}</select>}</Field>
         <Field label="移管先（有効な利用者）">{(p) => <select {...p} value={toUserId} onChange={(e) => { setTo(e.target.value); reset(); }} className={inputClass}><option value="">選択してください</option>{users.filter((u) => u.active).map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}</select>}</Field>
       </div>
-      <fieldset className="mt-4"><legend className="text-xs font-medium text-fu-muted">移管するもの</legend><div className="mt-2 flex flex-wrap gap-4">{HANDOVER_RESOURCES.map((r) => <label key={r.id} className="flex items-center gap-2 text-sm"><input type="checkbox" checked={selected[r.id]} onChange={(e) => { setSelected((s) => ({ ...s, [r.id]: e.target.checked })); reset(); }} />{r.label}</label>)}</div><label className="mt-3 flex items-center gap-2 text-xs text-fu-muted"><input type="checkbox" checked={includeClosed} onChange={(e) => { setIncludeClosed(e.target.checked); reset(); }} />受注・失注済みの商談も移す（過去の受注実績が後任に移ります）</label></fieldset>
+      <fieldset className="mt-5 rounded-fu-md border border-fu-line bg-fu-sunken/60 p-4">
+        <legend className="px-1 text-xs font-medium text-fu-muted">移管するもの</legend>
+        <div className="flex flex-wrap gap-x-4 gap-y-2">{HANDOVER_RESOURCES.map((r) => <label key={r.id} className="flex items-center gap-2 text-sm"><input type="checkbox" checked={selected[r.id]} onChange={(e) => { setSelected((s) => ({ ...s, [r.id]: e.target.checked })); reset(); }} />{r.label}</label>)}</div>
+        <label className="mt-3 flex items-center gap-2 text-xs text-fu-muted"><input type="checkbox" checked={includeClosed} onChange={(e) => { setIncludeClosed(e.target.checked); reset(); }} />受注・失注済みの商談も移す（過去の受注実績が後任に移ります）</label>
+      </fieldset>
       {error && <p role="alert" className="mt-3 rounded-fu-md bg-fu-negative-soft px-3 py-2 text-xs text-fu-negative-text">{error}</p>}
       <div className="mt-4 flex flex-wrap items-center gap-2">
         <Button size="sm" disabled={Boolean(busy) || !fromUserId || !toUserId || resources.length === 0} onClick={() => void runPreview()}>{busy === 'preview' ? '確認中…' : '件数を確認'}</Button>
         {preview && <><span className="text-[13px] text-fu-body">{HANDOVER_RESOURCES.filter((r) => preview.resources.includes(r.id)).map((r) => r.label + ' ' + preview.counts[r.id] + '件').join(' / ')}</span><Button size="sm" variant="primary" disabled={Boolean(busy)} onClick={() => void execute()}>{busy === 'execute' ? '移管中…' : 'この内容で移管する'}</Button></>}
       </div>
-    </section>
+    </div>
   );
 }

@@ -30,7 +30,7 @@ const PAGES = {
   quotes: { label: '見積', icon: Receipt, note: '明細から見積を作成。値引きが基準を超えると上長の承認が必要です' },
   forecast: { label: '予測', icon: LineChart, note: '確率で加重した見込みと、過去の予測スナップショット' },
   insights: { label: '分析・レビュー', icon: BarChart3, note: '週次の案件レビュー、転換・失注・滞留レポート、予測差分' },
-  settings: { label: '設定・管理', icon: SettingsIcon, note: 'カスタム項目、監査ログ、利用者、CSVの入出力' },
+  settings: { label: '設定・管理', icon: SettingsIcon, note: '営業プロセス・データ連携・組織と監査の設定' },
 } satisfies Record<string, { label: string; icon: LucideIcon; note: string }>;
 export type PageId = keyof typeof PAGES;
 export type ViewProps = { me: Me; owner: string; setOwner: (id: string) => void; open: (id: string) => void; go: (p: PageId) => void; rev: number; changed: () => void; say: (m: string, bad?: boolean) => void };

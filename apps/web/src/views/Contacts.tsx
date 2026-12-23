@@ -30,7 +30,7 @@ export function Contacts({ me, rev, changed, say, open }: ViewProps) {
   if (q) params.set('q', q);
   if (accountId) params.set('accountId', accountId);
   const query = params.toString();
-  const { data, error, reload } = useData<Contact[]>(`/contacts${query ? `?${query}` : ''}`);
+  const { data, error, reload } = useData<Contact[]>(`/contacts${query ? `?${query}` : ''}`, { preserveData: true });
   const { data: accounts } = useData<Account[]>('/accounts');
   useEffect(() => { if (rev) reload(); }, [rev, reload]);
 

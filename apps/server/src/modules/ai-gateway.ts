@@ -7,6 +7,7 @@ import { recordAudit, recordDenied, type AuditEntry } from '../audit.ts';
 import { readJson } from '../http.ts';
 import { only } from '../validation.ts';
 import { isProduction } from '../runtime-config.ts';
+import { isLoopbackHostname, isPrivateHostname } from '../host-policy.ts';
 
 // Admin-only LiteLLM gateway settings. Rock stores only the tenant's gateway URL, encrypted admin key and optional
 // monthly budget; models, virtual keys and spend logs live in LiteLLM (or the bundled local compatible API).
@@ -48,20 +49,6 @@ function decryptSecret(blob: string): string {
   } catch (e) { if (e instanceof HttpError) throw e; throw new HttpError(500, '保存された管理者キーを復号できませんでした。暗号化キーの設定を確認してください。'); }
 }
 
-function isLoopbackHostname(hostname: string): boolean {
-  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
-  return h === 'localhost' || h === '::1' || /^127\.(\d{1,3}\.){2}\d{1,3}$/.test(h);
-}
-function isPrivateHostname(hostname: string): boolean {
-  let h = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
-  if (h.startsWith('::ffff:')) h = h.slice(7);
-  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) return true;
-  if (h === '::1' || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80')) return true;
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
-  if (!m) return false;
-  const [a, b] = [Number(m[1]), Number(m[2])];
-  return a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
-}
 function gatewayAllowedHosts(): string[] {
   return (process.env.ROCK_AI_ALLOWED_HOSTS ?? '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
 }
@@ -204,7 +191,7 @@ function normalizeKey(k: Record<string, any>, fallbackToken: string): KeyRow | n
   };
 }
 
-async function loadKeys(config: GatewayConfig): Promise<KeyRow[]> {
+async function loadKeys(config: GatewayConfig): Promise<{ keys: KeyRow[]; truncated: boolean; limit: number }> {
   const out: KeyRow[] = []; let page = 1; let totalPages = 1;
   while (page <= totalPages && page <= MAX_KEY_PAGES) {
     const payload = await remoteFetch<{ keys?: unknown[]; total_pages?: number; total_count?: number }>(config, 'GET', '/key/list?return_full_object=true&page=' + page + '&size=' + KEY_PAGE_SIZE);
@@ -218,30 +205,33 @@ async function loadKeys(config: GatewayConfig): Promise<KeyRow[]> {
     if (raw.length === 0) break;
     page += 1;
   }
-  return out.sort((a, b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? ''));
-}
-
-function emptyUsage(monthlyBudgetUsd: number | null) {
-  const now = new Date(); const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
-  return { periodStart: start, periodEnd: now.toISOString(), totalSpendUsd: 0, totalRequests: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0, monthlyBudgetUsd, budgetRemainingUsd: monthlyBudgetUsd === null ? null : round(monthlyBudgetUsd, 4), budgetUsedPct: monthlyBudgetUsd === null ? null : 0, overBudget: false, truncated: false, logLimit: MAX_USAGE_LOGS, byModel: [] as { model: string; requests: number; spendUsd: number; tokens: number }[], byKey: [] as { token: string; alias: string; requests: number; spendUsd: number; tokens: number }[], logs: [] as UsageLogRow[] };
+  return { keys: out.sort((a, b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? '')), truncated: totalPages > MAX_KEY_PAGES, limit: MAX_KEY_PAGES * KEY_PAGE_SIZE };
 }
 
 const MAX_USAGE_LOGS = 2000;
 const USAGE_PAGE_SIZE = 100;
 
+function emptyUsage(monthlyBudgetUsd: number | null) {
+  const now = new Date(); const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
+  return { periodStart: start, periodEnd: now.toISOString(), totalSpendUsd: 0, totalRequests: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0, monthlyBudgetUsd, budgetRemainingUsd: monthlyBudgetUsd === null ? null : round(monthlyBudgetUsd, 4), budgetUsedPct: monthlyBudgetUsd === null ? null : 0, overBudget: false, truncated: false, logLimit: MAX_USAGE_LOGS, budgetReliable: true, requestsCapped: false, byModel: [] as { model: string; requests: number; spendUsd: number; tokens: number }[], byKey: [] as { token: string; alias: string; requests: number; spendUsd: number; tokens: number }[], logs: [] as UsageLogRow[] };
+}
+
 /**
  * Reads this month's individual usage rows from LiteLLM's paginated /spend/logs/v2 contract.
- * The legacy /spend/logs endpoint returns daily summaries by default and is not used here.
+ * When the log limit truncates the detail rows, the legacy /spend/logs daily summary (default summarize=true)
+ * supplies authoritative spend totals for budget detection; token/request breakdown remains partial.
  */
 async function loadUsage(config: GatewayConfig, keys: KeyRow[]) {
   const now = new Date(); const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
   const fmtUtc = (d: Date) => d.toISOString().slice(0, 19).replace('T', ' ');
   const startParam = fmtUtc(monthStart); const endParam = fmtUtc(new Date(now.getTime() + 1000));
-  const rawLogs: unknown[] = []; let page = 1; let totalPages = 1; let upstreamTotal = 0; let truncated = false;
+  const monthStartDate = monthStart.toISOString().slice(0, 10); const todayDate = now.toISOString().slice(0, 10);
+  const rawLogs: unknown[] = []; let page = 1; let totalPages = 1; let upstreamTotal = 0; let truncated = false; let requestsCapped = false;
   while (page <= totalPages && page <= MAX_USAGE_LOGS / USAGE_PAGE_SIZE) {
     const payload = await remoteFetch<any>(config, 'GET', '/spend/logs/v2?start_date=' + encodeURIComponent(startParam) + '&end_date=' + encodeURIComponent(endParam) + '&page=' + page + '&page_size=' + USAGE_PAGE_SIZE + '&sort_by=startTime&sort_order=desc');
     if (Array.isArray(payload?.data)) {
       rawLogs.push(...payload.data); upstreamTotal = Math.max(0, Math.round(numberOr0(payload.total)));
+      if (payload.total_is_capped === true || payload.totalIsCapped === true) requestsCapped = true;
       totalPages = payload.total_pages !== undefined ? Math.max(0, Math.round(numberOr0(payload.total_pages))) : Math.ceil(upstreamTotal / USAGE_PAGE_SIZE);
     } else if (Array.isArray(payload)) {
       rawLogs.push(...payload); upstreamTotal = rawLogs.length; totalPages = 1;
@@ -253,7 +243,8 @@ async function loadUsage(config: GatewayConfig, keys: KeyRow[]) {
   }
   if (totalPages > page - 1 || rawLogs.length < upstreamTotal) truncated = true;
   const aliasByToken = new Map(keys.map((k) => [k.token, k.alias]));
-  const logs: UsageLogRow[] = [];
+  // Pages are fetched newest-first; logs written during fetching can shift page boundaries and repeat a row. Deduplicate by request id.
+  const seen = new Map<string, UsageLogRow>();
   for (const item of rawLogs) {
     if (!item || typeof item !== 'object') continue; const l = item as Record<string, any>;
     const createdAt = isoOrNull(l.startTime ?? l.start_time ?? l.createdAt ?? l.created_at) ?? new Date().toISOString();
@@ -261,21 +252,50 @@ async function loadUsage(config: GatewayConfig, keys: KeyRow[]) {
     const prompt = Math.max(0, Math.round(numberOr0(l.prompt_tokens ?? l.promptTokens))); const completion = Math.max(0, Math.round(numberOr0(l.completion_tokens ?? l.completionTokens)));
     const tokens = Math.max(0, Math.round(numberOr0(l.total_tokens ?? l.totalTokens ?? prompt + completion)));
     const keyToken = String(l.api_key ?? l.key_token ?? l.token ?? ''); const spend = round(Math.max(0, numberOr0(l.spend ?? l.spend_usd)));
-    logs.push({ id: String(l.request_id ?? l.requestId ?? l.id ?? createdAt + ':' + logs.length), createdAt, model: String(l.model ?? l.model_name ?? 'unknown'), keyToken, keyAlias: keyToken ? (aliasByToken.get(keyToken) ?? '…' + keyToken.slice(-6)) : '管理者', spendUsd: spend, promptTokens: prompt, completionTokens: completion, tokens });
+    const model = String(l.model ?? l.model_name ?? 'unknown');
+    const rawId = l.request_id ?? l.requestId ?? l.id;
+    const id = rawId !== undefined && rawId !== null && String(rawId) !== '' ? String(rawId) : [createdAt, keyToken, model, prompt, completion, spend].join(':');
+    if (seen.has(id)) continue;
+    seen.set(id, { id, createdAt, model, keyToken, keyAlias: keyToken ? (aliasByToken.get(keyToken) ?? '…' + keyToken.slice(-6)) : '管理者', spendUsd: spend, promptTokens: prompt, completionTokens: completion, tokens });
   }
-  logs.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  const totalSpendUsd = round(logs.reduce((a, l) => a + l.spendUsd, 0));
+  const logs = [...seen.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   const byModelMap = new Map<string, { model: string; requests: number; spendUsd: number; tokens: number }>(); const byKeyMap = new Map<string, { token: string; alias: string; requests: number; spendUsd: number; tokens: number }>();
   for (const l of logs) {
     const m = byModelMap.get(l.model) ?? { model: l.model, requests: 0, spendUsd: 0, tokens: 0 }; m.requests += 1; m.spendUsd = round(m.spendUsd + l.spendUsd); m.tokens += l.tokens; byModelMap.set(l.model, m);
     const k = byKeyMap.get(l.keyToken) ?? { token: l.keyToken, alias: l.keyAlias, requests: 0, spendUsd: 0, tokens: 0 }; k.requests += 1; k.spendUsd = round(k.spendUsd + l.spendUsd); k.tokens += l.tokens; byKeyMap.set(l.keyToken, k);
   }
+  let totalSpendUsd = round(logs.reduce((a, l) => a + l.spendUsd, 0));
+  let budgetReliable = true;
+  if (truncated) {
+    try {
+      // LiteLLM v1 with both dates returns daily aggregate rows by default; unlike v2 it is not capped by recent log rows.
+      const summary = await remoteFetch<any>(config, 'GET', '/spend/logs?start_date=' + monthStartDate + '&end_date=' + todayDate);
+      const rows = Array.isArray(summary) ? summary : Array.isArray(summary?.data) ? summary.data : null;
+      if (!rows) throw new HttpError(502, 'LiteLLMの日別利用集計の形式が正しくありません。');
+      let summarySpend = 0; const modelSpend = new Map<string, number>(); const keySpend = new Map<string, number>();
+      for (const item of rows) {
+        if (!item || typeof item !== 'object') continue; const r = item as Record<string, any>;
+        summarySpend += Math.max(0, numberOr0(r.spend));
+        if (r.models && typeof r.models === 'object') for (const [model, value] of Object.entries(r.models)) { const n = Math.max(0, numberOr0(value)); if (n > 0) modelSpend.set(model, (modelSpend.get(model) ?? 0) + n); }
+        for (const [k, v] of Object.entries(r)) {
+          if (k === 'startTime' || k === 'spend' || k === 'users' || k === 'models') continue;
+          const n = Math.max(0, numberOr0(v)); if (n > 0) keySpend.set(k, (keySpend.get(k) ?? 0) + n);
+        }
+      }
+      totalSpendUsd = round(summarySpend);
+      for (const [model, spend] of modelSpend) { const entry = byModelMap.get(model) ?? { model, requests: 0, spendUsd: 0, tokens: 0 }; entry.spendUsd = round(spend); byModelMap.set(model, entry); }
+      for (const [token, spend] of keySpend) { const entry = byKeyMap.get(token) ?? { token, alias: aliasByToken.get(token) ?? '…' + token.slice(-6), requests: 0, spendUsd: 0, tokens: 0 }; entry.spendUsd = round(spend); byKeyMap.set(token, entry); }
+    } catch { budgetReliable = false; }
+  }
   const budget = config.monthlyBudgetUsd;
   return {
     periodStart: monthStart.toISOString(), periodEnd: now.toISOString(), totalSpendUsd, totalRequests: truncated ? upstreamTotal : logs.length,
     promptTokens: logs.reduce((a, l) => a + l.promptTokens, 0), completionTokens: logs.reduce((a, l) => a + l.completionTokens, 0), totalTokens: logs.reduce((a, l) => a + l.tokens, 0),
-    monthlyBudgetUsd: budget, budgetRemainingUsd: budget === null ? null : round(budget - totalSpendUsd, 4), budgetUsedPct: budget === null ? null : budget === 0 ? (totalSpendUsd > 0 ? 100 : 0) : round((totalSpendUsd / budget) * 100, 4), overBudget: budget !== null && totalSpendUsd > budget,
-    truncated, logLimit: MAX_USAGE_LOGS,
+    monthlyBudgetUsd: budget,
+    budgetRemainingUsd: budget === null || !budgetReliable ? null : round(budget - totalSpendUsd, 4),
+    budgetUsedPct: budget === null || !budgetReliable ? null : budget === 0 ? (totalSpendUsd > 0 ? 100 : 0) : round((totalSpendUsd / budget) * 100, 4),
+    overBudget: budget !== null && budgetReliable && totalSpendUsd > budget,
+    truncated, logLimit: MAX_USAGE_LOGS, budgetReliable, requestsCapped,
     byModel: [...byModelMap.values()].sort((a, b) => b.spendUsd - a.spendUsd), byKey: [...byKeyMap.values()].sort((a, b) => b.spendUsd - a.spendUsd), logs: logs.slice(0, 50),
   };
 }
@@ -297,11 +317,11 @@ async function buildOverview(db: Db, ctx: Ctx) {
   const checkedAt = new Date().toISOString();
   const budgets = config?.monthlyBudgetUsd ?? null;
   if (!row || !config) {
-    return { configured: false, settings: { baseUrl: '', hasAdminKey: false, adminKeyLast4: null, monthlyBudgetUsd: null, updatedAt: null, updatedBy: null }, connection: { connected: false, latencyMs: null, error: null, checkedAt }, models: [] as ModelRow[], keys: [] as KeyRow[], usage: emptyUsage(null), errors: {} as Record<string, string> };
+    return { configured: false, settings: { baseUrl: '', hasAdminKey: false, adminKeyLast4: null, monthlyBudgetUsd: null, updatedAt: null, updatedBy: null }, connection: { connected: false, latencyMs: null, error: null, checkedAt }, models: [] as ModelRow[], keys: [] as KeyRow[], keysTruncated: false, keyLimit: KEY_PAGE_SIZE * MAX_KEY_PAGES, usage: emptyUsage(null), errors: {} as Record<string, string> };
   }
   const settings = settingsView(row); const errors: Record<string, string> = {};
   if (adminKeyError) {
-    return { configured: true, settings, connection: { connected: false, latencyMs: null, error: adminKeyError + ' 接続設定から管理者キーを再入力して保存してください。', checkedAt }, models: [], keys: [], usage: emptyUsage(budgets), errors };
+    return { configured: true, settings, connection: { connected: false, latencyMs: null, error: adminKeyError + ' 接続設定から管理者キーを再入力して保存してください。', checkedAt }, models: [], keys: [], keysTruncated: false, keyLimit: KEY_PAGE_SIZE * MAX_KEY_PAGES, usage: emptyUsage(budgets), errors };
   }
   if (!config.adminKey) {
     return { configured: true, settings, connection: { connected: false, latencyMs: null, error: 'LiteLLMの管理者キーが設定されていません。', checkedAt }, models: [], keys: [], usage: emptyUsage(budgets), errors };
@@ -309,13 +329,14 @@ async function buildOverview(db: Db, ctx: Ctx) {
   const [modelsAttempt, keysAttempt] = await Promise.all([tryRun(() => loadModels(config)), tryRun(() => loadKeys(config))]);
   if (!modelsAttempt.ok) errors.models = modelsAttempt.error;
   if (!keysAttempt.ok) errors.keys = keysAttempt.error;
-  const keys = keysAttempt.ok ? keysAttempt.data : [];
+  const keyList = keysAttempt.ok ? keysAttempt.data : { keys: [] as KeyRow[], truncated: false, limit: KEY_PAGE_SIZE * MAX_KEY_PAGES };
+  const keys = keyList.keys;
   const usageAttempt = await tryRun(() => loadUsage(config, keys));
   if (!usageAttempt.ok) errors.usage = usageAttempt.error;
   return {
     configured: true, settings,
     connection: { connected: modelsAttempt.ok, latencyMs: modelsAttempt.ms, error: modelsAttempt.ok ? null : modelsAttempt.error, checkedAt },
-    models: modelsAttempt.ok ? modelsAttempt.data : [], keys, usage: usageAttempt.ok ? usageAttempt.data : emptyUsage(budgets), errors,
+    models: modelsAttempt.ok ? modelsAttempt.data : [], keys, keysTruncated: keyList.truncated, keyLimit: keyList.limit, usage: usageAttempt.ok ? usageAttempt.data : emptyUsage(budgets), errors,
   };
 }
 
@@ -401,7 +422,9 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
     let created: Record<string, unknown>;
     try { created = await remoteFetch<Record<string, unknown>>(config, 'POST', '/key/generate', payload); }
     catch (e) {
-      await bestEffortAudit(db, ctx, { action: 'ai_gateway.key_create_failed', objectType: 'ai_gateway_key', objectId: alias, outcome: 'failure', detail: { ...auditBase, reason: e instanceof Error ? e.message : 'unknown' } });
+      const unknown = e instanceof HttpError && e.status === 504;
+      await bestEffortAudit(db, ctx, { action: unknown ? 'ai_gateway.key_create_result_unknown' : 'ai_gateway.key_create_failed', objectType: 'ai_gateway_key', objectId: alias, outcome: 'failure', detail: { ...auditBase, reason: unknown ? 'timeout_result_unknown' : e instanceof Error ? e.message : 'unknown' } });
+      if (unknown) throw new HttpError(504, 'LiteLLMへの接続がタイムアウトしました。キーが発行済みの可能性があるため、「状態を更新」してキー一覧を確認してください。');
       throw e;
     }
     const rawKey = typeof created.key === 'string' ? created.key : '';
@@ -437,8 +460,9 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
       const deletedKeys = Array.isArray(deleted?.deleted_keys) ? deleted.deleted_keys : null;
       if (deletedCount === 0 || (deletedKeys !== null && !deletedKeys.includes(token))) throw new HttpError(404, '指定されたAPIキーが見つかりませんでした。');
     } catch (e) {
-      const mapped = e instanceof HttpError && e.status === 404 ? new HttpError(404, '指定されたAPIキーが見つかりませんでした。') : e;
-      await bestEffortAudit(db, ctx, { action: 'ai_gateway.key_revoke_failed', ...auditMeta, outcome: 'failure', detail: { ...auditMeta.detail, reason: mapped instanceof Error ? mapped.message : 'unknown' } });
+      const unknown = e instanceof HttpError && e.status === 504;
+      const mapped = e instanceof HttpError && e.status === 404 ? new HttpError(404, '指定されたAPIキーが見つかりませんでした。') : unknown ? new HttpError(504, 'LiteLLMへの接続がタイムアウトしました。失効が完了したか不明なため、「状態を更新」してキー一覧を確認してください。') : e;
+      await bestEffortAudit(db, ctx, { action: unknown ? 'ai_gateway.key_revoke_result_unknown' : 'ai_gateway.key_revoke_failed', ...auditMeta, outcome: 'failure', detail: { ...auditMeta.detail, reason: unknown ? 'timeout_result_unknown' : mapped instanceof Error ? mapped.message : 'unknown' } });
       throw mapped;
     }
     try {

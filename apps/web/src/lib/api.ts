@@ -41,22 +41,30 @@ export async function api<T>(method: string, path: string, body?: unknown, signa
     if ((e as Error).name === 'AbortError') throw e;
     throw new ApiError(0, 'サーバーにつながりません。起動しているか確かめてください。');
   }
-  const data = await r.json().catch(() => ({ error: 'サーバーの応答を読み取れません。' }));
-  if (!r.ok) throw new ApiError(r.status, data.error);
+  let data: any;
+  try { data = await r.json(); }
+  catch (e) {
+    if ((e as Error).name === 'AbortError' || signal?.aborted) throw e;
+    throw new ApiError(r.status, 'サーバーの応答を読み取れません。');
+  }
+  if (!r.ok) throw new ApiError(r.status, typeof data?.error === 'string' ? data.error : 'サーバーの応答を読み取れません。');
   return data as T;
 }
 
 /** Loads a path, and again every 15s (unless pollMs is null) and when the tab comes back, so a manager's screen follows the reps' updates. */
-export function useData<T>(path: string, options?: { pollMs?: number | null }) {
+export function useData<T>(path: string, options?: { pollMs?: number | null; preserveData?: boolean }) {
   const pollMs = options?.pollMs === undefined ? 15_000 : options.pollMs;
+  const preserveData = options?.preserveData === true;
   const [state, set] = useState<{ data?: T; error?: string }>({});
   const [n, bump] = useState(0);
   const reload = useCallback(() => bump((x) => x + 1), []);
-  // Clear data whenever the requested resource changes so a previous list's rows/actions can never flash under a new path.
-  useEffect(() => { set({}); }, [path]);
+  // Clear data when switching lists/archives so a previous list's rows/actions never flash under a new path.
+  // Live filters (search, month, status) opt into preserveData so their controls and tables stay usable while loading.
+  useEffect(() => { set((prev) => preserveData && prev.data !== undefined ? { data: prev.data } : {}); }, [path, preserveData]);
   useEffect(() => {
     const ac = new AbortController();
-    const load = () => api<T>('GET', path, undefined, ac.signal).then((data) => set({ data }), (e) => { if (e.name !== 'AbortError') set((s) => ({ ...s, error: e.message })); });
+    // Ignore both rejected and late-resolving requests from an effect that has already been cleaned up.
+    const load = () => api<T>('GET', path, undefined, ac.signal).then((data) => { if (!ac.signal.aborted) set({ data }); }, (e) => { if (!ac.signal.aborted && e.name !== 'AbortError') set((s) => ({ ...s, error: e.message })); });
     void load();
     let t: ReturnType<typeof setInterval> | undefined;
     const seen = () => { if (!document.hidden) void load(); };

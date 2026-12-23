@@ -31,6 +31,8 @@ Rock を「1顧客1環境」の独立クラウド環境で限定パイロット�
 | `ROCK_SESSION_COOKIE_SECURE` | 未設定（HTTPSなら true）または `true`。`false` は起動拒否 |
 | `ROCK_TIMELINE_CURSOR_SECRET` | 32文字以上のランダム秘密値 |
 | `ROCK_AI_ENCRYPTION_KEY` | 16文字以上のランダム秘密値。AIゲートウェイのLiteLLM管理者キーをAES-256-GCMで暗号化する鍵。本番は必須（未設定・16文字未満は起動拒否）。変更すると保存済み管理者キーは復号不能になるため、変更後は設定画面で再入力する |
+| `ROCK_AI_ALLOWED_HOSTS` | 本番でAIゲートウェイの接続先として許可する内部ホストのカンマ区切りリスト（ホスト名またはhost:port、例: `litellm.internal:4000,10.0.0.5`）。単一ラベル名・プライベートIP・`.internal` 等は既定で拒否されるため、同じホスト上のLiteLLM等へ接続する本番構成では明示が必要。開発環境では不要 |
+| `ROCK_AI_REMOTE_TIMEOUT_MS` | 任意。AIゲートウェイの上流タイムアウト（ミリ秒、100〜30,000、既定8,000）。通常は変更不要 |
 | `ROCK_OIDC_*` または `ROCK_SAML_*` | いずれか一方以上。設定項目は [docs/identity.md](</Users/jp.infra/Dev/Rock/docs/identity.md>) を参照 |
 | `ROCK_HOST` / `PORT` | 例: `0.0.0.0` / `8790`。TLS終端プロキシの背後に置き、DBポートは公開しない |
 | `ROCK_SCIM_TOKENS` など | SCIM を使う場合のみ。必要最小限のトークンとロールを設定 |

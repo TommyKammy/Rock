@@ -219,6 +219,12 @@ test('H1/M2: production ROCK_ENV alone blocks the fallback key, decrypt failure 
     const noAllow = await call(USER.director, 'PUT', '/ai-gateway/settings', { baseUrl: 'https://litellm.internal:4000', adminKey: ADMIN_KEY, monthlyBudgetUsd: 2.5 });
     assert.equal(noAllow.status, 422); assert.match(noAllow.body.error, /ROCK_AI_ALLOWED_HOSTS/);
     assert.equal((await call(USER.director, 'PUT', '/ai-gateway/settings', { baseUrl: 'http://litellm.internal:4000', adminKey: ADMIN_KEY })).status, 422, 'plain HTTP is limited to loopback');
+    for (const privateUrl of ['https://[::ffff:10.0.0.1]:4000', 'https://litellm:4000', 'https://169.254.169.254:4000']) {
+      const r = await call(USER.director, 'PUT', '/ai-gateway/settings', { baseUrl: privateUrl, adminKey: ADMIN_KEY, monthlyBudgetUsd: 2.5 });
+      assert.equal(r.status, 422, privateUrl + ' -> ' + r.status); assert.match(r.body.error, /ROCK_AI_ALLOWED_HOSTS/);
+    }
+    const fcDomain = await ok(USER.director, 'PUT', '/ai-gateway/settings', { baseUrl: 'https://fc-corp.example:4000', adminKey: ADMIN_KEY, monthlyBudgetUsd: 2.5 });
+    assert.equal(fcDomain.settings.baseUrl, 'https://fc-corp.example:4000', 'a public domain starting with fc is not mistaken for a private IPv6 address');
     process.env.ROCK_AI_ALLOWED_HOSTS = '127.0.0.1,litellm.internal';
     const allowed = await ok(USER.director, 'PUT', '/ai-gateway/settings', { baseUrl: 'https://litellm.internal:4000', adminKey: ADMIN_KEY, monthlyBudgetUsd: 2.5 });
     assert.equal(allowed.settings.baseUrl, 'https://litellm.internal:4000');
@@ -255,6 +261,13 @@ test('L1/M8: redirects are refused, oversized responses are cut off while stream
     mode = 'slow'; process.env.ROCK_AI_REMOTE_TIMEOUT_MS = '150';
     const slow = await ok(USER.director, 'GET', '/ai-gateway');
     assert.equal(slow.connection.connected, false); assert.match(slow.connection.error, /タイムアウト/);
+    const unknownCreate = await call(USER.director, 'POST', '/ai-gateway/keys', { alias: 'Timeout Unknown Create' });
+    assert.equal(unknownCreate.status, 504); assert.match(unknownCreate.body.error, /発行済みの可能性/);
+    const unknownRevoke = await call(USER.director, 'POST', '/ai-gateway/keys/revoke', { token: 'tok_timeout_check' });
+    assert.equal(unknownRevoke.status, 504); assert.match(unknownRevoke.body.error, /失効が完了したか不明/);
+    const unknownAudits = (await db.read((q) => q("select action, detail from rock.audit_event where action in ('ai_gateway.key_create_result_unknown','ai_gateway.key_revoke_result_unknown')"))).rows;
+    assert.ok(unknownAudits.some((a) => a.action === 'ai_gateway.key_create_result_unknown' && a.detail.reason === 'timeout_result_unknown'));
+    assert.ok(unknownAudits.some((a) => a.action === 'ai_gateway.key_revoke_result_unknown' && a.detail.reason === 'timeout_result_unknown'));
     delete process.env.ROCK_AI_REMOTE_TIMEOUT_MS;
   } finally {
     delete process.env.ROCK_AI_REMOTE_TIMEOUT_MS;
@@ -300,4 +313,64 @@ test('L8: local compatible API rolls over a key budget period before enforcing m
     const list = await fetch(rollover.url + '/key/list?return_full_object=true', { headers: { authorization: 'Bearer ' + ADMIN_KEY } }).then((r) => r.json()) as any;
     const key = list.keys.find((k: any) => k.token === token); assert.ok(key.spend > 0 && key.spend < 0.01, 'new window spend only: ' + key.spend);
   } finally { await rollover.close(); }
+});
+
+
+test('H2/M8: truncated usage uses the daily summary for budget totals, deduplicates shifted pages and reports the request cap', async () => {
+  let failSummary = false; let v2Calls = 0;
+  const mock = await startMock((req, res) => {
+    const u = new URL(req.url ?? '/', 'http://127.0.0.1'); res.setHeader('content-type', 'application/json');
+    if (u.pathname === '/model/info') { res.end(JSON.stringify({ data: [{ model_name: 'rock-fast', litellm_params: { model: 'local/rock-fast' }, model_info: { id: 'm1' } }] })); return; }
+    if (u.pathname === '/key/list') { res.end(JSON.stringify({ keys: [], total_count: 0, total_pages: 1 })); return; }
+    if (u.pathname === '/spend/logs/v2') {
+      v2Calls += 1; const page = Number(u.searchParams.get('page') ?? '1'); const day = new Date().toISOString().slice(0, 10) + 'T00:00:00';
+      const data = Array.from({ length: 100 }, (_, i) => ({ request_id: 'r' + page + '-' + i, api_key: 'tok_demo', model: 'rock-fast', spend: 0.01, prompt_tokens: 1, completion_tokens: 1, total_tokens: 2, startTime: day }));
+      if (page === 2) data[0].request_id = 'r1-0'; // a log written during paging shifts a row onto the next page
+      res.end(JSON.stringify({ data, total: 2500, page, page_size: 100, total_pages: 25, total_is_capped: true })); return;
+    }
+    if (u.pathname === '/spend/logs') {
+      if (failSummary) { res.statusCode = 502; res.end(JSON.stringify({ error: 'summary unavailable' })); return; }
+      res.end(JSON.stringify([{ startTime: new Date().toISOString().slice(0, 10), spend: 99.5, users: {}, models: { 'rock-fast': 99.5 }, tok_demo: 99.5 }])); return;
+    }
+    res.statusCode = 404; res.end('{}');
+  });
+  try {
+    await ok(USER.director, 'PUT', '/ai-gateway/settings', { baseUrl: mock.url, adminKey: ADMIN_KEY, monthlyBudgetUsd: 50 });
+    const over = await ok(USER.director, 'GET', '/ai-gateway');
+    assert.equal(over.connection.connected, true); assert.equal(v2Calls, 20, 'detail rows stop at the 2,000-row cap');
+    assert.equal(over.usage.truncated, true); assert.equal(over.usage.requestsCapped, true); assert.equal(over.usage.totalRequests, 2500);
+    assert.equal(over.usage.totalSpendUsd, 99.5, 'summary spend covers rows beyond the detail cap'); assert.equal(over.usage.budgetReliable, true);
+    assert.equal(over.usage.monthlyBudgetUsd, 50); assert.equal(over.usage.overBudget, true); assert.equal(over.usage.budgetRemainingUsd, -49.5); assert.ok(over.usage.budgetUsedPct >= 199);
+    assert.equal(over.usage.byModel[0].spendUsd, 99.5); assert.equal(over.usage.byModel[0].requests, 1999, 'duplicate request id across pages is counted once');
+    assert.equal(over.usage.byModel[0].tokens, 3998); assert.equal(over.usage.byKey[0].spendUsd, 99.5);
+    failSummary = true;
+    const partial = await ok(USER.director, 'GET', '/ai-gateway');
+    assert.equal(partial.usage.truncated, true); assert.equal(partial.usage.budgetReliable, false); assert.equal(partial.usage.overBudget, false, 'partial totals never claim an over-budget state');
+    assert.equal(partial.usage.budgetUsedPct, null); assert.equal(partial.usage.budgetRemainingUsd, null); assert.equal(partial.usage.totalSpendUsd, 19.99);
+  } finally {
+    await new Promise<void>((resolve) => mock.server.close(() => resolve()));
+    await ok(USER.director, 'PUT', '/ai-gateway/settings', { baseUrl: local.url, adminKey: ADMIN_KEY, monthlyBudgetUsd: 2.5 });
+  }
+});
+
+test('L6/M8: key list cap is reported so the UI can warn about keys that cannot be revoked', async () => {
+  const mock = await startMock((req, res) => {
+    const u = new URL(req.url ?? '/', 'http://127.0.0.1'); res.setHeader('content-type', 'application/json');
+    if (u.pathname === '/model/info') { res.end(JSON.stringify({ data: [{ model_name: 'rock-fast', litellm_params: { model: 'local/rock-fast' }, model_info: { id: 'm1' } }] })); return; }
+    if (u.pathname === '/key/list') {
+      const page = Number(u.searchParams.get('page') ?? '1');
+      const keys = Array.from({ length: 100 }, (_, i) => ({ token: 'tok_' + page + '_' + i, key_alias: 'K ' + page + '-' + i, key_name: 'sk-...' + String(i).padStart(4, '0'), models: [], spend: 0, max_budget: null, created_at: new Date().toISOString() }));
+      res.end(JSON.stringify({ keys, total_count: 2500, total_pages: 25 })); return;
+    }
+    if (u.pathname === '/spend/logs/v2') { res.end(JSON.stringify({ data: [], total: 0, page: 1, page_size: 100, total_pages: 1, total_is_capped: false })); return; }
+    res.statusCode = 404; res.end('{}');
+  });
+  try {
+    await ok(USER.director, 'PUT', '/ai-gateway/settings', { baseUrl: mock.url, adminKey: ADMIN_KEY, monthlyBudgetUsd: 2.5 });
+    const overview = await ok(USER.director, 'GET', '/ai-gateway');
+    assert.equal(overview.connection.connected, true); assert.equal(overview.keys.length, 2000); assert.equal(overview.keysTruncated, true); assert.equal(overview.keyLimit, 2000);
+  } finally {
+    await new Promise<void>((resolve) => mock.server.close(() => resolve()));
+    await ok(USER.director, 'PUT', '/ai-gateway/settings', { baseUrl: local.url, adminKey: ADMIN_KEY, monthlyBudgetUsd: 2.5 });
+  }
 });

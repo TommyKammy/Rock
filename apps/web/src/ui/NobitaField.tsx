@@ -1,7 +1,7 @@
 import { type CSSProperties, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Doc } from '../../vendor/nobita/core/index.js';
-import { docFromPlainText, plainTextFromDoc } from '@/lib/nobitaPlainText';
+import { docFromPlainText, insertLiteralText, plainTextFromDoc } from '@/lib/nobitaPlainText';
 import { ja } from '../../vendor/nobita/element/locales/ja.js';
 import { NobitaEditor as NobitaEditorSurface, type NobitaReactHandle } from '../../vendor/nobita/react/index.js';
 import { NOBITA_THEME_VARS } from './NobitaEditor';
@@ -94,6 +94,48 @@ export function NobitaTextInput({
     if (!controlled) setInner(next);
     onChange?.(next);
   };
+
+  const changeRef = useRef(handleChange);
+  changeRef.current = handleChange;
+
+  // Rock stores plain text: keep pasted multi-line text, blank lines, URLs and typed Markdown-like syntax literal.
+  useEffect(() => {
+    if (readOnly || disabled) return;
+    const host = handle.current?.element;
+    const root = host?.editor?.root as EventTarget | undefined;
+    if (!host || !root) return;
+    const applyLiteral = (literal: string): boolean => {
+      const editor = host.editor as any;
+      if (!editor || typeof editor.getDoc !== 'function' || typeof editor.getSelection !== 'function' || typeof editor.setDoc !== 'function') return false;
+      const doc = editor.getDoc() as Doc | null;
+      const selection = editor.getSelection() as { anchor?: { blockId?: string; offset?: number }; focus?: { blockId?: string; offset?: number } } | null;
+      if (!doc || !selection?.anchor || !selection?.focus || selection.anchor.blockId !== selection.focus.blockId || typeof selection.anchor.blockId !== 'string') return false;
+      const a = selection.anchor.offset ?? 0; const f = selection.focus.offset ?? 0;
+      const inserted = insertLiteralText(doc, selection.anchor.blockId, Math.min(a, f), Math.max(a, f), literal);
+      if (!inserted) return false;
+      editor.setDoc(inserted.doc, { history: true });
+      editor.focus(inserted.blockId, inserted.offset);
+      changeRef.current(inserted.doc, { source: 'update' });
+      return true;
+    };
+    const onPaste = (event: Event) => {
+      const e = event as ClipboardEvent;
+      if (e.clipboardData?.files && e.clipboardData.files.length > 0) return;
+      const pasted = e.clipboardData?.getData('text/plain');
+      if (!pasted) return;
+      if (!applyLiteral(pasted)) return;
+      e.preventDefault(); e.stopImmediatePropagation();
+    };
+    const onBeforeInput = (event: Event) => {
+      const e = event as InputEvent;
+      if (e.inputType !== 'insertText' || e.data !== ' ' || e.isComposing) return;
+      if (!applyLiteral(' ')) return;
+      e.preventDefault(); e.stopImmediatePropagation();
+    };
+    root.addEventListener('paste', onPaste, true);
+    root.addEventListener('beforeinput', onBeforeInput, true);
+    return () => { root.removeEventListener('paste', onPaste, true); root.removeEventListener('beforeinput', onBeforeInput, true); };
+  }, [readOnly, disabled]);
 
   return (
     <div

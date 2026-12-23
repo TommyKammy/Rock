@@ -7,6 +7,8 @@ import { emitEvent, recordAudit, recordDenied } from '../audit.ts';
 import type { AppEnv } from '../env.ts';
 import { readJson } from '../http.ts';
 import { only } from '../validation.ts';
+import { isLoopbackHostname, isPrivateHostname } from '../host-policy.ts';
+import { isProduction } from '../runtime-config.ts';
 
 // Outbound webhooks: admin-managed per-tenant endpoints, HMAC-signed deliveries, retries and logs.
 // Deliveries are enqueued transactionally when the internal outbox event is processed, then sent by the worker.
@@ -19,19 +21,6 @@ export const WEBHOOK_EVENTS = [
 ] as const;
 const MAX_ATTEMPTS = 8;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const isProduction = () => (process.env.NODE_ENV ?? '').toLowerCase() === 'production' || (process.env.ROCK_ENV ?? '').toLowerCase() === 'production';
-
-const isPrivateHost = (host: string): boolean => {
-  let h = host.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
-  if (h.startsWith('::ffff:')) h = h.slice(7);
-  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) return true;
-  if (h === '::1' || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80')) return true;
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
-  if (!m) return false;
-  const [a, b] = [Number(m[1]), Number(m[2])];
-  return a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
-};
-
 /** Validates a webhook destination. HTTPS is required except loopback HTTP in non-production; private hosts are refused in production. */
 export function validateWebhookUrl(raw: unknown): string {
   if (typeof raw !== 'string') throw new HttpError(422, 'URLを入力してください。');
@@ -42,8 +31,8 @@ export function validateWebhookUrl(raw: unknown): string {
   if (u.protocol !== 'https:' && u.protocol !== 'http:') throw new HttpError(422, 'WebhookのURLは https:// で指定してください（ローカル開発の http://127.0.0.1 / localhost は除く）。');
   if (u.username || u.password) throw new HttpError(422, 'URLに認証情報を含めることはできません。');
   if (!u.hostname) throw new HttpError(422, 'URLの形式が正しくありません。');
-  if (u.protocol === 'http:' && !(u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '[::1]') ) throw new HttpError(422, 'WebhookのURLは https:// で指定してください（ローカル開発の http://127.0.0.1 / localhost は除く）。');
-  if (isProduction() && isPrivateHost(u.hostname.replace(/\.+$/, ''))) throw new HttpError(422, 'このホストにはWebhookを送信できません。');
+  if (u.protocol === 'http:' && !isLoopbackHostname(u.hostname)) throw new HttpError(422, 'WebhookのURLは https:// で指定してください（ローカル開発の http://127.0.0.1 / localhost は除く）。');
+  if (isProduction() && isPrivateHostname(u.hostname)) throw new HttpError(422, 'このホストにはWebhookを送信できません。');
   u.hash = '';
   return u.toString();
 }

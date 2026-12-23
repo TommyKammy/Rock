@@ -109,7 +109,7 @@ export function Quotes({ me, rev, changed, say }: ViewProps) {
 }
 
 function ApprovalsPanel({ me, rev, localRev, statusFilter, onFilter, onOpen }: { me: Me; rev: number; localRev: number; statusFilter: string; onFilter: (s: string) => void; onOpen: (id: string) => void }) {
-  const approvals = useData<ApprovalRow[]>(`/approvals?status=${statusFilter}`);
+  const approvals = useData<ApprovalRow[]>(`/approvals?status=${statusFilter}`, { preserveData: true });
   useEffect(() => { if (rev || localRev) approvals.reload(); }, [rev, localRev, approvals.reload]);
   return <ApprovalQueue me={me} data={approvals.data} error={approvals.error} statusFilter={statusFilter} onFilter={onFilter} onOpen={onOpen} />;
 }
@@ -268,7 +268,7 @@ function QuoteForm({ me, quote, onClose, onSaved }: { me: Me; quote: QuoteDetail
           {!quote && <Field label="商談" error="商談を選んでください。">{(p) => <select {...p} value={dealId} onChange={(e) => setDealId(e.target.value)} required className={inputClass}><option value="">選択してください</option>{openDeals.map((d) => <option key={d.id} value={d.id}>{d.name}（{d.account_name}）</option>)}</select>}</Field>}
           <Field label="件名（任意）">{(p) => <input {...p} value={title} onChange={(e) => setTitle(e.target.value)} maxLength={200} className={inputClass} />}</Field>
           <Field label="有効期限（任意）">{(p) => <input {...p} type="date" value={validUntil} onChange={(e) => setValidUntil(e.target.value)} className={inputClass} />}</Field>
-          <div className="sm:col-span-2"><Field label="備考（任意）">{(p) => <NobitaTextInput {...p} value={notes} onChange={setNotes} maxLength={4000} placeholder="見積の備考" minHeight="76px" />}</Field></div>
+          <div className="sm:col-span-2"><Field label="備考（任意）">{(p) => <NobitaTextInput {...p} name="notes" value={notes} onChange={setNotes} maxLength={4000} placeholder="見積の備考" minHeight="76px" />}</Field></div>
           <div className="sm:col-span-2">
             <div className="mb-2 flex items-center justify-between"><h3 className="text-sm font-medium">明細</h3><Button size="sm" onClick={() => setLines((xs) => [...xs, emptyLine()])}><Plus />行を追加</Button></div>
             <div className="space-y-2">{lines.map((l, i) => (

@@ -11,8 +11,8 @@ type AiConnection = { connected: boolean; latencyMs: number | null; error: strin
 type AiModel = { id: string; name: string; providerModel: string; provider: string };
 type AiKey = { token: string; alias: string; keyPrefix: string; models: string[]; spendUsd: number; maxBudgetUsd: number | null; budgetDuration: string | null; expiresAt: string | null; createdAt: string | null; rpmLimit: number | null; tpmLimit: number | null; status: 'active' | 'expired' | 'blocked' };
 type UsageLog = { id: string; createdAt: string; model: string; keyToken: string; keyAlias: string; spendUsd: number; promptTokens: number; completionTokens: number; tokens: number };
-type Usage = { periodStart: string; periodEnd: string; totalSpendUsd: number; totalRequests: number; promptTokens: number; completionTokens: number; totalTokens: number; monthlyBudgetUsd: number | null; budgetRemainingUsd: number | null; budgetUsedPct: number | null; overBudget: boolean; truncated?: boolean; logLimit?: number; byModel: { model: string; requests: number; spendUsd: number; tokens: number }[]; byKey: { token: string; alias: string; requests: number; spendUsd: number; tokens: number }[]; logs: UsageLog[] };
-type Overview = { configured: boolean; settings: AiSettings; connection: AiConnection; models: AiModel[]; keys: AiKey[]; usage: Usage; errors: Record<string, string> };
+type Usage = { periodStart: string; periodEnd: string; totalSpendUsd: number; totalRequests: number; promptTokens: number; completionTokens: number; totalTokens: number; monthlyBudgetUsd: number | null; budgetRemainingUsd: number | null; budgetUsedPct: number | null; overBudget: boolean; truncated?: boolean; logLimit?: number; budgetReliable?: boolean; requestsCapped?: boolean; byModel: { model: string; requests: number; spendUsd: number; tokens: number }[]; byKey: { token: string; alias: string; requests: number; spendUsd: number; tokens: number }[]; logs: UsageLog[] };
+type Overview = { configured: boolean; settings: AiSettings; connection: AiConnection; models: AiModel[]; keys: AiKey[]; keysTruncated?: boolean; keyLimit?: number; usage: Usage; errors: Record<string, string> };
 type CreatedKey = { key: string; token: string | null; alias: string; notice: string };
 
 const usd = (v: number | null | undefined): string => {
@@ -53,7 +53,8 @@ export function AiGatewayPanel() {
     setMonthlyBudget(data.settings.monthlyBudgetUsd === null ? '' : String(data.settings.monthlyBudgetUsd));
   }, [data, dirty]);
 
-  const refresh = async (message?: string) => { if (message) setNotice(message); await reload(); };
+  // Refresh only reloads; the connection badge/report is the source of truth, so no success notice is shown before a result arrives.
+  const refresh = async () => { setNotice(''); setActionError(''); await reload(); };
   const saveSettings = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault(); setBusy('save'); setActionError(''); setNotice('');
     try {
@@ -143,7 +144,7 @@ export function AiGatewayPanel() {
                 {actionError && <p role="alert" className="rounded-fu-md bg-fu-negative-soft px-3 py-2 text-[13px] text-fu-negative-text">{actionError}</p>}
                 <div className="flex flex-wrap items-center gap-2">
                   <Button type="submit" size="sm" variant="primary" disabled={busy === 'save'}>{busy === 'save' ? '保存中…' : '接続を保存'}</Button>
-                  <Button type="button" size="sm" disabled={Boolean(busy)} onClick={() => void refresh('保存済みの設定で接続を確認しました。')}><RefreshCw className="size-3.5" />接続を確認</Button>
+                  <Button type="button" size="sm" disabled={Boolean(busy)} onClick={() => void refresh()}><RefreshCw className="size-3.5" />接続を確認</Button>
                   {dirty && <span className="text-xs text-fu-warning-text">未保存の変更があります</span>}
                 </div>
               </form>
@@ -204,6 +205,7 @@ export function AiGatewayPanel() {
                     {keyError && <p role="alert" className="mt-3 rounded-fu-md bg-fu-negative-soft px-3 py-2 text-xs text-fu-negative-text">{keyError}</p>}
                     <div className="mt-3 flex justify-end"><Button type="submit" size="sm" variant="primary" disabled={busy === 'key' || !keyAlias.trim()}>{busy === 'key' ? '発行中…' : 'キーを発行'}</Button></div>
                   </form>
+                  {data.keysTruncated && <p role="alert" className="mt-3 rounded-fu-md bg-fu-warning-soft px-3 py-2 text-xs leading-5 text-fu-warning-text">キー一覧が上限（{(data.keyLimit ?? 2000).toLocaleString('ja-JP')}件）を超えています。一覧に表示されないキーはこの画面から失効できないため、LiteLLM側で管理してください。</p>}
                   {keys.length === 0 ? <div className="mt-3"><Empty>発行された仮想キーはありません。</Empty></div> : (
                     <div className={cn(table.wrap, 'mt-4')}><table className={cn(table.table, 'min-w-[760px]')}>
                       <thead><tr className={table.head}><th className={table.th}>名前・キー末尾</th><th className={table.th}>対象モデル</th><th className={table.th}>利用額 / 予算</th><th className={table.th}>有効期限</th><th className={table.th}>状態</th><th className={cn(table.th, 'text-right')}>操作</th></tr></thead>
@@ -232,13 +234,14 @@ export function AiGatewayPanel() {
                     <Badge tone={usage?.overBudget ? 'red' : 'plain'}>{usage?.periodStart ? usage.periodStart.slice(0, 10) + ' 〜 ' + usage.periodEnd.slice(0, 10) : '今月'}</Badge>
                   </div>
                   {errors.usage && <p role="alert" className="mt-3 rounded-fu-md bg-fu-negative-soft px-3 py-2 text-xs text-fu-negative-text">{errors.usage}</p>}
-                  {usage?.truncated && <p role="alert" className="mt-3 rounded-fu-md bg-fu-warning-soft px-3 py-2 text-xs leading-5 text-fu-warning-text">利用ログが上限（{(usage.logLimit ?? 2000).toLocaleString('ja-JP')}件）を超えたため、直近{(usage.logLimit ?? 2000).toLocaleString('ja-JP')}件で内訳・トークン・利用額を集計しています。リクエスト数は全件数です。</p>}
+                  {usage?.truncated && <p role="alert" className="mt-3 rounded-fu-md bg-fu-warning-soft px-3 py-2 text-xs leading-5 text-fu-warning-text">利用ログが上限（{(usage.logLimit ?? 2000).toLocaleString('ja-JP')}件）を超えたため、回数・トークン・直近ログは直近{(usage.logLimit ?? 2000).toLocaleString('ja-JP')}件の集計です。{usage.budgetReliable === false ? ' 日別集計も取得できなかったため、月間予算の残額・消化率は算出できません。' : ' 利用額と予算はLiteLLMの日別集計から全件を反映しています。'}{usage.requestsCapped ? ' リクエスト数は上流の上限で打ち切られた件数です。' : ''}</p>}
+                  {usage?.requestsCapped && !usage.truncated && <p role="alert" className="mt-3 rounded-fu-md bg-fu-warning-soft px-3 py-2 text-xs leading-5 text-fu-warning-text">リクエスト数は上流の上限で打ち切られた件数です。</p>}
                   {usage && (
                     <>
                       <dl className="mt-3 grid grid-cols-2 gap-3 lg:grid-cols-4">
-                        <div className="rounded-fu-md border border-fu-line bg-fu-sunken px-3.5 py-3"><dt className="text-xs text-fu-muted">今月の利用額</dt><dd className="mt-1 text-xl font-medium tabular-nums">{usd(usage.totalSpendUsd)}</dd><p className="mt-1 text-xs text-fu-muted">リクエスト {usage.totalRequests}件</p></div>
-                        <div className="rounded-fu-md border border-fu-line bg-fu-sunken px-3.5 py-3"><dt className="text-xs text-fu-muted">月間予算</dt><dd className="mt-1 text-xl font-medium tabular-nums">{usage.monthlyBudgetUsd === null ? '未設定' : usd(usage.monthlyBudgetUsd)}</dd><p className="mt-1 text-xs text-fu-muted">{usage.monthlyBudgetUsd === null ? '接続設定で設定できます' : usage.overBudget ? '予算を超過しています' : '残り ' + usd(usage.budgetRemainingUsd)}</p></div>
-                        <div className="rounded-fu-md border border-fu-line bg-fu-sunken px-3.5 py-3"><dt className="text-xs text-fu-muted">予算消化率</dt><dd className="mt-1 flex items-center gap-2 text-xl font-medium tabular-nums">{usage.budgetUsedPct === null ? '—' : pctText(usage.budgetUsedPct)}{usage.overBudget && <Badge tone="red">超過</Badge>}</dd><div className="mt-2 h-1.5 overflow-hidden rounded-full bg-fu-selected" aria-hidden="true"><div className={cn('h-full rounded-full', usage.overBudget || (usagePct ?? 0) >= 80 ? 'bg-fu-negative' : 'bg-fu-series-2')} style={{ width: Math.min(100, Math.max(0, usagePct ?? 0)) + '%' }} /></div></div>
+                        <div className="rounded-fu-md border border-fu-line bg-fu-sunken px-3.5 py-3"><dt className="text-xs text-fu-muted">{usage.budgetReliable === false ? '今月の利用額（取得分のみ）' : '今月の利用額'}</dt><dd className="mt-1 text-xl font-medium tabular-nums">{usd(usage.totalSpendUsd)}</dd><p className="mt-1 text-xs text-fu-muted">リクエスト {usage.totalRequests}件{usage.requestsCapped ? '（上限到達）' : ''}</p></div>
+                        <div className="rounded-fu-md border border-fu-line bg-fu-sunken px-3.5 py-3"><dt className="text-xs text-fu-muted">月間予算</dt><dd className="mt-1 text-xl font-medium tabular-nums">{usage.monthlyBudgetUsd === null ? '未設定' : usd(usage.monthlyBudgetUsd)}</dd><p className="mt-1 text-xs text-fu-muted">{usage.monthlyBudgetUsd === null ? '接続設定で設定できます' : usage.budgetReliable === false ? '日別集計を取得できないため判定できません' : usage.overBudget ? '予算を超過しています' : '残り ' + usd(usage.budgetRemainingUsd)}</p></div>
+                        <div className="rounded-fu-md border border-fu-line bg-fu-sunken px-3.5 py-3"><dt className="text-xs text-fu-muted">予算消化率</dt><dd className="mt-1 flex items-center gap-2 text-xl font-medium tabular-nums">{usage.budgetReliable === false && usage.monthlyBudgetUsd !== null ? '算出不可' : usage.budgetUsedPct === null ? '—' : pctText(usage.budgetUsedPct)}{usage.overBudget && <Badge tone="red">超過</Badge>}</dd><div className="mt-2 h-1.5 overflow-hidden rounded-full bg-fu-selected" aria-hidden="true"><div className={cn('h-full rounded-full', usage.overBudget || (usagePct ?? 0) >= 80 ? 'bg-fu-negative' : 'bg-fu-series-2')} style={{ width: Math.min(100, Math.max(0, usagePct ?? 0)) + '%' }} /></div></div>
                         <div className="rounded-fu-md border border-fu-line bg-fu-sunken px-3.5 py-3"><dt className="text-xs text-fu-muted">トークン数</dt><dd className="mt-1 text-xl font-medium tabular-nums">{usage.totalTokens.toLocaleString('ja-JP')}</dd><p className="mt-1 text-xs text-fu-muted">入力 {usage.promptTokens.toLocaleString('ja-JP')} / 出力 {usage.completionTokens.toLocaleString('ja-JP')}</p></div>
                       </dl>
                       {(usage.byModel.length > 0 || usage.byKey.length > 0) && (

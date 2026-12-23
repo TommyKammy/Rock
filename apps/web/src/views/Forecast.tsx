@@ -248,13 +248,24 @@ type QuotaData = { month: string; rows: QuotaRow[]; totals: { quota_amount: numb
 
 function QuotaPanel({ me, rev, say }: { me: ViewProps['me']; rev: number; say: ViewProps['say'] }) {
   const [month, setMonth] = useState('');
-  const { data, error, reload } = useData<QuotaData>('/quotas' + (month ? '?month=' + encodeURIComponent(month) : ''));
+  const { data, error, reload } = useData<QuotaData>('/quotas' + (month ? '?month=' + encodeURIComponent(month) : ''), { preserveData: true });
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState('');
   useEffect(() => { if (rev) reload(); }, [rev, reload]);
   useEffect(() => { setDrafts({}); }, [data?.month]);
   const canEdit = Boolean(me.isManager || me.isAdmin);
-  if (!data) return <Loading error={error} />;
+  const picker = (
+    <div className="mb-3 flex flex-wrap items-end justify-between gap-2">
+      <label className="text-xs text-fu-muted">対象月 <input aria-label="目標の対象月" type="month" value={month || data?.month || ''} onChange={(e) => setMonth(e.target.value)} className={cn(inputClass, 'ml-2 w-auto')} /></label>
+      {month && <Button size="sm" onClick={() => setMonth('')}>今月に戻す</Button>}
+    </div>
+  );
+  if (!data) return (
+    <Card title="目標と着地見込み（予実）" note="対象月の受注済み金額（完了予定日ベース）＋進行中の加重予測を着地見込みとし、目標との差額を表示します">
+      {picker}
+      <Loading error={error} />
+    </Card>
+  );
   const save = async (row: QuotaRow) => {
     const raw = drafts[row.owner_id]; const textValue = raw === undefined ? (row.quota_amount === null ? '' : String(row.quota_amount / 10_000)) : raw.trim();
     let amount: number | null = null;
@@ -274,10 +285,7 @@ function QuotaPanel({ me, rev, say }: { me: ViewProps['me']; rev: number; say: V
   const totalGap = data.totals.gap_amount;
   return (
     <Card title="目標と着地見込み（予実）" note="対象月の受注済み金額（完了予定日ベース）＋進行中の加重予測を着地見込みとし、目標との差額を表示します">
-      <div className="mb-3 flex flex-wrap items-end justify-between gap-2">
-        <label className="text-xs text-fu-muted">対象月 <input aria-label="目標の対象月" type="month" value={month || data.month} onChange={(e) => setMonth(e.target.value)} className={cn(inputClass, 'ml-2 w-auto')} /></label>
-        {month && <Button size="sm" onClick={() => setMonth('')}>今月に戻す</Button>}
-      </div>
+      {picker}
       <Stale error={error} />
       {data.rows.length === 0 ? <Empty>対象となる担当者がいません。</Empty> : (
         <div className={table.wrap}><table className={cn(table.table, 'min-w-[820px]')}>

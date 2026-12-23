@@ -56,6 +56,9 @@ node apps/server/src/main.ts
 
 ### AIゲートウェイ（プロバイダー接続／LiteLLM／ローカル互換API）
 
+> [!IMPORTANT]
+> **外部LLM等へのデータ送出ポリシー（ADR-0006、2026-12-24制定）**：PO判断B（方針改訂）を採用し、Obsidian Vaultの `Dev/Rock/adr/ADR-0006_External_LLM_Data_Transmission.md` を正本として制定しました。外部LLM・外部MCPクライアント・AIサービス宛てWebhook等へのデータ送出は**デフォルト拒否**で、承認済みルート・Purpose・データ区分（段階1は構造化allow-listのみ）・テナント有効化・DLP・送信前監査・上限・緊急停止を受入条件とします。**現行実装はこれらの統制を満たしていないため、実データを外部へ送信しないでください。** 実データ投入前には、外部LLMを使わない場合も、Rock内の環境単位外部送信スイッチ（既定OFF）とMCPのトークン発行・`/api/mcp`無効化が必要です。
+
 - 設定・管理 > **AI・モデル > AIゲートウェイ**（管理者のみ）：LiteLLM Proxyの接続先URL・管理者キー（Master Key）・月間予算を保存し、接続モデル一覧、仮想キーの発行／失効（対象モデル・最大予算・予算期間・有効日数・RPM/TPM上限）、今月の利用量と予算（モデル別・キー別・最近のログ）を確認できます。
 - 管理者キーは `ROCK_AI_ENCRYPTION_KEY`（16文字以上、`ROCK_ENV=production` または `NODE_ENV=production` では起動時必須・未設定時は保存/復号を拒否）でAES-256-GCM暗号化して保存します。仮想キーの平文は発行直後に一度だけ表示し、Rockには保存しません。接続先のオリジンを変更する場合は管理者キーの再入力が必要で、`http://` は loopback のみ、本番の内部ホストは `ROCK_AI_ALLOWED_HOSTS` で明示許可します。
 - 利用量はLiteLLMのページング対応 `/spend/logs/v2` から当月分を最大2,000件取得して集計します（v1 `/spend/logs` の既定日別集計はローカル互換APIで再現・テスト）。
@@ -63,7 +66,7 @@ node apps/server/src/main.ts
 - **AIプロバイダー接続**：「AIゲートウェイ」から **ChatGPT（OpenAI API）**、**OpenCode API（従量課金）**、**OpenCode Go**、**OpenAI互換API** のAPIキーをパスワード入力で登録できます。APIキーは `ROCK_AI_ENCRYPTION_KEY` でAES-256-GCM暗号化してRockサーバー側に保存し、画面には末尾4文字だけを表示します（再表示・DOM・監査ログへの平文出力なし）。登録時に各プロバイダーのモデル一覧を取得してキャッシュし、接続確認・モデル更新・APIキー更新・削除が可能です（使用中の接続は削除不可）。
 - **モデルとEffortの選択**：AIアシスタントの設定で「プロバイダー接続」を選び、接続先プロバイダー・モデル・Effort（おまかせ／Minimal／Low／Medium／High／XHigh／Max。モデルの対応範囲に応じて選択肢を表示）を指定します。OpenCode／OpenCode Go／OpenAI互換APIおよびOpenAIの非推論モデルはChat Completionsへ `reasoning_effort` を送信し、「おまかせ」では送信しません。**OpenAIの推論対応モデル（o系・gpt-5以降・codex系）は、Chat CompletionsでツールとEffortが競合するため、自動的にOpenAI Responses API（`/v1/responses`、`store:false`）を使用**し、Effortは `reasoning:{effort}` として送信します。OpenCode／OpenCode Goには専用User-Agentと会話ごとに安定した `x-opencode-session` を送信します。既存のLiteLLM経由の設定も「LiteLLMゲートウェイ」タブから引き続き利用できます。
 - 接続先の既定値：ChatGPTは `https://api.openai.com/v1`、OpenCode（従量課金）は `https://opencode.ai/inference`、OpenCode Goは `https://opencode.ai/inference/go`。OpenAIのEffort選択肢は推論対応ファミリー（o1以降・gpt-5以降・codex系）をモデルIDから判定し、非対応モデルは「おまかせ」のみ表示します。OpenCodeはモデル一覧の `capabilities.reasoning.effort` を使用します。プロバイダー接続先も `http://` はloopbackのみ、本番の内部ホストは `ROCK_AI_ALLOWED_HOSTS` で明示許可します。
-- **AIアシスタント（Rock内）**：サイドバーの「AIアシスタント」から、閲覧権限のある商談・タスク・取引先について質問できます。管理者が有効化すると、選んだプロバイダーへRockサーバーから読み取り専用ツール付きで問い合わせます（LiteLLM経由の場合はRock専用の仮想キーを自動発行して暗号化保存）。プロバイダー直結の利用状況はLiteLLMの利用量・予算画面には集計されません（監査ログ `ai_assistant.chat` にモデル・Effort・ツール名等を記録）。
+- **AIアシスタント（Rock内）**：サイドバーの「AIアシスタント」から、閲覧権限のある商談・タスク・取引先について質問できます。管理者が有効化すると、選んだプロバイダーへRockサーバーから読み取り専用ツール付きで問い合わせます（LiteLLM経由の場合はRock専用の仮想キーを自動発行して暗号化保存）。プロバイダー直結の利用状況はLiteLLMの利用量・予算画面には集計されません（監査ログ `ai_assistant.chat` にモデル・Effort・ツール名等を記録）。**2026-12-24現在、実データを外部へ送信するための承認ルート台帳・Purpose別allow-list・local-only除外・DLP・送信前監査・上限・緊急停止は未実装**であり、外部LLMを利用できるのは合成データの評価・デモに限定されます。残るリスクは [SECURITY.md](SECURITY.md) を参照してください。
 - ローカル開発用モック：`pnpm ai:local` はLiteLLM互換APIに加えて、ChatGPTモック（`/mock/openai/v1`、キー `sk-local-openai-demo-key`）、OpenCodeモック（`/mock/opencode`、キー `oc_sk_local_opencode_demo_key`）、OpenCode Goモック（`/mock/opencode-go`、キー `oc_sk_local_go_demo_key`）を提供します。いずれも接続先ルートは `http://127.0.0.1:4010`。これらは開発・デモ専用の固定値で、本物のAPIキーを入力しないでください。詳細は [docs/oss-integration.md](docs/oss-integration.md) 第29章。
 
 ## 開発

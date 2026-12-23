@@ -116,7 +116,7 @@ export function Modal({ label, onClose, canClose, drawer, wide, children }: { la
   }, []);
   return (
     <dialog ref={ref} {...{ closedby: 'any' }} aria-label={label} onClose={(e) => { if (e.target === ref.current) onClose(); }}
-      className={cn('border border-fu-line bg-fu-surface shadow-fu-overlay', drawer ? 'drawer my-0 mr-0 ml-auto h-dvh w-[min(540px,100vw)] sm:my-2 sm:mr-2 sm:h-[calc(100dvh-16px)] sm:rounded-fu-xl' : wide ? 'm-auto w-[min(1040px,calc(100vw-24px))] overflow-hidden rounded-fu-xl' : 'm-auto w-[min(560px,calc(100vw-24px))] rounded-fu-xl')}>
+      className={cn('border border-fu-line bg-fu-surface shadow-fu-overlay', drawer ? 'drawer my-0 mr-0 ml-auto h-dvh w-[min(810px,100vw)] sm:my-2 sm:mr-2 sm:h-[calc(100dvh-16px)] sm:w-[min(810px,calc(100vw-16px))] sm:rounded-fu-xl' : wide ? 'm-auto w-[min(1040px,calc(100vw-24px))] overflow-hidden rounded-fu-xl' : 'm-auto w-[min(560px,calc(100vw-24px))] rounded-fu-xl')}>
       {children}
     </dialog>
   );

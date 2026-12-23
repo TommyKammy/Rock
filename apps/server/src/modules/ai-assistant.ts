@@ -22,8 +22,14 @@ const MAX_TOOL_ROUNDS = 4;
 const MAX_MODEL_CALLS = 5;
 const MAX_TOOL_CALLS_PER_ROUND = 4;
 const MAX_REMOTE_BYTES = 1_000_000;
-const DEFAULT_TIMEOUT_MS = 30_000;
-const assistantTimeoutMs = (): number => { const n = Number(process.env.ROCK_AI_ASSISTANT_TIMEOUT_MS); return Number.isFinite(n) && n >= 1000 && n <= 120_000 ? n : DEFAULT_TIMEOUT_MS; };
+const DEFAULT_TIMEOUT_MS = 60_000;
+const MAX_TIMEOUT_MS = 300_000;
+const EFFORT_TIMEOUT_MS: Record<string, number> = { minimal: 60_000, low: 60_000, medium: 90_000, high: 180_000, xhigh: 240_000, max: 300_000 };
+const DEFAULT_TOTAL_TIMEOUT_MS = 360_000;
+const MAX_TOTAL_TIMEOUT_MS = 900_000;
+export const assistantTimeoutMs = (effort: string | null): number => { const n = Number(process.env.ROCK_AI_ASSISTANT_TIMEOUT_MS); if (Number.isFinite(n) && n >= 1000 && n <= MAX_TIMEOUT_MS) return n; return effort && EFFORT_TIMEOUT_MS[effort] ? EFFORT_TIMEOUT_MS[effort] : DEFAULT_TIMEOUT_MS; };
+export const assistantTotalTimeoutMs = (): number => { const n = Number(process.env.ROCK_AI_ASSISTANT_TOTAL_TIMEOUT_MS); return Number.isFinite(n) && n >= 5000 && n <= MAX_TOTAL_TIMEOUT_MS ? n : DEFAULT_TOTAL_TIMEOUT_MS; };
+const clientAborted = (): HttpError => new HttpError(499, 'AIアシスタントのリクエストが中断されました。');
 
 type ChatMessage = { role: 'user' | 'assistant'; content: string };
 type ToolStatus = 'ok' | 'error';
@@ -127,7 +133,7 @@ async function toolSearchDeals(db: Db, ctx: Ctx, rawArgs: unknown): Promise<Reco
     if (onlyAttention && !(d.is_stalled || d.is_overdue || d.is_next_step_overdue)) return false;
     return true;
   });
-  return { total: filtered.length, limit, deals: filtered.slice(0, limit).map((d: any) => compactDeal(d)) };
+  return { total: filtered.length, limit, notes: ['検索対象は進行中の商談と、直近90日以内にステージが変更された商談です。それより前に終了した商談は含まれません。'], deals: filtered.slice(0, limit).map((d: any) => compactDeal(d)) };
 }
 
 async function toolGetDealDetails(db: Db, ctx: Ctx, rawArgs: unknown): Promise<Record<string, unknown>> {
@@ -181,7 +187,7 @@ const TOOL_HANDLERS: Record<string, { label: string; run: (db: Db, ctx: Ctx, arg
 
 const TOOL_DEFINITIONS = [
   { type: 'function', function: { name: 'get_pipeline_overview', description: 'ログインユーザーが閲覧できる範囲の商談パイプライン概要（KPI、ステージ別内訳、停滞・期限超過・次の一手期限切れの要注意商談、直近7日の動き）を取得します。引数は不要です。', parameters: { type: 'object', properties: {}, additionalProperties: false } } },
-  { type: 'function', function: { name: 'search_deals', description: '閲覧権限のある商談を、キーワード・ステージ・担当者名・要注意フラグで絞り込んで最大20件取得します。', parameters: { type: 'object', properties: { query: { type: 'string', description: '商談名・取引先名の部分一致キーワード' }, stage: { type: 'string', enum: DEAL_STAGES, description: '商談ステージ' }, owner: { type: 'string', description: '担当者名の部分一致' }, onlyAttention: { type: 'boolean', description: '停滞・期限超過・次の一手期限切れの商談だけに絞る' }, limit: { type: 'integer', minimum: 1, maximum: 20, description: '最大件数（省略時10）' } }, additionalProperties: false } } },
+  { type: 'function', function: { name: 'search_deals', description: '閲覧権限のある進行中の商談、または直近90日以内にステージが変更された商談を、キーワード・ステージ・担当者名・要注意フラグで絞り込んで最大20件取得します。それより前に終了した商談は含まれません。', parameters: { type: 'object', properties: { query: { type: 'string', description: '商談名・取引先名の部分一致キーワード' }, stage: { type: 'string', enum: DEAL_STAGES, description: '商談ステージ' }, owner: { type: 'string', description: '担当者名の部分一致' }, onlyAttention: { type: 'boolean', description: '停滞・期限超過・次の一手期限切れの商談だけに絞る' }, limit: { type: 'integer', minimum: 1, maximum: 20, description: '最大件数（省略時10）' } }, additionalProperties: false } } },
   { type: 'function', function: { name: 'get_deal_details', description: '指定した商談の詳細、閲覧可能な直近の経緯・議事録を取得します。dealId は search_deals などで取得したUUIDを指定してください。', parameters: { type: 'object', properties: { dealId: { type: 'string', description: '商談ID（UUID）' } }, required: ['dealId'], additionalProperties: false } } },
   { type: 'function', function: { name: 'list_tasks', description: '閲覧権限のあるタスク（ToDo・電話・打合せ・メール）を取得します。状態・期限・キーワードで絞り込めます。', parameters: { type: 'object', properties: { status: { type: 'string', enum: ['open', 'done'], description: '未完了は open、完了は done' }, due: { type: 'string', enum: ['overdue', 'today', 'upcoming'], description: '期限切れ・今日・将来' }, query: { type: 'string', description: 'タイトル・メモの部分一致キーワード' }, limit: { type: 'integer', minimum: 1, maximum: 20, description: '最大件数（省略時10）' } }, additionalProperties: false } } },
   { type: 'function', function: { name: 'search_accounts', description: '取引先をキーワードで検索し、閲覧可能な未アーカイブの取引先を最大20件取得します。', parameters: { type: 'object', properties: { query: { type: 'string', description: '取引先名・業種・説明の部分一致キーワード' }, limit: { type: 'integer', minimum: 1, maximum: 20, description: '最大件数（省略時10）' } }, additionalProperties: false } } },
@@ -216,7 +222,7 @@ function upstreamRejectionMessage(status: number, bodyText: string, runtime: Ass
   const param = typeof err?.param === 'string' ? err.param : '';
   const code = typeof err?.code === 'string' ? err.code : '';
   if ((/function tools conflict/i.test(msg) && /reasoning_effort/i.test(msg)) || (param === 'reasoning_effort' && /tool/i.test(msg))) {
-    return 'このモデルはChat Completionsでツール呼び出しと推論Effortを併用できません。管理者はEffortを「おまかせ」にするか、別のモデルを選択してください。';
+    return 'このモデルはChat Completionsでツール呼び出しと推論Effortを併用できません。管理者はOpenAI公式プロバイダー（Responses API対応）へ切り替えるか、別のモデルを選択してください。';
   }
   if (/context_length_exceeded/i.test(code) || /maximum context length/i.test(msg)) {
     return '会話または参照データがモデルのコンテキスト上限を超えました。会話をクリアするか、質問を絞って再度お試しください。';
@@ -225,13 +231,15 @@ function upstreamRejectionMessage(status: number, bodyText: string, runtime: Ass
   return 'AIプロバイダーがリクエストを拒否しました（HTTP ' + status + '）。選択中のモデル・Effortが対応しているか管理者に確認してください。';
 }
 
-async function gatewayRequest(runtime: AssistantRuntime, url: string, payload: Record<string, unknown>, opencodeSession: string | null): Promise<Record<string, any>> {
+async function gatewayRequest(runtime: AssistantRuntime, url: string, payload: Record<string, unknown>, opencodeSession: string | null, timeoutMs: number, signal?: AbortSignal): Promise<Record<string, any>> {
+  if (signal?.aborted) throw clientAborted();
   const headers: Record<string, string> = { authorization: 'Bearer ' + runtime.apiKey, accept: 'application/json', 'content-type': 'application/json', 'user-agent': 'Rock-CRM-AI/0.1' };
   if (opencodeSession) headers['x-opencode-session'] = opencodeSession;
   let response: { status: number; body: string };
   try {
-    response = await safeRequest(url, { method: 'POST', headers, body: JSON.stringify(payload), timeoutMs: assistantTimeoutMs(), maxBytes: MAX_REMOTE_BYTES });
+    response = await safeRequest(url, { method: 'POST', headers, body: JSON.stringify(payload), timeoutMs, maxBytes: MAX_REMOTE_BYTES, ...(signal ? { signal } : {}) });
   } catch (e) {
+    if (signal?.aborted) throw clientAborted();
     if (e instanceof UnsafeProviderHostError) throw new HttpError(503, 'AIプロバイダー／ゲートウェイの接続先ホストが許可されていません。管理者に接続設定の確認を依頼してください。');
     if (e instanceof ResponseTooLargeError) throw new HttpError(502, 'AIプロバイダー／ゲートウェイの応答が大きすぎます。');
     if ((e as { name?: string }).name === 'AbortError') throw new HttpError(504, 'AIの応答がタイムアウトしました。しばらくしてから再度お試しください。');
@@ -249,25 +257,26 @@ async function gatewayRequest(runtime: AssistantRuntime, url: string, payload: R
   catch { throw new HttpError(502, 'AIプロバイダー／ゲートウェイの応答を読み取れませんでした。'); }
 }
 
-async function gatewayChat(runtime: AssistantRuntime, payload: Record<string, unknown>, opencodeSession: string | null): Promise<Record<string, any>> {
-  return gatewayRequest(runtime, runtime.chatUrl, payload, opencodeSession);
+async function gatewayChat(runtime: AssistantRuntime, payload: Record<string, unknown>, opencodeSession: string | null, timeoutMs: number, signal?: AbortSignal): Promise<Record<string, any>> {
+  return gatewayRequest(runtime, runtime.chatUrl, payload, opencodeSession, timeoutMs, signal);
 }
 
-async function gatewayResponses(runtime: AssistantRuntime, payload: Record<string, unknown>, opencodeSession: string | null): Promise<Record<string, any>> {
+async function gatewayResponses(runtime: AssistantRuntime, payload: Record<string, unknown>, opencodeSession: string | null, timeoutMs: number, signal?: AbortSignal): Promise<Record<string, any>> {
   if (!/\/chat\/completions$/.test(runtime.chatUrl)) throw new HttpError(502, 'AIプロバイダーのResponses API接続先を組み立てられませんでした。管理者に接続設定の確認を依頼してください。');
-  return gatewayRequest(runtime, runtime.chatUrl.replace(/\/chat\/completions$/, '/responses'), payload, opencodeSession);
+  return gatewayRequest(runtime, runtime.chatUrl.replace(/\/chat\/completions$/, '/responses'), payload, opencodeSession, timeoutMs, signal);
 }
 
 const num = (v: unknown): number => { const n = typeof v === 'number' ? v : Number(v); return Number.isFinite(n) && n >= 0 ? n : 0; };
 
 function responsesTools(): Record<string, unknown>[] {
-  return TOOL_DEFINITIONS.map((t) => ({ type: 'function', name: t.function.name, description: t.function.description, parameters: t.function.parameters }));
+  return TOOL_DEFINITIONS.map((t) => ({ type: 'function', name: t.function.name, description: t.function.description, parameters: t.function.parameters, strict: false }));
 }
 
 function responseAnswerText(data: Record<string, any>, output: any[]): string {
   let text = '';
-  for (const item of output) {
-    if (!item || typeof item !== 'object' || item.type !== 'message') continue;
+  const messages = output.filter((item: any) => item && typeof item === 'object' && item.type === 'message');
+  const finalMessages = messages.filter((item: any) => item.phase === 'final_answer');
+  for (const item of (finalMessages.length ? finalMessages : messages)) {
     if (typeof item.content === 'string') { text += item.content; continue; }
     if (!Array.isArray(item.content)) continue;
     for (const part of item.content) {
@@ -299,7 +308,7 @@ async function executeToolCall(db: Db, ctx: Ctx, name: string, rawArgs: string, 
   return content;
 }
 
-async function runResponsesAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, history: ChatMessage[], opencodeSession: string | null): Promise<{ answer: string; model: string; effort: string | null; steps: Step[]; usage: Usage }> {
+async function runResponsesAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, history: ChatMessage[], opencodeSession: string | null, signal?: AbortSignal): Promise<{ answer: string; model: string; effort: string | null; steps: Step[]; usage: Usage }> {
   const now = new Intl.DateTimeFormat('ja-JP', { timeZone: 'Asia/Tokyo', year: 'numeric', month: 'long', day: 'numeric', weekday: 'short', hour: '2-digit', minute: '2-digit' }).format(new Date());
   const instructions = systemPrompt(ctx, now);
   const input: Record<string, unknown>[] = history.map((m) => ({ role: m.role, content: m.content }));
@@ -308,9 +317,13 @@ async function runResponsesAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, hi
   let toolRounds = 0;
   const limitReply = { answer: '調査の手順が上限に達したため、ここで回答を終了します。質問を絞ってもう一度お試しください。', model: runtime.model, effort: runtime.effort, steps, usage };
   const tools = responsesTools();
+  const deadline = Date.now() + assistantTotalTimeoutMs();
   for (let call = 0; call < MAX_MODEL_CALLS; call++) {
+    if (signal?.aborted) throw clientAborted();
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new HttpError(504, 'AIの応答が全体の制限時間を超えました。しばらくしてから再度お試しください。');
     const payload: Record<string, unknown> = { model: runtime.model, instructions, input, tools, store: false, ...(runtime.effort ? { reasoning: { effort: runtime.effort } } : {}) };
-    const data = await gatewayResponses(runtime, payload, opencodeSession);
+    const data = await gatewayResponses(runtime, payload, opencodeSession, Math.min(assistantTimeoutMs(runtime.effort), remaining), signal);
     const u = data.usage && typeof data.usage === 'object' ? data.usage : {};
     const promptTokens = num(u.input_tokens ?? u.prompt_tokens); const completionTokens = num(u.output_tokens ?? u.completion_tokens);
     usage.promptTokens += promptTokens; usage.completionTokens += completionTokens;
@@ -321,15 +334,18 @@ async function runResponsesAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, hi
       if (toolRounds >= MAX_TOOL_ROUNDS || functionCalls.length > MAX_TOOL_CALLS_PER_ROUND) return limitReply;
       toolRounds += 1;
       const safeCalls: { callId: string; name: string; args: string }[] = [];
+      // Pass every output item back in its original order (including commentary messages, phase, reasoning and function_call fields).
       for (const item of output) {
         if (!item || typeof item !== 'object') continue;
-        if (item.type === 'reasoning') { input.push(item); continue; }
+        if (item.type === 'reasoning' || item.type === 'message') { input.push(item); continue; }
         if (item.type === 'function_call') {
-          const callId = typeof item.call_id === 'string' && item.call_id.trim() && item.call_id.trim().length <= 120 ? item.call_id.trim() : 'call_' + randomUUID();
+          const validId = typeof item.call_id === 'string' && Boolean(item.call_id.trim()) && item.call_id.trim().length <= 120;
+          const callId = validId ? item.call_id.trim() : 'call_' + randomUUID();
           const name = typeof item.name === 'string' ? item.name : '';
           const args = typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments ?? {});
           safeCalls.push({ callId, name, args });
-          input.push({ type: 'function_call', call_id: callId, name, arguments: args });
+          if (validId && typeof item.name === 'string' && typeof item.arguments === 'string') input.push(item);
+          else input.push({ ...item, type: 'function_call', call_id: callId, name, arguments: args });
         }
       }
       for (const c of safeCalls) {
@@ -349,17 +365,21 @@ async function runResponsesAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, hi
   return limitReply;
 }
 
-async function runAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, history: ChatMessage[], opencodeSession: string | null): Promise<{ answer: string; model: string; effort: string | null; steps: Step[]; usage: Usage }> {
-  if (runtime.kind === 'provider' && runtime.provider === 'openai' && runtime.useResponsesApi) return runResponsesAgent(db, ctx, runtime, history, opencodeSession);
+async function runAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, history: ChatMessage[], opencodeSession: string | null, signal?: AbortSignal): Promise<{ answer: string; model: string; effort: string | null; steps: Step[]; usage: Usage }> {
+  if (runtime.kind === 'provider' && runtime.provider === 'openai' && runtime.useResponsesApi) return runResponsesAgent(db, ctx, runtime, history, opencodeSession, signal);
   const now = new Intl.DateTimeFormat('ja-JP', { timeZone: 'Asia/Tokyo', year: 'numeric', month: 'long', day: 'numeric', weekday: 'short', hour: '2-digit', minute: '2-digit' }).format(new Date());
   const messages: Record<string, unknown>[] = [{ role: 'system', content: systemPrompt(ctx, now) }, ...history];
   const steps: Step[] = [];
   const usage: Usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
   let toolRounds = 0;
   const limitReply = { answer: '調査の手順が上限に達したため、ここで回答を終了します。質問を絞ってもう一度お試しください。', model: runtime.model, effort: runtime.effort, steps, usage };
+  const deadline = Date.now() + assistantTotalTimeoutMs();
   for (let call = 0; call < MAX_MODEL_CALLS; call++) {
+    if (signal?.aborted) throw clientAborted();
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new HttpError(504, 'AIの応答が全体の制限時間を超えました。しばらくしてから再度お試しください。');
     const payload: Record<string, unknown> = { model: runtime.model, messages, tools: TOOL_DEFINITIONS, tool_choice: 'auto', ...(runtime.effort ? { reasoning_effort: runtime.effort } : {}) };
-    const data = await gatewayChat(runtime, payload, opencodeSession);
+    const data = await gatewayChat(runtime, payload, opencodeSession, Math.min(assistantTimeoutMs(runtime.effort), remaining), signal);
     const u = data.usage && typeof data.usage === 'object' ? data.usage : {};
     usage.promptTokens += num(u.prompt_tokens); usage.completionTokens += num(u.completion_tokens);
     usage.totalTokens += num(u.total_tokens) || num(u.prompt_tokens) + num(u.completion_tokens);
@@ -431,7 +451,7 @@ export function mountAiAssistant(app: Hono<AppEnv>, db: Db): void {
       ? 'ses_' + createHash('sha256').update([ctx.tenantId, ctx.userId, runtime.providerId ?? '', sessionId ?? randomUUID()].join(':')).digest('hex').slice(0, 32)
       : null;
     try {
-      const result = await runAgent(db, ctx, runtime, history, opencodeSession);
+      const result = await runAgent(db, ctx, runtime, history, opencodeSession, c.req.raw.signal);
       await auditChat(db, ctx, {
         model: result.model, toolCalls: result.steps.map((s) => s.name), toolErrors: result.steps.filter((s) => s.status === 'error').length,
         promptTokens: result.usage.promptTokens, completionTokens: result.usage.completionTokens, totalTokens: result.usage.totalTokens,

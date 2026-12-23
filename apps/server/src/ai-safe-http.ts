@@ -34,9 +34,18 @@ export function isPublicAddress(address: string): boolean {
     return true;
   }
   if (net.isIPv6(h)) {
-    if (h === '::' || h === '::1' || h.startsWith('::ffff:')) return false;
-    if (/^fe[89ab][0-9a-f]?:/.test(h) || /^f[cd][0-9a-f]{0,2}:/.test(h) || /^ff/.test(h)) return false;
-    if (/^2001:db8(?::|$)/.test(h)) return false;
+    const lower = h.toLowerCase();
+    if (lower === '::' || lower === '::1' || lower.startsWith('::ffff:')) return false;
+    // Only globally routable unicast (2000::/3). This excludes loopback, ULA, link-local, NAT64 (64:ff9b::/96),
+    // IPv4-compatible forms and site-local addresses; also reject special-use blocks inside 2000::/3.
+    const groups = lower.split(':');
+    const first = parseInt(groups[0] || '0', 16);
+    if (!(first >= 0x2000 && first <= 0x3fff)) return false;
+    if (first === 0x2002) return false; // 6to4 embeds IPv4 (often private)
+    if (first === 0x2001) {
+      const second = parseInt(groups[1] || '0', 16);
+      if ([0x0000, 0x0002, 0x0010, 0x0020, 0x0db8].includes(second)) return false; // Teredo, benchmarking, ORCHID, ORCHIDv2, documentation
+    }
     return true;
   }
   return false;

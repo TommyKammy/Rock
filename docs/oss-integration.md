@@ -726,7 +726,7 @@ Phase 1 のうち組織・通知・目標・レビュー/分析を追加し、Ph
 
 #### 追加された環境変数・運用
 - `ROCK_AI_ENCRYPTION_KEY`：本番必須（16文字以上）。変更すると既存の暗号化済み管理者キーは復号できなくなるが、設定画面の「接続を確認」→管理者キー再入力→「接続を保存」で回復できる。
-- `ROCK_AI_ALLOWED_HOSTS`：本番で内部ホスト（localhost・プライベートIP・`.internal`・`.local` 等）のLiteLLMへ接続する場合のカンマ区切り許可リスト（ホスト名またはhost:port）。開発環境では不要。
+- `ROCK_AI_ALLOWED_HOSTS`：内部アドレスへ解決されるLiteLLM・AIプロバイダーへ接続する場合のカンマ区切り許可リスト（ホスト名またはhost:port）。LiteLLMの管理通信もDNS安全トランスポート経由のため、開発環境でも明示loopback以外の内部ホスト名には必要。
 - `ROCK_AI_REMOTE_TIMEOUT_MS`：上流タイムアウトの上書き（100〜30,000ms、既定8,000ms）。主にテスト用。
 
 #### 追加検証（再レビュー前）
@@ -895,7 +895,7 @@ model_list:
 - 入力制限：メッセージ最大20件、各4,000文字、合計20,000文字、最後はuser、roleはuser/assistantのみ、未知のキー・system/toolメッセージ禁止。
 - 会話はRockに保存しない（ブラウザ画面のメモリのみ。ページを離れたり「会話をクリア」で消える）。ブラウザのlocalStorage/sessionStorageにも保存しない。
 - 監査 `ai_assistant.chat` はモデル、ツール名、ツールエラー数、トークン数、所要時間、メッセージ件数、結果のみを記録し、質問文・回答文・CRMデータ・APIキーは記録しない。監査書き込み失敗は応答を優先するbest-effort。
-- 上流エラー変換：401/403・400/404/500等は秘密を含まない500系メッセージに変換、429は利用上限、タイムアウトは504、接続不可は503。上流のレスポンス本文（エラーメッセージ含む）はブラウザへ中継しない。上流応答は1MB上限、タイムアウトは `ROCK_AI_ASSISTANT_TIMEOUT_MS`（1,000〜120,000ms、既定30,000ms）。
+- 上流エラー変換：401/403・400/404/500等は秘密を含まない500系メッセージに変換、429は利用上限、タイムアウトは504、接続不可は503。上流のレスポンス本文（エラーメッセージ含む）はブラウザへ中継しない。上流応答は1MB上限。タイムアウトはEffort別の既定値（auto/minimal/low 60秒、medium 90秒、high 180秒、xhigh 240秒、max 300秒）で、`ROCK_AI_ASSISTANT_TIMEOUT_MS`（1,000〜300,000ms）で固定上書きできる。1質問全体の制限時間は `ROCK_AI_ASSISTANT_TOTAL_TIMEOUT_MS`（5,000〜900,000ms、既定360,000ms）で、各モデル呼び出しには残り時間との短い方を適用し、時間切れ後は追加のモデル呼び出しを行わない。ブラウザから接続が切断された場合は `AbortSignal` を上流リクエストへ伝播し、処理を中断する。
 
 ### 読み取り専用CRMツール
 
@@ -971,14 +971,14 @@ RockのAIゲートウェイ画面から、ChatGPT（OpenAI API）・OpenCode API
 - 接続の追加・APIキー更新・接続先URL変更・「接続を確認・モデル更新」で、プロバイダーの `/models` をサーバー側から取得する。取得に失敗した場合は接続を保存・更新しない。APIキー更新に失敗した場合も以前のキーとモデル一覧を維持する。
 - 受信はOpenAIの一覧形式（`{data:[...]}`）を想定し、最大500モデル・応答2MB・タイムアウト `ROCK_AI_PROVIDER_TIMEOUT_MS`（1,000〜60,000ms、既定15,000ms）で制限する。
 - `type` が `chat` 以外のモデル、`capabilities.tools.supported:false` のモデル（OpenCode等）を除外し、OpenAIは埋め込み・音声・画像等の識別子を除外する。キャッシュは `rock.ai_provider_connection.models`（jsonb、秘密情報ではない）に保存する。
-- OpenAIの `/models` は推論能力を返さないため、モデルIDが `o1`〜`o9`・`gpt-5*`・`gpt-6*`・`codex*` の場合だけEffort選択肢（Minimal〜High）を表示し、それ以外は「おまかせ」のみとする。OpenAIの実際の対応状況はモデルにより変わるため、管理画面の注記どおり未対応時は「おまかせ」を選ぶ。
+- OpenAIの `/models` は推論能力を返さないため、モデルIDから推論対応ファミリー（`o1`〜`o9`・`gpt-5`以降・`gpt-6`以降・`codex`）を判定し、Effort選択肢を世代別の対応表で表示する。`gpt-5`・`gpt-5-mini`・`gpt-5-nano` は `minimal/low/medium/high`、`gpt-5.2`〜`gpt-5.5` は `low/medium/high/xhigh`、`gpt-5.6`以降は `low/medium/high/xhigh/max`、`gpt-6*` は `low/medium/high/xhigh/max`（`minimal` なし）、`o`系・`codex`・不明な将来モデルは安全側の `low/medium/high` とする。旧ビルドが保存したOpenAIモデルのEffortキャッシュは読み込み時にモデルIDから再計算するため、再取得を待たず補正される。OpenAIの実際の対応状況はモデルにより変わるため、管理画面の注記どおり未対応時は別のEffortを選ぶ。
 - **OpenAI推論対応モデルのResponses APIルーティング**：OpenAIの新しい推論モデル（例: `gpt-6.1-terra`）は、Chat Completionsで関数ツールと推論Effortを併用するとHTTP 400（`On this model, function tools conflict with the requested/default reasoning_effort in Chat Completions...`）を返す。そのため provider種別 `openai` かつキャッシュされたモデルのEfforts候補が空でないモデルは、アシスタントのツール呼び出しを `/v1/responses` で実行する。リクエストは `store:false`、`instructions` にシステムプロンプト、`input` に会話、フラット形式の関数ツール、Effort選択時のみ `reasoning:{effort}` を送信する（「おまかせ」では `reasoning` を省略）。ツール実行後は、モデルが返した `reasoning`／`function_call` 出力項目を `input` にそのまま引き継ぎ、`function_call_output` を追加してステートレスに継続する。非推論OpenAIモデル・OpenCode・OpenCode Go・OpenAI互換API・LiteLLM経路は従来のChat Completionsを使う。
 - OpenCode／OpenCode Goはモデルの `capabilities.reasoning` を利用する。`supported:false` はEffortなし、`effort` 配列があればその値（例: `low,medium,high,xhigh,max`）、能力情報が無い場合は `low,medium,high` を候補にする。
 
 ### モデルとEffortの選択・送信
 
 - 管理画面「AIゲートウェイ > AIアシスタント（Rock内）」で接続方法（プロバイダー接続／LiteLLMゲートウェイ）を選び、プロバイダー・モデル・Effortを選択する。
-- Effortの値は `auto`（おまかせ）／`minimal`／`low`／`medium`／`high`／`xhigh`／`max`。`auto` は保存時に `null`、リクエストでは `reasoning_effort` を送信しない。それ以外はチャット完了リクエストのトップレベルに `reasoning_effort` として付与する。
+- Effortの値は `auto`（おまかせ）／`minimal`／`low`／`medium`／`high`／`xhigh`／`max`。`auto` は保存時に `null` となり、Chat Completionsでは `reasoning_effort` を送信せず、OpenAI推論モデルのResponses APIでも `reasoning` を省略する。Chat Completionsの経路ではトップレベルに `reasoning_effort` を付与し、OpenAI推論モデルのResponses APIでは `reasoning:{effort}` として送信する。
 - サーバー側で、選択モデルが接続のキャッシュ済みモデル一覧に存在すること、Effortがそのモデルの候補に含まれることを保存時に検証する。モデル一覧の更新でモデルが消えた場合やEffortが非対応になった場合は、管理画面に理由を表示しアシスタントを利用不可にする。
 - チャット画面のモデルバッジには使用モデルとEffortを表示する（例: `gpt-5-mini · Effort: High`）。管理画面の設定済み情報にも接続先・使用モデル・Effort・キー末尾・最終更新を表示する。
 
@@ -1045,18 +1045,20 @@ RockのAIゲートウェイ画面から、ChatGPT（OpenAI API）・OpenCode API
 ### 検証
 
 - `pnpm typecheck`・`pnpm build` 成功。
-- `pnpm test`：DB 6件＋Web 10件＋サーバー208件（新規 `ai-provider-assistant.test.ts` 7件を含む）＝**224テスト全件合格**。
-  - 新規プロバイダーテスト7件：暗号化保存・キー非漏洩・監査非含有・モデル一覧フィルタ・接続名重複・APIキー/ラベル更新・キー更新失敗時の旧キー維持・接続確認・削除、LiteLLM未設定でのプロバイダー経路アシスタント登録・モデル/Effort検証・RLSに基づく回答・使用中削除拒否、OpenCode GoのUser-Agent・安定した `x-opencode-session`・`reasoning_effort` 送信・auto時の省略・Effort未対応モデルの拒否、暗号化キー変更時の復号不可・利用不可・鍵更新、302リダイレクト・タイムアウト・上流500の安全な変換・本番プライベートホスト拒否、LiteLLM経路とプロバイダー経路の切替時の旧仮想キー失効・Effort保持、接続先URL変更時の再キー必須・旧キー非送信・URLスマグリング拒否・ラベル部分更新でのキー保持・DNS安全検証とプライベート解決拒否、OpenAI推論モデルのResponses API利用（reasoning項目の引き継ぎ・tool output送信・store:false・auto時のreasoning省略）、非推論モデルのChat Completions維持、ツール/Effort競合やコンテキスト超過の安全なメッセージ変換。
-- 既存の `ai-assistant.test.ts` 6件、AIゲートウェイ・設定等の既存テストも回帰なし。
+- `pnpm test`：DB 6件＋Web 14件（既存10件＋会話履歴4件）＋サーバー209件（新規 `ai-provider-assistant.test.ts` 8件を含む）＝**229テスト全件合格**。
+  - 新規プロバイダーテスト8件：暗号化保存・キー非漏洩・監査非含有・モデル一覧フィルタ・接続名重複・APIキー/ラベル更新・キー更新失敗時の旧キー維持・接続確認・削除、LiteLLM未設定でのプロバイダー経路アシスタント登録・モデル/Effort検証・RLSに基づく回答・使用中削除拒否、OpenCode GoのUser-Agent・安定した `x-opencode-session`・`reasoning_effort` 送信・auto時の省略・Effort未対応モデルの拒否、暗号化キー変更時の復号不可・利用不可・鍵更新、302リダイレクト・タイムアウト・上流500の安全な変換・本番プライベートホスト拒否、LiteLLM経路とプロバイダー経路の切替時の旧仮想キー失効・Effort保持、接続先URL変更時の再キー必須・旧キー非送信・URLスマグリング拒否・ラベル部分更新でのキー保持・DNS安全検証とプライベート解決拒否（IPv6のNAT64・6to4・Teredo・ORCHID・ドキュメント用等の除外を含む）、OpenAI推論モデルのResponses API利用（全出力項目の順序保持・commentary/final_answerのphase引き継ぎ・reasoning項目の引き継ぎ・tool output送信・ツール定義のstrict:false・store:false・auto時のreasoning省略）、非推論モデルのChat Completions維持、旧completion専用OpenAIモデルの除外、モデル世代別Effort対応表・旧キャッシュ補正・将来の不明モデルの安全側フォールバック、ツール/Effort競合やコンテキスト超過の安全なメッセージ変換、Effort別タイムアウトと全体制限時間の上書き・範囲外設定のフォールバック。
+  - 新規Webテスト4件：4,000文字超のassistant回答を含む履歴の切り詰め、20メッセージ・20,000文字上限の範囲内への古い往復の削除、短い会話の保持、長文プロンプトでの文字数予算の遵守。
+- 既存の `ai-assistant.test.ts` 6件、AIゲートウェイ・設定等の既存テストも回帰なし。LiteLLM経由の管理通信・チャットもDNS安全トランスポートへ統一後の回帰を確認。
 - ブラウザE2E：既存9本＋新規 `rock-ai-providers-e2e.mjs` の計10本すべてPASS（コンソール・ページエラー0件）。新規プロバイダーE2EとAI・設定・回帰の既存8本はユーザー設定を保護するため隔離した新規シードDBで実行し、ダッシュボードE2Eは既存デモDBでPASSを確認した。
-  - 新規E2E：誤ったAPIキーの拒否と非表示、ChatGPT接続の登録とモデル一覧取得、キー末尾のみ表示・平文非表示、OpenCode Goの既定接続先とモデルフィルタ、プロバイダー／モデル／Effort選択での有効化、ChatGPTの回答へのEffort反映、担当者RLS範囲での回答、使用中接続の削除不可、APIキー更新（無効→有効）と旧キー維持、モデル再取得、OpenCode Go + Claude Sonnet 5.5 + xhigh のチャット、390pxモバイル幅の横スクロールなし、無効化・接続削除を確認。
+  - 新規E2E：誤ったAPIキーの拒否と非表示、ChatGPT接続の登録とモデル一覧取得、キー末尾のみ表示・平文非表示、OpenCode Goの既定接続先とモデルフィルタ、プロバイダー／モデル／Effort選択での有効化、ChatGPTの回答へのEffort反映、担当者RLS範囲での回答、使用中接続の削除不可、APIキー更新（無効→有効）と旧キー維持、モデル再取得、OpenCode Go + Claude Sonnet 5.5 + xhigh のチャット、4,500文字超の長文回答後の追加質問が成功すること、390pxモバイル幅の横スクロールなし、無効化・接続削除を確認。
 
 ### 既知の制約・残リスク
 
 - **実OpenAI PlatformのResponses API経路は、構成済みのOpenAIプロバイダー（`gpt-6.1-terra`、Effort low）で実リクエスト・CRMツール実行・回答取得を確認済み**。実OpenCode API／実OpenCode Goの実機検証は未実施で、公開ドキュメントのエンドポイント・APIキー形式・モデル能力情報をもとにローカルモックとキャプチャサーバーで検証している。実プロバイダーのモデル一覧・ツール呼び出し・Effortの受け付けは契約・モデルにより変わり得るため、導入時にステージング環境で確認する。OpenAIの推論対応モデルをChat Completionsでツール利用する構成（他社OpenAI互換プロキシ等）では、プロバイダーがツールとEffortの併用を拒否する場合があるため、その旨を安全なエラーメッセージで案内する。
-- OpenAIのEffort対応判定はモデルIDによるヒューリスティック。非対応モデルにEffortを選ぶとプロバイダーが400を返す場合があるため、「おまかせ」を選ぶ。OpenCodeのEffort値はプロバイダーのモデル一覧の能力情報に依存する。OpenAI互換API（custom）では能力情報がないため既定のEffort候補を表示する。
+- OpenAIのEffort対応判定はモデルIDによる世代別ヒューリスティック（`gpt-5`系はminimal〜high、`gpt-5.2`以降はxhigh、`gpt-5.6`以降はmax、`gpt-6*`はlow〜max）。OpenAIが新しいモデルやEffort値を追加した場合は対応表の更新が必要で、表にない推論モデルは安全側のlow/medium/highのみ表示する。OpenAI互換API（custom）は能力情報がないため固定候補を表示し、OpenCode系はプロバイダーのモデル一覧の能力情報に依存する。
+- **Opus 5.6レビュー指摘への対応**：OpenAIのEffort候補を世代別対応表へ変更し旧キャッシュを読み込み時に補正、会話履歴を送信前に20件・20,000文字以内へ制限して長い回答後も継続可能に変更、Responses APIのツール定義に`strict:false`を明示し全出力項目（commentaryメッセージ・phase・reasoning・function_callのid等）を順序どおり引き継ぐよう修正、LiteLLM管理通信もDNS安全トランスポートへ統一、Effort別タイムアウト（60〜300秒）と全体制限時間（既定360秒）・クライアント切断時のAbortSignal伝播、旧OpenAI completion専用モデルの除外と推論対応モデルの初期選択、IPv6特殊用途アドレスの除外、検索対象範囲の説明、プロバイダー無効化時の並行更新検出を実施。
 - プロバイダー経路の利用量・コストはLiteLLMの利用量と予算画面には集計されない。コスト管理は各プロバイダーの管理画面・予算機能で行い、Rock側の監査ログとツール上限・タイムアウトを併用する。
 - プロバイダーのモデル一覧は接続追加・更新・再確認時に取得したキャッシュで、プロバイダー側の変更を自動検知しない。必要時に「接続を確認・モデル更新」を実行する。
-- 接続先URLのポリシーはURLのホスト名・プロトコル検証とリダイレクト拒否で、DNS解決後のIPアドレス再検証までは行わない。管理者が設定する接続先は信頼できるものに限る。
+- **DNS検証と接続ピン留め**：LiteLLMの管理通信（接続確認・モデル一覧・仮想キー操作・利用量取得）とチャット呼び出し、AIプロバイダーのモデル取得・チャット呼び出しのすべてが `ai-safe-http.ts` の専用トランスポートを使う。接続時のカスタムDNS lookupで解決された全アドレスが公開ユニキャスト（IPv4のloopback・プライベート・CGNAT・リンクローカル・予約・マルチキャスト、IPv6のloopback・ULA・リンクローカル・NAT64・6to4・Teredo・ORCHID・ドキュメント用等を除外）であることを検証し、検証済みアドレスへ接続を固定する。公開アドレスへの名前解決結果だけを許可し、リダイレクトは追跡しない。管理者が設定する接続先でも、internal等の社内ホストは `ROCK_AI_ALLOWED_HOSTS` に明示する必要がある。
 - プロバイダーAPIキーの自動ローテーション、プロバイダー側の使用量上限、ユーザー単位のレート制限は未実装。プロバイダーの仕様変更・障害時は管理画面のエラー表示と監査ログで確認する。
 

@@ -2,6 +2,7 @@ import { AlertCircle, Bot, Check, CheckCircle2, Loader2, LockKeyhole, RefreshCw,
 import { type FormEvent, type KeyboardEvent, useEffect, useRef, useState } from 'react';
 import type { ViewProps } from '@/App';
 import { api, useData } from '@/lib/api';
+import { buildChatHistory } from '@/lib/aiChatHistory';
 import { Badge, Button, Card, Loading, Tile, cardClass } from '@/ui/kit';
 import { cn } from '@/lib/utils';
 import { EFFORT_LABELS } from './aiGatewayTypes';
@@ -48,7 +49,7 @@ export function AiAssistant({ me, go }: ViewProps) {
     setError('');
     const ac = new AbortController(); abortRef.current = ac;
     const userTurn: ChatTurn = { id: nextId.current++, role: 'user', content: prompt };
-    const history = [...messages.map(({ role, content }) => ({ role, content })), { role: 'user' as const, content: prompt }];
+    const history = buildChatHistory(messages.map(({ role, content }) => ({ role, content })), prompt);
     setMessages((prev) => [...prev, userTurn]);
     setInput('');
     setBusy(true);

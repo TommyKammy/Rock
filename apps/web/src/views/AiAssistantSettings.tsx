@@ -7,6 +7,9 @@ import { cn } from '@/lib/utils';
 import { EFFORT_LABELS, type AiAssistant, type AiProvider, type Overview } from './aiGatewayTypes';
 
 const LEGACY_EFFORT_OPTIONS = ['auto', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+function preferredModelId(models: AiProvider['models']): string {
+  return (models.find((m) => m.efforts.length > 0) ?? models[0])?.id ?? '';
+}
 type Props = { overview: Overview; reload: () => unknown; onAction?: () => void };
 
 /** Admin assistant settings: choose a Rock-managed provider connection + model + Effort, or the legacy LiteLLM virtual-key route. */
@@ -41,7 +44,7 @@ export function AiAssistantSettings({ overview, reload, onAction }: Props) {
     setProviderModel((prev) => {
       if (prev && list.some((m) => m.id === prev)) return prev;
       if (assistant.route === 'provider' && assistant.providerId === providerId && assistant.model && list.some((m) => m.id === assistant.model)) return assistant.model;
-      return list[0]?.id ?? '';
+      return preferredModelId(list);
     });
   }, [providerId, providers, assistant.route, assistant.providerId, assistant.model]);
   useEffect(() => {
@@ -178,7 +181,7 @@ export function AiAssistantSettings({ overview, reload, onAction }: Props) {
               <>
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
                   <label className="min-w-0 text-xs leading-5 text-fu-muted">接続先プロバイダー
-                    <select aria-label="AIアシスタントのプロバイダー" value={providerId} onChange={(e) => { clearMessages(); const nextId = e.target.value; setProviderId(nextId); const list = providers.find((x) => x.id === nextId)?.models ?? []; let nextModel = list[0]?.id ?? ''; if (assistant.route === 'provider' && assistant.providerId === nextId && assistant.model && list.some((m) => m.id === assistant.model)) nextModel = assistant.model; setProviderModel(nextModel); const allowed = ['auto', ...(list.find((m) => m.id === nextModel)?.efforts ?? [])]; setProviderEffort(assistant.route === 'provider' && assistant.providerId === nextId && assistant.model === nextModel && assistant.effort && allowed.includes(assistant.effort) ? assistant.effort : 'auto'); }} disabled={Boolean(busy)} className={cn(selectClass, 'mt-1 w-full rounded-fu-sm')}>
+                    <select aria-label="AIアシスタントのプロバイダー" value={providerId} onChange={(e) => { clearMessages(); const nextId = e.target.value; setProviderId(nextId); const list = providers.find((x) => x.id === nextId)?.models ?? []; let nextModel = preferredModelId(list); if (assistant.route === 'provider' && assistant.providerId === nextId && assistant.model && list.some((m) => m.id === assistant.model)) nextModel = assistant.model; setProviderModel(nextModel); const allowed = ['auto', ...(list.find((m) => m.id === nextModel)?.efforts ?? [])]; setProviderEffort(assistant.route === 'provider' && assistant.providerId === nextId && assistant.model === nextModel && assistant.effort && allowed.includes(assistant.effort) ? assistant.effort : 'auto'); }} disabled={Boolean(busy)} className={cn(selectClass, 'mt-1 w-full rounded-fu-sm')}>
                       {providers.map((p) => <option key={p.id} value={p.id}>{p.label}（{p.keyLast4 ? '…' + p.keyLast4 : 'キー未設定'}）</option>)}
                     </select>
                   </label>
@@ -194,7 +197,7 @@ export function AiAssistantSettings({ overview, reload, onAction }: Props) {
                   </label>
                 </div>
                 <p className="mt-2 text-[11px] leading-5 text-fu-muted">
-                  {selectedModel && selectedModel.efforts.length === 0 ? 'このモデルはEffortの指定に対応していないため、「おまかせ」のみ利用できます。' : 'Effortを選ぶと、プロバイダーへのリクエストに reasoning_effort として送信されます。「おまかせ」では送信しません。'}
+                  {selectedModel && selectedModel.efforts.length === 0 ? 'このモデルはEffortの指定に対応していないため、「おまかせ」のみ利用できます。' : selectedProvider?.provider === 'openai' && selectedModel ? 'OpenAIの推論対応モデルではResponses APIの reasoning.effort として送信されます。「おまかせ」では reasoning を送信しません。' : 'Effortを選ぶと、プロバイダーへのリクエストに reasoning_effort として送信されます。「おまかせ」では送信しません。'}
                   {selectedProvider && selectedModel && <span> 接続先: <code className="break-all font-mono">{selectedProvider.baseUrl}</code></span>}
                 </p>
                 <div className="mt-3 flex flex-wrap gap-2">

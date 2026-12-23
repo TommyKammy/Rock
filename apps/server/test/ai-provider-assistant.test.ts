@@ -7,6 +7,8 @@ import { USER } from '@rock/db/seed';
 import { createApp } from '../src/app.ts';
 import { startLocalLiteLlmServer, LOCAL_PROVIDER_MOCK, type StartedLocalLiteLlm } from '../src/litellm-local.ts';
 import { safeRequest, UnsafeProviderHostError, isPublicAddress } from '../src/ai-safe-http.ts';
+import { openaiEffortsFor, isOpenAiReasoningModel, parseProviderModels } from '../src/modules/ai-gateway.ts';
+import { assistantTimeoutMs, assistantTotalTimeoutMs } from '../src/modules/ai-assistant.ts';
 
 const DB = 'rock_mvp_test_ai_providers';
 const ADMIN_KEY = 'sk-test-provider-admin-key';
@@ -259,7 +261,7 @@ test('switching between LiteLLM virtual-key route and provider route revokes old
 test('provider security: destination changes require a new key, URL smuggling is rejected, label-only updates preserve credentials and DNS safety rejects private/rebound targets', async () => {
   assert.equal(isPublicAddress('93.184.216.34'), true);
   assert.equal(isPublicAddress('2606:2800:220:1:248:1893:25c8:1946'), true);
-  for (const bad of ['127.0.0.1', '10.0.0.1', '172.16.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '224.0.0.1', '::1', '::', 'fe80::1', 'fd00::1', '::ffff:127.0.0.1', 'not-an-ip']) assert.equal(isPublicAddress(bad), false, bad);
+  for (const bad of ['127.0.0.1', '10.0.0.1', '172.16.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '224.0.0.1', '::1', '::', 'fe80::1', 'fd00::1', '::ffff:127.0.0.1', '64:ff9b::a9fe:a9fe', '2002:7f00:1::', '::7f00:1', 'fec0::1', '2001:db8::1', 'not-an-ip']) assert.equal(isPublicAddress(bad), false, bad);
   let lookupCalls = 0;
   await assert.rejects(() => safeRequest('https://rebind.example/v1/models', { timeoutMs: 1000, maxBytes: 1024, lookupImpl: ((_host: string, _opts: any, cb: any) => { lookupCalls++; cb(null, [{ address: '127.0.0.1', family: 4 }]); }) as any }), (e: any) => e instanceof UnsafeProviderHostError);
   await assert.rejects(() => safeRequest('https://rebind.example/v1/models', { timeoutMs: 1000, maxBytes: 1024, lookupImpl: ((_host: string, _opts: any, cb: any) => { lookupCalls++; cb(null, [{ address: '93.184.216.34', family: 4 }, { address: '10.0.0.5', family: 4 }]); }) as any }), (e: any) => e instanceof UnsafeProviderHostError);
@@ -292,7 +294,7 @@ test('OpenAI reasoning models use the Responses API for tools and Effort, non-re
   const responses: any[] = []; let chatHits = 0;
   const capture = await startCapture((req, res, body, url) => {
     if (req.method === 'GET' && url === '/v1/models') {
-      json(res, 200, { object: 'list', data: [{ id: 'gpt-6.1-terra', object: 'model', owned_by: 'openai' }, { id: 'gpt-4.1-mini', object: 'model', owned_by: 'openai' }] }); return;
+      json(res, 200, { object: 'list', data: [{ id: 'gpt-6.1-terra', object: 'model', owned_by: 'openai' }, { id: 'gpt-4.1-mini', object: 'model', owned_by: 'openai' }, { id: 'babbage-002', object: 'model', owned_by: 'openai' }, { id: 'davinci-002', object: 'model', owned_by: 'openai' }, { id: 'gpt-3.5-turbo-instruct', object: 'model', owned_by: 'openai' }] }); return;
     }
     if (req.method === 'POST' && url === '/v1/chat/completions') {
       chatHits++;
@@ -306,30 +308,49 @@ test('OpenAI reasoning models use the Responses API for tools and Effort, non-re
       assert.equal(body.model, 'gpt-6.1-terra'); assert.equal(body.store, false);
       assert.ok(typeof body.instructions === 'string' && body.instructions.length > 100);
       assert.deepEqual(body.tools.map((t: any) => t.name), ['get_pipeline_overview', 'search_deals', 'get_deal_details', 'list_tasks', 'search_accounts']);
-      assert.ok(body.tools.every((t: any) => t.type === 'function' && !('function' in t)));
+      assert.ok(body.tools.every((t: any) => t.type === 'function' && !('function' in t) && t.strict === false));
       const hasToolOutput = Array.isArray(body.input) && body.input.some((i: any) => i.type === 'function_call_output');
       if (!hasToolOutput) {
         json(res, 200, { id: 'resp_1', object: 'response', status: 'completed', model: 'gpt-6.1-terra', output: [
-          { type: 'reasoning', id: 'rs_test_1', summary: [{ type: 'summary_text', text: '確認中' }] },
+          { type: 'message', id: 'msg_pre_1', role: 'assistant', status: 'completed', phase: 'commentary', content: [{ type: 'output_text', text: '確認します。', annotations: [] }] },
+          { type: 'reasoning', id: 'rs_test_1', summary: [{ type: 'summary_text', text: '確認中' }], extraReasoningField: 'kept' },
           { type: 'function_call', id: 'fc_test_1', call_id: 'call_resp_1', name: 'get_pipeline_overview', arguments: '{}', status: 'completed' },
         ], usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } }); return;
       }
       const input = body.input;
-      assert.ok(input.some((i: any) => i.type === 'reasoning' && i.id === 'rs_test_1'), 'reasoning items are passed back for a stateless continuation');
-      assert.ok(input.some((i: any) => i.type === 'function_call' && i.call_id === 'call_resp_1' && i.name === 'get_pipeline_overview'));
+      const preIdx = input.findIndex((i: any) => i.type === 'message' && i.id === 'msg_pre_1');
+      const reasoningIdx = input.findIndex((i: any) => i.type === 'reasoning' && i.id === 'rs_test_1');
+      const callIdx = input.findIndex((i: any) => i.type === 'function_call' && i.id === 'fc_test_1');
+      const outIdx = input.findIndex((i: any) => i.type === 'function_call_output' && i.call_id === 'call_resp_1');
+      assert.ok(preIdx > 0 && preIdx < reasoningIdx && reasoningIdx < callIdx && callIdx < outIdx, 'all output items are passed back in original order before tool output');
+      assert.equal(input[preIdx].phase, 'commentary'); assert.deepEqual(input[preIdx].content[0], { type: 'output_text', text: '確認します。', annotations: [] });
+      assert.equal(input[reasoningIdx].extraReasoningField, 'kept');
+      assert.equal(input[callIdx].call_id, 'call_resp_1'); assert.equal(input[callIdx].status, 'completed');
       const out = input.find((i: any) => i.type === 'function_call_output' && i.call_id === 'call_resp_1');
       assert.ok(out && JSON.parse(out.output).kpi.open_count > 0, 'tool output from the real CRM handler is sent to the model');
       json(res, 200, { id: 'resp_2', object: 'response', status: 'completed', model: 'gpt-6.1-terra', output: [
         { type: 'reasoning', id: 'rs_test_2', summary: [] },
-        { type: 'message', id: 'msg_test_2', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'Responses API経由の回答です', annotations: [] }] },
+        { type: 'message', id: 'msg_test_commentary', role: 'assistant', status: 'completed', phase: 'commentary', content: [{ type: 'output_text', text: '確認結果をまとめます。', annotations: [] }] },
+        { type: 'message', id: 'msg_test_2', role: 'assistant', status: 'completed', phase: 'final_answer', content: [{ type: 'output_text', text: 'Responses API経由の回答です', annotations: [] }] },
       ], usage: { input_tokens: 20, output_tokens: 7, total_tokens: 27 } }); return;
     }
     json(res, 404, { error: 'not found' });
   });
   const provider = await ok(USER.director, 'POST', '/ai-gateway/providers', { provider: 'openai', label: 'ChatGPT Responses検証', baseUrl: capture.url + '/v1', apiKey: 'sk-local-openai-demo-key' }, 201);
   const pid = provider.provider.id;
-  assert.deepEqual(provider.provider.models.find((m: any) => m.id === 'gpt-6.1-terra').efforts, ['minimal', 'low', 'medium', 'high']);
+  assert.deepEqual(provider.provider.models.map((m: any) => m.id).sort(), ['gpt-4.1-mini', 'gpt-6.1-terra'], 'legacy completion-only OpenAI models are filtered out');
+  assert.deepEqual(provider.provider.models.find((m: any) => m.id === 'gpt-6.1-terra').efforts, ['low', 'medium', 'high', 'xhigh', 'max']);
   assert.deepEqual(provider.provider.models.find((m: any) => m.id === 'gpt-4.1-mini').efforts, []);
+  // Pure capability mapping + stale cache normalization (an older build stored minimal/low/medium/high for gpt-6.1-terra).
+  assert.deepEqual(openaiEffortsFor('gpt-5-mini'), ['minimal', 'low', 'medium', 'high']);
+  assert.deepEqual(openaiEffortsFor('gpt-5.1'), ['low', 'medium', 'high']);
+  assert.deepEqual(openaiEffortsFor('gpt-5.4'), ['low', 'medium', 'high', 'xhigh']);
+  assert.deepEqual(openaiEffortsFor('gpt-5.6-terra'), ['low', 'medium', 'high', 'xhigh', 'max']);
+  assert.deepEqual(openaiEffortsFor('gpt-6.1-terra'), ['low', 'medium', 'high', 'xhigh', 'max']);
+  assert.deepEqual(openaiEffortsFor('o3'), ['low', 'medium', 'high']);
+  assert.deepEqual(openaiEffortsFor('gpt-7-preview'), ['low', 'medium', 'high'], 'unknown future reasoning models use a conservative set');
+  assert.equal(isOpenAiReasoningModel('gpt-7-preview'), true); assert.equal(isOpenAiReasoningModel('gpt-4.1-mini'), false);
+  assert.deepEqual(parseProviderModels([{ id: 'gpt-6.1-terra', name: 'gpt-6.1-terra', tools: true, efforts: ['minimal', 'low', 'medium', 'high'] }], 'openai')[0].efforts, ['low', 'medium', 'high', 'xhigh', 'max'], 'old cached OpenAI effort lists are corrected on read');
   await ok(USER.director, 'PUT', '/ai-gateway/assistant', { route: 'provider', providerId: pid, model: 'gpt-6.1-terra', effort: 'low' });
   const reply = await ok(USER.aoki, 'POST', '/ai-assistant/chat', { messages: [{ role: 'user', content: '今月の商談状況は？' }], sessionId: 'responses-session-0001' });
   assert.equal(reply.answer, 'Responses API経由の回答です'); assert.equal(reply.effort, 'low'); assert.deepEqual(reply.steps.map((s: any) => s.name), ['get_pipeline_overview']);
@@ -359,8 +380,30 @@ test('OpenAI reasoning models use the Responses API for tools and Effort, non-re
   const custom = await ok(USER.director, 'POST', '/ai-gateway/providers', { provider: 'custom', label: '競合エラー検証', baseUrl: conflictServer.url + '/v1', apiKey: 'sk-custom-conflict-key-123456' }, 201);
   await ok(USER.director, 'PUT', '/ai-gateway/assistant', { route: 'provider', providerId: custom.provider.id, model: 'conflict-model', effort: 'high' });
   const conflict = await call(USER.aoki, 'POST', '/ai-assistant/chat', { messages: [{ role: 'user', content: '今月の商談状況は？' }] });
-  assert.equal(conflict.status, 502); assert.match(conflict.body.error, /Chat Completionsでツール呼び出しと推論Effortを併用できません/); assert.match(conflict.body.error, /おまかせ/);
+  assert.equal(conflict.status, 502); assert.match(conflict.body.error, /Chat Completionsでツール呼び出しと推論Effortを併用できません/); assert.match(conflict.body.error, /OpenAI公式プロバイダー/); assert.match(conflict.body.error, /別のモデル/);
   assert.ok(!conflict.text.includes('sk-custom-conflict-key-123456') && !conflict.text.includes('On this model'));
   await ok(USER.director, 'DELETE', '/ai-gateway/assistant'); await ok(USER.director, 'DELETE', '/ai-gateway/providers/' + custom.provider.id);
   assert.equal((await ok(USER.director, 'GET', '/ai-gateway')).providers.length, 0);
+});
+
+test('assistant model-call timeouts scale with Effort and total timeout is bounded', () => {
+  const prevCall = process.env.ROCK_AI_ASSISTANT_TIMEOUT_MS; const prevTotal = process.env.ROCK_AI_ASSISTANT_TOTAL_TIMEOUT_MS;
+  delete process.env.ROCK_AI_ASSISTANT_TIMEOUT_MS; delete process.env.ROCK_AI_ASSISTANT_TOTAL_TIMEOUT_MS;
+  try {
+    assert.equal(assistantTimeoutMs(null), 60_000);
+    assert.equal(assistantTimeoutMs('minimal'), 60_000);
+    assert.equal(assistantTimeoutMs('low'), 60_000);
+    assert.equal(assistantTimeoutMs('medium'), 90_000);
+    assert.equal(assistantTimeoutMs('high'), 180_000);
+    assert.equal(assistantTimeoutMs('xhigh'), 240_000);
+    assert.equal(assistantTimeoutMs('max'), 300_000);
+    assert.equal(assistantTotalTimeoutMs(), 360_000);
+    process.env.ROCK_AI_ASSISTANT_TIMEOUT_MS = '1500'; assert.equal(assistantTimeoutMs('max'), 1500, 'explicit per-call override still wins');
+    process.env.ROCK_AI_ASSISTANT_TIMEOUT_MS = '999999'; assert.equal(assistantTimeoutMs('low'), 60_000, 'out-of-range env falls back to Effort default');
+    process.env.ROCK_AI_ASSISTANT_TOTAL_TIMEOUT_MS = '5000'; assert.equal(assistantTotalTimeoutMs(), 5000);
+    process.env.ROCK_AI_ASSISTANT_TOTAL_TIMEOUT_MS = '10'; assert.equal(assistantTotalTimeoutMs(), 360_000, 'out-of-range total env falls back to default');
+  } finally {
+    if (prevCall === undefined) delete process.env.ROCK_AI_ASSISTANT_TIMEOUT_MS; else process.env.ROCK_AI_ASSISTANT_TIMEOUT_MS = prevCall;
+    if (prevTotal === undefined) delete process.env.ROCK_AI_ASSISTANT_TOTAL_TIMEOUT_MS; else process.env.ROCK_AI_ASSISTANT_TOTAL_TIMEOUT_MS = prevTotal;
+  }
 });

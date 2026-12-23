@@ -226,7 +226,12 @@ async function handleLocalProviderMock(req: IncomingMessage, res: ServerResponse
     let output: Record<string, unknown>[] = [];
     let answer = '';
     let completionText = '';
-    if (toolsList.length > 0 && toolOutputs.length > 0) {
+    const lastUserText = [...conversation].reverse().find((m: any) => m.role === 'user')?.content ?? '';
+    if (typeof lastUserText === 'string' && lastUserText.includes('長文回答テスト') && toolOutputs.length === 0) {
+      answer = '長文回答テストです。' + 'あ'.repeat(4_500);
+      completionText = answer;
+      output = [{ type: 'message', id: 'msg_' + randomUUID().slice(0, 8), status: 'completed', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: answer, annotations: [] }] }];
+    } else if (toolsList.length > 0 && toolOutputs.length > 0) {
       const results = toolOutputs.map((m: any) => { try { return JSON.parse(String(m.output)); } catch { return { error: 'ツール結果を読み取れませんでした。' }; } });
       answer = localToolAnswer(results, modelLabel, sourceLabel);
       completionText = answer;
@@ -236,6 +241,7 @@ async function handleLocalProviderMock(req: IncomingMessage, res: ServerResponse
       if (toolCall) {
         completionText = JSON.stringify(toolCall);
         output = [
+          { type: 'message', id: 'msg_pre_' + randomUUID().slice(0, 8), status: 'completed', role: 'assistant', phase: 'commentary', content: [{ type: 'output_text', text: '確認します。', annotations: [] }] },
           { type: 'reasoning', id: 'rs_' + randomUUID().slice(0, 8), summary: [] },
           { type: 'function_call', id: 'fc_' + randomUUID().slice(0, 8), call_id: 'call_' + randomUUID().slice(0, 8), name: toolCall.name, arguments: JSON.stringify(toolCall.args), status: 'completed' },
         ];

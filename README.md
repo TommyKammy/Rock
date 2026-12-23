@@ -81,7 +81,7 @@ node apps/server/src/main.ts
 | バックアップ復元（訓練は検証用 DB へ） | `./scripts/restore.sh <backup.dump> rock_mvp_test_restore_check` |
 | mock-idp を起動（ID 連携テスト用） | `docker run --rm -d --name rock-mock-idp -p 127.0.0.1:7070:7070 --add-host=host.docker.internal:host-gateway -e MOCKIDP_BASE_URL=http://127.0.0.1:7070 ghcr.io/ssojet/mock-idp@sha256:d92068e81b94fe465953dc198080ce9005a53518a3e1637bb953349deab76f14` |
 
- `pnpm test` は `packages/db/test/*.test.ts`（移行・RLS・監査追記専用の6テスト）、`apps/web/test/*.test.ts`（Nobitaプレーンテキスト往復・番号リスト・選択範囲挿入・Issue #63回帰の10テスト）、`apps/server/test/*.test.ts`（208テスト。AIアシスタントの設定・権限・ツール・エラー処理・並行実行、プロバイダーAPIキー登録・モデル/Effort選択・OpenCodeセッション・OpenAI Responses APIのテストを含む）を順に実行します（合計 **224テスト**）。OIDC / SAML / SCIM のテストは `127.0.0.1:7070` の mock-idp に接続します。Docker Desktop では mock-idp コンテナからホストの SCIM 受信サーバーへ `host.docker.internal` で届くよう `--add-host=host.docker.internal:host-gateway` を付けます。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）でも同じイメージを digest 固定でサービスとして起動します。
+ `pnpm test` は `packages/db/test/*.test.ts`（移行・RLS・監査追記専用の6テスト）、`apps/web/test/*.test.ts`（Nobitaの10テストと、長い回答・多数ターンでも送信できるAIアシスタント会話履歴の4テスト）、`apps/server/test/*.test.ts`（209テスト。AIアシスタントの設定・権限・ツール・エラー処理・並行実行、プロバイダーAPIキー登録・モデル別Effort対応・OpenCodeセッション・OpenAI Responses API・タイムアウトのテストを含む）を順に実行します（合計 **229テスト**）。OIDC / SAML / SCIM のテストは `127.0.0.1:7070` の mock-idp に接続します。Docker Desktop では mock-idp コンテナからホストの SCIM 受信サーバーへ `host.docker.internal` で届くよう `--add-host=host.docker.internal:host-gateway` を付けます。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）でも同じイメージを digest 固定でサービスとして起動します。
 
 mise をシェルで有効にしていない場合は、`pnpm` の前に `mise exec --` を付けます。テストを並列で走らせる場合は `ROCK_DB=rock_mvp_test_<slug>` を指定すると専用 DB を使えます。
 

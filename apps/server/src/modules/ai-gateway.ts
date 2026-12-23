@@ -173,7 +173,33 @@ function providerEndpoints(provider: ProviderKind, rawBaseUrl: unknown): { baseU
   return { baseUrl, modelsUrl: baseUrl + '/models', chatUrl: baseUrl + '/chat/completions' };
 }
 
-const OPENAI_NON_CHAT = /embedding|moderation|tts|whisper|transcribe|dall-e|audio|realtime|image|sora|search-preview|computer-use/i;
+const OPENAI_NON_CHAT = /embedding|moderation|tts|whisper|transcribe|dall-e|audio|realtime|image|sora|search-preview|computer-use|babbage|davinci|curie|instruct|(?:^|[-/])ada(?:-|$)/i;
+
+/** OpenAI's /models endpoint does not advertise reasoning capabilities. Known reasoning-capable families only. */
+export function isOpenAiReasoningModel(id: string): boolean {
+  return /^(?:o[1-9](?:-|$)|gpt-[5-9](?:[.-]|$)|codex)/i.test(id.trim());
+}
+
+/**
+ * Effort values accepted by OpenAI reasoning models, grouped by generation.
+ * gpt-5 / gpt-5-mini / gpt-5-nano: minimal~high. gpt-5.2+: adds xhigh. gpt-5.6+: adds max.
+ * gpt-6*: low~max (no minimal). Unknown reasoning-capable models fall back to the conservative low~high.
+ */
+export function openaiEffortsFor(id: string): string[] {
+  const lower = id.trim().toLowerCase();
+  if (/codex/.test(lower)) return ['low', 'medium', 'high'];
+  if (/^o[1-9](?:-|$)/.test(lower)) return ['low', 'medium', 'high'];
+  const g5 = /^gpt-5\.(\d+)(?:-|$)/.exec(lower);
+  if (g5) {
+    const minor = Number(g5[1]);
+    if (minor >= 6) return ['low', 'medium', 'high', 'xhigh', 'max'];
+    if (minor >= 2) return ['low', 'medium', 'high', 'xhigh'];
+    return ['low', 'medium', 'high'];
+  }
+  if (/^gpt-5(?:-|$)/.test(lower)) return ['minimal', 'low', 'medium', 'high'];
+  if (/^gpt-6(?:\.\d+)?(?:-|$)/.test(lower)) return ['low', 'medium', 'high', 'xhigh', 'max'];
+  return ['low', 'medium', 'high'];
+}
 function providerModelFromEntry(provider: ProviderKind, item: unknown): ProviderModel | null {
   if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
   const raw = item as Record<string, any>;
@@ -195,22 +221,24 @@ function providerModelFromEntry(provider: ProviderKind, item: unknown): Provider
       efforts = list.length ? Array.from(new Set(list)) : ['low', 'medium', 'high'];
     }
   } else if (provider === 'openai') {
-    // OpenAI /models does not advertise reasoning capabilities. Only known reasoning-capable families get Effort choices.
-    efforts = /^(?:o[1-9](?:-|$)|gpt-5(?:[.-]|$)|gpt-6(?:[.-]|$)|codex)/i.test(id) ? ['minimal', 'low', 'medium', 'high'] : [];
+    efforts = isOpenAiReasoningModel(id) ? openaiEffortsFor(id) : [];
   } else if (provider === 'opencode' || provider === 'opencode_go') efforts = ['low', 'medium', 'high'];
   else efforts = ['minimal', 'low', 'medium', 'high'];
   const name = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim().slice(0, 128) : id;
   return { id, name, tools: true, efforts };
 }
 
-function parseProviderModels(raw: unknown): ProviderModel[] {
+export function parseProviderModels(raw: unknown, provider?: ProviderKind): ProviderModel[] {
   if (!Array.isArray(raw)) return [];
   const out: ProviderModel[] = [];
   for (const item of raw) {
     if (!item || typeof item !== 'object') continue;
     const m = item as Record<string, any>; const id = typeof m.id === 'string' ? m.id : '';
     if (!id || id.length > 128 || m.tools === false) continue;
-    const efforts = Array.isArray(m.efforts) ? m.efforts.filter((x: unknown): x is string => typeof x === 'string' && EFFORT_VALUES.includes(x as typeof EFFORT_VALUES[number])) : [];
+    if (provider === 'openai' && OPENAI_NON_CHAT.test(id)) continue;
+    // Stored OpenAI caches from older builds may carry stale effort lists; derive them from the model ID on every read.
+    const cachedEfforts = Array.isArray(m.efforts) ? m.efforts.filter((x: unknown): x is string => typeof x === 'string' && EFFORT_VALUES.includes(x as typeof EFFORT_VALUES[number])) : [];
+    const efforts = provider === 'openai' ? (isOpenAiReasoningModel(id) ? openaiEffortsFor(id) : []) : cachedEfforts;
     out.push({ id, name: typeof m.name === 'string' && m.name ? m.name : id, tools: m.tools !== false, efforts });
     if (out.length >= MAX_PROVIDER_MODELS) break;
   }
@@ -250,7 +278,7 @@ function providerView(row: ProviderRow, config: AssistantConfigRow | null): Prov
   catch { keyError = '保存されたAPIキーを復号できませんでした。暗号化キーの設定を確認し、APIキーを更新してください。'; }
   return {
     id: row.id, provider: row.provider, label: row.label, baseUrl: row.base_url, keyLast4: row.api_key_last4,
-    models: parseProviderModels(row.models), modelsFetchedAt: row.models_fetched_at ?? null,
+    models: parseProviderModels(row.models, row.provider), modelsFetchedAt: row.models_fetched_at ?? null,
     createdAt: row.created_at, updatedAt: row.updated_at, updatedBy: row.updated_by_name ?? null,
     keyError, inUse: Boolean(config && config.route === 'provider' && config.provider_id === row.id),
   };
@@ -343,48 +371,35 @@ async function readConfig(db: Db, ctx: Ctx): Promise<{ row: SettingsRow | null; 
 }
 
 /** Reads a fetch response body up to maxBytes without buffering an unbounded upstream response. */
-async function readTextLimited(res: Response, maxBytes: number): Promise<string> {
-  if (!res.body) { const text = await res.text(); if (Buffer.byteLength(text, 'utf8') > maxBytes) throw new HttpError(502, 'LiteLLMの応答が大きすぎます。'); return text; }
-  const reader = res.body.getReader(); const chunks: Uint8Array[] = []; let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read(); if (done) break; if (!value) continue;
-      total += value.byteLength;
-      if (total > maxBytes) { await reader.cancel().catch(() => undefined); throw new HttpError(502, 'LiteLLMの応答が大きすぎます。'); }
-      chunks.push(value);
-    }
-  } finally { try { reader.releaseLock(); } catch { /* already released */ } }
-  return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf8');
-}
-
 async function remoteFetch<T = unknown>(config: GatewayConfig, method: string, path: string, body?: unknown): Promise<T> {
   if (!config.adminKey) throw new HttpError(409, 'LiteLLMの管理者キーが設定されていません。');
   let baseUrl: string;
   try { baseUrl = normalizeBaseUrl(config.baseUrl); }
   catch { throw new HttpError(503, 'LiteLLMの接続先URLが現在のポリシーで許可されていません。接続設定を確認してください。'); }
-  const ac = new AbortController(); const timer = setTimeout(() => ac.abort(), remoteTimeoutMs());
+  let response: { status: number; body: string };
   try {
-    const res = await fetch(baseUrl + path, {
-      method, redirect: 'manual', signal: ac.signal,
+    response = await safeRequest(baseUrl + path, {
+      method,
       headers: { authorization: 'Bearer ' + config.adminKey, accept: 'application/json', ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
-      body: body !== undefined ? JSON.stringify(body) : undefined,
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      timeoutMs: remoteTimeoutMs(),
+      maxBytes: MAX_REMOTE_BYTES,
     });
-    if (res.status >= 300 && res.status < 400) { await res.body?.cancel().catch(() => undefined); throw new HttpError(502, 'LiteLLMがリダイレクトを返しました。接続先URLを確認してください。'); }
-    if (!res.ok) {
-      await res.body?.cancel().catch(() => undefined);
-      if (res.status === 401 || res.status === 403) throw new HttpError(502, 'LiteLLMの認証に失敗しました。管理者キーを確認してください。');
-      if (res.status === 404) throw new HttpError(404, 'LiteLLMのAPIエンドポイントまたは対象リソースが見つかりません。接続先URLと対象を確認してください。');
-      if (res.status === 429) throw new HttpError(429, 'LiteLLMのレート制限または予算上限に達しました。');
-      if (res.status === 400 || res.status === 409 || res.status === 422) throw new HttpError(422, 'LiteLLMがリクエストを拒否しました（HTTP ' + res.status + '）。入力内容やキー名の重複を確認してください。');
-      throw new HttpError(502, 'LiteLLMがエラーを返しました（HTTP ' + res.status + '）。');
-    }
-    const text = await readTextLimited(res, MAX_REMOTE_BYTES);
-    try { return (text ? JSON.parse(text) : {}) as T; } catch { throw new HttpError(502, 'LiteLLMの応答を読み取れませんでした。'); }
   } catch (e) {
-    if (e instanceof HttpError) throw e;
+    if (e instanceof UnsafeProviderHostError) throw new HttpError(503, 'LiteLLMの接続先ホストが許可されていません。パブリックなホストか、ROCK_AI_ALLOWED_HOSTS に許可したホストを指定してください。');
+    if (e instanceof ResponseTooLargeError) throw new HttpError(502, 'LiteLLMの応答が大きすぎます。');
     if ((e as { name?: string }).name === 'AbortError') throw new HttpError(504, 'LiteLLMへの接続がタイムアウトしました。');
     throw new HttpError(503, 'LiteLLMに接続できませんでした。接続先URLとネットワークを確認してください。');
-  } finally { clearTimeout(timer); }
+  }
+  if (response.status >= 300 && response.status < 400) throw new HttpError(502, 'LiteLLMがリダイレクトを返しました。接続先URLを確認してください。');
+  if (response.status < 200 || response.status >= 300) {
+    if (response.status === 401 || response.status === 403) throw new HttpError(502, 'LiteLLMの認証に失敗しました。管理者キーを確認してください。');
+    if (response.status === 404) throw new HttpError(404, 'LiteLLMのAPIエンドポイントまたは対象リソースが見つかりません。接続先URLと対象を確認してください。');
+    if (response.status === 429) throw new HttpError(429, 'LiteLLMのレート制限または予算上限に達しました。');
+    if (response.status === 400 || response.status === 409 || response.status === 422) throw new HttpError(422, 'LiteLLMがリクエストを拒否しました（HTTP ' + response.status + '）。入力内容やキー名の重複を確認してください。');
+    throw new HttpError(502, 'LiteLLMがエラーを返しました（HTTP ' + response.status + '）。');
+  }
+  try { return (response.body ? JSON.parse(response.body) : {}) as T; } catch { throw new HttpError(502, 'LiteLLMの応答を読み取れませんでした。'); }
 }
 
 async function tryRun<T>(fn: () => Promise<T>): Promise<{ ok: true; data: T; ms: number } | { ok: false; error: string; ms: number }> {
@@ -611,7 +626,7 @@ export async function loadAssistantRuntime(db: Db, ctx: Ctx): Promise<{ ok: true
       try {
         const endpoints = providerEndpoints(provider.provider, provider.base_url);
         const apiKey = decryptSecret(provider.api_key_cipher, 'プロバイダーAPIキー');
-        const model = parseProviderModels(provider.models).find((m) => m.id === cfg.model);
+        const model = parseProviderModels(provider.models, provider.provider).find((m) => m.id === cfg.model);
         if (!model) return { ok: false, reason: 'unavailable' as const };
         if (cfg.effort && !model.efforts.includes(cfg.effort)) return { ok: false, reason: 'unavailable' as const };
         return { ok: true as const, runtime: { kind: 'provider' as const, chatUrl: endpoints.chatUrl, apiKey, model: cfg.model, effort: cfg.effort, provider: provider.provider, providerId: provider.id, providerLabel: provider.label, useResponsesApi: provider.provider === 'openai' && model.efforts.length > 0 } };
@@ -880,13 +895,13 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
           const result = await q('update rock.ai_provider_connection set label=coalesce($3,label), base_url=$4, api_key_cipher=$5, api_key_last4=$6, models=$7::jsonb, models_fetched_at=now(), updated_by=$8, updated_at=now() where tenant_id=$1 and id=$2 returning id, provider, label, base_url, models', [ctx.tenantId, row.id, nextLabel, fetchedBaseUrl, encryptSecret(newApiKey!), newApiKey!.slice(-4), JSON.stringify(fetchedModels), ctx.userId]);
           const saved = result.rows[0] as { id: string; provider: ProviderKind; label: string; base_url: string; models: unknown } | undefined;
           if (!saved) throw new HttpError(404, '接続先プロバイダーが見つかりません。');
-          await recordAudit(q, ctx, { action: 'ai_gateway.provider_updated', objectType: 'ai_provider_connection', objectId: saved.id, detail: { provider: saved.provider, label: saved.label, baseUrl: saved.base_url, labelChanged: saved.label !== row.label, baseUrlChanged: saved.base_url !== row.base_url, keyChanged: true, modelCount: parseProviderModels(saved.models).length } });
+          await recordAudit(q, ctx, { action: 'ai_gateway.provider_updated', objectType: 'ai_provider_connection', objectId: saved.id, detail: { provider: saved.provider, label: saved.label, baseUrl: saved.base_url, labelChanged: saved.label !== row.label, baseUrlChanged: saved.base_url !== row.base_url, keyChanged: true, modelCount: parseProviderModels(saved.models, saved.provider).length } });
           return;
         }
         const result = await q('update rock.ai_provider_connection set label=$3, updated_by=$4, updated_at=now() where tenant_id=$1 and id=$2 returning id, provider, label, base_url, models', [ctx.tenantId, row.id, nextLabel, ctx.userId]);
         const saved = result.rows[0] as { id: string; provider: ProviderKind; label: string; base_url: string; models: unknown } | undefined;
         if (!saved) throw new HttpError(404, '接続先プロバイダーが見つかりません。');
-        await recordAudit(q, ctx, { action: 'ai_gateway.provider_updated', objectType: 'ai_provider_connection', objectId: saved.id, detail: { provider: saved.provider, label: saved.label, baseUrl: saved.base_url, labelChanged: saved.label !== row.label, baseUrlChanged: false, keyChanged: false, modelCount: parseProviderModels(saved.models).length } });
+        await recordAudit(q, ctx, { action: 'ai_gateway.provider_updated', objectType: 'ai_provider_connection', objectId: saved.id, detail: { provider: saved.provider, label: saved.label, baseUrl: saved.base_url, labelChanged: saved.label !== row.label, baseUrlChanged: false, keyChanged: false, modelCount: parseProviderModels(saved.models, saved.provider).length } });
       });
     } catch (e) {
       if ((e as { code?: string }).code === '23505') throw new HttpError(422, '同じ名前のプロバイダー接続が既にあります。別の名前にしてください。');
@@ -950,7 +965,7 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
       const model = cleanString(b.model, 'モデル', 128);
       // Early validation produces clear errors; the authoritative checks run again on the locked provider row inside the transaction below.
       const precheck = await requireProviderRow(ctx.tenantId, providerId);
-      const preModels = parseProviderModels(precheck.models);
+      const preModels = parseProviderModels(precheck.models, precheck.provider);
       const preChosen = preModels.find((m) => m.id === model);
       if (!preChosen) throw new HttpError(422, '接続先プロバイダーのモデル一覧からモデルを選択してください。');
       if (effort && !preChosen.efforts.includes(effort)) throw new HttpError(422, '選択したEffortはこのモデルでは利用できません。');
@@ -960,7 +975,7 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
       await db.write(async (q) => {
         const locked = (await q('select p.* from rock.ai_provider_connection p where p.tenant_id=$1 and p.id=$2 for share', [ctx.tenantId, providerId])).rows[0] as ProviderRow | undefined;
         if (!locked) throw new HttpError(404, '接続先プロバイダーが見つかりません。選び直してください。');
-        const lockedModels = parseProviderModels(locked.models);
+        const lockedModels = parseProviderModels(locked.models, locked.provider);
         const lockedChosen = lockedModels.find((m) => m.id === model);
         if (!lockedChosen) throw new HttpError(422, '接続先プロバイダーのモデル一覧からモデルを選択してください。');
         if (effort && !lockedChosen.efforts.includes(effort)) throw new HttpError(422, '選択したEffortはこのモデルでは利用できません。');
@@ -1089,9 +1104,16 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
     const ctx = c.var.ctx; await requireAdmin(db, ctx, 'ai_gateway.assistant_disable');
     const cfg = await readAssistantConfig(ctx.tenantId);
     if (cfg?.route === 'provider') {
+      const snapshotMs = cfg.updated_at ? new Date(cfg.updated_at).getTime() : NaN;
       await db.write(async (q) => {
-        await q('delete from rock.ai_assistant_config where tenant_id = $1 and route = $2', [ctx.tenantId, 'provider']);
-        await recordAudit(q, ctx, { action: 'ai_gateway.assistant_provider_disabled', objectType: 'ai_gateway_assistant', objectId: 'assistant', detail: { providerId: cfg.provider_id, model: cfg.model, effort: cfg.effort } });
+        const locked = (await q('select route, provider_id, model, effort, updated_at from rock.ai_assistant_config where tenant_id = $1 for update', [ctx.tenantId])).rows[0] as { route: string; provider_id: string | null; model: string | null; effort: string | null; updated_at: string | Date } | undefined;
+        const lockedMs = locked?.updated_at ? new Date(locked.updated_at).getTime() : NaN;
+        if (!locked || locked.route !== 'provider' || locked.provider_id !== cfg.provider_id || locked.model !== cfg.model || locked.effort !== cfg.effort || lockedMs !== snapshotMs) {
+          throw new HttpError(409, 'AIアシスタントの設定が別の操作で更新されました。画面を更新してから再度お試しください。');
+        }
+        const deleted = await q("delete from rock.ai_assistant_config where tenant_id = $1 and route = 'provider' and provider_id = $2 and model = $3 and effort is not distinct from $4 returning tenant_id", [ctx.tenantId, locked.provider_id, locked.model, locked.effort]);
+        if (!deleted.rows[0]) throw new HttpError(409, 'AIアシスタントの設定が別の操作で更新されました。画面を更新してから再度お試しください。');
+        await recordAudit(q, ctx, { action: 'ai_gateway.assistant_provider_disabled', objectType: 'ai_gateway_assistant', objectId: 'assistant', detail: { providerId: locked.provider_id, model: locked.model, effort: locked.effort } });
       });
       return c.json({ assistant: EMPTY_ASSISTANT() });
     }

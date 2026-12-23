@@ -1,4 +1,5 @@
-import { blocksToPlainText, createBlock, createDoc, isTextualBlock, type Doc } from '../../vendor/nobita/core/index.js';
+import { blocksToPlainText, createBlock, createDoc, findBlock, flattenBlocks, insertBlocksAfter, isTextualBlock, updateBlock, type Doc } from '../../vendor/nobita/core/index.js';
+import { applyDeletion } from '../../vendor/nobita/element/selection.js';
 
 type Block = Doc['blocks'][number];
 type Point = { blockId?: string; offset?: number };
@@ -57,89 +58,90 @@ const clamp = (value: number, min: number, max: number): number => Math.max(min,
 const paragraphBlocks = (lines: string[]): Block[] => lines.map((line) => createBlock('paragraph', { text: line }));
 
 /**
- * Inserts literal clipboard/typed text into a top-level textual block, keeping every line as plain text.
- * The first pasted line continues the current block (replacing the selected range); following lines become
- * new paragraph blocks inserted right after it, and the unselected suffix moves to the end of the last line.
+ * Inserts literal clipboard/typed text at a caret/range in any textual block (top-level or nested child).
+ * The first line continues the block at the caret. Further lines become paragraph siblings inserted after the block;
+ * if the original block has indented children they move to the last inserted line so they never split the pasted lines.
  * Returns null for block types this path does not handle (caller should fall back to Nobita).
  */
 export function insertLiteralText(doc: Doc, blockId: string, start: number, end: number, rawText: string): LiteralInsertion | null {
-  const index = doc.blocks.findIndex((b) => b.id === blockId);
-  if (index < 0) return null;
-  const block = doc.blocks[index];
-  if (!isTextualBlock(block) || block.type === 'code') return null;
+  const block = findBlock(doc.blocks, blockId);
+  if (!block || !isTextualBlock(block) || block.type === 'code') return null;
   const current = blockText(block);
   const from = clamp(Math.min(start, end), 0, current.length);
   const to = clamp(Math.max(start, end), from, current.length);
   const lines = normalizeInput(rawText).split('\n');
   const before = current.slice(0, from);
   const after = current.slice(to);
-  const nextBlocks = [...doc.blocks];
   if (lines.length === 1) {
     const nextText = before + lines[0] + after;
-    nextBlocks[index] = { ...block, text: [{ text: nextText }] } as Block;
-    return { doc: { ...doc, blocks: nextBlocks }, blockId: block.id, offset: before.length + lines[0].length };
+    const nextDoc = updateBlock(doc, block.id, (b) => ({ ...b, text: [{ text: nextText }] }));
+    return { doc: nextDoc, blockId: block.id, offset: before.length + lines[0].length };
   }
-  nextBlocks[index] = { ...block, text: [{ text: before + lines[0] }] } as Block;
+  const movedChildren = block.children;
+  const parentUpdated = updateBlock(doc, block.id, (b) => ({
+    ...b, text: [{ text: before + lines[0] }], ...(movedChildren.length ? { children: [] } : {}),
+  }));
   const inserted = paragraphBlocks(lines.slice(1, -1));
   const lastText = lines[lines.length - 1] + after;
-  const last = createBlock('paragraph', { text: lastText });
+  const last = createBlock('paragraph', { text: lastText, ...(movedChildren.length ? { children: movedChildren } : {}) });
   inserted.push(last);
-  nextBlocks.splice(index + 1, 0, ...inserted);
-  return { doc: { ...doc, blocks: nextBlocks }, blockId: last.id, offset: lines[lines.length - 1].length };
+  const nextDoc = insertBlocksAfter(parentUpdated, block.id, inserted);
+  return { doc: nextDoc, blockId: last.id, offset: lines[lines.length - 1].length };
 }
 
 /**
- * Replaces selected top-level blocks (Nobita block-selection mode, e.g. Cmd+A twice) with literal paragraphs.
+ * Replaces block-selection items (top-level or nested) with literal paragraphs. Every selected block and its
+ * descendants are removed; the replacements take the first selected block's position among its siblings.
  */
 export function replaceBlocksWithLiteralText(doc: Doc, selectedIds: readonly string[], rawText: string): LiteralInsertion | null {
-  const ids = new Set(selectedIds);
-  const selected = doc.blocks.filter((b) => ids.has(b.id));
-  if (selected.length === 0) return null;
-  const firstIndex = doc.blocks.findIndex((b) => ids.has(b.id));
-  const lines = normalizeInput(rawText).split('\n');
-  const replacement = paragraphBlocks(lines);
-  const nextBlocks: Block[] = [];
-  for (let i = 0; i < doc.blocks.length; i += 1) {
-    if (i === firstIndex) nextBlocks.push(...replacement);
-    if (!ids.has(doc.blocks[i].id)) nextBlocks.push(doc.blocks[i]);
-  }
+  if (selectedIds.length === 0) return null;
+  const flat = flattenBlocks(doc.blocks);
+  const selected = new Set<string>(selectedIds);
+  const expand = (block: Block) => {
+    if (!selected.has(block.id)) return;
+    for (const child of block.children) { selected.add(child.id); expand(child); }
+  };
+  for (const block of flat) expand(block);
+  if (!flat.some((b) => selected.has(b.id))) return null;
+  const replacement = paragraphBlocks(normalizeInput(rawText).split('\n'));
+  const inserted = { done: false };
+  const transform = (list: Block[]): { blocks: Block[]; changed: boolean } => {
+    let changed = false; const out: Block[] = [];
+    for (const block of list) {
+      if (selected.has(block.id)) {
+        changed = true;
+        if (!inserted.done) { out.push(...replacement); inserted.done = true; }
+        continue;
+      }
+      if (block.children.length > 0) {
+        const nested = transform(block.children);
+        if (nested.changed) { changed = true; out.push({ ...block, children: nested.blocks }); continue; }
+      }
+      out.push(block);
+    }
+    return { blocks: changed ? out : list, changed };
+  };
+  const result = transform(doc.blocks);
+  if (!result.changed || !inserted.done) return null;
   const last = replacement[replacement.length - 1];
-  return { doc: { ...doc, blocks: nextBlocks }, blockId: last.id, offset: blockText(last).length };
+  return { doc: { ...doc, blocks: result.blocks }, blockId: last.id, offset: blockText(last).length };
 }
 
 /**
- * Replaces an editor selection with literal text. Same-block ranges continue in place; ranges spanning
- * multiple top-level blocks keep the unselected prefix/suffix and turn the selected span into plain paragraphs.
+ * Replaces an editor text selection with literal text. Nobita's tree-aware applyDeletion first removes the
+ * selected range (preserving unselected descendants and removing selected children); the literal text is then
+ * inserted at its caret. This handles selections inside one block or spanning multiple indented blocks.
  */
 export function replaceLiteralSelection(doc: Doc, selection: TextSelection, rawText: string): LiteralInsertion | null {
   const anchor = selection.anchor; const focus = selection.focus;
   if (!anchor?.blockId || !focus?.blockId) return null;
-  if (anchor.blockId === focus.blockId) {
-    const a = anchor.offset ?? 0; const f = focus.offset ?? 0;
-    return insertLiteralText(doc, anchor.blockId, Math.min(a, f), Math.max(a, f), rawText);
-  }
-  const anchorIndex = doc.blocks.findIndex((b) => b.id === anchor.blockId);
-  const focusIndex = doc.blocks.findIndex((b) => b.id === focus.blockId);
-  if (anchorIndex < 0 || focusIndex < 0) return null;
-  const forward = anchorIndex < focusIndex;
-  const startIndex = forward ? anchorIndex : focusIndex;
-  const endIndex = forward ? focusIndex : anchorIndex;
-  const startOffset = forward ? (anchor.offset ?? 0) : (focus.offset ?? 0);
-  const endOffset = forward ? (focus.offset ?? 0) : (anchor.offset ?? 0);
-  const startBlock = doc.blocks[startIndex]; const endBlock = doc.blocks[endIndex];
-  if (!isTextualBlock(startBlock) || !isTextualBlock(endBlock) || startBlock.type === 'code' || endBlock.type === 'code') return null;
-  const startText = blockText(startBlock); const endText = blockText(endBlock);
-  const before = startText.slice(0, clamp(startOffset, 0, startText.length));
-  const after = endText.slice(clamp(endOffset, 0, endText.length));
-  const lines = normalizeInput(rawText).split('\n');
-  const head = { ...startBlock, text: [{ text: before + lines[0] }] } as Block;
-  const tail = doc.blocks.slice(endIndex + 1);
-  if (lines.length === 1) {
-    head.text = [{ text: before + lines[0] + after }];
-    return { doc: { ...doc, blocks: [...doc.blocks.slice(0, startIndex), head, ...tail] }, blockId: startBlock.id, offset: before.length + lines[0].length };
-  }
-  const middle = paragraphBlocks(lines.slice(1, -1));
-  const last = createBlock('paragraph', { text: lines[lines.length - 1] + after });
-  const next = [...doc.blocks.slice(0, startIndex), head, ...middle, last, ...tail];
-  return { doc: { ...doc, blocks: next }, blockId: last.id, offset: lines[lines.length - 1].length };
+  const startBlock = findBlock(doc.blocks, anchor.blockId);
+  const endBlock = findBlock(doc.blocks, focus.blockId);
+  if (!startBlock || !endBlock) return null;
+  const deleted = applyDeletion(doc, {
+    anchor: { blockId: anchor.blockId, offset: anchor.offset ?? 0 },
+    focus: { blockId: focus.blockId, offset: focus.offset ?? 0 },
+  });
+  if (!deleted.caret) return null;
+  return insertLiteralText(deleted.doc, deleted.caret.blockId, deleted.caret.offset, deleted.caret.offset, rawText);
 }

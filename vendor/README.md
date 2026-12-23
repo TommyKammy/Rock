@@ -28,11 +28,12 @@ Each tarball or copied runtime contains only the built distribution, its source 
 - Built by the upstream v0.5.1 release build and repacked with `pnpm pack`; only dist, JSON Schema, package.json and LICENSE are included.
 - Used in: `apps/server/src/modules/timeline.ts` (provider API + signed cursors) and `apps/web/src/ui/TimelineFeed.tsx` (embedded in the deal drawer).
 
-## Nobita 0.1.0
+## Nobita 0.1.1
 
-- Source: https://github.com/TommyKammy/Nobita, commit `67bbb82` (v0.1.0)
+- Source: https://github.com/TommyKammy/Nobita, commit `58eb31e` (v0.1.1)
+- Release archives verified against upstream `SHA256SUMS`: `nobita-core-0.1.1.tgz` (`83ca907b8d9f79a17d1c270f7f8e942d43a2cbe2e4cb50f2af043a96d8be0e2c`), `nobita-element-0.1.1.tgz` (`0002bb277d21e16be6338ace485fd9c82286bcb0136be13787bbb03b704fcf19`), `nobita-react-0.1.1.tgz` (`6431b00cc82eef37a08e4f69d64601195bc3b8fef1d1fcd1bb2228a187c1c82b`). Includes upstream issue #63 fix (nested range deletion keeps unselected descendants in document order).
 - Licence: MIT (Copyright (c) 2026 Tomoaki Kawada); copy in `apps/web/vendor/nobita/LICENSE`
-- Runtime: 132 built JS/d.ts files copied to `apps/web/vendor/nobita/{core,element,react}/` (66 JS + 66 .d.ts, 960.7 kB raw), built with `pnpm install --frozen-lockfile && pnpm build`. Bare internal imports were rewritten to relative paths, `sourceMappingURL` comments removed, and the bundled Japanese dictionary is loaded from the vendored element package. No external network or CDN is used at runtime.
+- Runtime: 132 built JS/d.ts files copied to `apps/web/vendor/nobita/{core,element,react}/` (66 JS + 66 .d.ts, about 1.1 MB raw), taken from the published v0.1.1 package archives. Bare internal imports (`@nobita/core`, `@nobita/element`) were rewritten to relative paths, `sourceMappingURL` comments removed, and the bundled Japanese dictionary is loaded from the vendored element package. No external network or CDN is used at runtime.
 - Used in: `apps/web/src/ui/NobitaEditor.tsx`, hosted by `apps/web/src/ui/DocumentsDialog.tsx`; Rock stores document JSON/version in `note_document` and persists it through `apps/server/src/modules/documents.ts`.
 
 ## Draflow 0.1.0 (Developer Preview)

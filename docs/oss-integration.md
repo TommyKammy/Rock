@@ -12,7 +12,7 @@ Rock は「営業担当者が商談を更新するだけで、マネージャー
 |---|---|---|---|
 | [AccessKit](https://github.com/TommyKammy/AccessKit) | 0.1.0 Developer Preview, commit `137178f55415426d365abeb79863312156222232` | `apps/server/src/authz.ts`（`@accesskit/core` + provider-casl + protector-json） | 層①の機能・項目権限。`compilePolicy` / `authorize` / `projectRead` / `validateWrite`。`Deal` の `management_note`・`owner_id` を部下から隠す／書かせない |
 | [TimelineKit](https://github.com/TommyKammy/TimelineKit) | 0.5.1, commit `4f3e198` | `apps/server/src/modules/timeline.ts`、`apps/web/src/ui/TimelineFeed.tsx`、`src/lib/timeline-*.ts`（`@timelinekit/core` + `element`） | 商談の活動・変更履歴を表示する標準フィード。署名付きカーソル、標準コメント投稿、日本語辞書、ホスト renderer |
-| [Nobita](https://github.com/TommyKammy/Nobita) | 0.1.0, commit `67bbb82` | `apps/web/src/ui/NobitaEditor.tsx`、`DocumentsDialog.tsx`、`apps/web/vendor/nobita`（core / element / react） | 議事録・メモのリッチ文書エディタ。Rock がタイトル・文書 ID・版・権限・保存先を持つ |
+| [Nobita](https://github.com/TommyKammy/Nobita) | 0.1.1, commit `58eb31e` | `apps/web/src/ui/NobitaEditor.tsx`、`DocumentsDialog.tsx`、`apps/web/vendor/nobita`（core / element / react） | 議事録・メモのリッチ文書エディタ。Rock がタイトル・文書 ID・版・権限・保存先を持つ |
 | [Draflow](https://github.com/TommyKammy/Draflow) | 0.1.0 Developer Preview, commit `028e57c` | `apps/server/src/draflow.ts`、`apps/server/draflow/quote-discount-approval.json`、`vendor/draflow` | 値引き承認ワークフローの進行役（NodeHost をプロセス内実行）。承認の正本は Rock の DB |
 
 固定 tarball の SHA-256 は [vendor/README.md](../vendor/README.md)、Draflow の詳細は [vendor/draflow/README.md](../vendor/draflow/README.md)、AccessKit の完全な権限表と差分は [docs/access-control.md](access-control.md) にあります。MIT ライセンスと第三者通知は [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) です。
@@ -801,6 +801,21 @@ Phase 1 のうち組織・通知・目標・レビュー/分析を追加し、Ph
 
 修正コミット `64bc5cc` の差分を対象に最終確認を依頼し、**VERDICT: APPROVE（マージ可能）** を得ました。4回目指摘のMedium 1（字下げ文書のA〜D）とLow 2は、レビュアーの実ブラウザ検証でいずれも解消を確認。カーソル挿入・ブロック選択置換はランダム文書でも全件期待どおり、新たな退行は見つかりませんでした。
 
-- **残る既知の不具合（既存・今回は未修正）**: Nobita本体の `vendor/nobita/element/selection.js` の `applyDeletion` は、範囲選択が字下げした行の途中で終わると、その親ブロックごと削除されるため後続の未選択の子（例: `件名／担当／└メモ1／└メモ2／末尾` で件名〜メモ1を選択）を消したり、順序を入れ替えたりします。`a02db8c`・`d719c41`・`64bc5cc` のすべてで同じ挙動で、今回の変更に起因する退行ではありません。貼り付け・手入力・Backspaceに影響するデータ損失のため、次期修正推奨の既知リスクとして記録します。
+- **残る既知の不具合（既存・今回は未修正）**: Nobita本体の `vendor/nobita/element/selection.js` の `applyDeletion` は、範囲選択が字下げした行の途中で終わると、その親ブロックごと削除されるため後続の未選択の子（例: `件名／担当／└メモ1／└メモ2／末尾` で件名〜メモ1を選択）を消したり、順序を入れ替えたりします。`a02db8c`・`d719c41`・`64bc5cc` のすべてで同じ挙動で、今回の変更に起因する退行ではありません。貼り付け・手入力・Backspaceに影響するデータ損失のため、次期修正推奨の既知リスクとして記録します。（その後 upstream v0.1.1 で修正され、Rock も v0.1.1 へ更新済み。下記「Nobita v0.1.1への更新と検証」参照。）
 - **テスト復元**: 最終確認で、テスト書き換え時に既存Web単体テスト2件（番号付きリストの連番、`insertLiteralText` の基本動作）を落としていたことが指摘されたため復元しました。Web単体テスト9件、全体で **210テスト** すべて合格です。
 - **最終テスト件数**: DB 6件＋Web 9件＋サーバー195件＝**210テスト、全件合格**。`pnpm typecheck`・`pnpm build` 成功、ブラウザE2E 8本PASS（コンソール／ページエラー0件）。
+
+### Nobita v0.1.1への更新と検証（2026-12-23）
+
+上流 Issue #63 の修正を含む [Nobita v0.1.1](https://github.com/TommyKammy/Nobita/releases/tag/v0.1.1)（タグ先 commit `58eb31e`）へRockの組み込みを更新しました。
+
+- **リリース成果物**：v0.1.1の7アーカイブをupstreamの `SHA256SUMS` と照合し全件OK。`nobita-core-0.1.1.tgz`・`nobita-element-0.1.1.tgz`・`nobita-react-0.1.1.tgz` の公開ビルドから、既存と同じ到達モジュール Closure（66 JS＋66 .d.ts＝132ファイル）を `apps/web/vendor/nobita/{core,element,react}/` へ配置しました。bareの内部importを相対パスへ書き換え、`sourceMappingURL` を除去。旧vendorと比較した差分は `element/selection.js` と `element/selection.d.ts` の2ファイルのみです。
+- **上流修正の内容**：`packages/element/src/selection.ts` の `applyDeletion` が、削除範囲の終端ブロックとその削除される祖先の未選択な子孫を内側から文書順に回収し、先頭ブロックの子として後続兄弟より前に保持する方式へ変更されています。
+- **リリース成果物への独立検証**：
+  - 展開した v0.1.1 `@nobita/element` の `applyDeletion` を直接実行し、Issue #63 の2ケース・深いネスト・既存回帰の計5件すべてPASS。
+  - v0.1.0 / v0.1.1 のstandaloneビルドを隔離Chromiumで比較（3文書×貼り付け・入力・Backspace＋Undo）。v0.1.0は操作9件が不合格だったのに対し、v0.1.1は**18/18 PASS**（未選択の子孫が消えず、順序も保持、Undoで元のツリーへ復元、ページエラー0）。
+- **Rockへの回帰テスト追加**：`apps/web/test/nobitaPlainText.test.ts` にIssue #63の3ケース（`件名/担当[メモ1,メモ2]/末尾`、`a[c1[g],c2]/z`、`a/b[c1,c2]/z`）を追加。v0.1.0では失敗する内容で、v0.1.1への更新後に合格します。
+- **実Rock UI検証**：`rock-nobita-v011-e2e.mjs` でリード編集画面を実際のEnter／Tab／Shift+Tabでネスト文書化し、範囲選択→貼り付けを実行。`件名〜メモ1` では保存値が `X / メモ2 / 末尾`、`a〜c1` では `X / g / c2 / z` となり、Cmd+Zで元の文書に復元、API保存値も一致。コンソール／ページエラー0件でPASS。
+- **全テスト**：`pnpm typecheck`・`pnpm build` 成功。`pnpm test`：DB 6件＋Web 10件＋サーバー195件＝**211テスト全件合格**。
+- **ブラウザE2E再実行**：`rock-ai-gateway-e2e`、`rock-settings-e2e`、`rock-nobita-review-fixes-e2e`、`rock-nobita-e2e`、`rock-archive-restore-e2e`、`rock-owner-drawer-e2e`、`rock-row-detail-e2e`、`rock-dashboard-e2e` の既存8本すべてPASS。追加の `rock-nobita-v011-e2e` もPASS。
+- **残リスク**：Issue #63（ネストした範囲削除のデータ損失）は解消済み。その他の既知の制約（AIゲートウェイ設定の後勝ち・2,000件上限・実LiteLLM未接続・実機IME未確認）は従来どおり。

@@ -9,7 +9,7 @@ export interface BlockRange {
 /** Resolve both endpoints once and return them in document order. */
 export declare function blockRange(blocks: readonly Block[], { anchor, focus }: EditorSelection): BlockRange | null;
 export declare function replaceBlockText(doc: Doc, blockId: string, runs: Block['text']): Doc;
-/** Delete one continuous range, retaining the trailing block’s descendants. */
+/** Delete one continuous range, keeping unselected subtrees in document order. */
 export declare function applyDeletion(doc: Doc, selection: EditorSelection): {
     doc: Doc;
     caret: Point | null;

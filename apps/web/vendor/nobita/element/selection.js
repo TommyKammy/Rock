@@ -13,7 +13,7 @@ export function blockRange(blocks, { anchor, focus }) {
 export function replaceBlockText(doc, blockId, runs) {
     return updateBlock(doc, blockId, block => block.text === runs ? block : { ...block, text: runs });
 }
-/** Delete one continuous range, retaining the trailing block’s descendants. */
+/** Delete one continuous range, keeping unselected subtrees in document order. */
 export function applyDeletion(doc, selection) {
     const range = blockRange(doc.blocks, selection);
     if (!range)
@@ -28,11 +28,20 @@ export function applyDeletion(doc, selection) {
     const caret = { blockId: start.blockId, offset: Math.min(start.offset, runsLength(text)) };
     if (startIndex === endIndex)
         return { doc: replaceBlockText(doc, start.blockId, text), caret };
-    const next = updateBlock(doc, start.blockId, block => ({
-        ...block, text, children: [...block.children, ...endBlock.children],
-    }));
     const removed = new Set(flat.slice(startIndex + 1, endIndex + 1).map(block => block.id));
-    return { doc: removeBlocks(next, removed).doc, caret };
+    // Only the end block and its removed ancestors can have surviving children.
+    // Collect them inside out, before any later siblings still under the start.
+    const retained = [];
+    for (let i = endIndex; i > startIndex; i--) {
+        for (const child of flat[i].children) {
+            if (!removed.has(child.id))
+                retained.push(child);
+        }
+    }
+    const next = updateBlock(removeBlocks(doc, removed).doc, start.blockId, block => ({
+        ...block, text, children: [...retained, ...block.children],
+    }));
+    return { doc: next, caret };
 }
 /** Slice a selection into clipboard-ready blocks, keeping partial first/last runs. */
 export function selectionBlocks(blocks, selection) {

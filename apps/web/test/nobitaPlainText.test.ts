@@ -109,3 +109,40 @@ test('literal insertion keeps blank lines, suffix text and selection replacement
   assert.equal(plainTextFromDoc(r3.doc), pastedRich);
   assert.ok(r3.doc.blocks.every((b) => b.type === 'paragraph'));
 });
+
+test('issue #63 regression: nested range replacement keeps unselected descendants in document order', () => {
+  const loss = createDoc({ title: '', blocks: [
+    createBlock('paragraph', { text: '件名' }),
+    createBlock('paragraph', { text: '担当', children: [createBlock('paragraph', { text: 'メモ1' }), createBlock('paragraph', { text: 'メモ2' })] }),
+    createBlock('paragraph', { text: '末尾' }),
+  ] });
+  const r1 = replaceLiteralSelection(loss, {
+    anchor: { blockId: loss.blocks[0].id, offset: 0 },
+    focus: { blockId: loss.blocks[1].children[0].id, offset: 3 },
+  }, 'X')!;
+  assert.equal(plainTextFromDoc(r1.doc), 'X\nメモ2\n末尾');
+
+  const order = createDoc({ title: '', blocks: [
+    createBlock('paragraph', { text: 'a', children: [
+      createBlock('paragraph', { text: 'c1', children: [createBlock('paragraph', { text: 'g' })] }),
+      createBlock('paragraph', { text: 'c2' }),
+    ] }),
+    createBlock('paragraph', { text: 'z' }),
+  ] });
+  const r2 = replaceLiteralSelection(order, {
+    anchor: { blockId: order.blocks[0].id, offset: 0 },
+    focus: { blockId: order.blocks[0].children[0].id, offset: 2 },
+  }, 'X')!;
+  assert.equal(plainTextFromDoc(r2.doc), 'X\ng\nc2\nz');
+
+  const nestedStart = createDoc({ title: '', blocks: [
+    createBlock('paragraph', { text: 'a' }),
+    createBlock('paragraph', { text: 'b', children: [createBlock('paragraph', { text: 'c1' }), createBlock('paragraph', { text: 'c2' })] }),
+    createBlock('paragraph', { text: 'z' }),
+  ] });
+  const r3 = replaceLiteralSelection(nestedStart, {
+    anchor: { blockId: nestedStart.blocks[0].id, offset: 0 },
+    focus: { blockId: nestedStart.blocks[1].children[0].id, offset: 2 },
+  }, 'X')!;
+  assert.equal(plainTextFromDoc(r3.doc), 'X\nc2\nz');
+});

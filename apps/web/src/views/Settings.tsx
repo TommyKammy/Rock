@@ -121,7 +121,7 @@ export function Settings({ me, rev, changed, say }: ViewProps) {
                       <li key={item.id}>
                         <button type="button" aria-current={on ? 'page' : undefined} onClick={() => select(item.id)}
                           className={cn('flex w-full items-center gap-2.5 rounded-fu-md px-3 py-2 text-left text-[13px] leading-5 focus-visible:-outline-offset-2',
-                            on ? 'bg-fu-accent-soft font-semibold text-fu-accent-text shadow-[inset_3px_0_0_var(--fu-accent)]' : 'text-fu-body hover:bg-fu-hover hover:text-fu-ink')}>
+                            on ? 'bg-fu-accent-soft font-semibold text-fu-accent-text' : 'text-fu-body hover:bg-fu-hover hover:text-fu-ink')}>
                           <Icon className="size-4 shrink-0" aria-hidden="true" /><span>{item.label}</span>
                         </button>
                       </li>

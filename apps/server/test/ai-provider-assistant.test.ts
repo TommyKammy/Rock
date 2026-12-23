@@ -294,7 +294,7 @@ test('OpenAI reasoning models use the Responses API for tools and Effort, non-re
   const responses: any[] = []; let chatHits = 0;
   const capture = await startCapture((req, res, body, url) => {
     if (req.method === 'GET' && url === '/v1/models') {
-      json(res, 200, { object: 'list', data: [{ id: 'gpt-6.1-terra', object: 'model', owned_by: 'openai' }, { id: 'gpt-4.1-mini', object: 'model', owned_by: 'openai' }, { id: 'babbage-002', object: 'model', owned_by: 'openai' }, { id: 'davinci-002', object: 'model', owned_by: 'openai' }, { id: 'gpt-3.5-turbo-instruct', object: 'model', owned_by: 'openai' }] }); return;
+      json(res, 200, { object: 'list', data: [{ id: 'gpt-6.1-terra', object: 'model', owned_by: 'openai' }, { id: 'gpt-4.1-mini', object: 'model', owned_by: 'openai' }, { id: 'babbage-002', object: 'model', owned_by: 'openai' }, { id: 'davinci-002', object: 'model', owned_by: 'openai' }, { id: 'gpt-3.5-turbo-instruct', object: 'model', owned_by: 'openai' }, { id: 'o3-deep-research', object: 'model', owned_by: 'openai' }, { id: 'gpt-5-search-api', object: 'model', owned_by: 'openai' }] }); return;
     }
     if (req.method === 'POST' && url === '/v1/chat/completions') {
       chatHits++;
@@ -341,6 +341,8 @@ test('OpenAI reasoning models use the Responses API for tools and Effort, non-re
   assert.deepEqual(provider.provider.models.map((m: any) => m.id).sort(), ['gpt-4.1-mini', 'gpt-6.1-terra'], 'legacy completion-only OpenAI models are filtered out');
   assert.deepEqual(provider.provider.models.find((m: any) => m.id === 'gpt-6.1-terra').efforts, ['low', 'medium', 'high', 'xhigh', 'max']);
   assert.deepEqual(provider.provider.models.find((m: any) => m.id === 'gpt-4.1-mini').efforts, []);
+  const nonToolFiltered = parseProviderModels([{ id: 'chat-latest', name: 'chat-latest', tools: true, efforts: ['minimal'] }, { id: 'o3-deep-research', tools: true, efforts: [] }, { id: 'gpt-5-search-api', tools: true, efforts: [] }], 'openai');
+  assert.deepEqual(nonToolFiltered, [{ id: 'chat-latest', name: 'chat-latest', tools: true, efforts: [] }], 'research/search models are filtered out; chat-latest remains without Effort candidates');
   // Pure capability mapping + stale cache normalization (an older build stored minimal/low/medium/high for gpt-6.1-terra).
   assert.deepEqual(openaiEffortsFor('gpt-5-mini'), ['minimal', 'low', 'medium', 'high']);
   assert.deepEqual(openaiEffortsFor('gpt-5.1'), ['low', 'medium', 'high']);
@@ -428,10 +430,18 @@ test('provider assistant disable rejects a concurrent configuration change with 
     });
     await entered;
     const pending = call(USER.director, 'DELETE', '/ai-gateway/assistant');
-    await new Promise((resolve) => setTimeout(resolve, 180));
+    let early: Awaited<typeof pending> | null = null; void pending.then((value) => { early = value; });
+    let waitingOnRowLock = false;
+    const waitDeadline = Date.now() + 3000;
+    while (Date.now() < waitDeadline && !early) {
+      const waiting = (await db.read((q) => q("select count(*)::int as n from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and query ilike '%ai_assistant_config%' and pid <> pg_backend_pid()"))).rows[0] as { n?: number } | undefined;
+      if (Number(waiting?.n) > 0) { waitingOnRowLock = true; break; }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
     releaseHold();
     await tx;
-    const res = await pending;
+    const res = early ?? await pending;
+    assert.equal(waitingOnRowLock, true, 'DELETE blocks on the held row lock before the concurrent update commits');
     assert.equal(res.status, 409, 'stale provider disable is rejected: ' + res.text);
     const cfg = (await db.read((q) => q("select route, provider_id, model, effort from rock.ai_assistant_config where route = 'provider'"))).rows[0] as any;
     assert.deepEqual([cfg.route, cfg.provider_id, cfg.model, cfg.effort], ['provider', pid, 'gpt-5', 'medium'], 'the newer concurrent configuration is not deleted');

@@ -173,7 +173,8 @@ function providerEndpoints(provider: ProviderKind, rawBaseUrl: unknown): { baseU
   return { baseUrl, modelsUrl: baseUrl + '/models', chatUrl: baseUrl + '/chat/completions' };
 }
 
-const OPENAI_NON_CHAT = /embedding|moderation|tts|whisper|transcribe|dall-e|audio|realtime|image|sora|search-preview|computer-use|babbage|davinci|curie|instruct|(?:^|[-/])ada(?:-|$)/i;
+// deep-research and search-api models are Responses/Search API-only and reject function tools; they must not be offered for the read-only tool assistant.
+const OPENAI_NON_CHAT = /embedding|moderation|tts|whisper|transcribe|dall-e|audio|realtime|image|sora|search-preview|search-api|deep-research|computer-use|babbage|davinci|curie|instruct|(?:^|[-/])ada(?:-|$)/i;
 
 /** OpenAI's /models endpoint does not advertise reasoning capabilities. Known reasoning-capable families only. */
 export function isOpenAiReasoningModel(id: string): boolean {

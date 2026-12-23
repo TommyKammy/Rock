@@ -1,5 +1,8 @@
 node_modules/
 dist/
+# Draflow's vendored NodeHost build is runtime code, not generated output.
+!vendor/draflow/server/dist/
+!vendor/draflow/server/dist/**
 
 # run output, screenshots, scratch: never committed
 .local/

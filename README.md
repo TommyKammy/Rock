@@ -54,13 +54,17 @@ node apps/server/src/main.ts
 - `ROCK_APPROVAL_ENGINE=host`：組み込みの簡易エンジン（テスト・障害時の比較用）。
 - 値引き閾値：`ROCK_DISCOUNT_APPROVAL_THRESHOLD_BP`（既定 `1000` = 10%）。承認の正本は常に Rock の `quote_approval` で、確定時に内容ハッシュ・版・ポリシー版を再検証します。
 
-### AIゲートウェイ（LiteLLM／ローカル互換API）
+### AIゲートウェイ（プロバイダー接続／LiteLLM／ローカル互換API）
 
 - 設定・管理 > **AI・モデル > AIゲートウェイ**（管理者のみ）：LiteLLM Proxyの接続先URL・管理者キー（Master Key）・月間予算を保存し、接続モデル一覧、仮想キーの発行／失効（対象モデル・最大予算・予算期間・有効日数・RPM/TPM上限）、今月の利用量と予算（モデル別・キー別・最近のログ）を確認できます。
 - 管理者キーは `ROCK_AI_ENCRYPTION_KEY`（16文字以上、`ROCK_ENV=production` または `NODE_ENV=production` では起動時必須・未設定時は保存/復号を拒否）でAES-256-GCM暗号化して保存します。仮想キーの平文は発行直後に一度だけ表示し、Rockには保存しません。接続先のオリジンを変更する場合は管理者キーの再入力が必要で、`http://` は loopback のみ、本番の内部ホストは `ROCK_AI_ALLOWED_HOSTS` で明示許可します。
 - 利用量はLiteLLMのページング対応 `/spend/logs/v2` から当月分を最大2,000件取得して集計します（v1 `/spend/logs` の既定日別集計はローカル互換APIで再現・テスト）。
 - ローカルで試す場合：別ターミナルで `pnpm ai:local` を起動（既定 `http://127.0.0.1:4010`、既定の管理者キー `sk-rock-local-admin`、状態は環境変数 `ROCK_LITELLM_LOCAL_STATE_FILE` 指定時のみ永続化）。設定画面には上記URLと管理者キーを入力します。ローカル互換APIはLiteLLM Admin APIとOpenAI互換チャット完了のサブセットを同じHTTP契約で提供する開発・デモ用モックで、RPM/TPM制限と予算期間のリセットも実装しています。詳細と契約の一覧は [docs/oss-integration.md](docs/oss-integration.md) 第27章。
-- **AIアシスタント（Rock内・案A）**：サイドバーの「AIアシスタント」から、閲覧権限のある商談・タスク・取引先について質問できます。管理者が「AIゲートウェイ」でモデルを選んで有効化すると、Rock専用のLiteLLM仮想キーを自動発行してサーバー側で暗号化保存（画面には末尾4文字のみ）し、LiteLLM側のOpenAI互換APIを利用します。OpenAIやOpenCode Go等のプロバイダーAPIキーはLiteLLM側にだけ保管し、Rockには入力しません。
+- **AIプロバイダー接続**：「AIゲートウェイ」から **ChatGPT（OpenAI API）**、**OpenCode API（従量課金）**、**OpenCode Go**、**OpenAI互換API** のAPIキーをパスワード入力で登録できます。APIキーは `ROCK_AI_ENCRYPTION_KEY` でAES-256-GCM暗号化してRockサーバー側に保存し、画面には末尾4文字だけを表示します（再表示・DOM・監査ログへの平文出力なし）。登録時に各プロバイダーのモデル一覧を取得してキャッシュし、接続確認・モデル更新・APIキー更新・削除が可能です（使用中の接続は削除不可）。
+- **モデルとEffortの選択**：AIアシスタントの設定で「プロバイダー接続」を選び、接続先プロバイダー・モデル・Effort（おまかせ／Minimal／Low／Medium／High／XHigh／Max。モデルの対応範囲に応じて選択肢を表示）を指定します。OpenCode／OpenCode Go／OpenAI互換APIおよびOpenAIの非推論モデルはChat Completionsへ `reasoning_effort` を送信し、「おまかせ」では送信しません。**OpenAIの推論対応モデル（o系・gpt-5以降・codex系）は、Chat CompletionsでツールとEffortが競合するため、自動的にOpenAI Responses API（`/v1/responses`、`store:false`）を使用**し、Effortは `reasoning:{effort}` として送信します。OpenCode／OpenCode Goには専用User-Agentと会話ごとに安定した `x-opencode-session` を送信します。既存のLiteLLM経由の設定も「LiteLLMゲートウェイ」タブから引き続き利用できます。
+- 接続先の既定値：ChatGPTは `https://api.openai.com/v1`、OpenCode（従量課金）は `https://opencode.ai/inference`、OpenCode Goは `https://opencode.ai/inference/go`。OpenAIのEffort選択肢は推論対応ファミリー（o1以降・gpt-5以降・codex系）をモデルIDから判定し、非対応モデルは「おまかせ」のみ表示します。OpenCodeはモデル一覧の `capabilities.reasoning.effort` を使用します。プロバイダー接続先も `http://` はloopbackのみ、本番の内部ホストは `ROCK_AI_ALLOWED_HOSTS` で明示許可します。
+- **AIアシスタント（Rock内）**：サイドバーの「AIアシスタント」から、閲覧権限のある商談・タスク・取引先について質問できます。管理者が有効化すると、選んだプロバイダーへRockサーバーから読み取り専用ツール付きで問い合わせます（LiteLLM経由の場合はRock専用の仮想キーを自動発行して暗号化保存）。プロバイダー直結の利用状況はLiteLLMの利用量・予算画面には集計されません（監査ログ `ai_assistant.chat` にモデル・Effort・ツール名等を記録）。
+- ローカル開発用モック：`pnpm ai:local` はLiteLLM互換APIに加えて、ChatGPTモック（`/mock/openai/v1`、キー `sk-local-openai-demo-key`）、OpenCodeモック（`/mock/opencode`、キー `oc_sk_local_opencode_demo_key`）、OpenCode Goモック（`/mock/opencode-go`、キー `oc_sk_local_go_demo_key`）を提供します。いずれも接続先ルートは `http://127.0.0.1:4010`。これらは開発・デモ専用の固定値で、本物のAPIキーを入力しないでください。詳細は [docs/oss-integration.md](docs/oss-integration.md) 第29章。
 
 ## 開発
 
@@ -77,7 +81,7 @@ node apps/server/src/main.ts
 | バックアップ復元（訓練は検証用 DB へ） | `./scripts/restore.sh <backup.dump> rock_mvp_test_restore_check` |
 | mock-idp を起動（ID 連携テスト用） | `docker run --rm -d --name rock-mock-idp -p 127.0.0.1:7070:7070 --add-host=host.docker.internal:host-gateway -e MOCKIDP_BASE_URL=http://127.0.0.1:7070 ghcr.io/ssojet/mock-idp@sha256:d92068e81b94fe465953dc198080ce9005a53518a3e1637bb953349deab76f14` |
 
- `pnpm test` は `packages/db/test/*.test.ts`（移行・RLS・監査追記専用の6テスト）、`apps/web/test/*.test.ts`（Nobitaプレーンテキスト往復・番号リスト・選択範囲挿入・Issue #63回帰の10テスト）、`apps/server/test/*.test.ts`（201テスト。AIアシスタントの設定・権限・ツール・エラー処理・並行実行テストを含む）を順に実行します（合計 **217テスト**）。OIDC / SAML / SCIM のテストは `127.0.0.1:7070` の mock-idp に接続します。Docker Desktop では mock-idp コンテナからホストの SCIM 受信サーバーへ `host.docker.internal` で届くよう `--add-host=host.docker.internal:host-gateway` を付けます。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）でも同じイメージを digest 固定でサービスとして起動します。
+ `pnpm test` は `packages/db/test/*.test.ts`（移行・RLS・監査追記専用の6テスト）、`apps/web/test/*.test.ts`（Nobitaプレーンテキスト往復・番号リスト・選択範囲挿入・Issue #63回帰の10テスト）、`apps/server/test/*.test.ts`（208テスト。AIアシスタントの設定・権限・ツール・エラー処理・並行実行、プロバイダーAPIキー登録・モデル/Effort選択・OpenCodeセッション・OpenAI Responses APIのテストを含む）を順に実行します（合計 **224テスト**）。OIDC / SAML / SCIM のテストは `127.0.0.1:7070` の mock-idp に接続します。Docker Desktop では mock-idp コンテナからホストの SCIM 受信サーバーへ `host.docker.internal` で届くよう `--add-host=host.docker.internal:host-gateway` を付けます。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）でも同じイメージを digest 固定でサービスとして起動します。
 
 mise をシェルで有効にしていない場合は、`pnpm` の前に `mise exec --` を付けます。テストを並列で走らせる場合は `ROCK_DB=rock_mvp_test_<slug>` を指定すると専用 DB を使えます。
 

@@ -824,7 +824,7 @@ Phase 1 のうち組織・通知・目標・レビュー/分析を追加し、Ph
 
 ### 目的と位置づけ
 
-Rock内で読み取り専用のAIアシスタントを利用できるようにしました。LiteLLMをモデルへの共通ゲートウェイ（案A）として使い、OpenAI APIやOpenAI互換APIを提供するOpenCode Go等のプロバイダーAPIキーは**LiteLLM側にだけ**保管します。Rockが保存・利用するのは次の2つです。
+Rock内で読み取り専用のAIアシスタントを利用できるようにしました。本章はLiteLLMをモデルへの共通ゲートウェイ（案A）として使う構成を説明します。この構成では、OpenAI APIやOpenAI互換APIを提供するOpenCode Go等のプロバイダーAPIキーは**LiteLLM側にだけ**保管します。Rockが保存・利用するのは次の2つです。（2026-12-23追記：RockのAIゲートウェイからプロバイダーAPIキーを直接登録し、モデル・Effortを選ぶ構成を第29章で追加しました。既存のLiteLLM経路も引き続き利用できます。）
 
 1. LiteLLM接続先URLと管理者キー（既存のAIゲートウェイ設定。管理者キーはAES-256-GCMで暗号化）
 2. Rock専用のLiteLLM仮想キーと選択モデル（ロックインされたアシスタント設定。仮想キーはモデル単位で自動発行・制限し、AES-256-GCMで暗号化）
@@ -936,3 +936,127 @@ model_list:
 - ユーザー単位の厳密なレート制限・予算はRock側では未実装（専用仮想キーのモデル制限とLiteLLM/プロバイダー側の制御に依存）。共有仮想キーを全ユーザーで使うため、LiteLLM側のキー別RPM/TPM上限を設定する場合はRock専用キーの管理に注意が必要。
 - 監査のチャット記録はbest-effortで、失敗しても会話応答は返る。監査の改ざん検知・保持ポリシーは別課題。
 - 実LiteLLMの `/key/delete` や `/key/generate` の返却形式はバージョン差があり得る。既存のAIゲートウェイ契約と同様、利用するLiteLLMバージョンを固定し、キー発行・失効の実機確認を推奨。
+
+## 29. AIゲートウェイからのプロバイダーAPIキー登録とモデル・Effort選択（2026-12-23）
+
+RockのAIゲートウェイ画面から、ChatGPT（OpenAI API）・OpenCode API・OpenCode Go・OpenAI互換APIのAPIキーを安全に入力し、AIアシスタントで使う**接続先プロバイダー・モデル・Effort**を選択できるようにした。従来のLiteLLM仮想キー経由（第28章）は「LiteLLMゲートウェイ」タブとして残し、管理者はアシスタントの接続方法を選べる。
+
+### アシスタントの2つの経路
+
+| 経路 | 認証情報の保管場所 | モデル一覧 | 特徴 |
+|---|---|---|---|
+| プロバイダー接続（新規・推奨） | Rockの `rock.ai_provider_connection` にAES-256-GCM暗号化保存 | プロバイダーの `/models` から取得してキャッシュ | Rockサーバーがプロバイダーへ直接リクエスト。APIキーをLiteLLMへ渡さずに利用開始できる |
+| LiteLLMゲートウェイ（従来） | LiteLLM側の管理者キー／仮想キー。Rockは管理者キーと専用仮想キーを暗号化保存 | LiteLLM `/model/info` | 従来の仮想キー・予算・利用量管理を継続利用 |
+
+- アシスタント設定は `rock.ai_assistant_config` に `{route: 'provider'|'litellm', provider_id, model, effort}` として保存する。LiteLLM経路の専用仮想キーは従来どおり `rock.ai_gateway_settings` に暗号化保存する。
+- プロバイダー経路を保存すると、以前のLiteLLM用仮想キーは設定から削除し、旧ゲートウェイへベストエフォートで失効を試みる（失敗時は `oldKeyRevoked:false` を返し管理画面に警告表示）。LiteLLM経路へ戻すと `rock.ai_assistant_config` の経路が切り替わる。プロバイダー接続とAPIキーは残る。
+- アシスタントを無効化してもプロバイダー接続とAPIキーは残る（LiteLLM仮想キー経路では従来どおりキーを失効）。使用中のプロバイダー接続は削除できない（先に別接続へ切替または無効化が必要）。
+
+### 対応プロバイダーと接続先
+
+| UI上の種別 | 内部ID | 既定の接続先（ベースURL） | APIキー例 | モデル一覧 | チャット完了 |
+|---|---|---|---|---|---|
+| ChatGPT（OpenAI API） | `openai` | `https://api.openai.com/v1` | `sk-...`（OpenAI Platform） | `GET {base}/models` | `POST {base}/chat/completions` |
+| OpenCode API（従量課金） | `opencode` | `https://opencode.ai/inference` | `oc_sk_...`（OpenCode Console） | `GET {root}/v1/models` | `POST {root}/openai/v1/chat/completions` |
+| OpenCode Go | `opencode_go` | `https://opencode.ai/inference/go` | `oc_sk_...`（Go対応ワークスペース） | `GET {root}/v1/models` | `POST {root}/openai/v1/chat/completions` |
+| OpenAI互換API | `custom` | 任意（管理者が入力） | 任意の8〜512文字 | `GET {base}/models` | `POST {base}/chat/completions` |
+
+- 接続先URLは画面で変更できる（プロキシ・社内OpenAI互換API等）。OpenCode系で `/openai/v1` や `/v1` まで入力された場合はルートへ正規化して経路を組み立てる。
+- ChatGPTのAPIキーはOpenAI PlatformのAPI利用枠で動作し、ChatGPTのサブスクリプションとは別物である。
+- OpenCodeのAPIキーはOpenCode Consoleで発行する。OpenCode GoはGoプランの利用枠に紐づき、従量課金と接続先URLが異なる（`/inference/go`）。
+- OpenCode／OpenCode Goのチャットリクエストには、Rock独自のUser-Agent（`Rock-CRM-AI/0.1`）と、会話ごとに安定した `x-opencode-session` ヘッダー（`ses_` + SHA-256 32桁）を送信する。会話ID（ブラウザの `sessionId`）・テナント・ユーザー・接続IDから決定的に導出し、同じ会話の複数モデル呼び出しで同一、会話をクリアすると新しくなる。OpenCode Goモックはこのヘッダーが無いリクエストを拒否するため、テストで送信を確認している。
+
+### モデル一覧の取得とキャッシュ
+
+- 接続の追加・APIキー更新・接続先URL変更・「接続を確認・モデル更新」で、プロバイダーの `/models` をサーバー側から取得する。取得に失敗した場合は接続を保存・更新しない。APIキー更新に失敗した場合も以前のキーとモデル一覧を維持する。
+- 受信はOpenAIの一覧形式（`{data:[...]}`）を想定し、最大500モデル・応答2MB・タイムアウト `ROCK_AI_PROVIDER_TIMEOUT_MS`（1,000〜60,000ms、既定15,000ms）で制限する。
+- `type` が `chat` 以外のモデル、`capabilities.tools.supported:false` のモデル（OpenCode等）を除外し、OpenAIは埋め込み・音声・画像等の識別子を除外する。キャッシュは `rock.ai_provider_connection.models`（jsonb、秘密情報ではない）に保存する。
+- OpenAIの `/models` は推論能力を返さないため、モデルIDが `o1`〜`o9`・`gpt-5*`・`gpt-6*`・`codex*` の場合だけEffort選択肢（Minimal〜High）を表示し、それ以外は「おまかせ」のみとする。OpenAIの実際の対応状況はモデルにより変わるため、管理画面の注記どおり未対応時は「おまかせ」を選ぶ。
+- **OpenAI推論対応モデルのResponses APIルーティング**：OpenAIの新しい推論モデル（例: `gpt-6.1-terra`）は、Chat Completionsで関数ツールと推論Effortを併用するとHTTP 400（`On this model, function tools conflict with the requested/default reasoning_effort in Chat Completions...`）を返す。そのため provider種別 `openai` かつキャッシュされたモデルのEfforts候補が空でないモデルは、アシスタントのツール呼び出しを `/v1/responses` で実行する。リクエストは `store:false`、`instructions` にシステムプロンプト、`input` に会話、フラット形式の関数ツール、Effort選択時のみ `reasoning:{effort}` を送信する（「おまかせ」では `reasoning` を省略）。ツール実行後は、モデルが返した `reasoning`／`function_call` 出力項目を `input` にそのまま引き継ぎ、`function_call_output` を追加してステートレスに継続する。非推論OpenAIモデル・OpenCode・OpenCode Go・OpenAI互換API・LiteLLM経路は従来のChat Completionsを使う。
+- OpenCode／OpenCode Goはモデルの `capabilities.reasoning` を利用する。`supported:false` はEffortなし、`effort` 配列があればその値（例: `low,medium,high,xhigh,max`）、能力情報が無い場合は `low,medium,high` を候補にする。
+
+### モデルとEffortの選択・送信
+
+- 管理画面「AIゲートウェイ > AIアシスタント（Rock内）」で接続方法（プロバイダー接続／LiteLLMゲートウェイ）を選び、プロバイダー・モデル・Effortを選択する。
+- Effortの値は `auto`（おまかせ）／`minimal`／`low`／`medium`／`high`／`xhigh`／`max`。`auto` は保存時に `null`、リクエストでは `reasoning_effort` を送信しない。それ以外はチャット完了リクエストのトップレベルに `reasoning_effort` として付与する。
+- サーバー側で、選択モデルが接続のキャッシュ済みモデル一覧に存在すること、Effortがそのモデルの候補に含まれることを保存時に検証する。モデル一覧の更新でモデルが消えた場合やEffortが非対応になった場合は、管理画面に理由を表示しアシスタントを利用不可にする。
+- チャット画面のモデルバッジには使用モデルとEffortを表示する（例: `gpt-5-mini · Effort: High`）。管理画面の設定済み情報にも接続先・使用モデル・Effort・キー末尾・最終更新を表示する。
+
+### セキュリティとデータ保護
+
+- **暗号化保存**：プロバイダーAPIキーは `ROCK_AI_ENCRYPTION_KEY` から導出した鍵でAES-256-GCM暗号化し、`api_key_cipher` に保存する。画面・API応答には末尾4文字（`keyLast4`）とメタデータだけを返し、平文・暗号文は返さない。入力欄は `type="password"`、`autocomplete="new-password"`、保存成功後に値をクリアする。
+- **監査**：`ai_gateway.provider_created` / `provider_updated` / `provider_models_refreshed` / `provider_deleted`、`ai_gateway.assistant_provider_saved` / `assistant_provider_disabled`、`ai_assistant.chat` を記録する。APIキー・仮想キー・質問文・回答文・CRMデータは監査詳細に含めない。チャット監査には `route`・`providerId`・`providerLabel`・`model`・`effort` をメタデータとして含める。
+- **権限**：プロバイダー接続とアシスタント設定のAPIは管理者専用（`requireAdmin`）。通常ユーザーは `/api/ai-assistant/status` と `/api/ai-assistant/chat` のみ利用できる。RLSにより `ai_provider_connection` と `ai_assistant_config` はテナント単位で分離する。
+- **SSRF・上流向け先**：接続先URLは `http(s)` のみ、空白・制御文字・`?`・`#`・`@`・ユーザー情報・クエリ・フラグメントを拒否し、`(origin + pathname)` に正規化して保存する。`http://` は loopback（localhost / 127.0.0.1 / ::1）のみ。本番構成ではプライベートIP・内部ホスト名を拒否し、`ROCK_AI_ALLOWED_HOSTS` に明示許可されたホストだけ許可する。さらにプロバイダーへのモデル一覧取得・チャット呼び出しは `apps/server/src/ai-safe-http.ts` の専用HTTPトランスポートを使い、接続時のカスタムDNS lookupで解決された全アドレスが公開ユニキャスト（loopback・プライベート・CGNAT・リンクローカル・予約・マルチキャスト・ULA等を除外）であることを検証し、検証済みアドレスを接続に固定する。これにより公開ドメインが内部IPへ解決されるDNSリバインディングを防ぐ。許可リスト・明示loopback以外で内部アドレスへの接続は行わない。リダイレクトは追跡せず拒否する。上流エラーは認証失敗（401/403）・レート制限（429）・タイムアウト（504）・接続不可（503）・その他（502）へ秘密を含まないメッセージに変換する。Chat Completionsのツール／Effort競合（HTTP 400）とコンテキスト超過は、原因と対処が分かる安全な日本語メッセージへ変換する。
+- **保存時の検証**：接続追加・キー更新・URL変更時に実際にモデル一覧を取得できない場合は保存しない。テナントあたり最大20接続。同名接続名は拒否する。APIキーは8〜512文字。
+- **暗号化キー変更時**：既存のプロバイダーキーは復号できなくなり、管理画面の接続カードにエラー、アシスタントは利用不可（通常ユーザーには汎用案内）になる。管理画面から新しいAPIキーを入力して更新するか、接続を削除して再登録する。
+- **APIキーと接続先の更新保護**：接続先URLを変更する場合は新しいAPIキーの入力を必須とし、同じ正規化済みURLでのラベル変更やキー未指定リクエストはプロバイダーへ旧キーを送信しない。接続名のみの更新はキー・接続先・モデルを上書きせず、APIキー更新は更新対象列だけを書き込む。APIキーは8〜512文字のASCII表示可能文字（ヘッダー注入となる制御文字等を拒否）に限定する。プロバイダー登録はテナント単位のアドバイザリロックで最大20件を強制し、更新・再確認・削除は `RETURNING` で実際に更新された行を確認してから監査する。
+- **アシスタント設定の並行更新**：プロバイダー経路の保存はトランザクション内で対象プロバイダー行を `FOR SHARE` ロックし、モデル・Effort・接続先URL・APIキー復号を再検証してから設定を書き込む。LiteLLM経路の同一設定保存もロック済み行で仮想キー・モデルの一致を再確認する。旧LiteLLM用キーの失効はトークン・生キーを独立に復号し、復号できた方を渡してベストエフォートで削除する。
+- **直接送信の注意**：プロバイダー経路のリクエストはRockサーバーから選択したプロバイダーへ直接送信される。LiteLLMの予算・利用量・レート制限・利用ログの集計対象外になるため、プロバイダー側の予算・レート制限・組織のデータ取扱いポリシーを別途確認する。
+
+### データベース移行（017）
+
+- 新規 `rock.ai_provider_connection`：`id`, `tenant_id`, `provider`（`openai`/`opencode`/`opencode_go`/`custom`）, `label`, `base_url`, `api_key_cipher`, `api_key_last4`, `models`（jsonb）, `models_fetched_at`, `created_by`, `created_at`, `updated_by`, `updated_at`。`(tenant_id,label)` 一意、RLS有効。
+- 新規 `rock.ai_assistant_config`：`tenant_id` PK、`route`（`provider`/`litellm`）、`provider_id`（`ai_provider_connection` へ `ON DELETE RESTRICT`）、`model`、`effort`、`updated_by`、`updated_at`。RLS有効。
+- 既存の `rock.ai_gateway_settings` のアシスタント用カラム（LiteLLM専用仮想キー）は変更せず維持する。
+
+### Rock管理API（管理者専用）
+
+| メソッド・パス | 内容 |
+|---|---|
+| `GET /api/ai-gateway` | 既存のLiteLLM概要に加えて `providers: [{id, provider, label, baseUrl, keyLast4, models: [{id,name,tools,efforts}], modelsFetchedAt, createdAt, updatedAt, updatedBy, keyError, inUse}]` と拡張された `assistant: {configured, available, route, model, effort, providerId, provider, providerLabel, keyLast4, keyAlias, createdAt, updatedAt, updatedBy, error}` を返す。LiteLLM未設定でもプロバイダー接続とアシスタント設定は表示される。秘密情報は含まない。 |
+| `POST /api/ai-gateway/providers` | `{provider, label?, baseUrl?, apiKey}`。既定URLは種別ごとに自動設定。接続テスト（モデル一覧取得）成功後に暗号化保存し、201で `{provider}` を返す。 |
+| `PUT /api/ai-gateway/providers/:id` | `{label?, baseUrl?, apiKey?}`。接続名変更、接続先URL・APIキー更新。URLまたはキー変更時はモデル一覧を再取得し、失敗時は以前の値を維持する。 |
+| `POST /api/ai-gateway/providers/:id/refresh` | 保存済みキーでモデル一覧を再取得し、キャッシュを更新する。 |
+| `DELETE /api/ai-gateway/providers/:id` | 接続と暗号化キーを削除する。AIアシスタントで使用中の場合は409。 |
+| `PUT /api/ai-gateway/assistant` | **プロバイダー経路**：`{route:'provider', providerId, model, effort?}`。LiteLLM不要。モデル・Effortを検証して `ai_assistant_config` を保存し、旧LiteLLM仮想キーがあれば失効を試みる。**LiteLLM経路**：`{route?:'litellm', model, rotate?, effort?}`。従来のモデル検証・専用キー発行に加え、Effortを保存・早期設定変更に反映する。 |
+| `DELETE /api/ai-gateway/assistant` | 現在の経路に応じて無効化する。プロバイダー経路は設定のみクリア（接続・キーは残る）。LiteLLM経路は仮想キーを失効して設定をクリアする。 |
+
+応答例（プロバイダー経路の保存後）：`{assistant: {configured:true, available:true, route:'provider', model:'gpt-5-mini', effort:'high', providerId:'...', provider:'openai', providerLabel:'ChatGPT（OpenAI API）', keyLast4:'xxxx', ...}, oldKeyRevoked:null}`。
+
+### 通常ユーザー向けAPIの変更
+
+- `GET /api/ai-assistant/status`：利用可能時は `{available, model, effort, route, providerLabel, reason:null, message:null}`、利用不可時は `{available:false, model:null, effort:null, route:null, providerLabel:null, reason, message}`。キーやプロバイダーの内部エラー詳細は返さない。
+- `POST /api/ai-assistant/chat`：入力に任意の `sessionId`（英数字・`_`・`-` の8〜100文字）を追加。ブラウザは会話開始・クリアごとにUUIDを生成して送信し、OpenCode／OpenCode Goの `x-opencode-session` の安定性に使用する。応答には `effort` を追加。`reasoning_effort` は非auto時のみ送信する。
+- 既存の入力制限・ツール上限・エラー変換・監査・読み取り専用ツールは第28章のとおり維持する。
+
+### 管理画面UI
+
+- `AiProvidersSection.tsx`（AIプロバイダー接続）：プロバイダー種別・接続名（任意）・接続先URL・APIキーの登録フォーム、接続カード一覧（種別、接続先、キー末尾、最終確認、モデル一覧、使用中バッジ、接続確認・モデル更新、APIキー更新、削除）。接続テスト失敗やキー更新失敗はカード内・フォーム内にエラー表示し、入力したAPIキーをエラーメッセージへ含めない。
+- `AiAssistantSettings.tsx`（AIアシスタント設定）：接続方法切替（プロバイダー接続／LiteLLMゲートウェイ）、プロバイダー・モデル・Effortの選択、有効化・設定保存・無効化、LiteLLM経路のキー再発行、状態バッジ、使用中メタデータ表示。モデルのEffort候補が空の場合は「おまかせ」のみ選択可能と注記する。
+- `AiGatewayPanel.tsx`：プロバイダー接続とAIアシスタント設定を画面先頭に常時表示し、LiteLLM接続・モデル接続・仮想キー・利用量と予算はその下に維持する。
+- `AiAssistant.tsx`：会話ごとの `sessionId` を送信し、モデルバッジにEffortを併記する。プロバイダー／LiteLLMのどちらでもデータ取扱いの説明を実態に合わせて表示する。
+- 390px幅でも管理画面・アシスタント画面ともに横スクロールなしをE2Eで確認。
+
+### ローカル開発用モック
+
+`pnpm ai:local`（`apps/server/src/litellm-local.ts`）は既存のLiteLLM互換APIに加えて以下を提供する。開発・デモ専用の固定値であり、実プロバイダーのキーではない。
+
+| 種別 | ベースURL（`http://127.0.0.1:4010` から） | サンプルAPIキー |
+|---|---|---|
+| ChatGPT（OpenAIモック） | `/mock/openai/v1` | `sk-local-openai-demo-key` |
+| OpenCode（従量課金モック） | `/mock/opencode` | `oc_sk_local_opencode_demo_key` |
+| OpenCode Goモック | `/mock/opencode-go` | `oc_sk_local_go_demo_key` |
+
+- OpenAIモックのモデル：`gpt-4.1-mini`（Effort未対応）、`gpt-5`、`gpt-5-mini`（Effort対応・選択可）、`text-embedding-3-small`（一覧から除外）。
+- OpenCode系モックのモデル：`claude-sonnet-5-5`（Efforts: low/medium/high/xhigh/max）、`deepseek-v4.1-flash`、`gpt-6.1-sol`（low/medium/high）、`glm-5.3`（Effort未対応）、`no-tools-model`（ツール未対応のため除外）、`text-embedding-3-small`（除外）。
+- OpenCode Goモックはチャット時に `x-opencode-session`（`ses_` で始まること）を必須とし、全モックは選択モデルが対応しない `reasoning_effort` を422で拒否する。回答文にはモック種別・モデル・Effortを含める（例: `ローカルChatGPTモック（model: gpt-5-mini / effort: high）からの回答です。`）。
+
+### 検証
+
+- `pnpm typecheck`・`pnpm build` 成功。
+- `pnpm test`：DB 6件＋Web 10件＋サーバー208件（新規 `ai-provider-assistant.test.ts` 7件を含む）＝**224テスト全件合格**。
+  - 新規プロバイダーテスト7件：暗号化保存・キー非漏洩・監査非含有・モデル一覧フィルタ・接続名重複・APIキー/ラベル更新・キー更新失敗時の旧キー維持・接続確認・削除、LiteLLM未設定でのプロバイダー経路アシスタント登録・モデル/Effort検証・RLSに基づく回答・使用中削除拒否、OpenCode GoのUser-Agent・安定した `x-opencode-session`・`reasoning_effort` 送信・auto時の省略・Effort未対応モデルの拒否、暗号化キー変更時の復号不可・利用不可・鍵更新、302リダイレクト・タイムアウト・上流500の安全な変換・本番プライベートホスト拒否、LiteLLM経路とプロバイダー経路の切替時の旧仮想キー失効・Effort保持、接続先URL変更時の再キー必須・旧キー非送信・URLスマグリング拒否・ラベル部分更新でのキー保持・DNS安全検証とプライベート解決拒否、OpenAI推論モデルのResponses API利用（reasoning項目の引き継ぎ・tool output送信・store:false・auto時のreasoning省略）、非推論モデルのChat Completions維持、ツール/Effort競合やコンテキスト超過の安全なメッセージ変換。
+- 既存の `ai-assistant.test.ts` 6件、AIゲートウェイ・設定等の既存テストも回帰なし。
+- ブラウザE2E：既存9本＋新規 `rock-ai-providers-e2e.mjs` の計10本すべてPASS（コンソール・ページエラー0件）。新規プロバイダーE2EとAI・設定・回帰の既存8本はユーザー設定を保護するため隔離した新規シードDBで実行し、ダッシュボードE2Eは既存デモDBでPASSを確認した。
+  - 新規E2E：誤ったAPIキーの拒否と非表示、ChatGPT接続の登録とモデル一覧取得、キー末尾のみ表示・平文非表示、OpenCode Goの既定接続先とモデルフィルタ、プロバイダー／モデル／Effort選択での有効化、ChatGPTの回答へのEffort反映、担当者RLS範囲での回答、使用中接続の削除不可、APIキー更新（無効→有効）と旧キー維持、モデル再取得、OpenCode Go + Claude Sonnet 5.5 + xhigh のチャット、390pxモバイル幅の横スクロールなし、無効化・接続削除を確認。
+
+### 既知の制約・残リスク
+
+- **実OpenAI PlatformのResponses API経路は、構成済みのOpenAIプロバイダー（`gpt-6.1-terra`、Effort low）で実リクエスト・CRMツール実行・回答取得を確認済み**。実OpenCode API／実OpenCode Goの実機検証は未実施で、公開ドキュメントのエンドポイント・APIキー形式・モデル能力情報をもとにローカルモックとキャプチャサーバーで検証している。実プロバイダーのモデル一覧・ツール呼び出し・Effortの受け付けは契約・モデルにより変わり得るため、導入時にステージング環境で確認する。OpenAIの推論対応モデルをChat Completionsでツール利用する構成（他社OpenAI互換プロキシ等）では、プロバイダーがツールとEffortの併用を拒否する場合があるため、その旨を安全なエラーメッセージで案内する。
+- OpenAIのEffort対応判定はモデルIDによるヒューリスティック。非対応モデルにEffortを選ぶとプロバイダーが400を返す場合があるため、「おまかせ」を選ぶ。OpenCodeのEffort値はプロバイダーのモデル一覧の能力情報に依存する。OpenAI互換API（custom）では能力情報がないため既定のEffort候補を表示する。
+- プロバイダー経路の利用量・コストはLiteLLMの利用量と予算画面には集計されない。コスト管理は各プロバイダーの管理画面・予算機能で行い、Rock側の監査ログとツール上限・タイムアウトを併用する。
+- プロバイダーのモデル一覧は接続追加・更新・再確認時に取得したキャッシュで、プロバイダー側の変更を自動検知しない。必要時に「接続を確認・モデル更新」を実行する。
+- 接続先URLのポリシーはURLのホスト名・プロトコル検証とリダイレクト拒否で、DNS解決後のIPアドレス再検証までは行わない。管理者が設定する接続先は信頼できるものに限る。
+- プロバイダーAPIキーの自動ローテーション、プロバイダー側の使用量上限、ユーザー単位のレート制限は未実装。プロバイダーの仕様変更・障害時は管理画面のエラー表示と監査ログで確認する。
+

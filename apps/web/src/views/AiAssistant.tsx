@@ -4,11 +4,12 @@ import type { ViewProps } from '@/App';
 import { api, useData } from '@/lib/api';
 import { Badge, Button, Card, Loading, Tile, cardClass } from '@/ui/kit';
 import { cn } from '@/lib/utils';
+import { EFFORT_LABELS } from './aiGatewayTypes';
 
-type AssistantStatus = { available: boolean; model: string | null; reason: 'not_configured' | 'unavailable' | null; message: string | null };
+type AssistantStatus = { available: boolean; model: string | null; effort: string | null; route: 'provider' | 'litellm' | null; providerLabel: string | null; reason: 'not_configured' | 'unavailable' | null; message: string | null };
 type Step = { name: string; label: string; status: 'ok' | 'error' };
 type ChatTurn = { id: number; role: 'user' | 'assistant'; content: string; steps?: Step[] };
-type ChatResponse = { answer: string; model: string; steps: Step[]; usage: { promptTokens: number; completionTokens: number; totalTokens: number } };
+type ChatResponse = { answer: string; model: string; effort: string | null; steps: Step[]; usage: { promptTokens: number; completionTokens: number; totalTokens: number } };
 
 const SUGGESTIONS = [
   { label: '優先すべき商談', text: '今月の商談で優先すべき案件を教えて' },
@@ -27,6 +28,7 @@ export function AiAssistant({ me, go }: ViewProps) {
   const abortRef = useRef<AbortController | null>(null);
   const logRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const sessionIdRef = useRef<string>(typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : 'session-' + Date.now() + '-' + Math.random().toString(36).slice(2, 12));
 
   useEffect(() => () => { abortRef.current?.abort(); }, []);
   useEffect(() => { const el = logRef.current; if (el) el.scrollTop = el.scrollHeight; }, [messages, busy]);
@@ -36,6 +38,7 @@ export function AiAssistant({ me, go }: ViewProps) {
   const clearConversation = () => {
     if (busy) return;
     abortRef.current?.abort(); setMessages([]); setError(''); setInput('');
+    sessionIdRef.current = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : 'session-' + Date.now() + '-' + Math.random().toString(36).slice(2, 12);
     window.requestAnimationFrame(() => inputRef.current?.focus());
   };
 
@@ -50,7 +53,7 @@ export function AiAssistant({ me, go }: ViewProps) {
     setInput('');
     setBusy(true);
     try {
-      const result = await api<ChatResponse>('POST', '/ai-assistant/chat', { messages: history }, ac.signal);
+      const result = await api<ChatResponse>('POST', '/ai-assistant/chat', { messages: history, sessionId: sessionIdRef.current }, ac.signal);
       setMessages((prev) => [...prev, { id: nextId.current++, role: 'assistant', content: result.answer, steps: result.steps }]);
     } catch (e) {
       if ((e as Error).name === 'AbortError') return;
@@ -78,7 +81,7 @@ export function AiAssistant({ me, go }: ViewProps) {
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {status?.available && status.model ? <Badge tone="blue">{status.model}</Badge> : null}
+            {status?.available && status.model ? <Badge tone="blue"><span className="max-w-full break-all">{status.model}{status.effort ? ' · Effort: ' + (EFFORT_LABELS[status.effort] ?? status.effort) : ''}</span></Badge> : null}
             {messages.length > 0 && <Button size="sm" disabled={busy} onClick={clearConversation}><Trash2 className="size-3.5" />会話をクリア</Button>}
           </div>
         </header>
@@ -168,12 +171,12 @@ export function AiAssistant({ me, go }: ViewProps) {
           <ul className="space-y-2.5 text-[13px] leading-5 text-fu-body">
             <li className="flex items-start gap-2"><ShieldCheck className="mt-0.5 size-4 shrink-0 text-fu-accent-text" aria-hidden="true" /><span>読み取り専用です。Rockのデータを作成・更新・削除したり、メール・Webhookなどの外部アクションを実行したりしません。</span></li>
             <li className="flex items-start gap-2"><LockKeyhole className="mt-0.5 size-4 shrink-0 text-fu-accent-text" aria-hidden="true" /><span>閲覧できるデータは、ログインユーザーの権限と担当中の範囲に従います。</span></li>
-            <li className="flex items-start gap-2"><Bot className="mt-0.5 size-4 shrink-0 text-fu-accent-text" aria-hidden="true" /><span>質問と閲覧権限内の一部データは、管理者が設定したLiteLLM経由でAIモデルに送信されます。会話はRockに保存されず、画面を離れると消去されます。</span></li>
+            <li className="flex items-start gap-2"><Bot className="mt-0.5 size-4 shrink-0 text-fu-accent-text" aria-hidden="true" /><span>質問と閲覧権限内の一部データは、管理者が設定したAIプロバイダーまたはLiteLLM経由でAIモデルに送信されます。会話はRockに保存されず、画面を離れると消去されます。</span></li>
           </ul>
         </Card>
         <div className="rounded-fu-md border border-fu-line bg-fu-sunken/60 px-3.5 py-3 text-xs leading-5 text-fu-muted">
           <p className="flex items-center gap-1.5 font-medium text-fu-body"><Sparkles className="size-3.5" aria-hidden="true" />モデルとキーの管理</p>
-          <p className="mt-1">モデルと認証情報は管理者の「設定・管理 &gt; AIゲートウェイ」で管理します。Rockは専用の仮想キーを暗号化してサーバー側だけで使います。</p>
+          <p className="mt-1">モデル・Effortと認証情報は管理者の「設定・管理 &gt; AIゲートウェイ」で管理します。プロバイダーのAPIキーはRockサーバー側で暗号化して扱い、画面には再表示しません。</p>
         </div>
       </aside>
     </div>

@@ -1,20 +1,13 @@
-import { Bot, Check, Copy, KeyRound, RefreshCw, ShieldCheck, Sparkles, Trash2 } from 'lucide-react';
+import { Bot, Check, Copy, KeyRound, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
 import { type FormEvent, useEffect, useState } from 'react';
 import { api, useData } from '@/lib/api';
 import { when } from '@/lib/format';
 import { Badge, Button, Empty, Loading, Stale, inputClass, selectClass, table } from '@/ui/kit';
 import { cn } from '@/lib/utils';
 import { SettingsBody, SettingsHeader } from '@/ui/SettingsChrome';
-
-type AiSettings = { baseUrl: string; hasAdminKey: boolean; adminKeyLast4: string | null; monthlyBudgetUsd: number | null; updatedAt: string | null; updatedBy: string | null };
-type AiConnection = { connected: boolean; latencyMs: number | null; error: string | null; checkedAt: string };
-type AiModel = { id: string; name: string; providerModel: string; provider: string };
-type AiKey = { token: string; alias: string; keyPrefix: string; models: string[]; spendUsd: number; maxBudgetUsd: number | null; budgetDuration: string | null; expiresAt: string | null; createdAt: string | null; rpmLimit: number | null; tpmLimit: number | null; status: 'active' | 'expired' | 'blocked' };
-type UsageLog = { id: string; createdAt: string; model: string; keyToken: string; keyAlias: string; spendUsd: number; promptTokens: number; completionTokens: number; tokens: number };
-type Usage = { periodStart: string; periodEnd: string; totalSpendUsd: number; totalRequests: number; promptTokens: number; completionTokens: number; totalTokens: number; monthlyBudgetUsd: number | null; budgetRemainingUsd: number | null; budgetUsedPct: number | null; overBudget: boolean; truncated?: boolean; logLimit?: number; budgetReliable?: boolean; requestsCapped?: boolean; byModel: { model: string; requests: number; spendUsd: number; tokens: number }[]; byKey: { token: string; alias: string; requests: number; spendUsd: number; tokens: number }[]; logs: UsageLog[] };
-type AiAssistant = { configured: boolean; available: boolean; model: string | null; keyLast4: string | null; keyAlias: string | null; createdAt: string | null; updatedAt: string | null; updatedBy: string | null; error: string | null };
-type Overview = { configured: boolean; settings: AiSettings; connection: AiConnection; models: AiModel[]; keys: AiKey[]; keysTruncated?: boolean; keyLimit?: number; usage: Usage; assistant: AiAssistant; errors: Record<string, string> };
-type CreatedKey = { key: string; token: string | null; alias: string; notice: string };
+import { AiAssistantSettings } from './AiAssistantSettings';
+import { AiProvidersSection } from './AiProvidersSection';
+import type { AiKey, CreatedKey, Overview } from './aiGatewayTypes';
 
 const usd = (v: number | null | undefined): string => {
   if (v === null || v === undefined) return '—';
@@ -47,26 +40,17 @@ export function AiGatewayPanel() {
   const [keyRpm, setKeyRpm] = useState('');
   const [keyTpm, setKeyTpm] = useState('');
   const [keyError, setKeyError] = useState('');
-  const [assistantModel, setAssistantModel] = useState('');
-  const [assistantError, setAssistantError] = useState('');
-  const [assistantNotice, setAssistantNotice] = useState('');
-  const [assistantNoticeTone, setAssistantNoticeTone] = useState<'success' | 'warning'>('success');
 
   useEffect(() => {
     if (!data || dirty) return;
     setBaseUrl(data.settings.baseUrl || '');
     setMonthlyBudget(data.settings.monthlyBudgetUsd === null ? '' : String(data.settings.monthlyBudgetUsd));
   }, [data, dirty]);
-  useEffect(() => {
-    if (!data) return;
-    const names = [...new Set(data.models.map((m) => m.name))];
-    setAssistantModel(data.assistant?.model ?? names[0] ?? '');
-  }, [data]);
-
   // Refresh only reloads; the connection badge/report is the source of truth, so no success notice is shown before a result arrives.
-  const refresh = async () => { setNotice(''); setActionError(''); setAssistantNotice(''); setAssistantError(''); await reload(); };
+  const clearParentNotices = () => { setNotice(''); setActionError(''); };
+  const refresh = async () => { setNotice(''); setActionError(''); await reload(); };
   const saveSettings = async (e: FormEvent<HTMLFormElement>) => {
-    e.preventDefault(); setBusy('save'); setActionError(''); setNotice(''); setAssistantNotice(''); setAssistantError('');
+    e.preventDefault(); setBusy('save'); setActionError(''); setNotice('');
     try {
       const body: Record<string, unknown> = { baseUrl: baseUrl.trim(), clearAdminKey: clearKey, monthlyBudgetUsd: monthlyBudget.trim() === '' ? null : Number(monthlyBudget) };
       if (adminKey.trim()) body.adminKey = adminKey.trim();
@@ -76,7 +60,7 @@ export function AiGatewayPanel() {
     finally { setBusy(''); }
   };
   const createKey = async (e: FormEvent<HTMLFormElement>) => {
-    e.preventDefault(); setBusy('key'); setKeyError(''); setNotice(''); setActionError(''); setAssistantNotice(''); setAssistantError('');
+    e.preventDefault(); setBusy('key'); setKeyError(''); setNotice(''); setActionError('');
     try {
       const body: Record<string, unknown> = { alias: keyAlias.trim() };
       if (keyModels.length) body.models = keyModels;
@@ -94,7 +78,7 @@ export function AiGatewayPanel() {
   };
   const revokeKey = async (k: AiKey) => {
     if (!window.confirm('仮想キー「' + k.alias + '」を失効させますか？このキーを使っているアプリはアクセスできなくなります。')) return;
-    setBusy('revoke:' + k.token); setKeyError(''); setNotice(''); setActionError(''); setAssistantNotice(''); setAssistantError('');
+    setBusy('revoke:' + k.token); setKeyError(''); setNotice(''); setActionError('');
     try {
       await api('POST', '/ai-gateway/keys/revoke', { token: k.token });
       if (createdKey?.token === k.token) setCreatedKey(null);
@@ -108,60 +92,27 @@ export function AiGatewayPanel() {
     catch { /* clipboard permission can be unavailable; the key remains visible for manual copy */ }
   };
   const toggleModel = (name: string) => setKeyModels((prev) => prev.includes(name) ? prev.filter((x) => x !== name) : [...prev, name]);
-  const saveAssistant = async () => {
-    if (!assistantModel) return;
-    setBusy('assistant'); setAssistantError(''); setAssistantNotice(''); setNotice(''); setActionError('');
-    try {
-      const res = await api<{ assistant: AiAssistant; oldKeyRevoked: boolean | null }>('PUT', '/ai-gateway/assistant', { model: assistantModel });
-      setAssistantNoticeTone(res.oldKeyRevoked === false ? 'warning' : 'success');
-      setAssistantNotice(res.oldKeyRevoked === false ? '設定は保存しましたが、旧仮想キーの失効に失敗しました。LiteLLMのキー一覧で旧キーを確認してください。' : 'AIアシスタントの設定を保存しました。');
-      await reload();
-    } catch (e) { setAssistantError((e as Error).message); }
-    finally { setBusy(''); }
-  };
-  const rotateAssistant = async () => {
-    if (!assistantModel || !data?.models.some((m) => m.name === assistantModel)) return;
-    if (!window.confirm('Rock専用の仮想キーを再発行しますか？現在のキーは失効し、実行中のAIアシスタントのリクエストは完了できなくなります。')) return;
-    setBusy('rotate'); setAssistantError(''); setAssistantNotice(''); setNotice(''); setActionError('');
-    try {
-      const res = await api<{ assistant: AiAssistant; oldKeyRevoked: boolean | null }>('PUT', '/ai-gateway/assistant', { model: assistantModel, rotate: true });
-      setAssistantNoticeTone(res.oldKeyRevoked === false ? 'warning' : 'success');
-      setAssistantNotice(res.oldKeyRevoked === false ? '仮想キーを再発行しましたが、旧キーの失効に失敗しました。LiteLLMのキー一覧で旧キーを確認してください。' : 'Rock専用の仮想キーを再発行しました。');
-      await reload();
-    } catch (e) { setAssistantError((e as Error).message); }
-    finally { setBusy(''); }
-  };
-  const disableAssistant = async () => {
-    if (!window.confirm('AIアシスタントを無効化し、Rock専用の仮想キーを失効させますか？')) return;
-    setBusy('disable'); setAssistantError(''); setAssistantNotice(''); setNotice(''); setActionError('');
-    try {
-      await api('DELETE', '/ai-gateway/assistant');
-      setAssistantNoticeTone('success');
-      setAssistantNotice('AIアシスタントを無効化し、仮想キーを失効させました。');
-      await reload();
-    } catch (e) { setAssistantError((e as Error).message); }
-    finally { setBusy(''); }
-  };
-
   const connected = Boolean(data?.connection.connected);
   const configured = Boolean(data?.configured);
   const models = data?.models ?? [];
   const keys = data?.keys ?? [];
   const usage = data?.usage;
   const errors = data?.errors ?? {};
-  const assistant = data?.assistant;
   const usagePct = usage?.budgetUsedPct ?? null;
   const availableModelNames = [...new Set(models.map((m) => m.name))];
 
   return (
     <section className="min-w-0">
-      <SettingsHeader icon={Bot} title="AIゲートウェイ（LiteLLM）" description={<>LiteLLMまたは同じHTTP契約のローカル互換APIで、モデル接続・仮想キー・利用量と予算を管理します。管理者キーは暗号化して保存し、画面には二度と表示しません。</>}
+      <SettingsHeader icon={Bot} title="AIゲートウェイ" description={<>ChatGPT（OpenAI API）・OpenCodeなどのプロバイダーAPIキーをRock側に暗号化保存し、AIアシスタントのモデルとEffortを選べます。LiteLLMまたは同じHTTP契約のローカル互換APIがあれば、モデル接続・仮想キー・利用量と予算も管理できます。</>}
         actions={<Button size="sm" disabled={Boolean(busy)} onClick={() => void refresh()}><RefreshCw className="size-3.5" />状態を更新</Button>} />
       <SettingsBody>
         {error && <Stale error={error} />}
         {notice && <p role="status" className="mb-4 rounded-fu-md bg-fu-positive-soft px-3 py-2.5 text-xs text-fu-positive-text">{notice}</p>}
         {!data ? <Loading error={error} /> : (
           <div className="space-y-7">
+            <AiProvidersSection providers={data.providers ?? []} reload={reload} onAction={clearParentNotices} />
+            <AiAssistantSettings overview={data} reload={reload} onAction={clearParentNotices} />
+
             {/* 1. Connection */}
             <section aria-label="接続設定" className="grid gap-4 lg:grid-cols-[minmax(0,220px)_minmax(0,1fr)] lg:gap-8">
               <div>
@@ -222,49 +173,7 @@ export function AiGatewayPanel() {
                   )}
                 </section>
 
-                {/* 3. Rock in-app assistant */}
-                {assistant && (
-                  <section aria-label="AIアシスタント設定" className="border-t border-fu-line pt-6">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <h3 className="flex items-center gap-1.5 text-sm font-medium"><Sparkles className="size-4" />AIアシスタント（Rock内）</h3>
-                        <p className="mt-1 text-xs leading-5 text-fu-muted">Rock専用の仮想キーを自動発行してサーバー側で暗号化保存し、選んだモデルで読み取り専用のAIアシスタントを有効にします。OpenAIやOpenCode GoなどのプロバイダーAPIキーはLiteLLM側にだけ保管してください。</p>
-                      </div>
-                      {assistant.configured ? (assistant.available ? <Badge tone="green">有効</Badge> : <Badge tone="red">利用不可</Badge>) : <Badge tone="plain">未設定</Badge>}
-                    </div>
-                    {assistant.error && <p role="alert" className="mt-3 rounded-fu-md bg-fu-negative-soft px-3 py-2.5 text-xs leading-5 text-fu-negative-text">{assistant.error}</p>}
-                    <div className="mt-4 rounded-fu-md border border-fu-line bg-fu-sunken/60 p-4">
-                      <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
-                        <label className="text-xs leading-5 text-fu-muted">アシスタントに使うモデル
-                          <select aria-label="AIアシスタントのモデル" value={assistantModel} onChange={(e) => setAssistantModel(e.target.value)} disabled={Boolean(busy) || availableModelNames.length === 0} className={cn(selectClass, 'mt-1 w-full rounded-fu-sm')}>
-                            {assistant.configured && assistant.model && !availableModelNames.includes(assistant.model) && <option value={assistant.model}>{assistant.model}（現在のモデル一覧にありません）</option>}
-                            {availableModelNames.length === 0 && !assistant.configured ? <option value="">利用できるモデルがありません</option> : availableModelNames.map((name) => <option key={name} value={name}>{name}</option>)}
-                          </select>
-                        </label>
-                        <div className="flex flex-wrap gap-2">
-                          <Button type="button" size="sm" variant="primary" disabled={Boolean(busy) || !assistantModel || !availableModelNames.includes(assistantModel) || (assistant.configured && assistant.available && assistant.model === assistantModel)} onClick={() => void saveAssistant()}>
-                            {busy === 'assistant' ? '保存中…' : assistant.configured ? '設定を保存' : 'アシスタントを有効化'}
-                          </Button>
-                          {assistant.configured && <Button type="button" size="sm" disabled={Boolean(busy) || !assistantModel || !availableModelNames.includes(assistantModel)} onClick={() => void rotateAssistant()}><RefreshCw className="size-3.5" />{busy === 'rotate' ? '再発行中…' : 'キーを再発行'}</Button>}
-                          {assistant.configured && <Button type="button" size="sm" disabled={Boolean(busy)} onClick={() => void disableAssistant()}><Trash2 className="size-3.5" />{busy === 'disable' ? '無効化中…' : '無効化'}</Button>}
-                        </div>
-                      </div>
-                      {assistant.configured && (
-                        <dl className="mt-3 flex flex-wrap gap-x-5 gap-y-1.5 text-xs leading-5 text-fu-muted">
-                          {assistant.model && <div className="flex gap-1.5"><dt>使用モデル</dt><dd className="font-mono text-fu-body">{assistant.model}</dd></div>}
-                          <div className="flex gap-1.5"><dt>仮想キー末尾</dt><dd className="font-mono text-fu-body">…{assistant.keyLast4 ?? '????'}</dd></div>
-                          {assistant.keyAlias && <div className="flex gap-1.5"><dt>LiteLLM上の名前</dt><dd className="break-all font-mono text-fu-body">{assistant.keyAlias}</dd></div>}
-                          {assistant.updatedAt && <div className="flex gap-1.5"><dt>最終更新</dt><dd className="text-fu-body">{when(assistant.updatedAt)}{assistant.updatedBy ? '（' + assistant.updatedBy + '）' : ''}</dd></div>}
-                        </dl>
-                      )}
-                      {assistantNotice && <p role={assistantNoticeTone === 'warning' ? 'alert' : 'status'} className={cn('mt-3 rounded-fu-md px-3 py-2 text-xs leading-5', assistantNoticeTone === 'warning' ? 'bg-fu-warning-soft text-fu-warning-text' : 'bg-fu-positive-soft text-fu-positive-text')}>{assistantNotice}</p>}
-                      {assistantError && <p role="alert" className="mt-3 rounded-fu-md bg-fu-negative-soft px-3 py-2 text-xs leading-5 text-fu-negative-text">{assistantError}</p>}
-                      <p className="mt-3 text-xs leading-5 text-fu-muted">Rock専用キーの平文は画面に表示されず、発行後に一度だけ暗号化して保存します。通常の仮想キー一覧にも表示されます。ゲートウェイの接続先オリジンや管理者キーを変更・削除すると、この設定と専用キーは自動的に失効します。モデルを変更して保存すると、新しいモデル用のキーへ切り替わります。</p>
-                    </div>
-                  </section>
-                )}
-
-                {/* 4. Virtual keys */}
+                {/* 3. Virtual keys */}
                 <section aria-label="APIキー（仮想キー）" className="border-t border-fu-line pt-6">
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0"><h3 className="flex items-center gap-1.5 text-sm font-medium"><KeyRound className="size-4" />APIキー（仮想キー）</h3><p className="mt-1 text-xs leading-5 text-fu-muted">アプリ・エージェントごとにLiteLLMの仮想キーを発行します。対象モデル・予算・有効期限はLiteLLM側で強制されます。平文のキーは発行直後に一度だけ表示されます。</p></div>
@@ -314,7 +223,7 @@ export function AiGatewayPanel() {
                   )}
                 </section>
 
-                {/* 5. Usage & budget */}
+                {/* 4. Usage & budget */}
                 <section aria-label="利用量と予算" className="border-t border-fu-line pt-6">
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0"><h3 className="text-sm font-medium">利用量と予算</h3><p className="mt-1 text-xs leading-5 text-fu-muted">今月（UTC）のLiteLLM利用ログを集計しています。月間予算はRock側の設定、キーごとの予算はLiteLLM側で管理します。</p></div>

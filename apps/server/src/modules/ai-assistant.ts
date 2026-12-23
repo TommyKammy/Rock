@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { Hono } from 'hono';
 import type { Db } from '@rock/db';
 import { HttpError, type Ctx } from '../access.ts';
@@ -9,6 +9,7 @@ import { only } from '../validation.ts';
 import * as uc from '../usecases.ts';
 import { listTasks } from './tasks.ts';
 import { loadAssistantRuntime, type AssistantRuntime } from './ai-gateway.ts';
+import { safeRequest, UnsafeProviderHostError, ResponseTooLargeError } from '../ai-safe-http.ts';
 
 // Rock's read-only AI assistant uses a tenant's LiteLLM gateway (Plan A). The browser never sees the gateway
 // admin key or Rock's dedicated virtual key. Every tool runs inside the authenticated user's RLS context and is
@@ -208,66 +209,157 @@ function safeToolError(error: unknown): string {
   return 'ツールの実行に失敗しました。';
 }
 
-async function readTextLimited(res: Response, maxBytes: number): Promise<string> {
-  if (!res.body) { const text = await res.text(); if (Buffer.byteLength(text, 'utf8') > maxBytes) throw new HttpError(502, 'AIゲートウェイの応答が大きすぎます。'); return text; }
-  const reader = res.body.getReader(); const chunks: Uint8Array[] = []; let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read(); if (done) break; if (!value) continue;
-      total += value.byteLength;
-      if (total > maxBytes) { await reader.cancel().catch(() => undefined); throw new HttpError(502, 'AIゲートウェイの応答が大きすぎます。'); }
-      chunks.push(value);
-    }
-  } finally { try { reader.releaseLock(); } catch { /* already released */ } }
-  return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf8');
+function upstreamRejectionMessage(status: number, bodyText: string, runtime: AssistantRuntime): string {
+  let parsed: any = null; try { parsed = bodyText ? JSON.parse(bodyText) : null; } catch { parsed = null; }
+  const err = parsed && parsed.error && typeof parsed.error === 'object' ? parsed.error : null;
+  const msg = typeof err?.message === 'string' ? err.message : '';
+  const param = typeof err?.param === 'string' ? err.param : '';
+  const code = typeof err?.code === 'string' ? err.code : '';
+  if ((/function tools conflict/i.test(msg) && /reasoning_effort/i.test(msg)) || (param === 'reasoning_effort' && /tool/i.test(msg))) {
+    return 'このモデルはChat Completionsでツール呼び出しと推論Effortを併用できません。管理者はEffortを「おまかせ」にするか、別のモデルを選択してください。';
+  }
+  if (/context_length_exceeded/i.test(code) || /maximum context length/i.test(msg)) {
+    return '会話または参照データがモデルのコンテキスト上限を超えました。会話をクリアするか、質問を絞って再度お試しください。';
+  }
+  if (status === 404 || status === 405) return 'AIプロバイダー／ゲートウェイで設定されたモデルまたはAPIが見つかりませんでした。管理者にモデル設定の確認を依頼してください。';
+  return 'AIプロバイダーがリクエストを拒否しました（HTTP ' + status + '）。選択中のモデル・Effortが対応しているか管理者に確認してください。';
 }
 
-async function gatewayChat(runtime: AssistantRuntime, payload: Record<string, unknown>): Promise<Record<string, any>> {
-  const ac = new AbortController(); const timer = setTimeout(() => ac.abort(), assistantTimeoutMs());
+async function gatewayRequest(runtime: AssistantRuntime, url: string, payload: Record<string, unknown>, opencodeSession: string | null): Promise<Record<string, any>> {
+  const headers: Record<string, string> = { authorization: 'Bearer ' + runtime.apiKey, accept: 'application/json', 'content-type': 'application/json', 'user-agent': 'Rock-CRM-AI/0.1' };
+  if (opencodeSession) headers['x-opencode-session'] = opencodeSession;
+  let response: { status: number; body: string };
   try {
-    let res: Response;
-    try {
-      res = await fetch(runtime.baseUrl + '/v1/chat/completions', {
-        method: 'POST', redirect: 'manual', signal: ac.signal,
-        headers: { authorization: 'Bearer ' + runtime.virtualKey, accept: 'application/json', 'content-type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-    } catch (e) {
-      if ((e as { name?: string }).name === 'AbortError') throw new HttpError(504, 'AIの応答がタイムアウトしました。しばらくしてから再度お試しください。');
-      throw new HttpError(503, 'AIゲートウェイに接続できませんでした。管理者に接続設定の確認を依頼してください。');
-    }
-    if (res.status >= 300 && res.status < 400) { await res.body?.cancel().catch(() => undefined); throw new HttpError(502, 'AIゲートウェイがリダイレクトを返しました。接続先URLを確認してください。'); }
-    if (!res.ok) {
-      await res.body?.cancel().catch(() => undefined);
-      if (res.status === 401 || res.status === 403) throw new HttpError(502, 'AIゲートウェイの認証に失敗しました。Rock専用キーが失効している可能性があるため、管理者に再発行を依頼してください。');
-      if (res.status === 429) throw new HttpError(429, 'AIモデルの利用上限または予算上限に達しました。時間をおくか管理者に確認してください。');
-      if (res.status === 404) throw new HttpError(502, 'AIゲートウェイで設定されたモデルまたはAPIが見つかりませんでした。管理者にモデル設定の確認を依頼してください。');
-      throw new HttpError(502, 'AIゲートウェイがエラーを返しました（HTTP ' + res.status + '）。時間をおいて再度お試しください。');
-    }
-    let text: string;
-    try { text = await readTextLimited(res, MAX_REMOTE_BYTES); }
-    catch (e) { if ((e as { name?: string }).name === 'AbortError') throw new HttpError(504, 'AIの応答がタイムアウトしました。しばらくしてから再度お試しください。'); throw e; }
-    try { const parsed = text ? JSON.parse(text) : {}; if (!parsed || typeof parsed !== 'object') throw new Error('bad'); return parsed as Record<string, any>; }
-    catch { throw new HttpError(502, 'AIゲートウェイの応答を読み取れませんでした。'); }
+    response = await safeRequest(url, { method: 'POST', headers, body: JSON.stringify(payload), timeoutMs: assistantTimeoutMs(), maxBytes: MAX_REMOTE_BYTES });
   } catch (e) {
-    if (e instanceof HttpError) throw e;
+    if (e instanceof UnsafeProviderHostError) throw new HttpError(503, 'AIプロバイダー／ゲートウェイの接続先ホストが許可されていません。管理者に接続設定の確認を依頼してください。');
+    if (e instanceof ResponseTooLargeError) throw new HttpError(502, 'AIプロバイダー／ゲートウェイの応答が大きすぎます。');
     if ((e as { name?: string }).name === 'AbortError') throw new HttpError(504, 'AIの応答がタイムアウトしました。しばらくしてから再度お試しください。');
-    throw new HttpError(503, 'AIゲートウェイに接続できませんでした。管理者に接続設定の確認を依頼してください。');
-  } finally { clearTimeout(timer); }
+    throw new HttpError(503, 'AIプロバイダー／ゲートウェイに接続できませんでした。管理者に接続設定の確認を依頼してください。');
+  }
+  const status = response.status;
+  if (status >= 300 && status < 400) throw new HttpError(502, 'AIプロバイダー／ゲートウェイがリダイレクトを返しました。接続先URLを確認してください。');
+  if (status < 200 || status >= 300) {
+    if (status === 401 || status === 403) throw new HttpError(502, runtime.kind === 'provider' ? 'AIプロバイダーの認証に失敗しました。APIキーが無効・失効している可能性があるため、管理者にキーの更新を依頼してください。' : 'AIゲートウェイの認証に失敗しました。Rock専用キーが失効している可能性があるため、管理者に再発行を依頼してください。');
+    if (status === 429) throw new HttpError(429, 'AIモデルの利用上限または予算上限に達しました。時間をおくか管理者に確認してください。');
+    if (status === 400 || status === 404 || status === 405 || status === 422) throw new HttpError(502, upstreamRejectionMessage(status, response.body, runtime));
+    throw new HttpError(502, 'AIプロバイダー／ゲートウェイがエラーを返しました（HTTP ' + status + '）。時間をおいて再度お試しください。');
+  }
+  try { const parsed = response.body ? JSON.parse(response.body) : {}; if (!parsed || typeof parsed !== 'object') throw new Error('bad'); return parsed as Record<string, any>; }
+  catch { throw new HttpError(502, 'AIプロバイダー／ゲートウェイの応答を読み取れませんでした。'); }
+}
+
+async function gatewayChat(runtime: AssistantRuntime, payload: Record<string, unknown>, opencodeSession: string | null): Promise<Record<string, any>> {
+  return gatewayRequest(runtime, runtime.chatUrl, payload, opencodeSession);
+}
+
+async function gatewayResponses(runtime: AssistantRuntime, payload: Record<string, unknown>, opencodeSession: string | null): Promise<Record<string, any>> {
+  if (!/\/chat\/completions$/.test(runtime.chatUrl)) throw new HttpError(502, 'AIプロバイダーのResponses API接続先を組み立てられませんでした。管理者に接続設定の確認を依頼してください。');
+  return gatewayRequest(runtime, runtime.chatUrl.replace(/\/chat\/completions$/, '/responses'), payload, opencodeSession);
 }
 
 const num = (v: unknown): number => { const n = typeof v === 'number' ? v : Number(v); return Number.isFinite(n) && n >= 0 ? n : 0; };
 
-async function runAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, history: ChatMessage[]): Promise<{ answer: string; model: string; steps: Step[]; usage: Usage }> {
+function responsesTools(): Record<string, unknown>[] {
+  return TOOL_DEFINITIONS.map((t) => ({ type: 'function', name: t.function.name, description: t.function.description, parameters: t.function.parameters }));
+}
+
+function responseAnswerText(data: Record<string, any>, output: any[]): string {
+  let text = '';
+  for (const item of output) {
+    if (!item || typeof item !== 'object' || item.type !== 'message') continue;
+    if (typeof item.content === 'string') { text += item.content; continue; }
+    if (!Array.isArray(item.content)) continue;
+    for (const part of item.content) {
+      if (!part || typeof part !== 'object') continue;
+      if ((part.type === 'output_text' || part.type === 'text') && typeof part.text === 'string') text += part.text;
+      else if (part.type === 'refusal' && typeof part.refusal === 'string') text += part.refusal;
+    }
+  }
+  if (!text && typeof data.output_text === 'string') text = data.output_text;
+  return text.trim();
+}
+
+async function executeToolCall(db: Db, ctx: Ctx, name: string, rawArgs: string, steps: Step[]): Promise<string> {
+  const handler = Object.hasOwn(TOOL_HANDLERS, name) ? TOOL_HANDLERS[name] : undefined;
+  let status: ToolStatus = 'ok'; let result: Record<string, unknown>;
+  if (!handler) {
+    status = 'error'; result = { error: '利用できないツールが要求されました。' };
+  } else {
+    try {
+      let parsedArgs: unknown;
+      try { parsedArgs = JSON.parse(rawArgs || '{}'); } catch { invalidToolInput('引数のJSON形式が正しくありません。'); }
+      parsedArgs = objectArgs(parsedArgs);
+      result = await handler.run(db, ctx, parsedArgs);
+    } catch (e) { status = 'error'; result = { error: safeToolError(e) }; }
+  }
+  steps.push({ name: handler ? name : 'unknown', label: handler?.label ?? '不明なツール', status });
+  let content = JSON.stringify(result);
+  if (content.length > 16_000) content = JSON.stringify({ truncated: true, note: 'ツール結果が大きいため省略しました。必要なら条件を絞ってください。' });
+  return content;
+}
+
+async function runResponsesAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, history: ChatMessage[], opencodeSession: string | null): Promise<{ answer: string; model: string; effort: string | null; steps: Step[]; usage: Usage }> {
+  const now = new Intl.DateTimeFormat('ja-JP', { timeZone: 'Asia/Tokyo', year: 'numeric', month: 'long', day: 'numeric', weekday: 'short', hour: '2-digit', minute: '2-digit' }).format(new Date());
+  const instructions = systemPrompt(ctx, now);
+  const input: Record<string, unknown>[] = history.map((m) => ({ role: m.role, content: m.content }));
+  const steps: Step[] = [];
+  const usage: Usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+  let toolRounds = 0;
+  const limitReply = { answer: '調査の手順が上限に達したため、ここで回答を終了します。質問を絞ってもう一度お試しください。', model: runtime.model, effort: runtime.effort, steps, usage };
+  const tools = responsesTools();
+  for (let call = 0; call < MAX_MODEL_CALLS; call++) {
+    const payload: Record<string, unknown> = { model: runtime.model, instructions, input, tools, store: false, ...(runtime.effort ? { reasoning: { effort: runtime.effort } } : {}) };
+    const data = await gatewayResponses(runtime, payload, opencodeSession);
+    const u = data.usage && typeof data.usage === 'object' ? data.usage : {};
+    const promptTokens = num(u.input_tokens ?? u.prompt_tokens); const completionTokens = num(u.output_tokens ?? u.completion_tokens);
+    usage.promptTokens += promptTokens; usage.completionTokens += completionTokens;
+    usage.totalTokens += num(u.total_tokens) || promptTokens + completionTokens;
+    const output: any[] = Array.isArray(data.output) ? data.output : [];
+    const functionCalls = output.filter((item: any) => item && typeof item === 'object' && item.type === 'function_call');
+    if (functionCalls.length > 0) {
+      if (toolRounds >= MAX_TOOL_ROUNDS || functionCalls.length > MAX_TOOL_CALLS_PER_ROUND) return limitReply;
+      toolRounds += 1;
+      const safeCalls: { callId: string; name: string; args: string }[] = [];
+      for (const item of output) {
+        if (!item || typeof item !== 'object') continue;
+        if (item.type === 'reasoning') { input.push(item); continue; }
+        if (item.type === 'function_call') {
+          const callId = typeof item.call_id === 'string' && item.call_id.trim() && item.call_id.trim().length <= 120 ? item.call_id.trim() : 'call_' + randomUUID();
+          const name = typeof item.name === 'string' ? item.name : '';
+          const args = typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments ?? {});
+          safeCalls.push({ callId, name, args });
+          input.push({ type: 'function_call', call_id: callId, name, arguments: args });
+        }
+      }
+      for (const c of safeCalls) {
+        const content = await executeToolCall(db, ctx, c.name, c.args, steps);
+        input.push({ type: 'function_call_output', call_id: c.callId, output: content });
+      }
+      continue;
+    }
+    const answer = responseAnswerText(data, output);
+    if (!answer) {
+      if (data.status === 'failed' || data.error) throw new HttpError(502, 'AIプロバイダーが応答を完了できませんでした。選択中のモデル・Effortが対応しているか管理者に確認してください。');
+      throw new HttpError(502, 'AIゲートウェイから回答が返りませんでした。');
+    }
+    const reportedModel = typeof data.model === 'string' && data.model.trim() && data.model.trim().length <= 128 ? data.model.trim() : runtime.model;
+    return { answer, model: reportedModel, effort: runtime.effort, steps, usage };
+  }
+  return limitReply;
+}
+
+async function runAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, history: ChatMessage[], opencodeSession: string | null): Promise<{ answer: string; model: string; effort: string | null; steps: Step[]; usage: Usage }> {
+  if (runtime.kind === 'provider' && runtime.provider === 'openai' && runtime.useResponsesApi) return runResponsesAgent(db, ctx, runtime, history, opencodeSession);
   const now = new Intl.DateTimeFormat('ja-JP', { timeZone: 'Asia/Tokyo', year: 'numeric', month: 'long', day: 'numeric', weekday: 'short', hour: '2-digit', minute: '2-digit' }).format(new Date());
   const messages: Record<string, unknown>[] = [{ role: 'system', content: systemPrompt(ctx, now) }, ...history];
   const steps: Step[] = [];
   const usage: Usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
   let toolRounds = 0;
-  const limitReply = { answer: '調査の手順が上限に達したため、ここで回答を終了します。質問を絞ってもう一度お試しください。', model: runtime.model, steps, usage };
+  const limitReply = { answer: '調査の手順が上限に達したため、ここで回答を終了します。質問を絞ってもう一度お試しください。', model: runtime.model, effort: runtime.effort, steps, usage };
   for (let call = 0; call < MAX_MODEL_CALLS; call++) {
-    const payload = { model: runtime.model, messages, tools: TOOL_DEFINITIONS, tool_choice: 'auto' };
-    const data = await gatewayChat(runtime, payload);
+    const payload: Record<string, unknown> = { model: runtime.model, messages, tools: TOOL_DEFINITIONS, tool_choice: 'auto', ...(runtime.effort ? { reasoning_effort: runtime.effort } : {}) };
+    const data = await gatewayChat(runtime, payload, opencodeSession);
     const u = data.usage && typeof data.usage === 'object' ? data.usage : {};
     usage.promptTokens += num(u.prompt_tokens); usage.completionTokens += num(u.completion_tokens);
     usage.totalTokens += num(u.total_tokens) || num(u.prompt_tokens) + num(u.completion_tokens);
@@ -286,22 +378,7 @@ async function runAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, history: Ch
       });
       messages.push({ role: 'assistant', content: typeof msg.content === 'string' ? msg.content : null, tool_calls: safeCalls });
       for (const tc of safeCalls) {
-        const name = tc.function.name;
-        const handler = Object.hasOwn(TOOL_HANDLERS, name) ? TOOL_HANDLERS[name] : undefined;
-        let status: ToolStatus = 'ok'; let result: Record<string, unknown>;
-        if (!handler) {
-          status = 'error'; result = { error: '利用できないツールが要求されました。' };
-        } else {
-          try {
-            let parsedArgs: unknown;
-            try { parsedArgs = JSON.parse(tc.function.arguments || '{}'); } catch { invalidToolInput('引数のJSON形式が正しくありません。'); }
-            parsedArgs = objectArgs(parsedArgs);
-            result = await handler.run(db, ctx, parsedArgs);
-          } catch (e) { status = 'error'; result = { error: safeToolError(e) }; }
-        }
-        steps.push({ name: handler ? name : 'unknown', label: handler?.label ?? '不明なツール', status });
-        let content = JSON.stringify(result);
-        if (content.length > 16_000) content = JSON.stringify({ truncated: true, note: 'ツール結果が大きいため省略しました。必要なら条件を絞ってください。' });
+        const content = await executeToolCall(db, ctx, tc.function.name, tc.function.arguments, steps);
         messages.push({ role: 'tool', tool_call_id: tc.id, content });
       }
       continue;
@@ -309,7 +386,7 @@ async function runAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, history: Ch
     const answer = typeof msg.content === 'string' ? msg.content.trim() : '';
     if (!answer) throw new HttpError(502, 'AIゲートウェイから回答が返りませんでした。');
     const reportedModel = typeof data.model === 'string' && data.model.trim() && data.model.trim().length <= 128 ? data.model.trim() : runtime.model;
-    return { answer, model: reportedModel, steps, usage };
+    return { answer, model: reportedModel, effort: runtime.effort, steps, usage };
   }
   return limitReply;
 }
@@ -323,34 +400,47 @@ export function mountAiAssistant(app: Hono<AppEnv>, db: Db): void {
   app.get('/ai-assistant/status', async (c) => {
     const ctx = c.var.ctx;
     const resolved = await loadAssistantRuntime(db, ctx);
-    if (resolved.ok) return c.json({ available: true, model: resolved.runtime.model, reason: null, message: null });
+    if (resolved.ok) return c.json({
+      available: true, model: resolved.runtime.model, effort: resolved.runtime.effort,
+      route: resolved.runtime.kind === 'provider' ? 'provider' : 'litellm', providerLabel: resolved.runtime.providerLabel ?? null,
+      reason: null, message: null,
+    });
     const notConfigured = resolved.reason === 'not_configured';
     return c.json({
-      available: false, model: null, reason: resolved.reason,
+      available: false, model: null, effort: null, route: null, providerLabel: null, reason: resolved.reason,
       message: notConfigured ? '管理者がAIゲートウェイの設定でAIアシスタントを有効化すると利用できます。' : 'AIアシスタントを現在利用できません。管理者に設定の確認を依頼してください。',
     });
   });
 
   app.post('/ai-assistant/chat', async (c) => {
     const ctx = c.var.ctx;
-    const b = only(await readJson(c), ['messages']);
+    const b = only(await readJson(c), ['messages', 'sessionId']);
     const history = parseChatMessages(b.messages);
+    let sessionId: string | null = null;
+    if (b.sessionId !== undefined) {
+      if (typeof b.sessionId !== 'string' || !/^[A-Za-z0-9_-]{8,100}$/.test(b.sessionId)) throw new HttpError(422, 'sessionIdの形式が正しくありません。');
+      sessionId = b.sessionId;
+    }
     const resolved = await loadAssistantRuntime(db, ctx);
     if (!resolved.ok) {
       if (resolved.reason === 'not_configured') throw new HttpError(409, 'AIアシスタントはまだ有効化されていません。管理者がAIゲートウェイの設定で有効化してください。');
       throw new HttpError(503, 'AIアシスタントを現在利用できません。管理者に設定の確認を依頼してください。');
     }
     const runtime = resolved.runtime; const started = Date.now();
+    const opencodeSession = runtime.kind === 'provider' && (runtime.provider === 'opencode' || runtime.provider === 'opencode_go')
+      ? 'ses_' + createHash('sha256').update([ctx.tenantId, ctx.userId, runtime.providerId ?? '', sessionId ?? randomUUID()].join(':')).digest('hex').slice(0, 32)
+      : null;
     try {
-      const result = await runAgent(db, ctx, runtime, history);
+      const result = await runAgent(db, ctx, runtime, history, opencodeSession);
       await auditChat(db, ctx, {
         model: result.model, toolCalls: result.steps.map((s) => s.name), toolErrors: result.steps.filter((s) => s.status === 'error').length,
         promptTokens: result.usage.promptTokens, completionTokens: result.usage.completionTokens, totalTokens: result.usage.totalTokens,
-        durationMs: Date.now() - started, messageCount: history.length,
+        durationMs: Date.now() - started, messageCount: history.length, route: runtime.kind, providerId: runtime.providerId ?? null,
+        providerLabel: runtime.providerLabel ?? null, effort: runtime.effort, apiStyle: runtime.useResponsesApi ? 'responses' : 'chat',
       });
       return c.json(result);
     } catch (e) {
-      await auditChat(db, ctx, { model: runtime.model, status: e instanceof HttpError ? e.status : 500, durationMs: Date.now() - started, messageCount: history.length }, 'failure');
+      await auditChat(db, ctx, { model: runtime.model, status: e instanceof HttpError ? e.status : 500, durationMs: Date.now() - started, messageCount: history.length, route: runtime.kind, providerId: runtime.providerId ?? null, effort: runtime.effort, apiStyle: runtime.useResponsesApi ? 'responses' : 'chat' }, 'failure');
       throw e;
     }
   });

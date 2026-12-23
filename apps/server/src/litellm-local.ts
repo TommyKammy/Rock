@@ -60,7 +60,7 @@ function seededDemoState(): LocalLiteLlmState {
 const localYen = (value: unknown): string => '¥' + Math.round(Number(value) || 0).toLocaleString('ja-JP');
 
 /** Deterministic demo answer built from the tool results Rock actually returned (never from hard-coded CRM facts). */
-function localToolAnswer(results: any[], modelName: string): string {
+function localToolAnswer(results: any[], modelName: string, sourceLabel = 'ローカル互換API'): string {
   const lines: string[] = [];
   for (const r of results) {
     if (!r || typeof r !== 'object') { lines.push('ツール結果: ' + String(r).slice(0, 300)); continue; }
@@ -96,7 +96,7 @@ function localToolAnswer(results: any[], modelName: string): string {
     }
     lines.push('ツール結果: ' + JSON.stringify(r).slice(0, 300));
   }
-  return 'ローカル互換API（model: ' + modelName + '）からの回答です。\n' + lines.join('\n');
+  return sourceLabel + '（model: ' + modelName + '）からの回答です。\n' + lines.join('\n');
 }
 
 /** Chooses one deterministic function call for local demos/tests when a request advertises tools. */
@@ -158,6 +158,138 @@ function authToken(req: IncomingMessage): string {
   return String(req.headers['x-litellm-api-key'] ?? '').trim();
 }
 
+// Local ChatGPT/OpenAI-compatible and OpenCode (pay-as-you-go / Go) provider mocks for offline demos and E2E.
+// Production connections use the real provider base URLs and real API keys; these routes are loopback-only dev mocks.
+type LocalProviderMockModel = { id: string; name: string; type: 'chat' | 'embedding'; efforts: string[]; tools?: boolean };
+const OPENAI_MOCK_MODELS: LocalProviderMockModel[] = [
+  { id: 'gpt-4.1-mini', name: 'GPT-4.1 mini', type: 'chat', efforts: [] },
+  { id: 'gpt-5', name: 'GPT-5', type: 'chat', efforts: ['minimal', 'low', 'medium', 'high'] },
+  { id: 'gpt-5-mini', name: 'GPT-5 mini', type: 'chat', efforts: ['minimal', 'low', 'medium', 'high'] },
+  { id: 'text-embedding-3-small', name: 'Text Embedding 3 small', type: 'embedding', efforts: [] },
+];
+const OPENCODE_MOCK_MODELS: LocalProviderMockModel[] = [
+  { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', type: 'chat', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+  { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', type: 'chat', efforts: ['low', 'medium', 'high'] },
+  { id: 'glm-5.3', name: 'GLM 5.3', type: 'chat', efforts: [] },
+  { id: 'gpt-6.1-sol', name: 'GPT 6.1 Sol', type: 'chat', efforts: ['low', 'medium', 'high'] },
+  { id: 'no-tools-model', name: 'No tools model', type: 'chat', efforts: [], tools: false },
+  { id: 'text-embedding-3-small', name: 'Text Embedding 3 small', type: 'embedding', efforts: [] },
+];
+export const LOCAL_PROVIDER_MOCK = {
+  openai: { keyPrefix: 'sk-local-openai-', sampleKey: 'sk-local-openai-demo-key', models: OPENAI_MOCK_MODELS },
+  opencode: { keyPrefix: 'oc_sk_local_', sampleKey: 'oc_sk_local_opencode_demo_key', models: OPENCODE_MOCK_MODELS },
+  opencodeGo: { keyPrefix: 'oc_sk_local_', sampleKey: 'oc_sk_local_go_demo_key', models: OPENCODE_MOCK_MODELS },
+} as const;
+
+/** Serves offline provider mocks under /mock/openai, /mock/opencode and /mock/opencode-go. Returns false for non-mock paths. */
+async function handleLocalProviderMock(req: IncomingMessage, res: ServerResponse, path: string, method: string): Promise<boolean> {
+  if (!path.startsWith('/mock/')) return false;
+  const route = (() => {
+    if (path === '/mock/openai/v1/models') return { kind: 'openai' as const, action: 'models' as const };
+    if (path === '/mock/openai/v1/chat/completions') return { kind: 'openai' as const, action: 'chat' as const };
+    if (path === '/mock/openai/v1/responses') return { kind: 'openai' as const, action: 'responses' as const };
+    if (path === '/mock/opencode/v1/models') return { kind: 'opencode' as const, action: 'models' as const };
+    if (path === '/mock/opencode/openai/v1/chat/completions') return { kind: 'opencode' as const, action: 'chat' as const };
+    if (path === '/mock/opencode-go/v1/models') return { kind: 'opencode_go' as const, action: 'models' as const };
+    if (path === '/mock/opencode-go/openai/v1/chat/completions') return { kind: 'opencode_go' as const, action: 'chat' as const };
+    return null;
+  })();
+  if (!route) throw new LocalHttpError(404, 'Not found: ' + method + ' ' + path, 'not_found');
+  if ((route.action === 'models' && method !== 'GET') || ((route.action === 'chat' || route.action === 'responses') && method !== 'POST')) throw new LocalHttpError(405, 'Method not allowed');
+  const mock = route.kind === 'openai' ? LOCAL_PROVIDER_MOCK.openai : route.kind === 'opencode' ? LOCAL_PROVIDER_MOCK.opencode : LOCAL_PROVIDER_MOCK.opencodeGo;
+  const auth = authToken(req);
+  if (!auth.startsWith(mock.keyPrefix)) throw new LocalHttpError(401, 'Authentication Error: invalid API key', 'authentication_error');
+  const models = mock.models.filter((m) => m.type === 'chat' && m.tools !== false);
+  if (route.action === 'models') {
+    const data = route.kind === 'openai'
+      ? OPENAI_MOCK_MODELS.map((m) => ({ id: m.id, object: 'model', created: 1760000000, owned_by: 'openai' }))
+      : OPENCODE_MOCK_MODELS.map((m) => ({
+          id: m.id, object: 'model', created: 1760000000, owned_by: route.kind === 'opencode' ? 'opencode' : 'opencode-go', name: m.name, type: m.type,
+          capabilities: { tools: { supported: m.tools !== false }, reasoning: { supported: m.efforts.length > 0, effort: m.efforts } },
+        }));
+    sendJson(res, 200, { object: 'list', data }); return true;
+  }
+  const body = (await readBody(req)) as Record<string, any>;
+  const modelId = typeof body.model === 'string' ? body.model : '';
+  const model = models.find((m) => m.id === modelId);
+  if (!model) throw new LocalHttpError(400, 'Unknown model: ' + modelId, 'invalid_request_error');
+  if (route.action === 'responses') {
+    if (route.kind !== 'openai') throw new LocalHttpError(404, 'Not found: ' + method + ' ' + path, 'not_found');
+    const inputItems = Array.isArray(body.input) ? body.input as any[] : [];
+    const effort = body.reasoning && typeof body.reasoning.effort === 'string' ? body.reasoning.effort : null;
+    if (effort && !model.efforts.includes(effort)) throw new LocalHttpError(422, 'reasoning.effort "' + effort + '" is not supported by model ' + modelId, 'invalid_request_error');
+    const toolsList = Array.isArray(body.tools) ? (body.tools as any[]).map((t) => typeof t?.name === 'string' ? t.name : typeof t?.function?.name === 'string' ? t.function.name : null).filter((name): name is string => Boolean(name)) : [];
+    const conversation = inputItems.filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string');
+    const toolOutputs = inputItems.filter((m) => m && m.type === 'function_call_output');
+    const sourceLabel = 'ローカルChatGPTモック';
+    const modelLabel = modelId + (effort ? ' / effort: ' + effort : '');
+    let output: Record<string, unknown>[] = [];
+    let answer = '';
+    let completionText = '';
+    if (toolsList.length > 0 && toolOutputs.length > 0) {
+      const results = toolOutputs.map((m: any) => { try { return JSON.parse(String(m.output)); } catch { return { error: 'ツール結果を読み取れませんでした。' }; } });
+      answer = localToolAnswer(results, modelLabel, sourceLabel);
+      completionText = answer;
+      output = [{ type: 'message', id: 'msg_' + randomUUID().slice(0, 8), status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: answer, annotations: [] }] }];
+    } else if (toolsList.length > 0) {
+      const toolCall = pickLocalToolCall(conversation, toolsList);
+      if (toolCall) {
+        completionText = JSON.stringify(toolCall);
+        output = [
+          { type: 'reasoning', id: 'rs_' + randomUUID().slice(0, 8), summary: [] },
+          { type: 'function_call', id: 'fc_' + randomUUID().slice(0, 8), call_id: 'call_' + randomUUID().slice(0, 8), name: toolCall.name, arguments: JSON.stringify(toolCall.args), status: 'completed' },
+        ];
+      } else {
+        answer = sourceLabel + '（model: ' + modelLabel + '）からの応答です。';
+        completionText = answer;
+        output = [{ type: 'message', id: 'msg_' + randomUUID().slice(0, 8), status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: answer, annotations: [] }] }];
+      }
+    } else {
+      answer = sourceLabel + '（model: ' + modelLabel + '）からの応答です。';
+      completionText = answer;
+      output = [{ type: 'message', id: 'msg_' + randomUUID().slice(0, 8), status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: answer, annotations: [] }] }];
+    }
+    const promptText = JSON.stringify(body.input ?? []) + (toolsList.length ? JSON.stringify(body.tools) : '');
+    const inputTokens = Math.max(1, Math.ceil(promptText.length / 4));
+    const outputTokens = Math.max(1, Math.ceil(completionText.length / 2));
+    sendJson(res, 200, { id: 'resp_' + randomUUID().replaceAll('-', ''), object: 'response', created_at: Math.floor(Date.now() / 1000), status: 'completed', model: modelId, output, ...(answer ? { output_text: answer } : {}), usage: { input_tokens: inputTokens, output_tokens: outputTokens, total_tokens: inputTokens + outputTokens } });
+    return true;
+  }
+  if (!Array.isArray(body.messages) || !body.messages.length) throw new LocalHttpError(422, 'messages must be a non-empty array', 'invalid_request_error');
+  const effort = typeof body.reasoning_effort === 'string' ? body.reasoning_effort : null;
+  if (effort && !model.efforts.includes(effort)) throw new LocalHttpError(422, 'reasoning_effort "' + effort + '" is not supported by model ' + modelId, 'invalid_request_error');
+  if (route.kind === 'opencode_go' && !String(req.headers['x-opencode-session'] ?? '').startsWith('ses_')) throw new LocalHttpError(400, 'x-opencode-session header is required', 'invalid_request_error');
+  const rawMessages = body.messages as any[];
+  const toolsList = Array.isArray(body.tools) ? (body.tools as any[]).map((t) => typeof t?.function?.name === 'string' ? t.function.name : null).filter((name): name is string => Boolean(name)) : [];
+  const trailingToolMessages: any[] = [];
+  for (let i = rawMessages.length - 1; i >= 0 && rawMessages[i]?.role === 'tool'; i--) trailingToolMessages.unshift(rawMessages[i]);
+  const sourceLabel = route.kind === 'openai' ? 'ローカルChatGPTモック' : route.kind === 'opencode' ? 'ローカルOpenCodeモック' : 'ローカルOpenCode Goモック';
+  const modelLabel = modelId + (effort ? ' / effort: ' + effort : '');
+  let toolCall: { name: string; args: Record<string, unknown> } | null = null;
+  let messageObject: Record<string, unknown>;
+  if (toolsList.length > 0 && trailingToolMessages.length > 0) {
+    const results = trailingToolMessages.map((m) => { try { return JSON.parse(String(m.content)); } catch { return { error: 'ツール結果を読み取れませんでした。' }; } });
+    messageObject = { role: 'assistant', content: localToolAnswer(results, modelLabel, sourceLabel) };
+  } else if (toolsList.length > 0) {
+    toolCall = pickLocalToolCall(rawMessages, toolsList);
+    messageObject = toolCall
+      ? { role: 'assistant', content: null, tool_calls: [{ id: 'call_' + randomUUID().slice(0, 8), type: 'function', function: { name: toolCall.name, arguments: JSON.stringify(toolCall.args) } }] }
+      : { role: 'assistant', content: sourceLabel + '（model: ' + modelLabel + '）からの応答です。' };
+  } else {
+    messageObject = { role: 'assistant', content: sourceLabel + '（model: ' + modelLabel + '）からの応答です。' };
+  }
+  const promptText = JSON.stringify(body.messages) + (toolsList.length ? JSON.stringify(body.tools) : '');
+  const promptTokens = Math.max(1, Math.ceil(promptText.length / 4));
+  const completionText = toolCall ? JSON.stringify(toolCall) : String(messageObject.content ?? '');
+  const completionTokens = Math.max(1, Math.ceil(completionText.length / 2));
+  sendJson(res, 200, {
+    id: 'chatcmpl-' + randomUUID(), object: 'chat.completion', created: Math.floor(Date.now() / 1000), model: modelId,
+    choices: [{ index: 0, message: messageObject, finish_reason: toolCall ? 'tool_calls' : 'stop' }],
+    usage: { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: promptTokens + completionTokens },
+  });
+  return true;
+}
+
 function keyObject(k: LocalKey) {
   return { token: k.token, key_name: 'sk-...' + k.keyPrefix, key_alias: k.alias, models: k.models.length ? k.models : null, spend: round(k.spendUsd), max_budget: k.maxBudgetUsd, budget_duration: k.budgetDuration, expires: k.expiresAt, created_at: k.createdAt, updated_at: k.createdAt, rpm_limit: k.rpmLimit, tpm_limit: k.tpmLimit, blocked: false, user_id: null, metadata: { alias: k.alias } };
 }
@@ -191,6 +323,7 @@ export function createLocalLiteLlmHandler(options: LocalLiteLlmOptions & { state
       const url = new URL(req.url ?? '/', 'http://litellm.local');
       const path = url.pathname.replace(/\/+$/, '') || '/';
       const method = (req.method ?? 'GET').toUpperCase();
+      if (await handleLocalProviderMock(req, res, path, method)) return;
       if (path === '/health/liveliness' || path === '/health/readiness') {
         if (method !== 'GET') throw new LocalHttpError(405, 'Method not allowed'); sendJson(res, 200, { status: 'healthy' }); return;
       }

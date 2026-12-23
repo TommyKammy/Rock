@@ -5,7 +5,8 @@ import type { AppEnv } from '../env.ts';
 import { type Ctx, HttpError, assertAdmin } from '../access.ts';
 import { recordAudit, recordDenied, type AuditEntry } from '../audit.ts';
 import { readJson } from '../http.ts';
-import { only } from '../validation.ts';
+import { isUuid, only } from '../validation.ts';
+import { safeRequest, UnsafeProviderHostError, ResponseTooLargeError } from '../ai-safe-http.ts';
 import { isProduction } from '../runtime-config.ts';
 import { isLoopbackHostname, isPrivateHostname } from '../host-policy.ts';
 
@@ -23,8 +24,36 @@ type SettingsRow = {
   assistant_updated_at: string | null; assistant_updated_by_name?: string | null;
 };
 type GatewayConfig = { baseUrl: string; adminKey: string | null; monthlyBudgetUsd: number | null };
-export type AssistantRuntime = { baseUrl: string; model: string; virtualKey: string };
-export type AssistantView = { configured: boolean; available: boolean; model: string | null; keyLast4: string | null; keyAlias: string | null; createdAt: string | null; updatedAt: string | null; updatedBy: string | null; error: string | null };
+export type ProviderKind = 'openai' | 'opencode' | 'opencode_go' | 'custom';
+export type ProviderModel = { id: string; name: string; tools: boolean; efforts: string[] };
+export type AssistantRuntime = {
+  kind: 'litellm' | 'provider'; chatUrl: string; apiKey: string; model: string; effort: string | null;
+  provider?: ProviderKind; providerId?: string; providerLabel?: string;
+  /** OpenAI reasoning-capable models use the Responses API for tool calls, because Chat Completions rejects tools combined with reasoning effort. */
+  useResponsesApi?: boolean;
+};
+export type AssistantView = {
+  configured: boolean; available: boolean; route: 'litellm' | 'provider' | null; model: string | null; effort: string | null;
+  providerId: string | null; provider: ProviderKind | null; providerLabel: string | null;
+  keyLast4: string | null; keyAlias: string | null; createdAt: string | null; updatedAt: string | null; updatedBy: string | null; error: string | null;
+};
+type ProviderRow = { id: string; tenant_id: string; provider: ProviderKind; label: string; base_url: string; api_key_cipher: string; api_key_last4: string; models: unknown; models_fetched_at: string | null; created_at: string; updated_at: string; updated_by: string | null; updated_by_name?: string | null };
+type ProviderView = { id: string; provider: ProviderKind; label: string; baseUrl: string; keyLast4: string; models: ProviderModel[]; modelsFetchedAt: string | null; createdAt: string; updatedAt: string; updatedBy: string | null; keyError: string | null; inUse: boolean };
+type AssistantConfigRow = { tenant_id: string; route: 'litellm' | 'provider'; provider_id: string | null; model: string | null; effort: string | null; updated_at: string; updated_by: string | null; updated_by_name?: string | null };
+type ProviderExtra = { rows: ProviderRow[]; providers: ProviderView[]; config: AssistantConfigRow | null };
+
+const PROVIDER_KINDS: readonly ProviderKind[] = ['openai', 'opencode', 'opencode_go', 'custom'];
+const EFFORT_VALUES = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+const PROVIDER_DEFAULTS: Record<ProviderKind, { label: string; baseUrl: string }> = {
+  openai: { label: 'ChatGPT（OpenAI API）', baseUrl: 'https://api.openai.com/v1' },
+  opencode: { label: 'OpenCode API', baseUrl: 'https://opencode.ai/inference' },
+  opencode_go: { label: 'OpenCode Go', baseUrl: 'https://opencode.ai/inference/go' },
+  custom: { label: 'OpenAI互換API', baseUrl: '' },
+};
+const MAX_PROVIDERS = 20;
+const MAX_PROVIDER_MODELS = 500;
+const DEFAULT_PROVIDER_TIMEOUT_MS = 15_000;
+const providerTimeoutMs = (): number => { const n = Number(process.env.ROCK_AI_PROVIDER_TIMEOUT_MS); return Number.isFinite(n) && n >= 1000 && n <= 60_000 ? n : DEFAULT_PROVIDER_TIMEOUT_MS; };
 type ModelRow = { id: string; name: string; providerModel: string; provider: string };
 type KeyRow = { token: string; alias: string; keyPrefix: string; models: string[]; spendUsd: number; maxBudgetUsd: number | null; budgetDuration: string | null; expiresAt: string | null; createdAt: string | null; rpmLimit: number | null; tpmLimit: number | null; status: 'active' | 'expired' | 'blocked' };
 type UsageLogRow = { id: string; createdAt: string; model: string; keyToken: string; keyAlias: string; spendUsd: number; promptTokens: number; completionTokens: number; tokens: number };
@@ -111,13 +140,146 @@ function hasAssistantKey(row: SettingsRow | null | undefined): boolean {
 }
 
 /** Admin-facing status of the Rock assistant. Never includes ciphertext, token, or plaintext key material. */
-function assistantView(row: SettingsRow | null | undefined, options: { adminKeyError?: string | null; keys?: KeyRow[] | null; keysTruncated?: boolean; gatewayError?: string | null; models?: ModelRow[] | null } = {}): AssistantView {
+function validateProviderApiKey(raw: unknown): string {
+  if (typeof raw !== 'string') throw new HttpError(422, 'APIキーを入力してください。');
+  const key = raw.trim();
+  if (key.length < 8 || key.length > 512) throw new HttpError(422, 'APIキーは8〜512文字で入力してください。');
+  if (!/^[\x21-\x7e]+$/.test(key)) throw new HttpError(422, 'APIキーは英数字と記号（ASCIIの表示可能文字）で入力してください。');
+  return key;
+}
+
+function normalizeProviderUrl(raw: unknown): string {
+  if (typeof raw !== 'string') throw new HttpError(422, 'プロバイダーの接続先URLを入力してください。');
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 512) throw new HttpError(422, 'プロバイダーの接続先URLは1〜512文字で入力してください。');
+  if (/[\s?#@]/.test(trimmed) || /[\u0000-\u001f\u007f]/.test(trimmed)) throw new HttpError(422, 'プロバイダーの接続先URLに空白・制御文字・?・#・@ を含めないでください。');
+  let parsed: URL; try { parsed = new URL(trimmed); } catch { throw new HttpError(422, 'プロバイダーの接続先URLの形式が正しくありません。'); }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new HttpError(422, 'プロバイダーの接続先URLは http:// または https:// で指定してください。');
+  if (parsed.username || parsed.password) throw new HttpError(422, 'プロバイダーの接続先URLにユーザー情報を含めないでください。');
+  if (parsed.search || parsed.hash) throw new HttpError(422, 'プロバイダーの接続先URLにクエリやフラグメントを含めないでください。');
+  if (!parsed.hostname) throw new HttpError(422, 'プロバイダーの接続先URLのホスト名が正しくありません。');
+  if (parsed.protocol === 'http:' && !isLoopbackHostname(parsed.hostname)) throw new HttpError(422, 'プロバイダーの接続先URLで http:// を使えるのは localhost / 127.0.0.1 / ::1 のみです。その他のホストは https:// で指定してください。');
+  if (isProduction() && isPrivateHostname(parsed.hostname) && !gatewayHostAllowlisted(parsed)) throw new HttpError(422, '本番構成では内部ホストのプロバイダー接続先は許可されていません。ROCK_AI_ALLOWED_HOSTS に接続先ホストを明示してください。');
+  return (parsed.origin + parsed.pathname).replace(/\/+$/, '');
+}
+
+/** Resolves provider-specific OpenAI-compatible paths. OpenCode uses /v1/models and /openai/v1/chat/completions under its inference root. */
+function providerEndpoints(provider: ProviderKind, rawBaseUrl: unknown): { baseUrl: string; modelsUrl: string; chatUrl: string } {
+  const baseUrl = normalizeProviderUrl(rawBaseUrl);
+  if (provider === 'opencode' || provider === 'opencode_go') {
+    const root = baseUrl.replace(/\/openai\/v1$/i, '').replace(/\/v1$/i, '');
+    return { baseUrl, modelsUrl: root + '/v1/models', chatUrl: root + '/openai/v1/chat/completions' };
+  }
+  return { baseUrl, modelsUrl: baseUrl + '/models', chatUrl: baseUrl + '/chat/completions' };
+}
+
+const OPENAI_NON_CHAT = /embedding|moderation|tts|whisper|transcribe|dall-e|audio|realtime|image|sora|search-preview|computer-use/i;
+function providerModelFromEntry(provider: ProviderKind, item: unknown): ProviderModel | null {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+  const raw = item as Record<string, any>;
+  const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+  if (!id || id.length > 128) return null;
+  const type = typeof raw.type === 'string' ? raw.type.trim().toLowerCase() : '';
+  if (type && type !== 'chat') return null;
+  if (provider === 'openai' && OPENAI_NON_CHAT.test(id)) return null;
+  const caps = raw.capabilities && typeof raw.capabilities === 'object' ? raw.capabilities : null;
+  if (caps?.tools && typeof caps.tools === 'object' && caps.tools.supported === false) return null;
+  let efforts: string[];
+  const reasoning = caps?.reasoning && typeof caps.reasoning === 'object' ? caps.reasoning : null;
+  if (reasoning) {
+    if (reasoning.supported === false) efforts = [];
+    else {
+      const list: string[] = Array.isArray(reasoning.effort)
+        ? reasoning.effort.flatMap((x: unknown) => typeof x === 'string' && EFFORT_VALUES.includes(x.trim().toLowerCase() as typeof EFFORT_VALUES[number]) ? [x.trim().toLowerCase()] : [])
+        : [];
+      efforts = list.length ? Array.from(new Set(list)) : ['low', 'medium', 'high'];
+    }
+  } else if (provider === 'openai') {
+    // OpenAI /models does not advertise reasoning capabilities. Only known reasoning-capable families get Effort choices.
+    efforts = /^(?:o[1-9](?:-|$)|gpt-5(?:[.-]|$)|gpt-6(?:[.-]|$)|codex)/i.test(id) ? ['minimal', 'low', 'medium', 'high'] : [];
+  } else if (provider === 'opencode' || provider === 'opencode_go') efforts = ['low', 'medium', 'high'];
+  else efforts = ['minimal', 'low', 'medium', 'high'];
+  const name = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim().slice(0, 128) : id;
+  return { id, name, tools: true, efforts };
+}
+
+function parseProviderModels(raw: unknown): ProviderModel[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ProviderModel[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const m = item as Record<string, any>; const id = typeof m.id === 'string' ? m.id : '';
+    if (!id || id.length > 128 || m.tools === false) continue;
+    const efforts = Array.isArray(m.efforts) ? m.efforts.filter((x: unknown): x is string => typeof x === 'string' && EFFORT_VALUES.includes(x as typeof EFFORT_VALUES[number])) : [];
+    out.push({ id, name: typeof m.name === 'string' && m.name ? m.name : id, tools: m.tools !== false, efforts });
+    if (out.length >= MAX_PROVIDER_MODELS) break;
+  }
+  return out;
+}
+
+async function providerFetchModels(provider: ProviderKind, rawBaseUrl: unknown, apiKey: string): Promise<{ baseUrl: string; models: ProviderModel[] }> {
+  const endpoints = providerEndpoints(provider, rawBaseUrl);
+  let response: { status: number; body: string };
+  try {
+    response = await safeRequest(endpoints.modelsUrl, { method: 'GET', headers: { authorization: 'Bearer ' + apiKey, accept: 'application/json', 'user-agent': 'Rock-CRM-AI/0.1' }, timeoutMs: providerTimeoutMs(), maxBytes: 2_000_000 });
+  } catch (e) {
+    if (e instanceof UnsafeProviderHostError) throw new HttpError(422, 'プロバイダーの接続先ホストが許可されていません。パブリックなホスト、または ROCK_AI_ALLOWED_HOSTS で許可されたホストを指定してください。');
+    if (e instanceof ResponseTooLargeError) throw new HttpError(502, 'プロバイダーの応答が大きすぎます。');
+    if ((e as { name?: string }).name === 'AbortError') throw new HttpError(504, 'プロバイダーのモデル一覧取得がタイムアウトしました。しばらくしてから再度お試しください。');
+    throw new HttpError(503, 'プロバイダーに接続できませんでした。接続先URLとネットワークを確認してください。');
+  }
+  if (response.status >= 300 && response.status < 400) throw new HttpError(502, 'プロバイダーがリダイレクトを返しました。接続先URLを確認してください。');
+  if (response.status < 200 || response.status >= 300) {
+    if (response.status === 401 || response.status === 403) throw new HttpError(422, 'APIキーが無効か、モデル一覧を取得する権限がありません（HTTP ' + response.status + '）。');
+    if (response.status === 429) throw new HttpError(429, 'プロバイダーのレート制限に達しました。時間をおいて再度お試しください。');
+    if (response.status === 404) throw new HttpError(422, 'モデル一覧のエンドポイントが見つかりません。接続先URLを確認してください。');
+    throw new HttpError(502, 'プロバイダーがエラーを返しました（HTTP ' + response.status + '）。');
+  }
+  let parsed: any; try { parsed = response.body ? JSON.parse(response.body) : {}; } catch { throw new HttpError(502, 'プロバイダーの応答を読み取れませんでした。'); }
+  const data = Array.isArray(parsed?.data) ? parsed.data : [];
+  const models: ProviderModel[] = []; const seen = new Set<string>();
+  for (const entry of data) { const model = providerModelFromEntry(provider, entry); if (model && !seen.has(model.id)) { seen.add(model.id); models.push(model); } if (models.length >= MAX_PROVIDER_MODELS) break; }
+  if (!models.length) throw new HttpError(422, '利用できるチャットモデルが見つかりませんでした。APIキー・プラン・接続先URLを確認してください。');
+  models.sort((a, b) => a.id.localeCompare(b.id));
+  return { baseUrl: endpoints.baseUrl, models };
+}
+
+function providerView(row: ProviderRow, config: AssistantConfigRow | null): ProviderView {
+  let keyError: string | null = null;
+  try { decryptSecret(row.api_key_cipher, 'プロバイダーAPIキー'); }
+  catch { keyError = '保存されたAPIキーを復号できませんでした。暗号化キーの設定を確認し、APIキーを更新してください。'; }
+  return {
+    id: row.id, provider: row.provider, label: row.label, baseUrl: row.base_url, keyLast4: row.api_key_last4,
+    models: parseProviderModels(row.models), modelsFetchedAt: row.models_fetched_at ?? null,
+    createdAt: row.created_at, updatedAt: row.updated_at, updatedBy: row.updated_by_name ?? null,
+    keyError, inUse: Boolean(config && config.route === 'provider' && config.provider_id === row.id),
+  };
+}
+
+async function readProviderExtra(db: Db, ctx: Pick<Ctx, 'tenantId'>): Promise<ProviderExtra> {
+  return db.read(async (q) => {
+    const rows = (await q('select p.*, u.name as updated_by_name from rock.ai_provider_connection p left join rock.app_user u on u.id = p.updated_by where p.tenant_id = $1 order by p.created_at, p.id', [ctx.tenantId])).rows as ProviderRow[];
+    const config = (await q('select c.*, u.name as updated_by_name from rock.ai_assistant_config c left join rock.app_user u on u.id = c.updated_by where c.tenant_id = $1', [ctx.tenantId])).rows[0] as AssistantConfigRow | undefined;
+    const cfg = config ?? null;
+    return { rows, providers: rows.map((r) => providerView(r, cfg)), config: cfg };
+  });
+}
+
+function parseEffort(raw: unknown): string | null {
+  if (raw === undefined || raw === null || raw === '' || raw === 'auto') return null;
+  if (typeof raw !== 'string' || !EFFORT_VALUES.includes(raw as typeof EFFORT_VALUES[number])) throw new HttpError(422, 'Effortは auto / minimal / low / medium / high / xhigh / max から選択してください。');
+  return raw;
+}
+
+function legacyAssistantView(row: SettingsRow | null | undefined, options: { adminKeyError?: string | null; keys?: KeyRow[] | null; keysTruncated?: boolean; gatewayError?: string | null; models?: ModelRow[] | null; effort?: string | null } = {}): AssistantView {
   const rawCipher = row?.assistant_key_cipher ?? null;
   const configured = Boolean(row?.assistant_model && rawCipher);
   const base: AssistantView = {
-    configured, available: false, model: row?.assistant_model ?? null, keyLast4: row?.assistant_key_last4 ?? null,
-    keyAlias: row?.assistant_key_alias ?? null, createdAt: row?.assistant_key_created_at ?? null,
-    updatedAt: row?.assistant_updated_at ?? null, updatedBy: row?.assistant_updated_by_name ?? null, error: null,
+    configured, available: false, route: configured ? 'litellm' : null, model: row?.assistant_model ?? null,
+    effort: options.effort ?? null, providerId: null, provider: null, providerLabel: null,
+    keyLast4: row?.assistant_key_last4 ?? null, keyAlias: row?.assistant_key_alias ?? null,
+    createdAt: row?.assistant_key_created_at ?? null, updatedAt: row?.assistant_updated_at ?? null,
+    updatedBy: row?.assistant_updated_by_name ?? null, error: null,
   };
   if (!configured || !row || !rawCipher) return base;
   if (options.adminKeyError) return { ...base, error: options.adminKeyError + ' 接続設定から管理者キーを再入力して保存してください。' };
@@ -138,7 +300,33 @@ function assistantView(row: SettingsRow | null | undefined, options: { adminKeyE
   return { ...base, available: true };
 }
 
-const EMPTY_ASSISTANT = (): AssistantView => assistantView(null);
+function providerAssistantView(extra: ProviderExtra): AssistantView {
+  const config = extra.config;
+  const provider = extra.providers.find((p) => p.id === config?.provider_id);
+  const base: AssistantView = {
+    configured: Boolean(config?.model && provider), available: false, route: 'provider', model: config?.model ?? null,
+    effort: config?.effort ?? null, providerId: config?.provider_id ?? null, provider: provider?.provider ?? null,
+    providerLabel: provider?.label ?? null, keyLast4: provider?.keyLast4 ?? null, keyAlias: null, createdAt: null,
+    updatedAt: config?.updated_at ?? null, updatedBy: config?.updated_by_name ?? null, error: null,
+  };
+  if (!config) return base;
+  if (!provider) return { ...base, configured: false, error: '接続先プロバイダーが見つかりません。プロバイダー接続を確認するか、アシスタントを無効化してください。' };
+  if (provider.keyError) return { ...base, error: provider.keyError };
+  try { providerEndpoints(provider.provider, provider.baseUrl); }
+  catch { return { ...base, error: 'プロバイダーの接続先URLが現在のポリシーで許可されていません。接続先URLを確認してください。' }; }
+  const model = provider.models.find((m) => m.id === config.model);
+  if (!model) return { ...base, error: '選択されたモデルがプロバイダーのモデル一覧に見つかりません。モデルを選び直すか、接続を確認してください。' };
+  if (config.effort && !model.efforts.includes(config.effort)) return { ...base, error: '選択されたEffortはこのモデルでは利用できません。Effortを選び直してください。' };
+  return { ...base, available: true };
+}
+
+function assistantViewFor(row: SettingsRow | null | undefined, extra: ProviderExtra, options: { adminKeyError?: string | null; keys?: KeyRow[] | null; keysTruncated?: boolean; gatewayError?: string | null; models?: ModelRow[] | null } = {}): AssistantView {
+  if (extra.config?.route === 'provider') return providerAssistantView(extra);
+  return legacyAssistantView(row, { ...options, effort: extra.config?.route === 'litellm' ? extra.config.effort : null });
+}
+
+const EMPTY_ASSISTANT = (): AssistantView => legacyAssistantView(null);
+
 
 async function readConfig(db: Db, ctx: Ctx): Promise<{ row: SettingsRow | null; config: GatewayConfig | null; adminKeyError: string | null }> {
   return db.read(async (q) => {
@@ -368,17 +556,18 @@ async function bestEffortAudit(db: Db, ctx: Ctx, entry: AuditEntry): Promise<voi
 
 async function buildOverview(db: Db, ctx: Ctx) {
   const { row, config, adminKeyError } = await readConfig(db, ctx);
+  const extra = await readProviderExtra(db, ctx);
   const checkedAt = new Date().toISOString();
   const budgets = config?.monthlyBudgetUsd ?? null;
   if (!row || !config) {
-    return { configured: false, settings: { baseUrl: '', hasAdminKey: false, adminKeyLast4: null, monthlyBudgetUsd: null, updatedAt: null, updatedBy: null }, connection: { connected: false, latencyMs: null, error: null, checkedAt }, models: [] as ModelRow[], keys: [] as KeyRow[], keysTruncated: false, keyLimit: KEY_PAGE_SIZE * MAX_KEY_PAGES, usage: emptyUsage(null), assistant: EMPTY_ASSISTANT(), errors: {} as Record<string, string> };
+    return { configured: false, settings: { baseUrl: '', hasAdminKey: false, adminKeyLast4: null, monthlyBudgetUsd: null, updatedAt: null, updatedBy: null }, connection: { connected: false, latencyMs: null, error: null, checkedAt }, models: [] as ModelRow[], keys: [] as KeyRow[], keysTruncated: false, keyLimit: KEY_PAGE_SIZE * MAX_KEY_PAGES, usage: emptyUsage(null), providers: extra.providers, assistant: assistantViewFor(null, extra), errors: {} as Record<string, string> };
   }
   const settings = settingsView(row); const errors: Record<string, string> = {};
   if (adminKeyError) {
-    return { configured: true, settings, connection: { connected: false, latencyMs: null, error: adminKeyError + ' 接続設定から管理者キーを再入力して保存してください。', checkedAt }, models: [], keys: [], keysTruncated: false, keyLimit: KEY_PAGE_SIZE * MAX_KEY_PAGES, usage: emptyUsage(budgets), assistant: assistantView(row, { adminKeyError }), errors };
+    return { configured: true, settings, connection: { connected: false, latencyMs: null, error: adminKeyError + ' 接続設定から管理者キーを再入力して保存してください。', checkedAt }, models: [], keys: [], keysTruncated: false, keyLimit: KEY_PAGE_SIZE * MAX_KEY_PAGES, usage: emptyUsage(budgets), providers: extra.providers, assistant: assistantViewFor(row, extra, { adminKeyError }), errors };
   }
   if (!config.adminKey) {
-    return { configured: true, settings, connection: { connected: false, latencyMs: null, error: 'LiteLLMの管理者キーが設定されていません。', checkedAt }, models: [], keys: [], usage: emptyUsage(budgets), assistant: assistantView(row), errors };
+    return { configured: true, settings, connection: { connected: false, latencyMs: null, error: 'LiteLLMの管理者キーが設定されていません。', checkedAt }, models: [], keys: [], usage: emptyUsage(budgets), providers: extra.providers, assistant: assistantViewFor(row, extra), errors };
   }
   const [modelsAttempt, keysAttempt] = await Promise.all([tryRun(() => loadModels(config)), tryRun(() => loadKeys(config))]);
   if (!modelsAttempt.ok) errors.models = modelsAttempt.error;
@@ -391,7 +580,8 @@ async function buildOverview(db: Db, ctx: Ctx) {
     configured: true, settings,
     connection: { connected: modelsAttempt.ok, latencyMs: modelsAttempt.ms, error: modelsAttempt.ok ? null : modelsAttempt.error, checkedAt },
     models: modelsAttempt.ok ? modelsAttempt.data : [], keys, keysTruncated: keyList.truncated, keyLimit: keyList.limit, usage: usageAttempt.ok ? usageAttempt.data : emptyUsage(budgets), errors,
-    assistant: assistantView(row, {
+    providers: extra.providers,
+    assistant: assistantViewFor(row, extra, {
       keys: keysAttempt.ok ? keys : null, keysTruncated: keyList.truncated,
       models: modelsAttempt.ok ? modelsAttempt.data : null,
       gatewayError: keysAttempt.ok && modelsAttempt.ok ? null : 'gateway_unavailable',
@@ -413,6 +603,20 @@ async function requireGateway(db: Db, ctx: Ctx): Promise<GatewayConfig> {
  */
 export async function loadAssistantRuntime(db: Db, ctx: Ctx): Promise<{ ok: true; runtime: AssistantRuntime } | { ok: false; reason: 'not_configured' | 'unavailable' }> {
   return db.read(async (q) => {
+    const cfg = (await q('select c.* from rock.ai_assistant_config c where c.tenant_id = $1', [ctx.tenantId])).rows[0] as AssistantConfigRow | undefined;
+    if (cfg?.route === 'provider') {
+      if (!cfg.provider_id || !cfg.model) return { ok: false, reason: 'unavailable' as const };
+      const provider = (await q('select p.* from rock.ai_provider_connection p where p.tenant_id = $1 and p.id = $2', [ctx.tenantId, cfg.provider_id])).rows[0] as ProviderRow | undefined;
+      if (!provider) return { ok: false, reason: 'unavailable' as const };
+      try {
+        const endpoints = providerEndpoints(provider.provider, provider.base_url);
+        const apiKey = decryptSecret(provider.api_key_cipher, 'プロバイダーAPIキー');
+        const model = parseProviderModels(provider.models).find((m) => m.id === cfg.model);
+        if (!model) return { ok: false, reason: 'unavailable' as const };
+        if (cfg.effort && !model.efforts.includes(cfg.effort)) return { ok: false, reason: 'unavailable' as const };
+        return { ok: true as const, runtime: { kind: 'provider' as const, chatUrl: endpoints.chatUrl, apiKey, model: cfg.model, effort: cfg.effort, provider: provider.provider, providerId: provider.id, providerLabel: provider.label, useResponsesApi: provider.provider === 'openai' && model.efforts.length > 0 } };
+      } catch { return { ok: false, reason: 'unavailable' as const }; }
+    }
     const row = (await q('select s.* from rock.ai_gateway_settings s where s.tenant_id = $1', [ctx.tenantId])).rows[0] as SettingsRow | undefined;
     if (!row || !row.assistant_model || !hasAssistantKey(row)) return { ok: false, reason: 'not_configured' as const };
     if (!row.admin_key_cipher) return { ok: false, reason: 'unavailable' as const };
@@ -421,7 +625,8 @@ export async function loadAssistantRuntime(db: Db, ctx: Ctx): Promise<{ ok: true
       decryptSecret(row.admin_key_cipher);
       const virtualKey = row.assistant_key_cipher ? decryptSecret(row.assistant_key_cipher, 'AIアシスタント用キー') : '';
       if (!virtualKey) return { ok: false, reason: 'unavailable' as const };
-      return { ok: true as const, runtime: { baseUrl, model: row.assistant_model, virtualKey } };
+      const effort = cfg?.route === 'litellm' ? cfg.effort : null;
+      return { ok: true as const, runtime: { kind: 'litellm' as const, chatUrl: baseUrl + '/v1/chat/completions', apiKey: virtualKey, model: row.assistant_model, effort } };
     } catch { return { ok: false, reason: 'unavailable' as const }; }
   });
 }
@@ -590,13 +795,212 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
   });
 
   const readAssistantRow = (tenantId: string) => db.read(async (q) => (await q('select s.*, u.name as updated_by_name, au.name as assistant_updated_by_name from rock.ai_gateway_settings s left join rock.app_user u on u.id = s.updated_by left join rock.app_user au on au.id = s.assistant_updated_by where s.tenant_id = $1', [tenantId])).rows[0] as SettingsRow | undefined);
+  const readAssistantConfig = (tenantId: string) => db.read(async (q) => ((await q('select c.*, u.name as updated_by_name from rock.ai_assistant_config c left join rock.app_user u on u.id = c.updated_by where c.tenant_id = $1', [tenantId])).rows[0] ?? null) as AssistantConfigRow | null);
+  const requireProviderRow = (tenantId: string, rawId: string) => {
+    if (!isUuid(rawId)) throw new HttpError(404, '接続先プロバイダーが見つかりません。');
+    return db.read(async (q) => {
+      const row = (await q('select p.* from rock.ai_provider_connection p where p.tenant_id = $1 and p.id = $2', [tenantId, rawId])).rows[0] as ProviderRow | undefined;
+      if (!row) throw new HttpError(404, '接続先プロバイダーが見つかりません。');
+      return row;
+    });
+  };
+  const readProviderViewById = async (tenantId: string, id: string): Promise<ProviderView> => {
+    const extra = await readProviderExtra(db, { tenantId });
+    const found = extra.providers.find((p) => p.id === id);
+    if (!found) throw new HttpError(404, '接続先プロバイダーが見つかりません。');
+    return found;
+  };
 
+  // ---- Direct AI provider connections (ChatGPT/OpenAI API, OpenCode, OpenCode Go, generic OpenAI-compatible) ----
+  app.post('/ai-gateway/providers', async (c) => {
+    const ctx = c.var.ctx; await requireAdmin(db, ctx, 'ai_gateway.provider_create');
+    const b = only(await readJson(c), ['provider', 'label', 'baseUrl', 'apiKey']);
+    if (typeof b.provider !== 'string' || !PROVIDER_KINDS.includes(b.provider as ProviderKind)) throw new HttpError(422, 'プロバイダー種別は openai / opencode / opencode_go / custom から選択してください。');
+    const provider = b.provider as ProviderKind;
+    let label = PROVIDER_DEFAULTS[provider].label;
+    if (b.label !== undefined && b.label !== null && b.label !== '') {
+      if (typeof b.label !== 'string') throw new HttpError(422, '接続名は文字列で入力してください。');
+      label = b.label.trim();
+      if (label.length < 1 || label.length > 60) throw new HttpError(422, '接続名は1〜60文字で入力してください。');
+    }
+    const rawBase = b.baseUrl === undefined || b.baseUrl === null || b.baseUrl === '' ? PROVIDER_DEFAULTS[provider].baseUrl : b.baseUrl;
+    if (!rawBase) throw new HttpError(422, 'プロバイダーの接続先URLを入力してください。');
+    const normalizedBase = normalizeProviderUrl(rawBase);
+    const apiKey = validateProviderApiKey(b.apiKey);
+    const fetched = await providerFetchModels(provider, normalizedBase, apiKey);
+    const keyCipher = encryptSecret(apiKey); const last4 = apiKey.slice(-4);
+    let providerId = '';
+    try {
+      providerId = await db.write(async (q) => {
+        await q("select pg_advisory_xact_lock(hashtext('rock_ai_provider_limit:' || $1))", [ctx.tenantId]);
+        const countRow = (await q('select count(*)::int as n from rock.ai_provider_connection where tenant_id = $1', [ctx.tenantId])).rows[0] as { n: number };
+        if (countRow.n >= MAX_PROVIDERS) throw new HttpError(422, 'プロバイダー接続は最大' + MAX_PROVIDERS + '件まで登録できます。');
+        const inserted = (await q('insert into rock.ai_provider_connection (tenant_id, provider, label, base_url, api_key_cipher, api_key_last4, models, models_fetched_at, created_by, updated_by) values ($1,$2,$3,$4,$5,$6,$7::jsonb,now(),$8,$8) returning id', [ctx.tenantId, provider, label, fetched.baseUrl, keyCipher, last4, JSON.stringify(fetched.models), ctx.userId])).rows[0] as { id: string };
+        await recordAudit(q, ctx, { action: 'ai_gateway.provider_created', objectType: 'ai_provider_connection', objectId: inserted.id, detail: { provider, label, baseUrl: fetched.baseUrl, keyLast4: last4, modelCount: fetched.models.length } });
+        return inserted.id;
+      });
+    } catch (e) {
+      if ((e as { code?: string }).code === '23505') throw new HttpError(422, '同じ名前のプロバイダー接続が既にあります。別の名前にしてください。');
+      throw e;
+    }
+    return c.json({ provider: await readProviderViewById(ctx.tenantId, providerId) }, 201);
+  });
+
+  app.put('/ai-gateway/providers/:id', async (c) => {
+    const ctx = c.var.ctx; await requireAdmin(db, ctx, 'ai_gateway.provider_update');
+    const row = await requireProviderRow(ctx.tenantId, c.req.param('id'));
+    const b = only(await readJson(c), ['label', 'baseUrl', 'apiKey']);
+    if (Object.keys(b).length === 0) throw new HttpError(422, '更新する項目を指定してください。');
+    let nextLabel: string | null = null;
+    if (b.label !== undefined) {
+      if (typeof b.label !== 'string') throw new HttpError(422, '接続名は文字列で入力してください。');
+      nextLabel = b.label.trim(); if (nextLabel.length < 1 || nextLabel.length > 60) throw new HttpError(422, '接続名は1〜60文字で入力してください。');
+    }
+    let requestedBase: string | null = null;
+    if (b.baseUrl !== undefined) requestedBase = normalizeProviderUrl(b.baseUrl);
+    let newApiKey: string | null = null;
+    if (b.apiKey !== undefined) newApiKey = validateProviderApiKey(b.apiKey);
+    const baseChanged = requestedBase !== null && requestedBase !== row.base_url;
+    // Never send an already-stored key to a new destination. Changing the destination requires entering the key again.
+    if (baseChanged && !newApiKey) throw new HttpError(422, '接続先URLを変更する場合は、新しいAPIキーも入力してください。');
+    const keyChanged = Boolean(newApiKey);
+    let fetchedBaseUrl = row.base_url; let fetchedModels: ProviderModel[] | null = null;
+    if (keyChanged) {
+      const fetched = await providerFetchModels(row.provider, requestedBase ?? row.base_url, newApiKey!);
+      fetchedBaseUrl = fetched.baseUrl; fetchedModels = fetched.models;
+    }
+    if (!keyChanged && nextLabel === null) {
+      // Nothing effective changed (for example the same canonical base URL was submitted without a new key).
+      return c.json({ provider: await readProviderViewById(ctx.tenantId, row.id) });
+    }
+    try {
+      await db.write(async (q) => {
+        if (keyChanged) {
+          // Only update columns owned by this request. Omitted label is preserved from the current row (COALESCE), so a concurrent label-only edit cannot lose a rotated key and vice versa.
+          const result = await q('update rock.ai_provider_connection set label=coalesce($3,label), base_url=$4, api_key_cipher=$5, api_key_last4=$6, models=$7::jsonb, models_fetched_at=now(), updated_by=$8, updated_at=now() where tenant_id=$1 and id=$2 returning id, provider, label, base_url, models', [ctx.tenantId, row.id, nextLabel, fetchedBaseUrl, encryptSecret(newApiKey!), newApiKey!.slice(-4), JSON.stringify(fetchedModels), ctx.userId]);
+          const saved = result.rows[0] as { id: string; provider: ProviderKind; label: string; base_url: string; models: unknown } | undefined;
+          if (!saved) throw new HttpError(404, '接続先プロバイダーが見つかりません。');
+          await recordAudit(q, ctx, { action: 'ai_gateway.provider_updated', objectType: 'ai_provider_connection', objectId: saved.id, detail: { provider: saved.provider, label: saved.label, baseUrl: saved.base_url, labelChanged: saved.label !== row.label, baseUrlChanged: saved.base_url !== row.base_url, keyChanged: true, modelCount: parseProviderModels(saved.models).length } });
+          return;
+        }
+        const result = await q('update rock.ai_provider_connection set label=$3, updated_by=$4, updated_at=now() where tenant_id=$1 and id=$2 returning id, provider, label, base_url, models', [ctx.tenantId, row.id, nextLabel, ctx.userId]);
+        const saved = result.rows[0] as { id: string; provider: ProviderKind; label: string; base_url: string; models: unknown } | undefined;
+        if (!saved) throw new HttpError(404, '接続先プロバイダーが見つかりません。');
+        await recordAudit(q, ctx, { action: 'ai_gateway.provider_updated', objectType: 'ai_provider_connection', objectId: saved.id, detail: { provider: saved.provider, label: saved.label, baseUrl: saved.base_url, labelChanged: saved.label !== row.label, baseUrlChanged: false, keyChanged: false, modelCount: parseProviderModels(saved.models).length } });
+      });
+    } catch (e) {
+      if ((e as { code?: string }).code === '23505') throw new HttpError(422, '同じ名前のプロバイダー接続が既にあります。別の名前にしてください。');
+      throw e;
+    }
+    return c.json({ provider: await readProviderViewById(ctx.tenantId, row.id) });
+  });
+
+  app.post('/ai-gateway/providers/:id/refresh', async (c) => {
+    const ctx = c.var.ctx; await requireAdmin(db, ctx, 'ai_gateway.provider_refresh');
+    const row = await requireProviderRow(ctx.tenantId, c.req.param('id'));
+    let apiKey: string;
+    try { apiKey = decryptSecret(row.api_key_cipher, 'プロバイダーAPIキー'); }
+    catch { throw new HttpError(503, '保存されたAPIキーを復号できませんでした。APIキーを更新してください。'); }
+    const fetched = await providerFetchModels(row.provider, row.base_url, apiKey);
+    await db.write(async (q) => {
+      // Update only the model cache and only if the credential/destination snapshot used for the fetch is still current.
+      const updated = await q('update rock.ai_provider_connection set models=$3::jsonb, models_fetched_at=now(), updated_by=$4, updated_at=now() where tenant_id=$1 and id=$2 and base_url=$5 and api_key_cipher=$6 returning id, provider, label', [ctx.tenantId, row.id, JSON.stringify(fetched.models), ctx.userId, row.base_url, row.api_key_cipher]);
+      const saved = updated.rows[0] as { id: string; provider: ProviderKind; label: string } | undefined;
+      if (!saved) {
+        const exists = await q('select id from rock.ai_provider_connection where tenant_id=$1 and id=$2', [ctx.tenantId, row.id]);
+        throw exists.rows[0] ? new HttpError(409, '接続設定が別の操作で変更されました。状態を更新してから再度お試しください。') : new HttpError(404, '接続先プロバイダーが見つかりません。');
+      }
+      await recordAudit(q, ctx, { action: 'ai_gateway.provider_models_refreshed', objectType: 'ai_provider_connection', objectId: saved.id, detail: { provider: saved.provider, label: saved.label, modelCount: fetched.models.length } });
+    });
+    return c.json({ provider: await readProviderViewById(ctx.tenantId, row.id) });
+  });
+
+  app.delete('/ai-gateway/providers/:id', async (c) => {
+    const ctx = c.var.ctx; await requireAdmin(db, ctx, 'ai_gateway.provider_delete');
+    const row = await requireProviderRow(ctx.tenantId, c.req.param('id'));
+    const cfg = await readAssistantConfig(ctx.tenantId);
+    if (cfg?.route === 'provider' && cfg.provider_id === row.id) throw new HttpError(409, 'AIアシスタントで使用中のプロバイダー接続は削除できません。別の接続へ変更するか、アシスタントを無効化してください。');
+    try {
+      await db.write(async (q) => {
+        const deleted = await q('delete from rock.ai_provider_connection where tenant_id=$1 and id=$2 returning id, provider, label', [ctx.tenantId, row.id]);
+        const saved = deleted.rows[0] as { id: string; provider: ProviderKind; label: string } | undefined;
+        if (!saved) throw new HttpError(404, '接続先プロバイダーが見つかりません。');
+        await recordAudit(q, ctx, { action: 'ai_gateway.provider_deleted', objectType: 'ai_provider_connection', objectId: saved.id, detail: { provider: saved.provider, label: saved.label } });
+      });
+    } catch (e) {
+      if ((e as { code?: string }).code === '23503') throw new HttpError(409, 'AIアシスタントで使用中のプロバイダー接続は削除できません。アシスタントを無効化してください。');
+      throw e;
+    }
+    return c.json({ deleted: true });
+  });
+
+  // ---- Assistant settings (provider route or legacy LiteLLM virtual-key route) ----
   app.put('/ai-gateway/assistant', async (c) => {
     const ctx = c.var.ctx; await requireAdmin(db, ctx, 'ai_gateway.assistant_update');
-    const b = only(await readJson(c), ['model', 'rotate']);
-    const model = cleanString(b.model, 'モデル', 128);
+    const b = only(await readJson(c), ['model', 'rotate', 'effort', 'route', 'providerId']);
+    if (b.route !== undefined && b.route !== 'litellm' && b.route !== 'provider') throw new HttpError(422, 'routeは provider または litellm を指定してください。');
+    const route: 'provider' | 'litellm' = b.route === 'provider' ? 'provider' : 'litellm';
     if (b.rotate !== undefined && typeof b.rotate !== 'boolean') throw new HttpError(422, 'rotateは真偽値で指定してください。');
     const rotate = b.rotate === true;
+    const effort = parseEffort(b.effort);
+    if (route === 'provider') {
+      if (rotate) throw new HttpError(422, 'rotateはLiteLLM経路でのみ指定できます。');
+      const providerId = typeof b.providerId === 'string' ? b.providerId.trim() : '';
+      if (!isUuid(providerId)) throw new HttpError(422, 'プロバイダー接続を指定してください。');
+      const model = cleanString(b.model, 'モデル', 128);
+      // Early validation produces clear errors; the authoritative checks run again on the locked provider row inside the transaction below.
+      const precheck = await requireProviderRow(ctx.tenantId, providerId);
+      const preModels = parseProviderModels(precheck.models);
+      const preChosen = preModels.find((m) => m.id === model);
+      if (!preChosen) throw new HttpError(422, '接続先プロバイダーのモデル一覧からモデルを選択してください。');
+      if (effort && !preChosen.efforts.includes(effort)) throw new HttpError(422, '選択したEffortはこのモデルでは利用できません。');
+      try { providerEndpoints(precheck.provider, precheck.base_url); decryptSecret(precheck.api_key_cipher, 'プロバイダーAPIキー'); }
+      catch { throw new HttpError(503, '保存されたAPIキーまたは接続先URLを確認できません。プロバイダー接続のAPIキーを更新してください。'); }
+      const legacySnapshot: { baseUrl: string | null; adminKey: string | null; previous: { tokenCipher: string | null; rawCipher: string | null; alias: string | null } | null } = { baseUrl: null, adminKey: null, previous: null };
+      await db.write(async (q) => {
+        const locked = (await q('select p.* from rock.ai_provider_connection p where p.tenant_id=$1 and p.id=$2 for share', [ctx.tenantId, providerId])).rows[0] as ProviderRow | undefined;
+        if (!locked) throw new HttpError(404, '接続先プロバイダーが見つかりません。選び直してください。');
+        const lockedModels = parseProviderModels(locked.models);
+        const lockedChosen = lockedModels.find((m) => m.id === model);
+        if (!lockedChosen) throw new HttpError(422, '接続先プロバイダーのモデル一覧からモデルを選択してください。');
+        if (effort && !lockedChosen.efforts.includes(effort)) throw new HttpError(422, '選択したEffortはこのモデルでは利用できません。');
+        try { providerEndpoints(locked.provider, locked.base_url); decryptSecret(locked.api_key_cipher, 'プロバイダーAPIキー'); }
+        catch { throw new HttpError(503, '保存されたAPIキーまたは接続先URLを確認できません。プロバイダー接続のAPIキーを更新してください。'); }
+        const gw = (await q('select s.base_url, s.admin_key_cipher, s.assistant_key_cipher, s.assistant_key_token_cipher, s.assistant_key_alias from rock.ai_gateway_settings s where s.tenant_id=$1 for update', [ctx.tenantId])).rows[0] as { base_url: string; admin_key_cipher: string | null; assistant_key_cipher: string | null; assistant_key_token_cipher: string | null; assistant_key_alias: string | null } | undefined;
+        if (gw && (gw.assistant_key_cipher || gw.assistant_key_token_cipher)) {
+          legacySnapshot.previous = { tokenCipher: gw.assistant_key_token_cipher, rawCipher: gw.assistant_key_cipher, alias: gw.assistant_key_alias };
+          try { legacySnapshot.baseUrl = normalizeBaseUrl(gw.base_url); legacySnapshot.adminKey = gw.admin_key_cipher ? decryptSecret(gw.admin_key_cipher) : null; } catch { legacySnapshot.adminKey = null; }
+          await q('update rock.ai_gateway_settings set assistant_model=null, assistant_key_cipher=null, assistant_key_token_cipher=null, assistant_key_last4=null, assistant_key_alias=null, assistant_key_created_at=null, assistant_updated_by=$2, assistant_updated_at=now() where tenant_id=$1', [ctx.tenantId, ctx.userId]);
+        }
+        await q('insert into rock.ai_assistant_config (tenant_id, route, provider_id, model, effort, updated_by, updated_at) values ($1,$2,$3,$4,$5,$6,now()) on conflict (tenant_id) do update set route=excluded.route, provider_id=excluded.provider_id, model=excluded.model, effort=excluded.effort, updated_by=excluded.updated_by, updated_at=now()', [ctx.tenantId, 'provider', providerId, model, effort, ctx.userId]);
+        await recordAudit(q, ctx, { action: 'ai_gateway.assistant_provider_saved', objectType: 'ai_gateway_assistant', objectId: 'assistant', detail: { route: 'provider', providerId, provider: locked.provider, providerLabel: locked.label, model, effort } });
+      });
+      let legacyOldKeyRevoked: boolean | null = null;
+      const previous = legacySnapshot.previous;
+      if (previous && (previous.rawCipher || previous.tokenCipher)) {
+        if (legacySnapshot.baseUrl && legacySnapshot.adminKey) {
+          let oldToken: string | null = null; let oldRaw: string | null = null; let tokenOk = false; let rawOk = false;
+          if (previous.tokenCipher) { try { oldToken = decryptSecret(previous.tokenCipher, 'AIアシスタント用キー'); tokenOk = true; } catch { tokenOk = false; } }
+          if (previous.rawCipher) { try { oldRaw = decryptSecret(previous.rawCipher, 'AIアシスタント用キー'); rawOk = true; } catch { rawOk = false; } }
+          if (tokenOk || rawOk) {
+            try {
+              const removed = await deleteGatewayKey({ baseUrl: legacySnapshot.baseUrl, adminKey: legacySnapshot.adminKey, monthlyBudgetUsd: null }, oldToken, oldRaw);
+              legacyOldKeyRevoked = removed.ok;
+              if (!removed.ok) await bestEffortAudit(db, ctx, { action: 'ai_gateway.assistant_key_revoke_failed', objectType: 'ai_gateway_assistant', objectId: 'assistant', outcome: 'failure', detail: { reason: 'provider_switch_old_key_delete_failed', alias: previous.alias } });
+            } catch { legacyOldKeyRevoked = false; await bestEffortAudit(db, ctx, { action: 'ai_gateway.assistant_key_revoke_failed', objectType: 'ai_gateway_assistant', objectId: 'assistant', outcome: 'failure', detail: { reason: 'provider_switch_old_key_revoke_error', alias: previous.alias } }); }
+          } else {
+            legacyOldKeyRevoked = false;
+            await bestEffortAudit(db, ctx, { action: 'ai_gateway.assistant_key_revoke_failed', objectType: 'ai_gateway_assistant', objectId: 'assistant', outcome: 'failure', detail: { reason: 'provider_switch_old_key_decrypt_failed', alias: previous.alias } });
+          }
+        } else { legacyOldKeyRevoked = false; await bestEffortAudit(db, ctx, { action: 'ai_gateway.assistant_key_revoke_failed', objectType: 'ai_gateway_assistant', objectId: 'assistant', outcome: 'failure', detail: { reason: 'legacy_gateway_unavailable_on_provider_switch' } }); }
+      }
+      // Re-read the effective state so the response is accurate even if another admin switched routes while the external revocation was in flight.
+      const fresh = await readConfig(db, ctx);
+      const extra = await readProviderExtra(db, ctx);
+      return c.json({ assistant: assistantViewFor(fresh.row, extra), oldKeyRevoked: legacyOldKeyRevoked });
+    }
+
+    const model = cleanString(b.model, 'モデル', 128);
     const config = await requireGateway(db, ctx);
     const models = await loadModels(config);
     if (!models.some((m) => m.name === model)) throw new HttpError(422, 'LiteLLMに接続されているモデルから選択してください。');
@@ -606,14 +1010,26 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
       const keyList = await loadKeys(config);
       const activeKey = keyList.keys.find((k) => k.alias === current.assistant_key_alias);
       if (activeKey && activeKey.status === 'active') {
-        return c.json({ assistant: assistantView(current, { models, keys: keyList.keys, keysTruncated: keyList.truncated }), oldKeyRevoked: null });
+        const snapshot = { model: current.assistant_model, rawCipher: current.assistant_key_cipher, tokenCipher: current.assistant_key_token_cipher, alias: current.assistant_key_alias };
+        const savedLegacyRow = await db.write(async (q) => {
+          // Re-check on the locked settings row so a concurrent switch to the provider route cannot leave an inconsistent route/config pair.
+          const locked = (await q('select s.*, (select u.name from rock.app_user u where u.id = s.updated_by) as updated_by_name, (select au.name from rock.app_user au where au.id = s.assistant_updated_by) as assistant_updated_by_name from rock.ai_gateway_settings s where s.tenant_id = $1 for update', [ctx.tenantId])).rows[0] as SettingsRow | undefined;
+          if (!locked || !hasAssistantKey(locked) || locked.assistant_model !== snapshot.model || locked.assistant_key_cipher !== snapshot.rawCipher || locked.assistant_key_token_cipher !== snapshot.tokenCipher || locked.assistant_key_alias !== snapshot.alias) {
+            throw new HttpError(409, 'AIアシスタントの設定が別の操作で更新されました。状態を更新してから再度お試しください。');
+          }
+          await q('insert into rock.ai_assistant_config (tenant_id, route, provider_id, model, effort, updated_by, updated_at) values ($1,$2,null,$3,$4,$5,now()) on conflict (tenant_id) do update set route=excluded.route, provider_id=null, model=excluded.model, effort=excluded.effort, updated_by=excluded.updated_by, updated_at=now()', [ctx.tenantId, 'litellm', model, effort, ctx.userId]);
+          await recordAudit(q, ctx, { action: 'ai_gateway.assistant_config_updated', objectType: 'ai_gateway_assistant', objectId: 'assistant', detail: { route: 'litellm', model, effort, keyRotated: false } });
+          return locked;
+        });
+        const extra = await readProviderExtra(db, ctx);
+        return c.json({ assistant: assistantViewFor(savedLegacyRow, extra, { models, keys: keyList.keys, keysTruncated: keyList.truncated }), oldKeyRevoked: null });
       }
       // Missing/blocked/expired key: fall through and issue a fresh key below.
     }
     const alias = 'rock-assistant-' + ctx.tenantId.slice(0, 8) + '-' + Date.now().toString(36) + '-' + randomBytes(3).toString('hex');
     const payload = { key_alias: alias, models: [model], metadata: { rock_assistant: true } };
     const hadOldKey = hasAssistantKey(current);
-    await db.write((q) => recordAudit(q, ctx, { action: 'ai_gateway.assistant_key_create_requested', objectType: 'ai_gateway_assistant', objectId: 'assistant', detail: { model, alias, rotate, hadKey: hadOldKey } }));
+    await db.write((q) => recordAudit(q, ctx, { action: 'ai_gateway.assistant_key_create_requested', objectType: 'ai_gateway_assistant', objectId: 'assistant', detail: { model, alias, rotate, effort, hadKey: hadOldKey } }));
     let created: Record<string, unknown>;
     try { created = await remoteFetch<Record<string, unknown>>(config, 'POST', '/key/generate', payload); }
     catch (e) {
@@ -642,7 +1058,8 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
         const hadLockedKey = Boolean(existing.assistant_key_cipher || existing.assistant_key_token_cipher);
         const previous = { tokenCipher: existing.assistant_key_token_cipher, rawCipher: existing.assistant_key_cipher, alias: existing.assistant_key_alias };
         await q('update rock.ai_gateway_settings set assistant_model = $2, assistant_key_cipher = $3, assistant_key_token_cipher = $4, assistant_key_last4 = $5, assistant_key_alias = $6, assistant_key_created_at = now(), assistant_updated_by = $7, assistant_updated_at = now() where tenant_id = $1', [ctx.tenantId, model, keyCipher, tokenCipher, last4, alias, ctx.userId]);
-        await recordAudit(q, ctx, { action: hadLockedKey ? 'ai_gateway.assistant_key_rotated' : 'ai_gateway.assistant_enabled', objectType: 'ai_gateway_assistant', objectId: 'assistant', detail: { model, alias, hadKey: hadLockedKey } });
+        await q('insert into rock.ai_assistant_config (tenant_id, route, provider_id, model, effort, updated_by, updated_at) values ($1,$2,null,$3,$4,$5,now()) on conflict (tenant_id) do update set route=excluded.route, provider_id=null, model=excluded.model, effort=excluded.effort, updated_by=excluded.updated_by, updated_at=now()', [ctx.tenantId, 'litellm', model, effort, ctx.userId]);
+        await recordAudit(q, ctx, { action: hadLockedKey ? 'ai_gateway.assistant_key_rotated' : 'ai_gateway.assistant_enabled', objectType: 'ai_gateway_assistant', objectId: 'assistant', detail: { model, alias, effort, hadKey: hadLockedKey } });
         return { row: (await q('select s.*, u.name as updated_by_name, au.name as assistant_updated_by_name from rock.ai_gateway_settings s left join rock.app_user u on u.id = s.updated_by left join rock.app_user au on au.id = s.assistant_updated_by where s.tenant_id = $1', [ctx.tenantId])).rows[0] as SettingsRow, previous };
       });
       savedRow = saved.row; previousAssistant = saved.previous;
@@ -665,14 +1082,29 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
         await bestEffortAudit(db, ctx, { action: 'ai_gateway.assistant_key_revoke_failed', objectType: 'ai_gateway_assistant', objectId: 'assistant', outcome: 'failure', detail: { reason: 'rotation_old_key_decrypt_failed', alias: previousAssistant.alias } });
       }
     }
-    return c.json({ assistant: assistantView(savedRow!), oldKeyRevoked });
+    return c.json({ assistant: legacyAssistantView(savedRow!, { effort }), oldKeyRevoked });
   });
 
   app.delete('/ai-gateway/assistant', async (c) => {
     const ctx = c.var.ctx; await requireAdmin(db, ctx, 'ai_gateway.assistant_disable');
-    const config = await requireGateway(db, ctx);
+    const cfg = await readAssistantConfig(ctx.tenantId);
+    if (cfg?.route === 'provider') {
+      await db.write(async (q) => {
+        await q('delete from rock.ai_assistant_config where tenant_id = $1 and route = $2', [ctx.tenantId, 'provider']);
+        await recordAudit(q, ctx, { action: 'ai_gateway.assistant_provider_disabled', objectType: 'ai_gateway_assistant', objectId: 'assistant', detail: { providerId: cfg.provider_id, model: cfg.model, effort: cfg.effort } });
+      });
+      return c.json({ assistant: EMPTY_ASSISTANT() });
+    }
     const current = await readAssistantRow(ctx.tenantId);
-    if (!hasAssistantKey(current)) return c.json({ assistant: assistantView(current) });
+    const legacyEffort = cfg?.route === 'litellm' ? cfg.effort : null;
+    if (!hasAssistantKey(current)) {
+      if (cfg?.route === 'litellm') await db.write(async (q) => {
+        await q('delete from rock.ai_assistant_config where tenant_id = $1 and route = $2', [ctx.tenantId, 'litellm']);
+        await recordAudit(q, ctx, { action: 'ai_gateway.assistant_disabled', objectType: 'ai_gateway_assistant', objectId: 'assistant', detail: { route: 'litellm', cleanupOnly: true } });
+      });
+      return c.json({ assistant: legacyAssistantView(current, { effort: legacyEffort }) });
+    }
+    const config = await requireGateway(db, ctx);
     const alias = current?.assistant_key_alias ?? null;
     const snapshotRaw = current?.assistant_key_cipher ?? null;
     const snapshotToken = current?.assistant_key_token_cipher ?? null;
@@ -703,6 +1135,7 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
           throw new HttpError(409, 'AIアシスタントの設定が別の操作で更新されました。状態を更新して確認してください。');
         }
         await q('update rock.ai_gateway_settings set assistant_model = null, assistant_key_cipher = null, assistant_key_token_cipher = null, assistant_key_last4 = null, assistant_key_alias = null, assistant_key_created_at = null, assistant_updated_by = $2, assistant_updated_at = now() where tenant_id = $1', [ctx.tenantId, ctx.userId]);
+        await q('delete from rock.ai_assistant_config where tenant_id = $1', [ctx.tenantId]);
         await recordAudit(q, ctx, { action: 'ai_gateway.assistant_disabled', objectType: 'ai_gateway_assistant', objectId: 'assistant', detail: { alias } });
         return (await q('select s.*, u.name as updated_by_name, au.name as assistant_updated_by_name from rock.ai_gateway_settings s left join rock.app_user u on u.id = s.updated_by left join rock.app_user au on au.id = s.assistant_updated_by where s.tenant_id = $1', [ctx.tenantId])).rows[0] as SettingsRow;
       });
@@ -711,6 +1144,6 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
       await bestEffortAudit(db, ctx, { action: 'ai_gateway.assistant_key_revoke_failed', objectType: 'ai_gateway_assistant', objectId: 'assistant', outcome: 'failure', detail: { alias, reason: 'state_write_failed_after_delete' } });
       throw new HttpError(500, 'AIアシスタント用キーの失効はLiteLLM側で完了しましたが、設定の更新に失敗しました。');
     }
-    return c.json({ assistant: assistantView(savedRow) });
+    return c.json({ assistant: legacyAssistantView(savedRow) });
   });
 }

@@ -248,12 +248,14 @@ type QuotaData = { month: string; rows: QuotaRow[]; totals: { quota_amount: numb
 
 function QuotaPanel({ me, rev, say }: { me: ViewProps['me']; rev: number; say: ViewProps['say'] }) {
   const [month, setMonth] = useState('');
-  const { data, error, reload } = useData<QuotaData>('/quotas' + (month ? '?month=' + encodeURIComponent(month) : ''), { preserveData: true });
+  const { data, error, reload } = useData<QuotaData>('/quotas' + (month ? '?month=' + encodeURIComponent(month) : ''), { preserveDataAcross: ['month'] });
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState('');
   useEffect(() => { if (rev) reload(); }, [rev, reload]);
   useEffect(() => { setDrafts({}); }, [data?.month]);
-  const canEdit = Boolean(me.isManager || me.isAdmin);
+  const monthPending = Boolean(month) && data !== undefined && data.month !== month;
+  // Never edit the previously displayed month's rows under a newly selected month when its load failed or is still in flight.
+  const canEdit = Boolean(me.isManager || me.isAdmin) && !monthPending;
   const picker = (
     <div className="mb-3 flex flex-wrap items-end justify-between gap-2">
       <label className="text-xs text-fu-muted">対象月 <input aria-label="目標の対象月" type="month" value={month || data?.month || ''} onChange={(e) => setMonth(e.target.value)} className={cn(inputClass, 'ml-2 w-auto')} /></label>
@@ -267,6 +269,7 @@ function QuotaPanel({ me, rev, say }: { me: ViewProps['me']; rev: number; say: V
     </Card>
   );
   const save = async (row: QuotaRow) => {
+    if (monthPending) return;
     const raw = drafts[row.owner_id]; const textValue = raw === undefined ? (row.quota_amount === null ? '' : String(row.quota_amount / 10_000)) : raw.trim();
     let amount: number | null = null;
     if (textValue !== '') {
@@ -287,6 +290,13 @@ function QuotaPanel({ me, rev, say }: { me: ViewProps['me']; rev: number; say: V
     <Card title="目標と着地見込み（予実）" note="対象月の受注済み金額（完了予定日ベース）＋進行中の加重予測を着地見込みとし、目標との差額を表示します">
       {picker}
       <Stale error={error} />
+      {monthPending && (
+        <p role="status" className="mb-3 rounded-fu-md bg-fu-warning-soft px-3 py-2 text-xs leading-5 text-fu-warning-text">
+          {error
+            ? '対象月 ' + month + ' の目標を取得できませんでした。表示中の表は ' + data.month + ' のデータであり、編集できません。別の月を選ぶか再読み込みしてください。'
+            : '対象月 ' + month + ' の目標を読み込んでいます。表示中の表は ' + data.month + ' のデータであり、読み込みが終わるまで編集できません。'}
+        </p>
+      )}
       {data.rows.length === 0 ? <Empty>対象となる担当者がいません。</Empty> : (
         <div className={table.wrap}><table className={cn(table.table, 'min-w-[820px]')}>
           <thead><tr className={table.head}>

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 export type Stage = 'contact' | 'discovery' | 'proposal' | 'negotiation' | 'won' | 'lost';
 export type Person = { id: string; name: string; role: string };
@@ -51,16 +51,37 @@ export async function api<T>(method: string, path: string, body?: unknown, signa
   return data as T;
 }
 
+/** True when only query keys that callers explicitly allow for live filters changed (path/archived/other keys must match). */
+function canPreserveFilteredData(previousPath: string, nextPath: string, allowedKeys: readonly string[]): boolean {
+  try {
+    const a = new URL(previousPath, 'http://rock.local'); const b = new URL(nextPath, 'http://rock.local');
+    if (a.pathname !== b.pathname || a.hash !== b.hash) return false;
+    const keys = new Set([...a.searchParams.keys(), ...b.searchParams.keys()]);
+    for (const key of keys) {
+      if (allowedKeys.includes(key)) continue;
+      if (a.searchParams.getAll(key).join('\u0000') !== b.searchParams.getAll(key).join('\u0000')) return false;
+    }
+    return true;
+  } catch { return false; }
+}
+
 /** Loads a path, and again every 15s (unless pollMs is null) and when the tab comes back, so a manager's screen follows the reps' updates. */
-export function useData<T>(path: string, options?: { pollMs?: number | null; preserveData?: boolean }) {
+export function useData<T>(path: string, options?: { pollMs?: number | null; preserveDataAcross?: readonly string[] }) {
   const pollMs = options?.pollMs === undefined ? 15_000 : options.pollMs;
-  const preserveData = options?.preserveData === true;
+  // Only these query parameters may change without clearing rows (e.g. search text or target month). Switching archives/lists always clears.
+  const preserveSignature = options?.preserveDataAcross?.join('\u0000') ?? '';
   const [state, set] = useState<{ data?: T; error?: string }>({});
   const [n, bump] = useState(0);
   const reload = useCallback(() => bump((x) => x + 1), []);
-  // Clear data when switching lists/archives so a previous list's rows/actions never flash under a new path.
-  // Live filters (search, month, status) opt into preserveData so their controls and tables stay usable while loading.
-  useEffect(() => { set((prev) => preserveData && prev.data !== undefined ? { data: prev.data } : {}); }, [path, preserveData]);
+  const previousPathRef = useRef<string | null>(null);
+  useEffect(() => {
+    const previousPath = previousPathRef.current; previousPathRef.current = path;
+    set((prev) => {
+      if (prev.data === undefined) return prev.error === undefined ? prev : {};
+      const allowed = preserveSignature ? preserveSignature.split('\u0000') : [];
+      return previousPath !== null && canPreserveFilteredData(previousPath, path, allowed) ? { data: prev.data } : {};
+    });
+  }, [path, preserveSignature]);
   useEffect(() => {
     const ac = new AbortController();
     // Ignore both rejected and late-resolving requests from an effect that has already been cleaned up.

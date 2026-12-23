@@ -282,9 +282,10 @@ async function loadUsage(config: GatewayConfig, keys: KeyRow[]) {
           const n = Math.max(0, numberOr0(v)); if (n > 0) keySpend.set(k, (keySpend.get(k) ?? 0) + n);
         }
       }
-      totalSpendUsd = round(summarySpend);
-      for (const [model, spend] of modelSpend) { const entry = byModelMap.get(model) ?? { model, requests: 0, spendUsd: 0, tokens: 0 }; entry.spendUsd = round(spend); byModelMap.set(model, entry); }
-      for (const [token, spend] of keySpend) { const entry = byKeyMap.get(token) ?? { token, alias: aliasByToken.get(token) ?? '…' + token.slice(-6), requests: 0, spendUsd: 0, tokens: 0 }; entry.spendUsd = round(spend); byKeyMap.set(token, entry); }
+      // Older LiteLLM versions may treat end_date differently; never report less than the detail rows already fetched.
+      totalSpendUsd = round(Math.max(summarySpend, totalSpendUsd));
+      for (const [model, spend] of modelSpend) { const entry = byModelMap.get(model) ?? { model, requests: 0, spendUsd: 0, tokens: 0 }; entry.spendUsd = round(Math.max(spend, entry.spendUsd)); byModelMap.set(model, entry); }
+      for (const [token, spend] of keySpend) { const entry = byKeyMap.get(token) ?? { token, alias: aliasByToken.get(token) ?? '…' + token.slice(-6), requests: 0, spendUsd: 0, tokens: 0 }; entry.spendUsd = round(Math.max(spend, entry.spendUsd)); byKeyMap.set(token, entry); }
     } catch { budgetReliable = false; }
   }
   const budget = config.monthlyBudgetUsd;

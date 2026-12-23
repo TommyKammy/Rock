@@ -71,3 +71,24 @@ test('literal insertion keeps blank lines, suffix text and selection replacement
   assert.equal(plainTextFromDoc(r3.doc), pastedRich);
   assert.ok(r3.doc.blocks.every((b) => b.type === 'paragraph'));
 });
+
+import { replaceBlocksWithLiteralText, replaceLiteralSelection } from '../src/lib/nobitaPlainText.ts';
+
+test('block selection replacement drops all selected blocks and inserts literal paragraphs', () => {
+  const doc = docFromPlainText('aaa\nbbb\nccc');
+  const r = replaceBlocksWithLiteralText(doc, doc.blocks.map((b) => b.id), '置換1\n\n- 5*3*2')!;
+  assert.equal(plainTextFromDoc(r.doc), '置換1\n\n- 5*3*2');
+  assert.deepEqual(r.doc.blocks.map((b) => b.type), ['paragraph', 'paragraph', 'paragraph']);
+  const middle = docFromPlainText('上\n中1\n中2\n下');
+  const r2 = replaceBlocksWithLiteralText(middle, [middle.blocks[1].id, middle.blocks[2].id], '新1\n新2')!;
+  assert.equal(plainTextFromDoc(r2.doc), '上\n新1\n新2\n下');
+});
+
+test('multi-block text selection replacement keeps prefix/suffix literally without Markdown parsing', () => {
+  const doc = docFromPlainText('pre aaa\nbbb\nccc suf');
+  const r = replaceLiteralSelection(doc, { anchor: { blockId: doc.blocks[0].id, offset: 4 }, focus: { blockId: doc.blocks[2].id, offset: 3 } }, '段落1\n\n- 資料: [見積](https://example.com/x)\n- 5*3*2')!;
+  assert.equal(plainTextFromDoc(r.doc), 'pre 段落1\n\n- 資料: [見積](https://example.com/x)\n- 5*3*2 suf');
+  const oneLine = docFromPlainText('one\ntwo');
+  const r2 = replaceLiteralSelection(oneLine, { anchor: { blockId: oneLine.blocks[0].id, offset: 0 }, focus: { blockId: oneLine.blocks[1].id, offset: 3 } }, 'X')!;
+  assert.equal(plainTextFromDoc(r2.doc), 'X');
+});

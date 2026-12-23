@@ -109,7 +109,7 @@ export function Quotes({ me, rev, changed, say }: ViewProps) {
 }
 
 function ApprovalsPanel({ me, rev, localRev, statusFilter, onFilter, onOpen }: { me: Me; rev: number; localRev: number; statusFilter: string; onFilter: (s: string) => void; onOpen: (id: string) => void }) {
-  const approvals = useData<ApprovalRow[]>(`/approvals?status=${statusFilter}`, { preserveData: true });
+  const approvals = useData<ApprovalRow[]>(`/approvals?status=${statusFilter}`, { preserveDataAcross: ['status'] });
   useEffect(() => { if (rev || localRev) approvals.reload(); }, [rev, localRev, approvals.reload]);
   return <ApprovalQueue me={me} data={approvals.data} error={approvals.error} statusFilter={statusFilter} onFilter={onFilter} onOpen={onOpen} />;
 }

@@ -1,7 +1,7 @@
 import { type CSSProperties, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Doc } from '../../vendor/nobita/core/index.js';
-import { docFromPlainText, insertLiteralText, plainTextFromDoc } from '@/lib/nobitaPlainText';
+import { docFromPlainText, plainTextFromDoc, replaceBlocksWithLiteralText, replaceLiteralSelection, type LiteralInsertion, type TextSelection } from '@/lib/nobitaPlainText';
 import { ja } from '../../vendor/nobita/element/locales/ja.js';
 import { NobitaEditor as NobitaEditorSurface, type NobitaReactHandle } from '../../vendor/nobita/react/index.js';
 import { NOBITA_THEME_VARS } from './NobitaEditor';
@@ -87,16 +87,14 @@ export function NobitaTextInput({
   }, [minHeight]);
 
   const handleChange = (doc: Doc, meta?: { source?: string }) => {
-    if (meta?.source !== 'update') return;
+    // Programmatic prop resets emit 'replace'; user edits, undo and redo all update Rock's plain-text value.
+    if (meta?.source && meta.source !== 'update' && meta.source !== 'undo' && meta.source !== 'redo') return;
     const next = plainTextFromDoc(doc);
     if (next === lastRef.current) return;
     lastRef.current = next;
     if (!controlled) setInner(next);
     onChange?.(next);
   };
-
-  const changeRef = useRef(handleChange);
-  changeRef.current = handleChange;
 
   // Rock stores plain text: keep pasted multi-line text, blank lines, URLs and typed Markdown-like syntax literal.
   useEffect(() => {
@@ -106,21 +104,30 @@ export function NobitaTextInput({
     if (!host || !root) return;
     const applyLiteral = (literal: string): boolean => {
       const editor = host.editor as any;
-      if (!editor || typeof editor.getDoc !== 'function' || typeof editor.getSelection !== 'function' || typeof editor.setDoc !== 'function') return false;
-      const doc = editor.getDoc() as Doc | null;
-      const selection = editor.getSelection() as { anchor?: { blockId?: string; offset?: number }; focus?: { blockId?: string; offset?: number } } | null;
-      if (!doc || !selection?.anchor || !selection?.focus || selection.anchor.blockId !== selection.focus.blockId || typeof selection.anchor.blockId !== 'string') return false;
-      const a = selection.anchor.offset ?? 0; const f = selection.focus.offset ?? 0;
-      const inserted = insertLiteralText(doc, selection.anchor.blockId, Math.min(a, f), Math.max(a, f), literal);
+      if (!editor || typeof editor.getDoc !== 'function' || !editor.store || typeof editor.store.update !== 'function') return false;
+      const doc = editor.getDoc() as Doc | null; if (!doc) return false;
+      const selectedIds: string[] = typeof editor.getSelectedBlockIds === 'function' ? (editor.getSelectedBlockIds() as string[]) : [];
+      let inserted: LiteralInsertion | null;
+      if (selectedIds.length > 0) {
+        inserted = replaceBlocksWithLiteralText(doc, selectedIds, literal);
+      } else {
+        const selection = typeof editor.getSelection === 'function' ? editor.getSelection() as TextSelection | null : null;
+        if (!selection?.anchor?.blockId || !selection?.focus?.blockId) return false;
+        inserted = replaceLiteralSelection(doc, selection, literal);
+      }
       if (!inserted) return false;
-      editor.setDoc(inserted.doc, { history: true });
-      editor.focus(inserted.blockId, inserted.offset);
-      changeRef.current(inserted.doc, { source: 'update' });
+      if (selectedIds.length > 0 && typeof editor.clearBlockSelection === 'function') editor.clearBlockSelection();
+      const caret = { blockId: inserted.blockId, offset: inserted.offset };
+      const options: { selection: { anchor: typeof caret; focus: typeof caret }; mergeKey?: string } = { selection: { anchor: caret, focus: caret } };
+      // Consecutive spaces join the current typing undo group, matching normal Nobita input history.
+      if (literal === ' ') options.mergeKey = 'text:' + inserted.blockId;
+      editor.store.update(() => inserted!.doc, options);
+      if (typeof editor.focus === 'function') editor.focus(inserted.blockId, inserted.offset);
       return true;
     };
     const onPaste = (event: Event) => {
       const e = event as ClipboardEvent;
-      if (e.clipboardData?.files && e.clipboardData.files.length > 0) return;
+      // Spreadsheet apps may attach both an image and text; these plain-text fields prefer the text. Images without text fall through to Nobita.
       const pasted = e.clipboardData?.getData('text/plain');
       if (!pasted) return;
       if (!applyLiteral(pasted)) return;
@@ -129,6 +136,11 @@ export function NobitaTextInput({
     const onBeforeInput = (event: Event) => {
       const e = event as InputEvent;
       if (e.inputType !== 'insertText' || e.data !== ' ' || e.isComposing) return;
+      const editor = host.editor as any;
+      // Block selection is handled by Nobita itself; only a caret/range inside one block takes the literal space path.
+      if (editor && typeof editor.getSelectedBlockIds === 'function' && editor.getSelectedBlockIds().length > 0) return;
+      const selection = editor && typeof editor.getSelection === 'function' ? editor.getSelection() as TextSelection | null : null;
+      if (!selection?.anchor?.blockId || selection.anchor.blockId !== selection.focus?.blockId) return;
       if (!applyLiteral(' ')) return;
       e.preventDefault(); e.stopImmediatePropagation();
     };

@@ -601,7 +601,7 @@ function CustomFieldForm({ def, onClose, onSaved }: { def: CustomDef | null; onC
 
 function AuditPanel({ rev }: { rev: number }) {
   const [outcome, setOutcome] = useState('');
-  const { data, error, reload } = useData<AuditRow[]>('/audit?limit=100' + (outcome ? '&outcome=' + outcome : ''), { preserveData: true });
+  const { data, error, reload } = useData<AuditRow[]>('/audit?limit=100' + (outcome ? '&outcome=' + outcome : ''), { preserveDataAcross: ['outcome'] });
   useEffect(() => { if (rev) reload(); }, [rev, reload]);
   return (
     <section className="min-w-0">

@@ -75,3 +75,37 @@ test('block selection removes selected nested children too (C) and nested paste 
   const rn = insertLiteralText(nested, nestedId, 5, 5, pasted)!;
   assert.equal(plainTextFromDoc(rn.doc), 'parent\nchild' + pasted);
 });
+
+test('rich numbered lists keep sequential numbers, including nested items and mixed paragraphs', () => {
+  const list = createDoc({ title: '', blocks: [
+    createBlock('numbered', { text: 'A' }), createBlock('numbered', { text: 'B' }), createBlock('numbered', { text: 'C' }),
+  ] });
+  assert.equal(plainTextFromDoc(list), '1. A\n2. B\n3. C');
+  const nested = createDoc({ title: '', blocks: [
+    createBlock('numbered', { text: 'A', children: [createBlock('numbered', { text: '子1' }), createBlock('numbered', { text: '子2' })] }),
+    createBlock('numbered', { text: 'B' }),
+  ] });
+  assert.equal(plainTextFromDoc(nested), '1. A\n  1. 子1\n  2. 子2\n2. B');
+  const mixed = createDoc({ title: '', blocks: [
+    createBlock('paragraph', { text: '前置き' }), createBlock('numbered', { text: 'A' }), createBlock('numbered', { text: 'B' }), createBlock('paragraph', { text: 'まとめ' }),
+  ] });
+  assert.equal(plainTextFromDoc(mixed), '前置き\n1. A\n2. B\nまとめ');
+});
+
+test('literal insertion keeps blank lines, suffix text and selection replacement intact', () => {
+  const atEnd = docFromPlainText('abc');
+  const r1 = insertLiteralText(atEnd, atEnd.blocks[0].id, 3, 3, 'X\n\nY')!;
+  assert.equal(plainTextFromDoc(r1.doc), 'abcX\n\nY');
+  assert.equal(r1.blockId, r1.doc.blocks[2].id); assert.equal(r1.offset, 1);
+  const middle = docFromPlainText('abcdef');
+  const r2 = insertLiteralText(middle, middle.blocks[0].id, 3, 3, '1\n2')!;
+  assert.equal(plainTextFromDoc(r2.doc), 'abc1\n2def');
+  const selected = docFromPlainText('abcdef');
+  assert.equal(plainTextFromDoc(insertLiteralText(selected, selected.blocks[0].id, 2, 4, 'X\nY')!.doc), 'abX\nYef');
+  const single = docFromPlainText('abcd');
+  assert.equal(plainTextFromDoc(insertLiteralText(single, single.blocks[0].id, 2, 2, 'XY')!.doc), 'abXYcd');
+  const pastedRich = '- 資料: [見積](https://example.com/x)\n- 数量 5*3*2'; const empty = docFromPlainText('');
+  const r3 = insertLiteralText(empty, empty.blocks[0].id, 0, 0, pastedRich)!;
+  assert.equal(plainTextFromDoc(r3.doc), pastedRich);
+  assert.ok(r3.doc.blocks.every((b) => b.type === 'paragraph'));
+});

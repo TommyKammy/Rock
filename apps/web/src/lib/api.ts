@@ -46,19 +46,25 @@ export async function api<T>(method: string, path: string, body?: unknown, signa
   return data as T;
 }
 
-/** Loads a path, and again every 15s and when the tab comes back, so a manager's screen follows the reps' updates. */
-export function useData<T>(path: string) {
+/** Loads a path, and again every 15s (unless pollMs is null) and when the tab comes back, so a manager's screen follows the reps' updates. */
+export function useData<T>(path: string, options?: { pollMs?: number | null }) {
+  const pollMs = options?.pollMs === undefined ? 15_000 : options.pollMs;
   const [state, set] = useState<{ data?: T; error?: string }>({});
   const [n, bump] = useState(0);
   const reload = useCallback(() => bump((x) => x + 1), []);
+  // Clear data whenever the requested resource changes so a previous list's rows/actions can never flash under a new path.
+  useEffect(() => { set({}); }, [path]);
   useEffect(() => {
     const ac = new AbortController();
     const load = () => api<T>('GET', path, undefined, ac.signal).then((data) => set({ data }), (e) => { if (e.name !== 'AbortError') set((s) => ({ ...s, error: e.message })); });
     void load();
-    const t = setInterval(() => { if (!document.hidden) void load(); }, 15_000);
+    let t: ReturnType<typeof setInterval> | undefined;
     const seen = () => { if (!document.hidden) void load(); };
-    document.addEventListener('visibilitychange', seen);
-    return () => { ac.abort(); clearInterval(t); document.removeEventListener('visibilitychange', seen); };
-  }, [path, n]);
+    if (pollMs !== null && pollMs > 0) {
+      t = setInterval(() => { if (!document.hidden) void load(); }, pollMs);
+      document.addEventListener('visibilitychange', seen);
+    }
+    return () => { ac.abort(); if (t !== undefined) clearInterval(t); document.removeEventListener('visibilitychange', seen); };
+  }, [path, n, pollMs]);
   return { ...state, reload, set };
 }

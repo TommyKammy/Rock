@@ -57,8 +57,9 @@ node apps/server/src/main.ts
 ### AIゲートウェイ（LiteLLM／ローカル互換API）
 
 - 設定・管理 > **AI・モデル > AIゲートウェイ**（管理者のみ）：LiteLLM Proxyの接続先URL・管理者キー（Master Key）・月間予算を保存し、接続モデル一覧、仮想キーの発行／失効（対象モデル・最大予算・予算期間・有効日数・RPM/TPM上限）、今月の利用量と予算（モデル別・キー別・最近のログ）を確認できます。
-- 管理者キーは `ROCK_AI_ENCRYPTION_KEY`（16文字以上、本番必須・未設定時は保存/復号を拒否）でAES-256-GCM暗号化して保存します。仮想キーの平文は発行直後に一度だけ表示し、Rockには保存しません。
-- ローカルで試す場合：別ターミナルで `pnpm ai:local` を起動（既定 `http://127.0.0.1:4010`、既定の管理者キー `sk-rock-local-admin`、状態は環境変数 `ROCK_LITELLM_LOCAL_STATE_FILE` 指定時のみ永続化）。設定画面には上記URLと管理者キーを入力します。ローカル互換APIはLiteLLM Admin APIとOpenAI互換チャット完了のサブセットを同じHTTP契約で提供する開発・デモ用モックです。詳細と契約の一覧は [docs/oss-integration.md](docs/oss-integration.md) 第27章。
+- 管理者キーは `ROCK_AI_ENCRYPTION_KEY`（16文字以上、`ROCK_ENV=production` または `NODE_ENV=production` では起動時必須・未設定時は保存/復号を拒否）でAES-256-GCM暗号化して保存します。仮想キーの平文は発行直後に一度だけ表示し、Rockには保存しません。接続先のオリジンを変更する場合は管理者キーの再入力が必要で、`http://` は loopback のみ、本番の内部ホストは `ROCK_AI_ALLOWED_HOSTS` で明示許可します。
+- 利用量はLiteLLMのページング対応 `/spend/logs/v2` から当月分を最大2,000件取得して集計します（v1 `/spend/logs` の既定日別集計はローカル互換APIで再現・テスト）。
+- ローカルで試す場合：別ターミナルで `pnpm ai:local` を起動（既定 `http://127.0.0.1:4010`、既定の管理者キー `sk-rock-local-admin`、状態は環境変数 `ROCK_LITELLM_LOCAL_STATE_FILE` 指定時のみ永続化）。設定画面には上記URLと管理者キーを入力します。ローカル互換APIはLiteLLM Admin APIとOpenAI互換チャット完了のサブセットを同じHTTP契約で提供する開発・デモ用モックで、RPM/TPM制限と予算期間のリセットも実装しています。詳細と契約の一覧は [docs/oss-integration.md](docs/oss-integration.md) 第27章。
 
 ## 開発
 
@@ -75,7 +76,7 @@ node apps/server/src/main.ts
 | バックアップ復元（訓練は検証用 DB へ） | `./scripts/restore.sh <backup.dump> rock_mvp_test_restore_check` |
 | mock-idp を起動（ID 連携テスト用） | `docker run --rm -d --name rock-mock-idp -p 127.0.0.1:7070:7070 --add-host=host.docker.internal:host-gateway -e MOCKIDP_BASE_URL=http://127.0.0.1:7070 ghcr.io/ssojet/mock-idp@sha256:d92068e81b94fe465953dc198080ce9005a53518a3e1637bb953349deab76f14` |
 
- `pnpm test` は `packages/db/test/*.test.ts`（移行・RLS・監査追記専用の5テスト）と `apps/server/test/*.test.ts`（186テスト）を順に実行します（合計 **191テスト**）。OIDC / SAML / SCIM のテストは `127.0.0.1:7070` の mock-idp に接続します。Docker Desktop では mock-idp コンテナからホストの SCIM 受信サーバーへ `host.docker.internal` で届くよう `--add-host=host.docker.internal:host-gateway` を付けます。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）でも同じイメージを digest 固定でサービスとして起動します。
+ `pnpm test` は `packages/db/test/*.test.ts`（移行・RLS・監査追記専用の6テスト）、`apps/web/test/*.test.ts`（Nobitaプレーンテキスト往復の3テスト）、`apps/server/test/*.test.ts`（192テスト）を順に実行します（合計 **201テスト**）。OIDC / SAML / SCIM のテストは `127.0.0.1:7070` の mock-idp に接続します。Docker Desktop では mock-idp コンテナからホストの SCIM 受信サーバーへ `host.docker.internal` で届くよう `--add-host=host.docker.internal:host-gateway` を付けます。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）でも同じイメージを digest 固定でサービスとして起動します。
 
 mise をシェルで有効にしていない場合は、`pnpm` の前に `mise exec --` を付けます。テストを並列で走らせる場合は `ROCK_DB=rock_mvp_test_<slug>` を指定すると専用 DB を使えます。
 

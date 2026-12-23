@@ -29,6 +29,8 @@ test('dashboard layouts: per-user persisted placement, optimistic versioning, va
   assert.equal(initial.status, 200); assert.deepEqual(initial.body, { page: 'insights', layout: null, version: 0, updatedAt: null });
   assert.equal((await call(null, 'GET', '/dashboard-layouts/insights')).status, 401);
   assert.equal((await call(USER.aoki, 'GET', '/dashboard-layouts/bogus')).status, 404);
+  assert.equal((await call(USER.aoki, 'GET', '/dashboard-layouts/constructor')).status, 404, 'prototype property names are not dashboard pages');
+  assert.equal((await call(USER.aoki, 'PUT', '/dashboard-layouts/constructor', { layout: [layout[0]], version: 0 })).status, 404);
   assert.equal((await call(USER.aoki, 'PUT', '/dashboard-layouts/bogus', { layout, version: 0 })).status, 404);
   // Validation: unknown widget, missing widget, duplicate, out of range, extra property, wrong version type.
   assert.equal((await call(USER.aoki, 'PUT', '/dashboard-layouts/insights', { layout: layout.map((x, i) => i === 0 ? { ...x, id: 'evil-widget' } : x), version: 0 })).status, 422);
@@ -57,4 +59,16 @@ test('dashboard layouts: per-user persisted placement, optimistic versioning, va
   assert.equal(next.status, 200); assert.equal(next.body.version, 2);
   const stored = (await db.read((q) => q('select count(*)::int as n from rock.dashboard_layout'))).rows[0];
   assert.equal(Number(stored.n), 2, 'one layout per user/page');
+});
+
+test('dashboard layouts: concurrent first saves are serialized by an advisory lock', async () => {
+  const alt = layout.map((x) => x.id === 'stage-aging' ? { ...x, x: 6, y: 6, w: 6 } : x.id === 'forecast-bridge' ? { ...x, x: 0, y: 6, w: 6 } : x);
+  const [a, b] = await Promise.all([
+    call(USER.koyanagi, 'PUT', '/dashboard-layouts/insights', { layout, version: 0 }),
+    call(USER.koyanagi, 'PUT', '/dashboard-layouts/insights', { layout: alt, version: 0 }),
+  ]);
+  assert.deepEqual([a.status, b.status].sort(), [200, 409], 'exactly one concurrent initial save wins');
+  const winner = a.status === 200 ? layout : alt;
+  const got = await call(USER.koyanagi, 'GET', '/dashboard-layouts/insights');
+  assert.deepEqual([got.status, got.body.version, got.body.layout], [200, 1, winner]);
 });

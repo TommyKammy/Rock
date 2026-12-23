@@ -1,23 +1,13 @@
 import { type CSSProperties, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { blocksToPlainText, createBlock, createDoc, markdownToBlocks, type Doc } from '../../vendor/nobita/core/index.js';
+import type { Doc } from '../../vendor/nobita/core/index.js';
+import { docFromPlainText, plainTextFromDoc } from '@/lib/nobitaPlainText';
 import { ja } from '../../vendor/nobita/element/locales/ja.js';
 import { NobitaEditor as NobitaEditorSurface, type NobitaReactHandle } from '../../vendor/nobita/react/index.js';
 import { NOBITA_THEME_VARS } from './NobitaEditor';
 import { cn } from '@/lib/utils';
 
-/** Convert Rock's stored plain text (including legacy markdown-like lines) into a Nobita document. */
-export function docFromPlainText(text: string): Doc {
-  const normalized = (text ?? '').replace(/\r\n?/g, '\n');
-  const parsed = markdownToBlocks(normalized);
-  const blocks = parsed.blocks.length ? parsed.blocks : [createBlock('paragraph')];
-  return createDoc({ title: '', blocks });
-}
-
-/** Convert the edited Nobita document back into structured plain text so existing Rock APIs and feeds keep working. */
-export function plainTextFromDoc(doc: Doc): string {
-  return blocksToPlainText(doc.blocks);
-}
+export { docFromPlainText, plainTextFromDoc } from '@/lib/nobitaPlainText';
 
 const COMPACT_VARS: Record<string, string> = {
   '--nb-page-width': '100%',
@@ -53,14 +43,18 @@ export type NobitaTextInputProps = {
 export function NobitaTextInput({
   name, id, value, defaultValue = '', onChange, maxLength, placeholder, ariaLabel,
   className, style, minHeight, readOnly = false, disabled = false, autoFocus = false,
+  ...rest
 }: NobitaTextInputProps) {
   const controlled = value !== undefined;
   const [inner, setInner] = useState(defaultValue);
   const text = controlled ? (value ?? '') : inner;
+  const labelText = ariaLabel ?? (typeof rest['aria-label'] === 'string' ? rest['aria-label'] : undefined);
+  const hiddenRef = useRef<HTMLTextAreaElement>(null);
   const lastRef = useRef(text);
   const handle = useRef<NobitaReactHandle>(null);
   const initialDoc = useRef<Doc>(docFromPlainText(text));
   const isCompact = minHeight !== undefined && minHeight !== '';
+  const overLimit = maxLength !== undefined && text.length > maxLength;
 
   // External resets (form reload, draft restore, submit clearing the TimelineKit textarea) replace the document.
   useEffect(() => {
@@ -73,6 +67,12 @@ export function NobitaTextInput({
   useEffect(() => {
     if (autoFocus) handle.current?.focus();
   }, [autoFocus]);
+
+  // Native constraint validation: an over-limit value keeps its full text in the form control but blocks form submission.
+  useEffect(() => {
+    const el = hiddenRef.current; if (!el) return;
+    el.setCustomValidity(overLimit && maxLength !== undefined ? '最大 ' + maxLength + ' 文字を超えています。' : '');
+  }, [overLimit, maxLength, text]);
 
   // These compact fields have no document title: hide Nobita's built-in title region so all typing goes to the body.
   useEffect(() => {
@@ -88,8 +88,7 @@ export function NobitaTextInput({
 
   const handleChange = (doc: Doc, meta?: { source?: string }) => {
     if (meta?.source !== 'update') return;
-    let next = plainTextFromDoc(doc);
-    if (maxLength !== undefined && next.length > maxLength) next = next.slice(0, maxLength);
+    const next = plainTextFromDoc(doc);
     if (next === lastRef.current) return;
     lastRef.current = next;
     if (!controlled) setInner(next);
@@ -100,13 +99,15 @@ export function NobitaTextInput({
     <div
       className={cn(
         'min-w-0 overflow-hidden rounded-fu-md border border-fu-line-strong bg-fu-surface transition-colors focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-fu-accent',
+        overLimit && 'border-fu-negative-text',
         disabled && 'pointer-events-none opacity-60',
         className,
       )}
       style={style}
-      data-rock-nobita-field={name || ariaLabel || 'text'}
-      role={ariaLabel ? 'group' : undefined}
-      aria-label={ariaLabel}
+      data-rock-nobita-field={name || labelText || 'text'}
+      role={labelText ? 'group' : undefined}
+      aria-label={labelText}
+      aria-invalid={overLimit || undefined}
     >
       <NobitaEditorSurface
         ref={handle}
@@ -121,18 +122,24 @@ export function NobitaTextInput({
       />
       {name && (
         <textarea
+          ref={hiddenRef}
           id={id}
           name={name}
           value={text}
-          readOnly
           tabIndex={-1}
           aria-hidden="true"
           data-rock-nobita-value={name}
+          onChange={() => { /* controlled by the Nobita surface; kept for native validation/FormData */ }}
+          onFocus={() => handle.current?.focus()}
+          onInvalid={(e) => { e.preventDefault(); handle.current?.focus(); }}
           style={{ position: 'absolute', width: 1, height: 1, padding: 0, margin: -1, overflow: 'hidden', clip: 'rect(0, 0, 0, 0)', whiteSpace: 'nowrap', border: 0 }}
         />
       )}
-      {maxLength !== undefined && text.length > Math.floor(maxLength * 0.8) && (
-        <div aria-hidden="true" className="px-2.5 pb-1 text-right text-[11px] text-fu-muted">{text.length} / {maxLength}</div>
+      {maxLength !== undefined && (text.length > Math.floor(maxLength * 0.8) || overLimit) && (
+        <div className={cn('flex items-start justify-between gap-2 px-2.5 pb-1 text-[11px]', overLimit ? 'text-fu-negative-text' : 'text-fu-muted')}>
+          {overLimit ? <span role="alert">最大 {maxLength.toLocaleString('ja-JP')} 文字を超えています（{text.length.toLocaleString('ja-JP')} 文字）。{Math.max(1, text.length - maxLength)} 文字減らしてから保存してください。</span> : <span />}
+          <span aria-hidden="true" className="shrink-0 tabular-nums">{text.length} / {maxLength}</span>
+        </div>
       )}
     </div>
   );

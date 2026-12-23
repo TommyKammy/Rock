@@ -251,6 +251,8 @@ export const restoreContact = (db: Db, ctx: Ctx, id: string, body: unknown) => w
   const b = only(body, ['version']);
   if (b.version !== cur.version) throw new HttpError(409, STALE_VERSION);
   assertAllowed(ctx, 'Contact', 'archive', cur);
+  const mergedContact = (await q("select 1 from rock.audit_event where tenant_id = $1 and action = 'contact.merge' and outcome = 'success' and detail->'mergedIds' ? $2 limit 1", [ctx.tenantId, id])).rowCount;
+  if (mergedContact) throw new HttpError(409, 'この担当者は重複統合済みのため復元できません。統合先の担当者を利用してください。');
   const parent = (await q('select 1 from rock.account where id = $1 and tenant_id = $2 and archived_at is null', [cur.account_id, ctx.tenantId])).rowCount;
   if (!parent) throw new HttpError(409, '取引先がアーカイブされています。先に取引先を復元してください。');
   await q('update rock.contact set archived_at = null, updated_at = now(), version = version + 1 where id = $1 and tenant_id = $2', [id, ctx.tenantId]);
@@ -269,6 +271,8 @@ export const restoreAccount = (db: Db, ctx: Ctx, id: string, body: unknown) => w
   const b = only(body, ['version']);
   if (b.version !== cur.version) throw new HttpError(409, STALE_VERSION);
   assertAllowed(ctx, 'Account', 'archive', cur);
+  const mergedAccount = (await q("select 1 from rock.audit_event where tenant_id = $1 and action = 'account.merge' and outcome = 'success' and detail->'mergedIds' ? $2 limit 1", [ctx.tenantId, id])).rowCount;
+  if (mergedAccount) throw new HttpError(409, 'この取引先は重複統合済みのため復元できません。統合先の取引先を利用してください。');
   const updated = await q('update rock.account set archived_at = null, updated_at = now(), version = version + 1 where id = $1 and tenant_id = $2', [id, ctx.tenantId]);
   if (!updated.rowCount) throw new HttpError(404, ACCOUNT_NOT_FOUND);
   await recordAudit(q, ctx, { action: 'account.restore', objectType: 'account', objectId: id, detail: { name: cur.name } });

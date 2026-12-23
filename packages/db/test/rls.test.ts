@@ -69,6 +69,19 @@ test('RLS fails closed without tenant context, isolates tenants, and rejects cro
   assert.equal(await runWithTenant(T2, () => appCount('deal')) === ownerT1, false);
 });
 
+test('migrations 014/015 tables isolate dashboard layouts and AI gateway settings per tenant', async () => {
+  await runWithTenant(TENANT, () => app.write(async (q) => {
+    await q("insert into rock.ai_gateway_settings (tenant_id, base_url, admin_key_cipher, admin_key_last4, monthly_budget_usd) values ($1, 'https://litellm.example', 'v1.test', 'abcd', 1) on conflict (tenant_id) do update set base_url = excluded.base_url", [TENANT]);
+    await q("insert into rock.dashboard_layout (tenant_id, user_id, page, layout) values ($1, $2, 'insights', '[]'::jsonb) on conflict (tenant_id, user_id, page) do update set layout = excluded.layout", [TENANT, USER.director]);
+  }));
+  assert.equal(await runWithTenant(TENANT, () => appCount('ai_gateway_settings')), 1);
+  assert.equal(await runWithTenant(TENANT, () => appCount('dashboard_layout')), 1);
+  assert.equal(await runWithTenant(T2, () => appCount('ai_gateway_settings')), 0, 'other tenant cannot read AI gateway settings');
+  assert.equal(await runWithTenant(T2, () => appCount('dashboard_layout')), 0, 'other tenant cannot read dashboard layouts');
+  await assert.rejects(() => runWithTenant(T2, () => app.write((q) => q("insert into rock.ai_gateway_settings (tenant_id, base_url) values ($1, 'https://cross.example')", [TENANT]))), (e: any) => e.code === '42501');
+  await assert.rejects(() => runWithTenant(T2, () => app.write((q) => q("insert into rock.dashboard_layout (tenant_id, user_id, page, layout) values ($1, $2, 'insights', '[]'::jsonb)", [TENANT, USER.director]))), (e: any) => e.code === '42501');
+});
+
 test('audit_event is append-only: app role may insert/read but not update/delete/truncate; even the owner trigger rejects mutation', async () => {
   const inserted = await runWithTenant(TENANT, () => app.write((q) => q("insert into rock.audit_event (tenant_id, action, object_type, outcome) values ($1, 'probe.append', 'security', 'success') returning id", [TENANT])));
   const id = inserted.rows[0].id;

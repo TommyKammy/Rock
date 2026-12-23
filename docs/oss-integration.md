@@ -641,7 +641,7 @@ Phase 1 のうち組織・通知・目標・レビュー/分析を追加し、Ph
 1. **LiteLLM接続**：接続先URL、管理者キー（Master Key／パスワード入力・保存後は末尾4文字のみ表示）、月間予算（USD）を保存。接続状態（接続済み／接続エラー／未設定）、モデル数、応答時間、最終確認時刻を表示。管理者キーの削除チェックボックスあり。
 2. **モデル接続**：`/model/info` から取得した接続済みモデル（モデル名・プロバイダー・上流モデル名）を一覧表示。
 3. **APIキー（仮想キー）**：キー名、対象モデル（未選択＝全モデル）、最大予算（USD）、予算期間（30日ごと／毎月／7日ごと／90日ごと／指定なし）、有効日数（無期限可）、RPM上限、TPM上限を指定して `POST /key/generate` で発行。発行した平文キーは一度だけ表示し、コピー・閉じる操作を用意。一覧では利用額／予算と消化バー、有効期限、状態、RPM/TPMを表示し、失効（`POST /key/delete`）できる。
-4. **利用量と予算**：今月（UTC）の `/spend/logs` を集計し、今月の利用額、月間予算、残額、予算消化率バー、リクエスト数、入力／出力／合計トークン、モデル別・キー別の内訳、最近の利用ログ（最大10件）を表示。月間予算を超過すると「超過」バッジと警告文を表示。
+4. **利用量と予算**：今月（UTC）の `/spend/logs/v2`（ページング対応の個別ログ）を最大2,000件まで取得して集計し、今月の利用額、月間予算、残額、予算消化率バー、リクエスト数、入力／出力／合計トークン、モデル別・キー別の内訳、最近の利用ログ（最大10件）を表示。月間予算を超過すると「超過」バッジと警告文を表示。2,000件を超えた場合は画面上に上限と部分集計の注意を表示します。
 5. 既存の設定画面と同じく、モバイルではセレクトピッカーに切替、管理者以外にはカテゴリ自体を表示しない（APIも403）。
 
 ### Rock 管理API（すべて管理者専用・未認証401／権限なし403）
@@ -651,8 +651,8 @@ Phase 1 のうち組織・通知・目標・レビュー/分析を追加し、Ph
 | `PUT /api/ai-gateway/settings` | `{baseUrl, adminKey?, clearAdminKey?, monthlyBudgetUsd}` を保存。URLはhttp/httpsのみ・ユーザー情報／クエリ／フラグメント禁止。`adminKey` 省略時は既存を保持。保存・変更・削除・予算は監査ログ `ai_gateway.settings_update` に記録（秘密は含めない）。 |
 | `POST /api/ai-gateway/keys` | `{alias, models?, maxBudgetUsd?, budgetDuration?, expiresDays?, rpmLimit?, tpmLimit?}` を検証し、LiteLLM `/key/generate` に転送。平文キーを201で一度だけ返す。監査 `ai_gateway.key_create`（秘密なし）。 |
 | `POST /api/ai-gateway/keys/revoke` | `{token}` を LiteLLM `/key/delete` に転送。監査 `ai_gateway.key_revoke`（秘密なし）。 |
-- 入力検証：URL最大512文字、管理者キー8〜512文字、キー名1〜60文字、予算0〜1,000,000 USD（小数4桁まで）、有効日数1〜3650、RPM/TPMは正の整数、対象モデルはLiteLLMのモデル一覧に存在すること。
-- 暗号化：管理者キーは `ROCK_AI_ENCRYPTION_KEY`（16文字以上）からscryptで鍵導出したAES-256-GCM（IV・認証タグ付き）で暗号化。本番（`NODE_ENV=production`）では未設定時に保存・復号を503で拒否。開発・テストではローカル用フォールバック鍵を使用。
+- 入力検証：URL最大512文字、管理者キー8〜512文字、キー名1〜60文字、月間予算0〜1,000,000 USD（小数4桁まで）、キー予算0〜1,000,000 USD（小数6桁まで、0以外は最小0.000001）、有効日数1〜3650、RPM/TPMは正の整数、対象モデルはLiteLLMのモデル一覧に存在すること。
+- 暗号化：管理者キーは `ROCK_AI_ENCRYPTION_KEY`（16文字以上）からscryptで鍵導出したAES-256-GCM（IV・認証タグ付き）で暗号化。本番判定は共通の `isProduction()`（`ROCK_ENV=production` または `NODE_ENV=production`）を使い、起動時検証（`runtime-config.ts`）で鍵を必須化。未設定・短すぎる場合は起動拒否し、保存・復号も503で拒否します。開発・テストではローカル用フォールバック鍵を使用します。
 - 上流通信は8秒タイムアウト・リダイレクト拒否・応答2MB上限・トランザクション外で実行。管理者キーや仮想キーを監査ログ・エラーメッセージ・APIレスポンス（発行時を除く）へ含めない。
 
 ### ローカル互換API（LiteLLM Admin APIサブセット）
@@ -669,14 +669,15 @@ Phase 1 のうち組織・通知・目標・レビュー/分析を追加し、Ph
 | `POST /key/generate` | Admin Bearer | `{key_alias, models?, max_budget?, budget_duration?, duration?("30d"), rpm_limit?, tpm_limit?}` → `{key: "sk-local-…"（一度だけ）, token, key_alias, expires, …}`。不明モデル・不正予算は422。 |
 | `POST /key/delete` | Admin Bearer | `{keys:[tokenまたは平文キー]}` → `{message, deleted_count, deleted_keys}`。失効キーは即座に401。 |
 | `GET /key/info?key=…` | Admin Bearer | `{key_info:{…}}`、存在しなければ404。 |
-| `GET /spend/logs?start_date=YYYY-MM-DD&end_date=YYYY-MM-DD` | Admin Bearer | 利用ログの配列 `{request_id, api_key, model, spend, prompt_tokens, completion_tokens, total_tokens, startTime, endTime, status}` |
+| `GET /spend/logs?start_date=YYYY-MM-DD&end_date=YYYY-MM-DD[&summarize=false]` | Admin Bearer | LiteLLM v1互換。両日付指定時は `summarize` 既定 true で日別集計 `{startTime, spend, users, models, <api_key>: spend}` を返し、`summarize=false` で個別ログを返す（Rockは使用しない）。 |
+| `GET /spend/logs/v2?start_date=YYYY-MM-DD[ HH:MM:SS]&end_date=...&page=1&page_size=100` | Admin Bearer | ページング付き個別ログ `{data:[{request_id, api_key, model, spend, prompt_tokens, completion_tokens, total_tokens, startTime, endTime, status}], total, page, page_size, total_pages, total_is_capped}`。Rockの利用量集計はこの契約を使用。 |
 | `GET /v1/models` | Adminまたは仮想キー | OpenAI形式のモデル一覧。仮想キーの `models` 制限を反映。 |
 | `POST /v1/chat/completions` | 仮想キー（Adminも可） | `{model, messages}` を受け、合成応答・トークン数・利用額を返し、キーの `spend` と利用ログを更新。対象外モデルは403、キー予算超過は429 `budget_exceeded`、失効・期限切れ・不明キーは401。 |
 - エラーは `{error:{message,type,code,param}}` 形式。ローカル互換APIは開発・デモ・契約検証用のモックであり、実際のLLM推論は行わない。本番では実LiteLLM Proxyへ接続する。
 
 ### 検証
 - `pnpm typecheck`・`pnpm build` 成功。
-- `pnpm test`：DB 5件＋サーバー186件（新規AIゲートウェイ4件を含む）＝**191テスト、全件合格**。
+- 再レビュー修正後の最終検証：DB 6件＋Web（Nobitaプレーンテキスト往復）3件＋サーバー192件＝**201テスト、全件合格**。
   - `apps/server/test/ai-gateway.test.ts`：管理者専用アクセス（未認証401／一般・課長403）、設定バリデーション、管理者キーの暗号化保存（DBに平文なし・レスポンス／監査に秘密なし）、キー削除・再設定、ローカル互換APIのHTTP契約（health・model info・認証エラー・キー発行／一覧／削除・キー制約）、仮想キー発行→チャット完了での利用額／リクエスト／ログ更新、モデル制限403、キー予算超過、キー失効後の401、月間予算超過・復帰、到達不能・認証失敗時の部分表示、を確認。
 - Playwright実ブラウザ E2E（`.local/research/timelinekit/scripts/rock-ai-gateway-e2e.mjs`、PASS）：
   - 管理者で設定ナビに `AI・モデル` グループと `AIゲートウェイ` が表示され、12カテゴリ中このパネルのみ表示される。
@@ -692,6 +693,50 @@ Phase 1 のうち組織・通知・目標・レビュー/分析を追加し、Ph
 
 ### 既知の制約・残リスク
 - 実LiteLLM Proxyの実インスタンスはこの環境に無いため、実機接続は未検証。ローカル互換APIとの契約テストとE2Eで検証している。実LiteLLM側のバージョンにより `/key/list` の返却形式等が異なる場合は、アダプタの正規化処理で調整が必要。
-- キー一覧は先頭100件（`page=1&size=100`）のみ表示。それ以上のキーはUI上の一覧・失効ができない。
-- 月間予算はRock側での集計・警告用のソフト予算であり、RockからLiteLLMの全体利用を自動停止するものではない。キー単位の `max_budget` はLiteLLM（ローカル互換APIではチャット完了時）が強制する。
+- キー一覧は100件単位で最大2,000件（20ページ）まで取得・失効できる。2,001件目以降は一覧・失効できない（LiteLLM側での管理が必要）。
+- 月間予算はRock側での集計・警告用のソフト予算であり、RockからLiteLLMの全体利用を自動停止するものではない。キー単位の `max_budget` はLiteLLM（ローカル互換APIではチャット完了時）が強制する。利用ログが2,000件を超えると内訳・トークン・利用額は直近2,000件のみの集計になる（リクエスト数は上流の全件数）。
 - 管理者キーのローテーションは画面から上書き可能。監査ログに秘密は残らない。`ROCK_AI_ENCRYPTION_KEY` を変更すると既存の暗号化キーは復号できないため、再設定が必要。
+
+### Claude Opus 5.6 レビュー指摘への対応（2026-12-23）
+
+初回レビューの判定は REQUEST_CHANGES（High 3・Medium 8・Low 9）。High 3件を最優先で修正し、あわせて Medium・Low の実装可能な項目も修正しました。
+
+| ID | 対応内容 | 主な変更箇所・検証 |
+|---|---|---|
+| **H1** | 本番判定を共通の `isProduction()` に統一（`ROCK_ENV=production` のみでもガード）。`validateRuntimeConfig` で `ROCK_AI_ENCRYPTION_KEY`（16文字以上）を起動時に必須化。`docs/operations.md`・`SECURITY.md` に追記。 | `runtime-config.ts`、`ai-gateway.ts`、`ops.test.ts`、`ai-gateway.test.ts`（`ROCK_ENV=production`・`NODE_ENV` 未設定で保存が503、GETは復号エラーを表示） |
+| **H2** | 利用量を非推奨の v1 `/spend/logs` からページング対応の `/spend/logs/v2` に変更（月開始〜現在を UTC 秒まで指定、100件×最大20ページ、`truncated` で上限超過を通知）。ローカル互換APIも v1 の既定日別集計・`summarize=false`・v2 エンベロープ・日時検証を再現。 | `ai-gateway.ts` `loadUsage`、`litellm-local.ts`、`AiGatewayPanel.tsx`、`ai-gateway.test.ts`（v1集計とv2ページングの直接契約テスト） |
+| **H3** | プレーンテキスト→Nobita の変換を Markdown 解釈から「1行＝1段落のリテラル」に変更。空行も空段落として往復保持し、`5*3*2`・URL・バックスラッシュ・見出し風文字列を変えない。選択肢リストは通常の複数行 `textarea` に戻した。 | `apps/web/src/lib/nobitaPlainText.ts`、`NobitaField.tsx`、`Settings.tsx`、`apps/web/test/nobitaPlainText.test.ts`（18パターンの往復同一性）、ブラウザE2E |
+| **M1** | 接続先のオリジン（スキーム・ホスト・ポート）変更時は保存済み管理者キーの再利用を拒否し、再入力を必須化。`http://` は loopback（localhost / 127.0.0.1 / ::1）のみ。本番で内部ホストへ接続する場合は `ROCK_AI_ALLOWED_HOSTS` への明示が必要。 | `normalizeBaseUrl`、`PUT /api/ai-gateway/settings`、テスト（オリジン変更422・http拒否・本番allowlist） |
+| **M2** | 復号失敗や本番の鍵未設定で GET 全体を500にせず、`configured:true` のまま `connection.error` で再入力を案内。画面フォームから新しい管理者キーを保存して回復可能。 | `readConfig`・`buildOverview`・`requireGateway`、テスト（異なる鍵での復号失敗→GET 200→再保存→再接続） |
+| **M3** | 上流呼び出し前に `ai_gateway.key_create_requested` / `key_revoke_requested` を監査記録。失敗時は `*_failed` を追記。発行後の成功監査が失敗した場合は LiteLLM の該当キーを削除してから500を返し、孤立キーを防止。 | `POST /ai-gateway/keys`・`keys/revoke`、テスト（監査書き込み失敗の注入→上流キー削除・失敗監査を確認） |
+| **M4** | AIゲートウェイの概要取得は15秒ポーリングを行わず、手動更新（「状態を更新」）のみに変更。`useData` に `pollMs:null` オプションを追加し、重い上流呼び出しが非表示パネルで継続しないようにした。 | `apps/web/src/lib/api.ts`、`AiGatewayPanel.tsx` |
+| **M5** | キー失効の404を「指定されたAPIキーが見つかりませんでした」に変換し、`deleted_count:0` も失敗扱い。ローカル互換APIも存在しないキーに404を返す。キー末尾は実LiteLLMの `key_name`（例 `sk-...abcd`）を使用しハッシュ末尾を表示しない。`blocked` を「ブロック中」、重複エイリアスは400→422の分かりやすいエラーに変換。キー一覧は100件単位で最大20ページ取得。 | `ai-gateway.ts`、`AiGatewayPanel.tsx`、`litellm-local.ts`、テスト（重複400・削除404・2ページ以上のキー一覧・失効） |
+| **M6** | `maxLength` 超過時に切り捨てず、全文を保持したまま「最大N文字を超えています（実文字数）」を赤字表示。非表示のフォームコントロールに `setCustomValidity` を設定して送信をブロックし、保存値は変更しない。 | `NobitaField.tsx`、ブラウザE2E（4,000字上限に対し4,010字入力→保存ブロック・API値不変） |
+| **M7** | 商談復元APIが無い実態に合わせ、親商談アーカイブ中の見積・タスク復元エラーと取引先アーカイブ確認の文言を「先に商談を復元」と案内しない表現に修正。 | `commerce.ts`、`tasks.ts`、`AccountDrawer.tsx` |
+| **M8** | テストを拡充：キー予算は `0.00004 USD` で1回目成功→2回目429を確定的に検証。本番鍵ガード、復号失敗、リダイレクト拒否、応答サイズ上限、タイムアウト、101件超のキー一覧、監査失敗時のロールバック、マイグレーション014/015のRLS越境拒否、Nobita往復、RPM/TPM、予算期間リセットを追加。 | `apps/server/test/ai-gateway.test.ts`（9件）、`packages/db/test/rls.test.ts`、`apps/web/test/nobitaPlainText.test.ts` |
+| **L1** | 上流応答を `res.text()` で全量読込後に判定するのをやめ、`ReadableStream` を2MB上限で打ち切る方式に変更。 | `readTextLimited`、巨大応答モックテスト |
+| **L2** | `monthlyBudgetUsd` の省略時は既存予算を保持し、明示的な `null` のみクリアするよう変更（`adminKey` の省略時保持と一貫）。※設定行の楽観的バージョン管理は未追加（後勝ちは残る）。 | `PUT /ai-gateway/settings`、テスト（省略保持・nullクリア） |
+| **L3** | 「接続を確認」ボタンで未保存のURL・管理者キー入力や下書きを破棄しないように変更。 | `AiGatewayPanel.tsx` |
+| **L4** | 同名モデルが複数デプロイされていても、モデルカードのReact key重複を回避し、対象モデルのチェックボックスは一意なモデル名ごとに1つに集約。 | `AiGatewayPanel.tsx` |
+| **L5** | ダッシュボードのページ名判定を `Object.prototype.hasOwnProperty` に変更（`constructor` 等で500にならない）。初回保存の同時実行は `pg_advisory_xact_lock` で直列化し、片方だけが成功、他方は409になることをテスト。 | `dashboards.ts`、`dashboards.test.ts` |
+| **L6** | `useData` はパス変更時に以前のデータをクリアし、前の一覧の行・「復元」操作が新しい一覧に一時表示されないようにした。 | `apps/web/src/lib/api.ts` |
+| **L7** | `Field` が `aria-label` を子コントロールへ渡し、Nobita欄は表示中のラベルと同じアクセシブル名のグループになるよう改善。ラベルクリック時は非表示textareaを経由してNobitaエディタへフォーカスを移す。 | `kit.tsx`、`NobitaField.tsx`、ブラウザE2E |
+| **L8** | ローカル互換APIで RPM/TPM の1分間ウィンドウ制限、予算期間（`1d/7d/30d/90d/1mo`）ごとの利用額リセットを実装。超過時は429 `rate_limit_error`。 | `litellm-local.ts`、テスト（RPM・TPM・budgetResetAt過去のキーでリセット後成功） |
+| **L9** | 重複統合でアーカイブされた取引先・担当者・リードは統合済み監査（`mergedIds`）を確認し、通常レコードとして復元しようとすると409「重複統合済みのため復元できません」で拒否。 | `contacts.ts`、`leads.ts`、`data.test.ts` |
+
+#### 追加された環境変数・運用
+- `ROCK_AI_ENCRYPTION_KEY`：本番必須（16文字以上）。変更すると既存の暗号化済み管理者キーは復号できなくなるが、設定画面の「接続を確認」→管理者キー再入力→「接続を保存」で回復できる。
+- `ROCK_AI_ALLOWED_HOSTS`：本番で内部ホスト（localhost・プライベートIP・`.internal`・`.local` 等）のLiteLLMへ接続する場合のカンマ区切り許可リスト（ホスト名またはhost:port）。開発環境では不要。
+- `ROCK_AI_REMOTE_TIMEOUT_MS`：上流タイムアウトの上書き（100〜30,000ms、既定8,000ms）。主にテスト用。
+
+#### 追加検証（再レビュー前）
+- `pnpm typecheck`・`pnpm build` 成功。
+- `pnpm test`：DB 6件＋Web 3件＋サーバー192件＝**201テスト、全件合格**。
+- AIゲートウェイE2E（既存 `rock-ai-gateway-e2e.mjs`）PASS、設定画面E2E（`rock-settings-e2e.mjs`）PASS。
+- 新規ブラウザE2E（`rock-nobita-review-fixes-e2e.mjs`）PASS：Markdown風の既存リードメモをNobitaで1文字編集してもURL・数式・バックスラッシュ・空行が完全保持されること、ラベルクリックでエディタへフォーカスできること、4,000字超過時に赤字エラーを出して保存をブロックしAPI値が変わらないこと、カスタム項目の選択肢が複数行textareaであることを確認。
+- スクリーンショット：`.local/evidence/nobita-over-limit.png`。
+
+#### 残課題（Low・任意）
+- AIゲートウェイ設定行の同時編集は後勝ちのまま（楽観的バージョン管理は未導入）。
+- キー一覧・利用ログの取得上限（それぞれ2,000件）を超える大規模利用では、LiteLLM側の管理画面・APIでの確認が必要。
+- 実LiteLLMインスタンスでの実機契約テストは引き続き未実施（レビューでは main のソースと照合）。

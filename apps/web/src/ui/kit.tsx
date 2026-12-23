@@ -88,7 +88,7 @@ export function Field({ label, error, children }: { label: string; error?: strin
   return (
     <div className="flex min-w-0 flex-col gap-1.5">
       <label htmlFor={id} className="text-[13px] leading-4 font-medium text-fu-body">{label}</label>
-      {children({ id, onBlur: check, onInvalid: check, onInput: (e: { currentTarget: EventTarget }) => { if (invalid) check(e); },
+      {children({ id, 'aria-label': label, onBlur: check, onInvalid: check, onInput: (e: { currentTarget: EventTarget }) => { if (invalid) check(e); },
         'aria-invalid': invalid || undefined, 'aria-describedby': invalid ? `${id}e` : undefined })}
       {invalid && <p id={`${id}e`} className="text-xs leading-4 text-fu-negative-text">エラー：{error ?? '入力してください。'}</p>}
     </div>

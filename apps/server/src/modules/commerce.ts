@@ -599,7 +599,7 @@ export async function restoreQuote(db: Db, ctx: Ctx, id: string, body: unknown) 
     const b = only(body, ['version']);
     if (b.version !== cur.version) throw new HttpError(409, 'ほかの人が先に更新しました。最新の内容を読み直してください。');
     assertAllowed(ctx, 'Quote', 'archive', cur);
-    if (cur.parent_deal_archived_at) throw new HttpError(409, '親商談がアーカイブされています。先に商談を復元してください。');
+    if (cur.parent_deal_archived_at) throw new HttpError(409, '親商談がアーカイブされているため、この見積は復元できません。');
     if (cur.status !== 'cancelled') throw new HttpError(409, '取消済みの見積のみ復元できます。');
     // Restoring only makes the quote visible again; the business status stays cancelled.
     const updated = await q(

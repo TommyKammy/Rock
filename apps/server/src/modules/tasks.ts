@@ -312,7 +312,7 @@ export const restoreTask = (db: Db, ctx: Ctx, id: string, body: unknown) => writ
   try {
     await assertLinksForAssignee(q, ctx, cur.assignee_id, { dealId: cur.deal_id, accountId: cur.account_id, contactId: cur.contact_id, leadId: cur.lead_id });
   } catch (e) {
-    if (e instanceof HttpError) throw new HttpError(409, 'リンク先のレコードがアーカイブまたは参照不可のため復元できません。先にリンク先を復元してください。');
+    if (e instanceof HttpError) throw new HttpError(409, 'リンク先のレコードがアーカイブまたは参照できないため、このタスクは復元できません。');
     throw e;
   }
   const updated = await q('update rock.task set archived_at = null, version = version + 1, updated_at = now() where id = $1 and version = $2', [cur.id, cur.version]);

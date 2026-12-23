@@ -211,6 +211,8 @@ export async function restoreLead(db: Db, ctx: Ctx, rawId: string, body: unknown
     if (!cur) throw new HttpError(404, NOT_FOUND);
     if (b.version !== cur.version) throw new HttpError(409, CONFLICT);
     assertAllowed(ctx, 'Lead', 'archive', cur);
+    const mergedLead = (await q("select 1 from rock.audit_event where tenant_id = $1 and action = 'lead.merge' and outcome = 'success' and detail->'mergedIds' ? $2 limit 1", [ctx.tenantId, id])).rowCount;
+    if (mergedLead) throw new HttpError(409, 'このリードは重複統合済みのため復元できません。統合先のリードを利用してください。');
     const updated = await q('update rock.lead set archived_at = null, version = version + 1, updated_at = now() where id = $1 and tenant_id = $2', [id, ctx.tenantId]);
     if (!updated.rowCount) throw new HttpError(404, NOT_FOUND);
     await recordAudit(q, ctx, { action: 'lead.restore', objectType: 'lead', objectId: id, detail: { version: cur.version + 1 } });

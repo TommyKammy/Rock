@@ -108,7 +108,7 @@ function AccountArchiveDialog({ account, onClose, onArchived }: { account: Accou
       <div className="px-5 pb-5">
         <p className="text-sm leading-6 text-fu-body">「{account.name}」をアーカイブしますか？</p>
         <p className="mt-1.5 text-[13px] leading-5 text-fu-muted">アーカイブした取引先は一覧や検索結果に表示されなくなります。担当者・終了済みの商談・活動履歴は保持されます。</p>
-        {blocked && <p role="alert" className="mt-3 rounded-fu-md bg-fu-warning-soft px-3 py-2 text-xs leading-5 text-fu-warning-text">進行中の商談が {account.open_count} 件あるためアーカイブできません。先に商談を完了（受注・失注）またはアーカイブしてください。</p>}
+        {blocked && <p role="alert" className="mt-3 rounded-fu-md bg-fu-warning-soft px-3 py-2 text-xs leading-5 text-fu-warning-text">進行中の商談が {account.open_count} 件あるためアーカイブできません。先に商談を完了（受注・失注）してください。</p>}
         {error && <p role="alert" className="mt-3 rounded-fu-md bg-fu-negative-soft px-3 py-2 text-xs leading-5 text-fu-negative-text">{error}</p>}
       </div>
       <div className="flex items-center justify-end gap-2 border-t border-fu-line px-5 py-4">

@@ -9,9 +9,9 @@ import { SettingsBody, SettingsHeader } from '@/ui/SettingsChrome';
 type AiSettings = { baseUrl: string; hasAdminKey: boolean; adminKeyLast4: string | null; monthlyBudgetUsd: number | null; updatedAt: string | null; updatedBy: string | null };
 type AiConnection = { connected: boolean; latencyMs: number | null; error: string | null; checkedAt: string };
 type AiModel = { id: string; name: string; providerModel: string; provider: string };
-type AiKey = { token: string; alias: string; keyPrefix: string; models: string[]; spendUsd: number; maxBudgetUsd: number | null; budgetDuration: string | null; expiresAt: string | null; createdAt: string | null; rpmLimit: number | null; tpmLimit: number | null; status: 'active' | 'expired' };
+type AiKey = { token: string; alias: string; keyPrefix: string; models: string[]; spendUsd: number; maxBudgetUsd: number | null; budgetDuration: string | null; expiresAt: string | null; createdAt: string | null; rpmLimit: number | null; tpmLimit: number | null; status: 'active' | 'expired' | 'blocked' };
 type UsageLog = { id: string; createdAt: string; model: string; keyToken: string; keyAlias: string; spendUsd: number; promptTokens: number; completionTokens: number; tokens: number };
-type Usage = { periodStart: string; periodEnd: string; totalSpendUsd: number; totalRequests: number; promptTokens: number; completionTokens: number; totalTokens: number; monthlyBudgetUsd: number | null; budgetRemainingUsd: number | null; budgetUsedPct: number | null; overBudget: boolean; byModel: { model: string; requests: number; spendUsd: number; tokens: number }[]; byKey: { token: string; alias: string; requests: number; spendUsd: number; tokens: number }[]; logs: UsageLog[] };
+type Usage = { periodStart: string; periodEnd: string; totalSpendUsd: number; totalRequests: number; promptTokens: number; completionTokens: number; totalTokens: number; monthlyBudgetUsd: number | null; budgetRemainingUsd: number | null; budgetUsedPct: number | null; overBudget: boolean; truncated?: boolean; logLimit?: number; byModel: { model: string; requests: number; spendUsd: number; tokens: number }[]; byKey: { token: string; alias: string; requests: number; spendUsd: number; tokens: number }[]; logs: UsageLog[] };
 type Overview = { configured: boolean; settings: AiSettings; connection: AiConnection; models: AiModel[]; keys: AiKey[]; usage: Usage; errors: Record<string, string> };
 type CreatedKey = { key: string; token: string | null; alias: string; notice: string };
 
@@ -26,7 +26,8 @@ const BUDGET_LABEL: Record<string, string> = { '30d': '30日ごと', '1mo': '毎
 
 /** Admin-only LiteLLM gateway settings: connection, models, virtual keys, and monthly usage/budget. */
 export function AiGatewayPanel() {
-  const { data, error, reload } = useData<Overview>('/ai-gateway');
+  // Manual refresh only: this overview makes several upstream LiteLLM calls and stays mounted while hidden in Settings.
+  const { data, error, reload } = useData<Overview>('/ai-gateway', { pollMs: null });
   const [baseUrl, setBaseUrl] = useState('');
   const [adminKey, setAdminKey] = useState('');
   const [clearKey, setClearKey] = useState(false);
@@ -104,6 +105,7 @@ export function AiGatewayPanel() {
   const usage = data?.usage;
   const errors = data?.errors ?? {};
   const usagePct = usage?.budgetUsedPct ?? null;
+  const availableModelNames = [...new Set(models.map((m) => m.name))];
 
   return (
     <section className="min-w-0">
@@ -141,7 +143,7 @@ export function AiGatewayPanel() {
                 {actionError && <p role="alert" className="rounded-fu-md bg-fu-negative-soft px-3 py-2 text-[13px] text-fu-negative-text">{actionError}</p>}
                 <div className="flex flex-wrap items-center gap-2">
                   <Button type="submit" size="sm" variant="primary" disabled={busy === 'save'}>{busy === 'save' ? '保存中…' : '接続を保存'}</Button>
-                  <Button type="button" size="sm" disabled={Boolean(busy)} onClick={() => { setDirty(false); setAdminKey(''); setClearKey(false); setActionError(''); setNotice(''); void reload(); }}><RefreshCw className="size-3.5" />接続を確認</Button>
+                  <Button type="button" size="sm" disabled={Boolean(busy)} onClick={() => void refresh('保存済みの設定で接続を確認しました。')}><RefreshCw className="size-3.5" />接続を確認</Button>
                   {dirty && <span className="text-xs text-fu-warning-text">未保存の変更があります</span>}
                 </div>
               </form>
@@ -164,8 +166,8 @@ export function AiGatewayPanel() {
                   </div>
                   {errors.models ? <p role="alert" className="mt-3 rounded-fu-md bg-fu-negative-soft px-3 py-2 text-xs text-fu-negative-text">{errors.models}</p> : models.length === 0 ? <div className="mt-3"><Empty>接続されているモデルはありません。</Empty></div> : (
                     <ul className="mt-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
-                      {models.map((m) => (
-                        <li key={m.id} className="rounded-fu-md border border-fu-line bg-fu-surface px-3 py-3">
+                      {models.map((m, index) => (
+                        <li key={m.id + ':' + m.name + ':' + index} className="rounded-fu-md border border-fu-line bg-fu-surface px-3 py-3">
                           <div className="flex items-center justify-between gap-2"><p className="truncate font-mono text-[13px] font-medium" title={m.name}>{m.name}</p><Badge tone="plain">{m.provider}</Badge></div>
                           <p className="mt-1 truncate font-mono text-xs text-fu-muted" title={m.providerModel}>{m.providerModel}</p>
                         </li>
@@ -192,13 +194,13 @@ export function AiGatewayPanel() {
                   <form onSubmit={(e) => void createKey(e)} aria-label="APIキーを発行" className="mt-4 rounded-fu-md border border-fu-line bg-fu-sunken/60 p-4">
                     <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                       <label className="text-xs leading-5 text-fu-muted">キーの名前<input aria-label="キーの名前" value={keyAlias} onChange={(e) => setKeyAlias(e.target.value)} required maxLength={60} placeholder="例：議事録アシスタント" className={cn(inputClass, 'mt-1 w-full')} /></label>
-                      <label className="text-xs leading-5 text-fu-muted">最大予算（USD）<input aria-label="キーの最大予算（USD）" type="number" min={0} max={1_000_000} step="0.01" value={keyBudget} onChange={(e) => setKeyBudget(e.target.value)} placeholder="未設定（上限なし）" className={cn(inputClass, 'mt-1 w-full tabular-nums')} /></label>
+                      <label className="text-xs leading-5 text-fu-muted">最大予算（USD）<input aria-label="キーの最大予算（USD）" type="number" min={0} max={1_000_000} step="any" value={keyBudget} onChange={(e) => setKeyBudget(e.target.value)} placeholder="未設定（上限なし）" className={cn(inputClass, 'mt-1 w-full tabular-nums')} /></label>
                       <label className="text-xs leading-5 text-fu-muted">予算期間<select aria-label="キーの予算期間" value={keyBudgetDuration} onChange={(e) => setKeyBudgetDuration(e.target.value)} className={cn(selectClass, 'mt-1 w-full rounded-fu-sm')}><option value="">期間指定なし</option><option value="30d">30日ごと</option><option value="1mo">毎月</option><option value="7d">7日ごと</option><option value="90d">90日ごと</option></select></label>
                       <label className="text-xs leading-5 text-fu-muted">有効日数<input aria-label="キーの有効日数" type="number" min={1} max={3650} step={1} value={keyExpiresDays} onChange={(e) => setKeyExpiresDays(e.target.value)} placeholder="無期限" className={cn(inputClass, 'mt-1 w-full tabular-nums')} /></label>
                       <label className="text-xs leading-5 text-fu-muted">RPM上限<input aria-label="キーのRPM上限" type="number" min={1} step={1} value={keyRpm} onChange={(e) => setKeyRpm(e.target.value)} placeholder="未設定" className={cn(inputClass, 'mt-1 w-full tabular-nums')} /></label>
                       <label className="text-xs leading-5 text-fu-muted">TPM上限<input aria-label="キーのTPM上限" type="number" min={1} step={1} value={keyTpm} onChange={(e) => setKeyTpm(e.target.value)} placeholder="未設定" className={cn(inputClass, 'mt-1 w-full tabular-nums')} /></label>
                     </div>
-                    <fieldset className="mt-3"><legend className="text-xs font-medium text-fu-muted">対象モデル（未選択ならすべてのモデル）</legend><div className="mt-2 flex flex-wrap gap-x-4 gap-y-2">{models.map((m) => <label key={m.name} className="flex items-center gap-2 text-[13px]"><input type="checkbox" aria-label={'対象モデル ' + m.name} checked={keyModels.includes(m.name)} onChange={() => toggleModel(m.name)} /><span className="font-mono text-xs">{m.name}</span></label>)}</div></fieldset>
+                    <fieldset className="mt-3"><legend className="text-xs font-medium text-fu-muted">対象モデル（未選択ならすべてのモデル）</legend><div className="mt-2 flex flex-wrap gap-x-4 gap-y-2">{availableModelNames.map((name) => <label key={name} className="flex items-center gap-2 text-[13px]"><input type="checkbox" aria-label={'対象モデル ' + name} checked={keyModels.includes(name)} onChange={() => toggleModel(name)} /><span className="font-mono text-xs">{name}</span></label>)}</div></fieldset>
                     {keyError && <p role="alert" className="mt-3 rounded-fu-md bg-fu-negative-soft px-3 py-2 text-xs text-fu-negative-text">{keyError}</p>}
                     <div className="mt-3 flex justify-end"><Button type="submit" size="sm" variant="primary" disabled={busy === 'key' || !keyAlias.trim()}>{busy === 'key' ? '発行中…' : 'キーを発行'}</Button></div>
                   </form>
@@ -210,11 +212,11 @@ export function AiGatewayPanel() {
                         const over = k.maxBudgetUsd !== null && k.spendUsd > k.maxBudgetUsd;
                         return (
                           <tr key={k.token} className={table.row}>
-                            <td className={table.td}><p className="font-medium">{k.alias}</p><p className="mt-0.5 font-mono text-xs text-fu-muted">…{k.keyPrefix}{k.rpmLimit ? ' · RPM ' + k.rpmLimit : ''}{k.tpmLimit ? ' · TPM ' + k.tpmLimit.toLocaleString() : ''}</p></td>
+                            <td className={table.td}><p className="font-medium">{k.alias}</p><p className="mt-0.5 font-mono text-xs text-fu-muted">{(k.keyPrefix.startsWith('sk-') || k.keyPrefix.includes('…') || k.keyPrefix.includes('...')) ? k.keyPrefix : '…' + k.keyPrefix}{k.rpmLimit ? ' · RPM ' + k.rpmLimit : ''}{k.tpmLimit ? ' · TPM ' + k.tpmLimit.toLocaleString() : ''}</p></td>
                             <td className={table.td}>{k.models.length === 0 ? <Badge tone="plain">すべて</Badge> : <div className="flex max-w-[220px] flex-wrap gap-1">{k.models.map((m) => <Badge key={m} tone="plain">{m}</Badge>)}</div>}</td>
                             <td className={table.td}><p className="text-xs tabular-nums"><span className={cn('font-medium', over && 'text-fu-negative-text')}>{usd(k.spendUsd)}</span>{k.maxBudgetUsd !== null ? <span className="text-fu-muted"> / {usd(k.maxBudgetUsd)}{k.budgetDuration ? '（' + (BUDGET_LABEL[k.budgetDuration] ?? k.budgetDuration) + '）' : ''}</span> : <span className="text-fu-muted"> / 上限なし</span>}</p>{ratio !== null && <div className="mt-1.5 h-1.5 w-28 overflow-hidden rounded-full bg-fu-selected" aria-hidden="true"><div className={cn('h-full rounded-full', over ? 'bg-fu-negative' : ratio >= 80 ? 'bg-fu-warning' : 'bg-fu-series-2')} style={{ width: ratio + '%' }} /></div>}</td>
                             <td className={cn(table.td, 'whitespace-nowrap text-xs tabular-nums')}>{k.expiresAt ? when(k.expiresAt) : '無期限'}</td>
-                            <td className={table.td}><Badge tone={k.status === 'active' ? 'green' : 'plain'}>{k.status === 'active' ? '有効' : '期限切れ'}</Badge></td>
+                            <td className={table.td}><Badge tone={k.status === 'active' ? 'green' : k.status === 'blocked' ? 'red' : 'plain'}>{k.status === 'active' ? '有効' : k.status === 'blocked' ? 'ブロック中' : '期限切れ'}</Badge></td>
                             <td className={cn(table.td, 'text-right whitespace-nowrap')}><Button size="sm" disabled={busy === 'revoke:' + k.token} onClick={() => void revokeKey(k)}><Trash2 className="size-3.5" />{busy === 'revoke:' + k.token ? '失効中…' : '失効'}</Button></td>
                           </tr>
                         );
@@ -230,6 +232,7 @@ export function AiGatewayPanel() {
                     <Badge tone={usage?.overBudget ? 'red' : 'plain'}>{usage?.periodStart ? usage.periodStart.slice(0, 10) + ' 〜 ' + usage.periodEnd.slice(0, 10) : '今月'}</Badge>
                   </div>
                   {errors.usage && <p role="alert" className="mt-3 rounded-fu-md bg-fu-negative-soft px-3 py-2 text-xs text-fu-negative-text">{errors.usage}</p>}
+                  {usage?.truncated && <p role="alert" className="mt-3 rounded-fu-md bg-fu-warning-soft px-3 py-2 text-xs leading-5 text-fu-warning-text">利用ログが上限（{(usage.logLimit ?? 2000).toLocaleString('ja-JP')}件）を超えたため、直近{(usage.logLimit ?? 2000).toLocaleString('ja-JP')}件で内訳・トークン・利用額を集計しています。リクエスト数は全件数です。</p>}
                   {usage && (
                     <>
                       <dl className="mt-3 grid grid-cols-2 gap-3 lg:grid-cols-4">

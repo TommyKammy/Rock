@@ -8,7 +8,7 @@
 
 Rock は合成データで試すための実験プロジェクトです。次は不具合ではなく、[割り切り](docs/mvp.md)として公開しています。Phase 0（2026-12-23）で下記の一部（版付き DB 移行、実行時ロール分離、テナント RLS、監査の追記専用化、本番設定ガード、バックアップ/復元）を改善しましたが、実顧客データでの限定パイロット前に残る条件は [docs/operations.md](docs/operations.md) に記載しています。
 
- - **既定の認証（`ROCK_AUTH_MODE=dev`）は仮ログイン。** ブラウザが名乗った `x-rock-user` をそのまま信じます。`ROCK_ENV=production`（または `NODE_ENV=production`）では `dev` を拒否し、`sso`・HTTPS の `ROCK_PUBLIC_URL`・明示 `ROCK_TENANT_ID`・`ROCK_APP_URL`/強固な `ROCK_APP_PASSWORD`・`ROCK_TIMELINE_CURSOR_SECRET`・OIDC/SAML のいずれかを必須にします。ローカルのデモ以外では必ずこの本番モードを使ってください。それでも下記の制限は残ります。
+ - **既定の認証（`ROCK_AUTH_MODE=dev`）は仮ログイン。** ブラウザが名乗った `x-rock-user` をそのまま信じます。`ROCK_ENV=production`（または `NODE_ENV=production`）では `dev` を拒否し、`sso`・HTTPS の `ROCK_PUBLIC_URL`・明示 `ROCK_TENANT_ID`・`ROCK_APP_URL`/強固な `ROCK_APP_PASSWORD`・`ROCK_TIMELINE_CURSOR_SECRET`・`ROCK_AI_ENCRYPTION_KEY`（16文字以上）・OIDC/SAML のいずれかを必須にします。ローカルのデモ以外では必ずこの本番モードを使ってください。それでも下記の制限は残ります。
 - **SSO / SCIM は本番硬化前。** OIDC 初回のメール一致は IdP のクレーム依存（Entra は `email_verified` 欠落を許容）、SAML の暗号化 Assertion 未対応、SSO は単一テナント、SCIM tombstone 後の同一メール再作成は 409 などです（[docs/identity.md](docs/identity.md)）。
 - **認可は障壁型。** 層① AccessKit（機能・項目）と層② SQL 可視範囲の二重化ですが、権限変更と読み取りの厳密な直列化・返却直前の再確認はありません。`custom` 値や概要集計には AccessKit の項目単位保護が及びません（[docs/access-control.md](docs/access-control.md)）。
  - **テナント分離は二重化したが、ディレクトリ表は RLS 対象外。** HTTP アプリは非所有者ロール `rock_app` で接続し、`tenant_id` を持つ業務22表には `tenant_isolation` RLS を適用します。コンテキストなしは0行、越境 INSERT/UPDATE/DELETE は拒否されます。一方、`tenant` / `sales_role` / `app_user` はログイン解決に必要なディレクトリ表として RLS 対象外で、アプリ層のテナント条件に依存します。DB への直接接続を許す権限をアプリ利用者に与えないでください。
@@ -16,6 +16,6 @@ Rock は合成データで試すための実験プロジェクトです。次は
 - **outbox は配送しない。** `outbox_event` は記録するだけで、外部通知・ワーカーは実装していません。
 - **Draflow の既定台帳はローカルの SQLite。** プロセス内 NodeHost の単一プロセス運用が前提です。本番は PostgreSQL 共有台帳の設計・検証が必要です（[vendor/draflow/README.md](vendor/draflow/README.md)）。
 - **Nobita はビルド済みファイルを同梱。** source map は除去し bare import を相対化していますが、npm の依存監査とは別管理です。実行時ネットワークや CDN は使いません。
-- `scripts/db.sh` と CI にあるデータベースのパスワードは、手元の 127.0.0.1 と CI の使い捨てサービスだけで使う固定値で、秘密ではありません。SCIM の Bearer トークン、OIDC のクライアントシークレット、SAML の秘密鍵、`ROCK_TIMELINE_CURSOR_SECRET` は本物の秘密として管理し、リポジトリやログに出さないでください。
+- `scripts/db.sh` と CI にあるデータベースのパスワードは、手元の 127.0.0.1 と CI の使い捨てサービスだけで使う固定値で、秘密ではありません。SCIM の Bearer トークン、OIDC のクライアントシークレット、SAML の秘密鍵、`ROCK_TIMELINE_CURSOR_SECRET`、`ROCK_AI_ENCRYPTION_KEY`、LiteLLMの管理者キーは本物の秘密として管理し、リポジトリやログに出さないでください。
 
 ローカル開発ではサーバーとデータベースを 127.0.0.1 の外に公開しないでください。限定パイロットでは顧客ごとに独立した環境を用意し、TLS 終端リバースプロキシの背後に置いて DB ポートを公開しない構成を前提とします（[docs/operations.md](docs/operations.md)）。対応するのは `main` の最新版だけです。残課題の全体像は [docs/oss-integration.md](docs/oss-integration.md) の第 6〜8 章にあります。

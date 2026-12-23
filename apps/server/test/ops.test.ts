@@ -17,7 +17,7 @@ const validProduction = (): RuntimeEnv => ({
   ROCK_ENV: 'production', ROCK_AUTH_MODE: 'sso', ROCK_PUBLIC_URL: 'https://rock.example.jp',
   ROCK_TENANT_ID: '11111111-1111-4111-8111-111111111111',
   ROCK_APP_URL: 'postgres://rock_app@db.internal:5432/rock_mvp', ROCK_APP_PASSWORD: 'not-the-default-password-123',
-  ROCK_TIMELINE_CURSOR_SECRET: 's'.repeat(32), ROCK_OIDC_ISSUER: 'https://idp.example.jp', ROCK_OIDC_CLIENT_ID: 'rock',
+  ROCK_TIMELINE_CURSOR_SECRET: 's'.repeat(32), ROCK_AI_ENCRYPTION_KEY: 'a'.repeat(32), ROCK_OIDC_ISSUER: 'https://idp.example.jp', ROCK_OIDC_CLIENT_ID: 'rock',
 });
 
 test('runtime config: development accepts defaults; production rejects dev auth and insecure/missing settings', () => {
@@ -27,7 +27,7 @@ test('runtime config: development accepts defaults; production rejects dev auth 
   assert.match(validateRuntimeConfig({ ROCK_ENV: 'staging' }).join('\n'), /ROCK_ENV/);
 
   const emptyProd = validateRuntimeConfig({ ROCK_ENV: 'production' }).join('\n');
-  for (const expected of ['ROCK_AUTH_MODE=sso', 'ROCK_PUBLIC_URL', 'ROCK_TENANT_ID', 'ROCK_APP_URL', 'ROCK_APP_PASSWORD', 'ROCK_TIMELINE_CURSOR_SECRET', 'OIDC']) {
+  for (const expected of ['ROCK_AUTH_MODE=sso', 'ROCK_PUBLIC_URL', 'ROCK_TENANT_ID', 'ROCK_APP_URL', 'ROCK_APP_PASSWORD', 'ROCK_TIMELINE_CURSOR_SECRET', 'ROCK_AI_ENCRYPTION_KEY', 'OIDC']) {
     assert.ok(emptyProd.includes(expected), 'missing production error: ' + expected);
   }
   const cases: [string, Partial<RuntimeEnv>, RegExp][] = [
@@ -39,6 +39,8 @@ test('runtime config: development accepts defaults; production rejects dev auth 
     ['short password', { ROCK_APP_PASSWORD: 'short' }, /ROCK_APP_PASSWORD/],
     ['insecure cookie', { ROCK_SESSION_COOKIE_SECURE: 'false' }, /ROCK_SESSION_COOKIE_SECURE/],
     ['weak cursor secret', { ROCK_TIMELINE_CURSOR_SECRET: 'short' }, /ROCK_TIMELINE_CURSOR_SECRET/],
+    ['missing ai encryption key', { ROCK_AI_ENCRYPTION_KEY: '' }, /ROCK_AI_ENCRYPTION_KEY/],
+    ['short ai encryption key', { ROCK_AI_ENCRYPTION_KEY: 'too-short' }, /ROCK_AI_ENCRYPTION_KEY/],
     ['no identity provider', { ROCK_OIDC_ISSUER: '', ROCK_OIDC_CLIENT_ID: '' }, /OIDC/],
   ];
   for (const [name, patch, pattern] of cases) {

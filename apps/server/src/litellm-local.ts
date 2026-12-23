@@ -1,7 +1,7 @@
 // Local LiteLLM-compatible Admin/OpenAI API used for local development, demos and contract tests.
 // The HTTP contract mirrors the subset of LiteLLM proxy endpoints Rock's AI gateway settings call:
 //   GET /health/liveliness, GET /model/info, GET /key/list, POST /key/generate, POST /key/delete,
-//   GET /key/info, GET /spend/logs, GET /v1/models, POST /v1/chat/completions.
+//   GET /key/info, GET /spend/logs (v1 summary default), GET /spend/logs/v2 (paginated), GET /v1/models, POST /v1/chat/completions.
 // Production can point Rock at a real LiteLLM proxy instead of this in-memory/file-backed implementation.
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -10,7 +10,7 @@ import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export type LocalModel = { id: string; model_name: string; upstream: string; inputPer1k: number; outputPer1k: number; created: number };
-export type LocalKey = { token: string; keyHash: string; keyPrefix: string; alias: string; models: string[]; maxBudgetUsd: number | null; budgetDuration: string | null; spendUsd: number; expiresAt: string | null; createdAt: string; rpmLimit: number | null; tpmLimit: number | null };
+export type LocalKey = { token: string; keyHash: string; keyPrefix: string; alias: string; models: string[]; maxBudgetUsd: number | null; budgetDuration: string | null; budgetResetAt?: string | null; spendUsd: number; expiresAt: string | null; createdAt: string; rpmLimit: number | null; tpmLimit: number | null };
 export type LocalLog = { request_id: string; api_key: string; model: string; spend: number; prompt_tokens: number; completion_tokens: number; total_tokens: number; startTime: string; endTime: string; status: string };
 export type LocalLiteLlmState = { models: LocalModel[]; keys: LocalKey[]; logs: LocalLog[] };
 
@@ -25,6 +25,20 @@ const DEFAULT_MODELS: LocalModel[] = [
   { id: 'model-rock-embedding', model_name: 'rock-embedding', upstream: 'local/mock-embedding', inputPer1k: 0.0001, outputPer1k: 0, created: 1760000000 },
 ];
 const MODEL_ALLOWED_DURATIONS = new Set(['1d', '7d', '30d', '90d', '1mo']);
+function durationMs(duration: string): number {
+  if (duration === '1mo') return 30 * 86400000;
+  const m = /^(\d+)d$/.exec(duration); if (m) return Number(m[1]) * 86400000;
+  return 30 * 86400000;
+}
+/** Resets a key's spend when its budget period rolls over; returns true when spend changed. */
+function rollBudgetWindow(k: LocalKey): boolean {
+  if (!k.budgetDuration) return false;
+  const duration = durationMs(k.budgetDuration);
+  if (!k.budgetResetAt) k.budgetResetAt = new Date(Date.parse(k.createdAt) + duration).toISOString();
+  let changed = false;
+  while (k.budgetResetAt && Date.parse(k.budgetResetAt) <= Date.now()) { k.spendUsd = 0; k.budgetResetAt = new Date(Date.parse(k.budgetResetAt) + duration).toISOString(); changed = true; }
+  return changed;
+}
 
 function seededDemoState(): LocalLiteLlmState {
   const now = Date.now();
@@ -38,7 +52,7 @@ function seededDemoState(): LocalLiteLlmState {
   const spend = round(logs.reduce((a, l) => a + l.spend, 0));
   return {
     models: DEFAULT_MODELS.map((m) => ({ ...m })),
-    keys: [{ token: 'tok_demo_app', keyHash: sha256(rawKey), keyPrefix: '0001', alias: 'デモアプリ', models: [], maxBudgetUsd: 25, budgetDuration: '1mo', spendUsd: spend, expiresAt: null, createdAt: new Date(now - 10 * day).toISOString(), rpmLimit: null, tpmLimit: null }],
+    keys: [{ token: 'tok_demo_app', keyHash: sha256(rawKey), keyPrefix: '0001', alias: 'デモアプリ', models: [], maxBudgetUsd: 25, budgetDuration: '1mo', budgetResetAt: new Date(now + 20 * day).toISOString(), spendUsd: spend, expiresAt: null, createdAt: new Date(now - 10 * day).toISOString(), rpmLimit: null, tpmLimit: null }],
     logs,
   };
 }
@@ -79,7 +93,7 @@ function authToken(req: IncomingMessage): string {
 }
 
 function keyObject(k: LocalKey) {
-  return { token: k.token, key_name: k.alias, key_alias: k.alias, key_prefix: k.keyPrefix, models: k.models.length ? k.models : null, spend: round(k.spendUsd), max_budget: k.maxBudgetUsd, budget_duration: k.budgetDuration, expires: k.expiresAt, created_at: k.createdAt, updated_at: k.createdAt, rpm_limit: k.rpmLimit, tpm_limit: k.tpmLimit, user_id: null, metadata: { alias: k.alias } };
+  return { token: k.token, key_name: 'sk-...' + k.keyPrefix, key_alias: k.alias, models: k.models.length ? k.models : null, spend: round(k.spendUsd), max_budget: k.maxBudgetUsd, budget_duration: k.budgetDuration, expires: k.expiresAt, created_at: k.createdAt, updated_at: k.createdAt, rpm_limit: k.rpmLimit, tpm_limit: k.tpmLimit, blocked: false, user_id: null, metadata: { alias: k.alias } };
 }
 
 export function createLocalLiteLlmHandler(options: LocalLiteLlmOptions & { state?: LocalLiteLlmState } = {}) {
@@ -104,6 +118,7 @@ export function createLocalLiteLlmHandler(options: LocalLiteLlmOptions & { state
     return state.keys.find((k) => k.keyHash === sha256(raw)) ?? null;
   };
   const pageParams = (url: URL) => { const page = Math.max(1, Number.parseInt(url.searchParams.get('page') ?? '1', 10) || 1); const size = Math.min(100, Math.max(1, Number.parseInt(url.searchParams.get('size') ?? '100', 10) || 100)); return { page, size }; };
+  const rateWindows = new Map<string, { requests: number[]; tokens: { at: number; tokens: number }[] }>();
 
   return async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
@@ -117,18 +132,52 @@ export function createLocalLiteLlmHandler(options: LocalLiteLlmOptions & { state
         requireAdmin(req);
         sendJson(res, 200, { data: state.models.map((m) => ({ model_name: m.model_name, litellm_params: { model: m.upstream }, model_info: { id: m.id, db_model: true } })) }); return;
       }
-      if (path === '/spend/logs' && method === 'GET') {
+      if ((path === '/spend/logs' || path === '/spend/logs/v2') && method === 'GET') {
         requireAdmin(req);
-        const start = url.searchParams.get('start_date'); const end = url.searchParams.get('end_date'); const apiKey = url.searchParams.get('api_key');
-        const rows = state.logs.filter((l) => {
-          const day = l.startTime.slice(0, 10);
-          if (start && day < start) return false; if (end && day > end) return false; if (apiKey && l.api_key !== apiKey) return false; return true;
-        }).sort((a, b) => b.startTime.localeCompare(a.startTime));
+        const apiKey = url.searchParams.get('api_key');
+        const rawStart = url.searchParams.get('start_date'); const rawEnd = url.searchParams.get('end_date');
+        // v2 accepts 'YYYY-MM-DD' or 'YYYY-MM-DD HH:MM:SS' (UTC, inclusive). v1 uses UTC calendar days.
+        const parseUtc = (raw: string, isV2: boolean): number => {
+          const value = raw.trim(); let m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+          if (m) return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 0, 0, 0);
+          m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})$/.exec(value);
+          if (m && isV2) return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
+          throw new LocalHttpError(400, 'Invalid date format: expected YYYY-MM-DD' + (isV2 ? ' or YYYY-MM-DD HH:MM:SS' : ''));
+        };
+        if (path === '/spend/logs/v2') {
+          if (!rawStart || !rawEnd) throw new LocalHttpError(400, 'Start date and end date are required');
+          const startMs = parseUtc(rawStart, true); const endMs = parseUtc(rawEnd, true);
+          const page = Math.max(1, Number.parseInt(url.searchParams.get('page') ?? '1', 10) || 1);
+          const pageSizeRaw = Number.parseInt(url.searchParams.get('page_size') ?? '50', 10) || 50; const pageSize = Math.min(1000, Math.max(1, pageSizeRaw));
+          const rows = state.logs.filter((l) => { const t = Date.parse(l.startTime); if (t < startMs || t > endMs) return false; if (apiKey && l.api_key !== apiKey && l.api_key !== sha256(apiKey)) return false; return true; }).sort((a, b) => b.startTime.localeCompare(a.startTime));
+          const total = rows.length; const totalPages = Math.ceil(total / pageSize); const data = rows.slice((page - 1) * pageSize, page * pageSize);
+          sendJson(res, 200, { data, total, page, page_size: pageSize, total_pages: totalPages, total_is_capped: false }); return;
+        }
+        // Legacy v1 endpoint. With start_date + end_date it summarizes by UTC day by default (like LiteLLM); summarize=false returns individual rows.
+        const summarize = url.searchParams.get('summarize') !== 'false';
+        if (rawStart && rawEnd && summarize) {
+          const startDayMs = parseUtc(rawStart, false); const endDayMs = parseUtc(rawEnd, false) + 86400000 - 1;
+          const byDay = new Map<string, { spend: number; models: Record<string, number>; keys: Record<string, number> }>();
+          for (const l of state.logs) {
+            const t = Date.parse(l.startTime); if (t < startDayMs || t > endDayMs) continue; if (apiKey && l.api_key !== apiKey && l.api_key !== sha256(apiKey)) continue;
+            const day = new Date(t).toISOString().slice(0, 10); const bucket = byDay.get(day) ?? { spend: 0, models: {}, keys: {} };
+            bucket.spend = round(bucket.spend + l.spend); bucket.models[l.model] = round((bucket.models[l.model] ?? 0) + l.spend); bucket.keys[l.api_key] = round((bucket.keys[l.api_key] ?? 0) + l.spend); byDay.set(day, bucket);
+          }
+          const out: Record<string, unknown>[] = [];
+          for (let t = startDayMs; t <= endDayMs; t += 86400000) { const day = new Date(t).toISOString().slice(0, 10); const b = byDay.get(day); if (b) out.push({ ...b.keys, startTime: day, spend: b.spend, users: {}, models: b.models }); }
+          // LiteLLM pads trailing zero days after the last active day; mimic that without padding days before the first active day.
+          if (out.length === 0) sendJson(res, 200, []);
+          else { let cursor = Date.parse(String(out[out.length - 1].startTime)) + 86400000; const padded = [...out]; while (cursor <= endDayMs) { padded.push({ startTime: new Date(cursor).toISOString().slice(0, 10), spend: 0, users: {}, models: {} }); cursor += 86400000; } sendJson(res, 200, padded); }
+          return;
+        }
+        const startMs = rawStart ? parseUtc(rawStart, false) : null; const endDayMs = rawEnd ? parseUtc(rawEnd, false) + 86400000 - 1 : null; const endAtMs = rawEnd && /[ T]d{2}:/.test(rawEnd) ? parseUtc(rawEnd, true) : endDayMs;
+        const rows = state.logs.filter((l) => { const t = Date.parse(l.startTime); if (startMs !== null && t < startMs) return false; if (endAtMs !== null && t > endAtMs) return false; if (apiKey && l.api_key !== apiKey && l.api_key !== sha256(apiKey)) return false; return true; }).sort((a, b) => b.startTime.localeCompare(a.startTime));
         sendJson(res, 200, rows); return;
       }
       if (path === '/key/list' && method === 'GET') {
         requireAdmin(req);
         const { page, size } = pageParams(url); const full = url.searchParams.get('return_full_object') === 'true';
+        { let rolled = false; for (const k of state.keys) { if (rollBudgetWindow(k)) rolled = true; } if (rolled) persist(); }
         const sorted = [...state.keys].sort((a, b) => b.createdAt.localeCompare(a.createdAt)); const slice = sorted.slice((page - 1) * size, page * size);
         sendJson(res, 200, { keys: full ? slice.map(keyObject) : slice.map((k) => k.token), total_count: sorted.length, current_page: page, total_pages: Math.max(1, Math.ceil(sorted.length / size)) }); return;
       }
@@ -136,6 +185,7 @@ export function createLocalLiteLlmHandler(options: LocalLiteLlmOptions & { state
         requireAdmin(req);
         const raw = url.searchParams.get('key') ?? ''; const k = state.keys.find((x) => x.token === raw || x.keyHash === sha256(raw));
         if (!k) throw new LocalHttpError(404, 'Key not found', 'not_found');
+        if (rollBudgetWindow(k)) persist();
         sendJson(res, 200, { key_info: keyObject(k) }); return;
       }
       if (path === '/key/generate' && method === 'POST') {
@@ -145,6 +195,7 @@ export function createLocalLiteLlmHandler(options: LocalLiteLlmOptions & { state
         const aliasRaw = body.key_alias ?? body.key_name ?? (body.metadata as Record<string, unknown> | undefined)?.alias;
         const alias = typeof aliasRaw === 'string' ? aliasRaw.trim() : '';
         if (!alias || alias.length > 60) throw new LocalHttpError(422, 'key_alias is required (1-60 characters)');
+        if (state.keys.some((k) => k.alias === alias)) throw new LocalHttpError(400, 'Key with alias ' + alias + ' already exists', 'invalid_request_error');
         let models: string[] = [];
         if (body.models !== undefined && body.models !== null) {
           if (!Array.isArray(body.models) || body.models.some((m) => typeof m !== 'string')) throw new LocalHttpError(422, 'models must be an array of model names');
@@ -152,7 +203,7 @@ export function createLocalLiteLlmHandler(options: LocalLiteLlmOptions & { state
           if (models.some((m) => !known.has(m))) throw new LocalHttpError(422, 'Unknown model in key request');
         }
         let maxBudget: number | null = null;
-        if (body.max_budget !== undefined && body.max_budget !== null) { if (typeof body.max_budget !== 'number' || !Number.isFinite(body.max_budget) || body.max_budget < 0 || body.max_budget > 1_000_000) throw new LocalHttpError(422, 'max_budget must be between 0 and 1000000'); maxBudget = round(body.max_budget, 4); }
+        if (body.max_budget !== undefined && body.max_budget !== null) { if (typeof body.max_budget !== 'number' || !Number.isFinite(body.max_budget) || body.max_budget < 0 || body.max_budget > 1_000_000) throw new LocalHttpError(422, 'max_budget must be between 0 and 1000000'); if (body.max_budget > 0 && body.max_budget < 0.000001) throw new LocalHttpError(422, 'max_budget must be at least 0.000001'); maxBudget = round(body.max_budget, 6); }
         let budgetDuration: string | null = null;
         if (body.budget_duration !== undefined && body.budget_duration !== null) { if (typeof body.budget_duration !== 'string' || !MODEL_ALLOWED_DURATIONS.has(body.budget_duration)) throw new LocalHttpError(422, 'Unsupported budget_duration'); budgetDuration = body.budget_duration; }
         let expiresAt: string | null = null;
@@ -165,7 +216,7 @@ export function createLocalLiteLlmHandler(options: LocalLiteLlmOptions & { state
         const intOrNull = (v: unknown, label: string): number | null => { if (v === undefined || v === null) return null; if (typeof v !== 'number' || !Number.isInteger(v) || v < 1 || v > 1_000_000_000) throw new LocalHttpError(422, label + ' must be a positive integer'); return v; };
         const rpmLimit = intOrNull(body.rpm_limit, 'rpm_limit'); const tpmLimit = intOrNull(body.tpm_limit, 'tpm_limit');
         const rawKey = 'sk-local-' + randomBytes(18).toString('hex'); const token = 'tok_' + randomBytes(8).toString('hex'); const createdAt = nowIso();
-        const record: LocalKey = { token, keyHash: sha256(rawKey), keyPrefix: rawKey.slice(-4), alias, models, maxBudgetUsd: maxBudget, budgetDuration, spendUsd: 0, expiresAt, createdAt, rpmLimit, tpmLimit };
+        const record: LocalKey = { token, keyHash: sha256(rawKey), keyPrefix: rawKey.slice(-4), alias, models, maxBudgetUsd: maxBudget, budgetDuration, budgetResetAt: budgetDuration ? new Date(Date.now() + durationMs(budgetDuration)).toISOString() : null, spendUsd: 0, expiresAt, createdAt, rpmLimit, tpmLimit };
         state.keys.push(record); persist();
         sendJson(res, 200, { key: rawKey, token, key_alias: alias, key_name: alias, models: models.length ? models : null, max_budget: maxBudget, budget_duration: budgetDuration, expires: expiresAt, created_at: createdAt, rpm_limit: rpmLimit, tpm_limit: tpmLimit }); return;
       }
@@ -175,6 +226,7 @@ export function createLocalLiteLlmHandler(options: LocalLiteLlmOptions & { state
         if (!Array.isArray(body.keys) || body.keys.length === 0 || body.keys.some((k) => typeof k !== 'string' || !k.trim())) throw new LocalHttpError(422, 'keys must be a non-empty array of key tokens');
         const wanted = body.keys as string[]; const removedTokens: string[] = [];
         state.keys = state.keys.filter((k) => { const hit = wanted.includes(k.token) || wanted.includes(k.keyHash) || wanted.some((w) => sha256(w) === k.keyHash); if (hit) removedTokens.push(k.token); return !hit; });
+        if (removedTokens.length === 0) throw new LocalHttpError(404, 'Key not found', 'not_found');
         persist(); sendJson(res, 200, { message: 'Keys deleted successfully', deleted_count: removedTokens.length, deleted_keys: removedTokens }); return;
       }
       if (path === '/v1/models' && method === 'GET') {
@@ -186,6 +238,7 @@ export function createLocalLiteLlmHandler(options: LocalLiteLlmOptions & { state
       if (path === '/v1/chat/completions' && method === 'POST') {
         const admin = isAdmin(req); const key = admin ? null : findVirtualKey(req); if (!admin && !key) throw new LocalHttpError(401, 'Authentication Error: invalid API key', 'authentication_error');
         if (key?.expiresAt && Date.parse(key.expiresAt) <= Date.now()) throw new LocalHttpError(401, 'This key has expired', 'authentication_error');
+        if (key && rollBudgetWindow(key)) persist();
         const body = (await readBody(req)) as Record<string, unknown>;
         const modelName = typeof body.model === 'string' ? body.model : ''; const model = state.models.find((m) => m.model_name === modelName);
         if (!model) throw new LocalHttpError(400, 'Unknown model: ' + modelName);
@@ -197,8 +250,15 @@ export function createLocalLiteLlmHandler(options: LocalLiteLlmOptions & { state
         const completionTokens = Math.max(1, Math.ceil(answer.length / 2));
         const spend = round((promptTokens / 1000) * model.inputPer1k + (completionTokens / 1000) * model.outputPer1k, 6);
         if (key && key.maxBudgetUsd !== null && key.spendUsd + spend > key.maxBudgetUsd + 1e-9) throw new LocalHttpError(429, 'Budget exceeded for key ' + key.alias, 'budget_exceeded');
+        let window: { requests: number[]; tokens: { at: number; tokens: number }[] } | null = null;
+        if (key) {
+          const nowMs = Date.now(); const current = rateWindows.get(key.token) ?? { requests: [], tokens: [] }; current.requests = current.requests.filter((t) => t > nowMs - 60000); current.tokens = current.tokens.filter((e) => e.at > nowMs - 60000); window = current; rateWindows.set(key.token, current);
+          if (key.rpmLimit !== null && current.requests.length >= key.rpmLimit) throw new LocalHttpError(429, 'Rate limit exceeded: max ' + key.rpmLimit + ' requests per minute', 'rate_limit_error');
+          const usedTokens = current.tokens.reduce((a, e) => a + e.tokens, 0);
+          if (key.tpmLimit !== null && usedTokens + promptTokens + completionTokens > key.tpmLimit) throw new LocalHttpError(429, 'Rate limit exceeded: max ' + key.tpmLimit + ' tokens per minute', 'rate_limit_error');
+        }
         const started = nowIso(); const requestId = 'chatcmpl-' + randomUUID(); const finished = nowIso();
-        if (key) key.spendUsd = round(key.spendUsd + spend);
+        if (key) { key.spendUsd = round(key.spendUsd + spend); if (window) { const nowMs = Date.now(); window.requests.push(nowMs); window.tokens.push({ at: nowMs, tokens: promptTokens + completionTokens }); } }
         state.logs.push({ request_id: requestId, api_key: key?.token ?? 'admin', model: modelName, spend, prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: promptTokens + completionTokens, startTime: started, endTime: finished, status: 'success' }); persist();
         sendJson(res, 200, { id: requestId, object: 'chat.completion', created: Math.floor(Date.now() / 1000), model: modelName, choices: [{ index: 0, message: { role: 'assistant', content: answer }, finish_reason: 'stop' }], usage: { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: promptTokens + completionTokens } }); return;
       }
@@ -211,7 +271,7 @@ export function createLocalLiteLlmHandler(options: LocalLiteLlmOptions & { state
 }
 
 /** Starts the local compatible API on a loopback port. Pass port 0 in tests to pick an ephemeral port. */
-export function startLocalLiteLlmServer(options: LocalLiteLlmOptions & { port?: number; host?: string } = {}): Promise<StartedLocalLiteLlm> {
+export function startLocalLiteLlmServer(options: LocalLiteLlmOptions & { port?: number; host?: string; state?: LocalLiteLlmState } = {}): Promise<StartedLocalLiteLlm> {
   const adminKey = options.adminKey ?? LOCAL_DEFAULT_ADMIN_KEY;
   const handler = createLocalLiteLlmHandler({ ...options, adminKey });
   const server = createServer((req, res) => { void handler(req, res); });

@@ -39,6 +39,8 @@ export function validateRuntimeConfig(env: RuntimeEnv = process.env): string[] {
   if ((env.ROCK_SESSION_COOKIE_SECURE ?? '').trim().toLowerCase() === 'false') errors.push('本番構成では ROCK_SESSION_COOKIE_SECURE=false を使用できません。');
   const cursorSecret = env.ROCK_TIMELINE_CURSOR_SECRET ?? '';
   if (cursorSecret.length < 32) errors.push('本番構成では ROCK_TIMELINE_CURSOR_SECRET に32文字以上の秘密値を設定してください。');
+  const aiEncryptionKey = env.ROCK_AI_ENCRYPTION_KEY ?? '';
+  if (aiEncryptionKey.trim().length < 16) errors.push('本番構成では ROCK_AI_ENCRYPTION_KEY に16文字以上の秘密値を設定してください（AIゲートウェイの管理者キー暗号化に使用）。');
   const oidcConfigured = Boolean(env.ROCK_OIDC_ISSUER?.trim() && env.ROCK_OIDC_CLIENT_ID?.trim());
   const samlConfigured = Boolean(env.ROCK_SAML_ENTRY_POINT?.trim() && env.ROCK_SAML_IDP_ISSUER?.trim() && (env.ROCK_SAML_IDP_CERT?.trim() || env.ROCK_SAML_IDP_CERT_FILE?.trim()));
   if (!oidcConfigured && !samlConfigured) errors.push('本番構成では OIDC（ROCK_OIDC_ISSUER / ROCK_OIDC_CLIENT_ID）または SAML のいずれかを設定してください。');

@@ -12,7 +12,7 @@ const PAGE_WIDGETS: Record<string, string[]> = {
 export type DashboardWidgetLayout = { id: string; x: number; y: number; w: number; h: number };
 
 function pageWidgets(page: string): string[] {
-  const widgets = PAGE_WIDGETS[page];
+  const widgets = Object.prototype.hasOwnProperty.call(PAGE_WIDGETS, page) ? PAGE_WIDGETS[page] : undefined;
   if (!widgets) throw new HttpError(404, 'ダッシュボードが見つかりません。');
   return widgets;
 }
@@ -56,6 +56,8 @@ export function mountDashboards(app: Hono<AppEnv>, db: Db): void {
     if (typeof b.version !== 'number' || !Number.isInteger(b.version) || b.version < 0) throw new HttpError(422, 'versionが正しくありません。');
     const layout = validateLayout(page, b.layout); const expected = b.version;
     const saved = await db.write(async (q) => {
+      // Serialize saves per dashboard even before the first row exists, so concurrent initial saves cannot both pass version=0.
+      await q('select pg_advisory_xact_lock(hashtext($1))', ['dashboard_layout:' + ctx.tenantId + ':' + ctx.userId + ':' + page]);
       const cur = (await q('select version from rock.dashboard_layout where tenant_id = $1 and user_id = $2 and page = $3 for update', [ctx.tenantId, ctx.userId, page])).rows[0];
       const currentVersion = cur?.version ?? 0;
       if (currentVersion !== expected) throw new HttpError(409, 'レイアウトがほかの画面で更新されました。最新のレイアウトを読み直してください。');

@@ -172,6 +172,12 @@ test('duplicate detection and transactional account merge moves contacts, deals,
   assert.equal(lResult.status, 200, JSON.stringify(lResult.body)); assert.equal(lResult.body.counts.tasks, 0);
   assert.notEqual((await one("select archived_at from rock.lead where id=$1", [lead2]))?.archived_at, null);
   assert.equal((await one("select count(*)::int as n from rock.audit_event where action in ('account.merge','contact.merge','lead.merge') and outcome='success'"))?.n, 3);
+  // Merged duplicates stay archived for history but cannot be restored as live records.
+  for (const [entity, table, id] of [['accounts', 'account', dup1], ['contacts', 'contact', contact2], ['leads', 'lead', lead2]] as const) {
+    const archivedRow = await one('select version from rock.' + table + ' where id=$1', [id]);
+    const refused = await call(USER.east, 'POST', '/' + entity + '/' + id + '/restore', { version: archivedRow.version });
+    assert.equal(refused.status, 409, entity + ' merged duplicate restore should be refused'); assert.match(refused.body.error, /統合済み/);
+  }
   // A manager cannot merge a contact outside their visible team (west rep's contact).
   const westContact = await one("select id from rock.contact where tenant_id=$1 and owner_id=$2 and archived_at is null limit 1", [TENANT, USER.koyanagi]);
   if (westContact) assert.equal((await call(USER.east, 'POST', '/duplicates/merge', { entity: 'contact', primaryId: contact, duplicateIds: [westContact.id] })).status, 404);

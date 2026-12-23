@@ -3,25 +3,27 @@ import type { Hono } from 'hono';
 import type { Db } from '@rock/db';
 import type { AppEnv } from '../env.ts';
 import { type Ctx, HttpError, assertAdmin } from '../access.ts';
-import { recordAudit, recordDenied } from '../audit.ts';
+import { recordAudit, recordDenied, type AuditEntry } from '../audit.ts';
 import { readJson } from '../http.ts';
 import { only } from '../validation.ts';
+import { isProduction } from '../runtime-config.ts';
 
 // Admin-only LiteLLM gateway settings. Rock stores only the tenant's gateway URL, encrypted admin key and optional
 // monthly budget; models, virtual keys and spend logs live in LiteLLM (or the bundled local compatible API).
-const REMOTE_TIMEOUT_MS = 8_000;
+const DEFAULT_REMOTE_TIMEOUT_MS = 8_000;
+const remoteTimeoutMs = (): number => { const raw = Number(process.env.ROCK_AI_REMOTE_TIMEOUT_MS); return Number.isFinite(raw) && raw >= 100 && raw <= 30_000 ? raw : DEFAULT_REMOTE_TIMEOUT_MS; };
 const MAX_REMOTE_BYTES = 2_000_000;
 const KEY_DURATIONS = new Set(['1d', '7d', '30d', '90d', '1mo']);
 type SettingsRow = { tenant_id: string; base_url: string; admin_key_cipher: string | null; admin_key_last4: string | null; monthly_budget_usd: string | number | null; updated_at: string; updated_by: string | null; updated_by_name?: string | null };
 type GatewayConfig = { baseUrl: string; adminKey: string | null; monthlyBudgetUsd: number | null };
 type ModelRow = { id: string; name: string; providerModel: string; provider: string };
-type KeyRow = { token: string; alias: string; keyPrefix: string; models: string[]; spendUsd: number; maxBudgetUsd: number | null; budgetDuration: string | null; expiresAt: string | null; createdAt: string | null; rpmLimit: number | null; tpmLimit: number | null; status: 'active' | 'expired' };
+type KeyRow = { token: string; alias: string; keyPrefix: string; models: string[]; spendUsd: number; maxBudgetUsd: number | null; budgetDuration: string | null; expiresAt: string | null; createdAt: string | null; rpmLimit: number | null; tpmLimit: number | null; status: 'active' | 'expired' | 'blocked' };
 type UsageLogRow = { id: string; createdAt: string; model: string; keyToken: string; keyAlias: string; spendUsd: number; promptTokens: number; completionTokens: number; tokens: number };
 
 const round = (n: number, digits = 6) => { const p = 10 ** digits; return Math.round((n + Number.EPSILON) * p) / p; };
 const numberOr0 = (v: unknown) => { const n = typeof v === 'number' ? v : Number(v); return Number.isFinite(n) ? n : 0; };
 const optionalNumber = (v: unknown): number | null => { if (v === null || v === undefined) return null; const n = typeof v === 'number' ? v : Number(v); return Number.isFinite(n) ? n : null; };
-const isoOrNull = (v: unknown): string | null => { if (v === null || v === undefined || v === '') return null; if (typeof v === 'number' && Number.isFinite(v)) return new Date(v > 1e12 ? v : v * 1000).toISOString(); if (typeof v !== 'string') return null; const t = Date.parse(v); return Number.isNaN(t) ? null : new Date(t).toISOString(); };
+const isoOrNull = (v: unknown): string | null => { if (v === null || v === undefined || v === '') return null; if (typeof v === 'number' && Number.isFinite(v)) return new Date(v > 1e12 ? v : v * 1000).toISOString(); if (typeof v !== 'string') return null; const raw = v.trim(); const naive = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/u.test(raw); const t = naive ? Date.parse(raw.replace(' ', 'T') + 'Z') : Date.parse(raw); return Number.isNaN(t) ? null : new Date(t).toISOString(); };
 
 function encryptionKey(): Buffer {
   const raw = process.env.ROCK_AI_ENCRYPTION_KEY?.trim();
@@ -29,7 +31,7 @@ function encryptionKey(): Buffer {
     if (raw.length < 16) throw new HttpError(503, 'ROCK_AI_ENCRYPTION_KEY は16文字以上にしてください。');
     return scryptSync(raw, 'rock-ai-gateway-v1', 32);
   }
-  if (process.env.NODE_ENV === 'production') throw new HttpError(503, 'AIゲートウェイの暗号化キー（ROCK_AI_ENCRYPTION_KEY）が設定されていません。');
+  if (isProduction()) throw new HttpError(503, 'AIゲートウェイの暗号化キー（ROCK_AI_ENCRYPTION_KEY）が設定されていません。');
   return scryptSync('rock-local-development-ai-key', 'rock-ai-gateway-v1', 32);
 }
 function encryptSecret(plain: string): string {
@@ -43,9 +45,30 @@ function decryptSecret(blob: string): string {
     const decipher = createDecipheriv('aes-256-gcm', encryptionKey(), Buffer.from(iv, 'base64url'));
     decipher.setAuthTag(Buffer.from(tag, 'base64url'));
     return Buffer.concat([decipher.update(Buffer.from(ct, 'base64url')), decipher.final()]).toString('utf8');
-  } catch { throw new HttpError(500, '保存された管理者キーを復号できませんでした。暗号化キーの設定を確認してください。'); }
+  } catch (e) { if (e instanceof HttpError) throw e; throw new HttpError(500, '保存された管理者キーを復号できませんでした。暗号化キーの設定を確認してください。'); }
 }
 
+function isLoopbackHostname(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  return h === 'localhost' || h === '::1' || /^127\.(\d{1,3}\.){2}\d{1,3}$/.test(h);
+}
+function isPrivateHostname(hostname: string): boolean {
+  let h = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (h.startsWith('::ffff:')) h = h.slice(7);
+  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) return true;
+  if (h === '::1' || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80')) return true;
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (!m) return false;
+  const [a, b] = [Number(m[1]), Number(m[2])];
+  return a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+function gatewayAllowedHosts(): string[] {
+  return (process.env.ROCK_AI_ALLOWED_HOSTS ?? '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
+}
+function gatewayHostAllowlisted(parsed: URL): boolean {
+  const host = parsed.host.toLowerCase(); const hostname = parsed.hostname.toLowerCase(); const bare = hostname.replace(/^\[|\]$/g, '');
+  return gatewayAllowedHosts().some((entry) => { const clean = entry.replace(/^\[|\]$/g, ''); return clean === host || clean === hostname || clean === bare; });
+}
 function normalizeBaseUrl(raw: unknown): string {
   if (typeof raw !== 'string') throw new HttpError(422, 'LiteLLMのベースURLを入力してください。');
   const trimmed = raw.trim();
@@ -55,6 +78,8 @@ function normalizeBaseUrl(raw: unknown): string {
   if (parsed.username || parsed.password) throw new HttpError(422, 'LiteLLMのベースURLにユーザー情報を含めないでください。');
   if (parsed.search || parsed.hash) throw new HttpError(422, 'LiteLLMのベースURLにクエリやフラグメントを含めないでください。');
   if (!parsed.hostname) throw new HttpError(422, 'LiteLLMのベースURLのホスト名が正しくありません。');
+  if (parsed.protocol === 'http:' && !isLoopbackHostname(parsed.hostname)) throw new HttpError(422, 'LiteLLMのベースURLで http:// を使えるのは localhost / 127.0.0.1 / ::1 のみです。その他のホストは https:// で指定してください。');
+  if (isProduction() && isPrivateHostname(parsed.hostname) && !gatewayHostAllowlisted(parsed)) throw new HttpError(422, '本番構成では内部ホストのAIゲートウェイに接続できません。ROCK_AI_ALLOWED_HOSTS に接続先ホストを明示してください。');
   return trimmed.replace(/\/+$/, '');
 }
 function parseBudget(raw: unknown): number | null {
@@ -78,32 +103,54 @@ function settingsView(row: SettingsRow) {
   return { baseUrl: row.base_url, hasAdminKey: Boolean(row.admin_key_cipher), adminKeyLast4: row.admin_key_last4, monthlyBudgetUsd: row.monthly_budget_usd === null ? null : Number(row.monthly_budget_usd), updatedAt: row.updated_at, updatedBy: row.updated_by_name ?? null };
 }
 
-async function readConfig(db: Db, ctx: Ctx): Promise<{ row: SettingsRow | null; config: GatewayConfig | null }> {
+async function readConfig(db: Db, ctx: Ctx): Promise<{ row: SettingsRow | null; config: GatewayConfig | null; adminKeyError: string | null }> {
   return db.read(async (q) => {
     const row = (await q('select s.*, u.name as updated_by_name from rock.ai_gateway_settings s left join rock.app_user u on u.id = s.updated_by where s.tenant_id = $1', [ctx.tenantId])).rows[0] as SettingsRow | undefined;
-    if (!row) return { row: null, config: null };
-    return { row, config: { baseUrl: row.base_url, adminKey: row.admin_key_cipher ? decryptSecret(row.admin_key_cipher) : null, monthlyBudgetUsd: row.monthly_budget_usd === null ? null : Number(row.monthly_budget_usd) } };
+    if (!row) return { row: null, config: null, adminKeyError: null };
+    let adminKey: string | null = null; let adminKeyError: string | null = null;
+    if (row.admin_key_cipher) {
+      try { adminKey = decryptSecret(row.admin_key_cipher); }
+      catch (e) { adminKeyError = e instanceof Error ? e.message : '保存された管理者キーを復号できませんでした。管理者キーを再入力してください。'; }
+    }
+    const config: GatewayConfig = { baseUrl: row.base_url, adminKey, monthlyBudgetUsd: row.monthly_budget_usd === null ? null : Number(row.monthly_budget_usd) };
+    return { row, config, adminKeyError };
   });
+}
+
+/** Reads a fetch response body up to maxBytes without buffering an unbounded upstream response. */
+async function readTextLimited(res: Response, maxBytes: number): Promise<string> {
+  if (!res.body) { const text = await res.text(); if (Buffer.byteLength(text, 'utf8') > maxBytes) throw new HttpError(502, 'LiteLLMの応答が大きすぎます。'); return text; }
+  const reader = res.body.getReader(); const chunks: Uint8Array[] = []; let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read(); if (done) break; if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) { await reader.cancel().catch(() => undefined); throw new HttpError(502, 'LiteLLMの応答が大きすぎます。'); }
+      chunks.push(value);
+    }
+  } finally { try { reader.releaseLock(); } catch { /* already released */ } }
+  return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf8');
 }
 
 async function remoteFetch<T = unknown>(config: GatewayConfig, method: string, path: string, body?: unknown): Promise<T> {
   if (!config.adminKey) throw new HttpError(409, 'LiteLLMの管理者キーが設定されていません。');
-  const ac = new AbortController(); const timer = setTimeout(() => ac.abort(), REMOTE_TIMEOUT_MS);
+  const ac = new AbortController(); const timer = setTimeout(() => ac.abort(), remoteTimeoutMs());
   try {
     const res = await fetch(config.baseUrl + path, {
       method, redirect: 'manual', signal: ac.signal,
       headers: { authorization: 'Bearer ' + config.adminKey, accept: 'application/json', ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
-    const text = await res.text();
-    if (text.length > MAX_REMOTE_BYTES) throw new HttpError(502, 'LiteLLMの応答が大きすぎます。');
-    if (res.status >= 300 && res.status < 400) throw new HttpError(502, 'LiteLLMがリダイレクトを返しました。接続先URLを確認してください。');
+    if (res.status >= 300 && res.status < 400) { await res.body?.cancel().catch(() => undefined); throw new HttpError(502, 'LiteLLMがリダイレクトを返しました。接続先URLを確認してください。'); }
     if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
       if (res.status === 401 || res.status === 403) throw new HttpError(502, 'LiteLLMの認証に失敗しました。管理者キーを確認してください。');
-      if (res.status === 404) throw new HttpError(404, 'LiteLLMのAPIエンドポイントが見つかりません。接続先URLを確認してください。');
+      if (res.status === 404) throw new HttpError(404, 'LiteLLMのAPIエンドポイントまたは対象リソースが見つかりません。接続先URLと対象を確認してください。');
       if (res.status === 429) throw new HttpError(429, 'LiteLLMのレート制限または予算上限に達しました。');
+      if (res.status === 400 || res.status === 409 || res.status === 422) throw new HttpError(422, 'LiteLLMがリクエストを拒否しました（HTTP ' + res.status + '）。入力内容やキー名の重複を確認してください。');
       throw new HttpError(502, 'LiteLLMがエラーを返しました（HTTP ' + res.status + '）。');
     }
+    const text = await readTextLimited(res, MAX_REMOTE_BYTES);
     try { return (text ? JSON.parse(text) : {}) as T; } catch { throw new HttpError(502, 'LiteLLMの応答を読み取れませんでした。'); }
   } catch (e) {
     if (e instanceof HttpError) throw e;
@@ -137,39 +184,74 @@ async function loadModels(config: GatewayConfig): Promise<ModelRow[]> {
   return out;
 }
 
+const KEY_PAGE_SIZE = 100;
+const MAX_KEY_PAGES = 20; // up to 2,000 keys
+
+function normalizeKey(k: Record<string, any>, fallbackToken: string): KeyRow | null {
+  const token = typeof k.token === 'string' ? k.token : typeof k.key_hash === 'string' ? k.key_hash : fallbackToken;
+  if (!token) return null;
+  const expiresAt = isoOrNull(k.expires ?? k.expires_at);
+  const models = Array.isArray(k.models) ? k.models.filter((x: unknown): x is string => typeof x === 'string') : [];
+  const alias = typeof k.key_alias === 'string' && k.key_alias ? k.key_alias : typeof k.metadata?.alias === 'string' ? k.metadata.alias : '（名称なし）';
+  // LiteLLM's list response has no key_prefix; key_name is the abbreviated key (e.g. sk-...abcd).
+  const keyHint = typeof k.key_prefix === 'string' && k.key_prefix ? k.key_prefix : typeof k.key_name === 'string' && k.key_name ? k.key_name : '…' + token.slice(-4);
+  const status: KeyRow['status'] = k.blocked === true ? 'blocked' : expiresAt && Date.parse(expiresAt) <= Date.now() ? 'expired' : 'active';
+  return {
+    token, alias, keyPrefix: keyHint, models,
+    spendUsd: round(numberOr0(k.spend ?? k.spend_usd)), maxBudgetUsd: optionalNumber(k.max_budget ?? k.max_budget_usd),
+    budgetDuration: typeof k.budget_duration === 'string' ? k.budget_duration : null, expiresAt,
+    createdAt: isoOrNull(k.created_at ?? k.createdAt), rpmLimit: optionalNumber(k.rpm_limit), tpmLimit: optionalNumber(k.tpm_limit), status,
+  };
+}
+
 async function loadKeys(config: GatewayConfig): Promise<KeyRow[]> {
-  const payload = await remoteFetch<{ keys?: unknown[] }>(config, 'GET', '/key/list?return_full_object=true&page=1&size=100');
-  const raw = Array.isArray(payload.keys) ? payload.keys : [];
-  const out: KeyRow[] = [];
-  for (const item of raw) {
-    if (typeof item === 'string') { if (item) out.push({ token: item, alias: '（名称なし）', keyPrefix: item.slice(-4), models: [], spendUsd: 0, maxBudgetUsd: null, budgetDuration: null, expiresAt: null, createdAt: null, rpmLimit: null, tpmLimit: null, status: 'active' }); continue; }
-    if (!item || typeof item !== 'object') continue; const k = item as Record<string, any>;
-    const token = typeof k.token === 'string' ? k.token : typeof k.key_hash === 'string' ? k.key_hash : '';
-    if (!token) continue;
-    const expiresAt = isoOrNull(k.expires ?? k.expires_at);
-    const models = Array.isArray(k.models) ? k.models.filter((x: unknown): x is string => typeof x === 'string') : [];
-    const alias = typeof k.key_alias === 'string' && k.key_alias ? k.key_alias : typeof k.key_name === 'string' && k.key_name ? k.key_name : typeof k.metadata?.alias === 'string' ? k.metadata.alias : '（名称なし）';
-    out.push({
-      token, alias, keyPrefix: typeof k.key_prefix === 'string' && k.key_prefix ? k.key_prefix : token.slice(-4), models,
-      spendUsd: round(numberOr0(k.spend ?? k.spend_usd)), maxBudgetUsd: optionalNumber(k.max_budget ?? k.max_budget_usd),
-      budgetDuration: typeof k.budget_duration === 'string' ? k.budget_duration : null, expiresAt,
-      createdAt: isoOrNull(k.created_at ?? k.createdAt), rpmLimit: optionalNumber(k.rpm_limit), tpmLimit: optionalNumber(k.tpm_limit),
-      status: expiresAt && Date.parse(expiresAt) <= Date.now() ? 'expired' : 'active',
-    });
+  const out: KeyRow[] = []; let page = 1; let totalPages = 1;
+  while (page <= totalPages && page <= MAX_KEY_PAGES) {
+    const payload = await remoteFetch<{ keys?: unknown[]; total_pages?: number; total_count?: number }>(config, 'GET', '/key/list?return_full_object=true&page=' + page + '&size=' + KEY_PAGE_SIZE);
+    const raw = Array.isArray(payload?.keys) ? payload.keys : [];
+    for (const item of raw) {
+      if (typeof item === 'string') { if (item) out.push({ token: item, alias: '（名称なし）', keyPrefix: '…' + item.slice(-4), models: [], spendUsd: 0, maxBudgetUsd: null, budgetDuration: null, expiresAt: null, createdAt: null, rpmLimit: null, tpmLimit: null, status: 'active' }); continue; }
+      if (!item || typeof item !== 'object') continue; const k = normalizeKey(item as Record<string, any>, ''); if (k) out.push(k);
+    }
+    const reportedPages = typeof payload?.total_pages === 'number' ? payload.total_pages : typeof payload?.total_count === 'number' ? Math.ceil(payload.total_count / KEY_PAGE_SIZE) : page;
+    totalPages = Math.max(page, reportedPages);
+    if (raw.length === 0) break;
+    page += 1;
   }
   return out.sort((a, b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? ''));
 }
 
 function emptyUsage(monthlyBudgetUsd: number | null) {
   const now = new Date(); const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
-  return { periodStart: start, periodEnd: now.toISOString(), totalSpendUsd: 0, totalRequests: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0, monthlyBudgetUsd, budgetRemainingUsd: monthlyBudgetUsd === null ? null : round(monthlyBudgetUsd, 4), budgetUsedPct: monthlyBudgetUsd === null ? null : 0, overBudget: false, byModel: [] as { model: string; requests: number; spendUsd: number; tokens: number }[], byKey: [] as { token: string; alias: string; requests: number; spendUsd: number; tokens: number }[], logs: [] as UsageLogRow[] };
+  return { periodStart: start, periodEnd: now.toISOString(), totalSpendUsd: 0, totalRequests: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0, monthlyBudgetUsd, budgetRemainingUsd: monthlyBudgetUsd === null ? null : round(monthlyBudgetUsd, 4), budgetUsedPct: monthlyBudgetUsd === null ? null : 0, overBudget: false, truncated: false, logLimit: MAX_USAGE_LOGS, byModel: [] as { model: string; requests: number; spendUsd: number; tokens: number }[], byKey: [] as { token: string; alias: string; requests: number; spendUsd: number; tokens: number }[], logs: [] as UsageLogRow[] };
 }
 
+const MAX_USAGE_LOGS = 2000;
+const USAGE_PAGE_SIZE = 100;
+
+/**
+ * Reads this month's individual usage rows from LiteLLM's paginated /spend/logs/v2 contract.
+ * The legacy /spend/logs endpoint returns daily summaries by default and is not used here.
+ */
 async function loadUsage(config: GatewayConfig, keys: KeyRow[]) {
   const now = new Date(); const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
-  const startDate = monthStart.toISOString().slice(0, 10); const endDate = now.toISOString().slice(0, 10);
-  const payload = await remoteFetch<any>(config, 'GET', '/spend/logs?start_date=' + startDate + '&end_date=' + endDate);
-  const rawLogs: unknown[] = Array.isArray(payload) ? payload : Array.isArray(payload?.logs) ? payload.logs : Array.isArray(payload?.data) ? payload.data : [];
+  const fmtUtc = (d: Date) => d.toISOString().slice(0, 19).replace('T', ' ');
+  const startParam = fmtUtc(monthStart); const endParam = fmtUtc(new Date(now.getTime() + 1000));
+  const rawLogs: unknown[] = []; let page = 1; let totalPages = 1; let upstreamTotal = 0; let truncated = false;
+  while (page <= totalPages && page <= MAX_USAGE_LOGS / USAGE_PAGE_SIZE) {
+    const payload = await remoteFetch<any>(config, 'GET', '/spend/logs/v2?start_date=' + encodeURIComponent(startParam) + '&end_date=' + encodeURIComponent(endParam) + '&page=' + page + '&page_size=' + USAGE_PAGE_SIZE + '&sort_by=startTime&sort_order=desc');
+    if (Array.isArray(payload?.data)) {
+      rawLogs.push(...payload.data); upstreamTotal = Math.max(0, Math.round(numberOr0(payload.total)));
+      totalPages = payload.total_pages !== undefined ? Math.max(0, Math.round(numberOr0(payload.total_pages))) : Math.ceil(upstreamTotal / USAGE_PAGE_SIZE);
+    } else if (Array.isArray(payload)) {
+      rawLogs.push(...payload); upstreamTotal = rawLogs.length; totalPages = 1;
+    } else {
+      throw new HttpError(502, 'LiteLLMの利用ログ応答の形式が正しくありません（/spend/logs/v2 は data 配列を返す必要があります）。');
+    }
+    if (payload?.data && payload.data.length === 0) break;
+    page += 1;
+  }
+  if (totalPages > page - 1 || rawLogs.length < upstreamTotal) truncated = true;
   const aliasByToken = new Map(keys.map((k) => [k.token, k.alias]));
   const logs: UsageLogRow[] = [];
   for (const item of rawLogs) {
@@ -190,21 +272,37 @@ async function loadUsage(config: GatewayConfig, keys: KeyRow[]) {
   }
   const budget = config.monthlyBudgetUsd;
   return {
-    periodStart: monthStart.toISOString(), periodEnd: now.toISOString(), totalSpendUsd, totalRequests: logs.length,
+    periodStart: monthStart.toISOString(), periodEnd: now.toISOString(), totalSpendUsd, totalRequests: truncated ? upstreamTotal : logs.length,
     promptTokens: logs.reduce((a, l) => a + l.promptTokens, 0), completionTokens: logs.reduce((a, l) => a + l.completionTokens, 0), totalTokens: logs.reduce((a, l) => a + l.tokens, 0),
     monthlyBudgetUsd: budget, budgetRemainingUsd: budget === null ? null : round(budget - totalSpendUsd, 4), budgetUsedPct: budget === null ? null : budget === 0 ? (totalSpendUsd > 0 ? 100 : 0) : round((totalSpendUsd / budget) * 100, 4), overBudget: budget !== null && totalSpendUsd > budget,
+    truncated, logLimit: MAX_USAGE_LOGS,
     byModel: [...byModelMap.values()].sort((a, b) => b.spendUsd - a.spendUsd), byKey: [...byKeyMap.values()].sort((a, b) => b.spendUsd - a.spendUsd), logs: logs.slice(0, 50),
   };
 }
 
+function parseKeyBudget(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0 || raw > 1_000_000) throw new HttpError(422, 'キーの最大予算は0〜1,000,000 USDの数値で入力してください。');
+  if (raw > 0 && raw < 0.000001) throw new HttpError(422, 'キーの最大予算は0.000001 USD以上で入力してください。');
+  return round(raw, 6);
+}
+
+async function bestEffortAudit(db: Db, ctx: Ctx, entry: AuditEntry): Promise<void> {
+  try { await db.write((q) => recordAudit(q, ctx, entry)); }
+  catch (e) { console.error('ai gateway audit write failed:', (e as Error).message); }
+}
+
 async function buildOverview(db: Db, ctx: Ctx) {
-  const { row, config } = await readConfig(db, ctx);
+  const { row, config, adminKeyError } = await readConfig(db, ctx);
   const checkedAt = new Date().toISOString();
   const budgets = config?.monthlyBudgetUsd ?? null;
   if (!row || !config) {
     return { configured: false, settings: { baseUrl: '', hasAdminKey: false, adminKeyLast4: null, monthlyBudgetUsd: null, updatedAt: null, updatedBy: null }, connection: { connected: false, latencyMs: null, error: null, checkedAt }, models: [] as ModelRow[], keys: [] as KeyRow[], usage: emptyUsage(null), errors: {} as Record<string, string> };
   }
   const settings = settingsView(row); const errors: Record<string, string> = {};
+  if (adminKeyError) {
+    return { configured: true, settings, connection: { connected: false, latencyMs: null, error: adminKeyError + ' 接続設定から管理者キーを再入力して保存してください。', checkedAt }, models: [], keys: [], usage: emptyUsage(budgets), errors };
+  }
   if (!config.adminKey) {
     return { configured: true, settings, connection: { connected: false, latencyMs: null, error: 'LiteLLMの管理者キーが設定されていません。', checkedAt }, models: [], keys: [], usage: emptyUsage(budgets), errors };
   }
@@ -222,8 +320,9 @@ async function buildOverview(db: Db, ctx: Ctx) {
 }
 
 async function requireGateway(db: Db, ctx: Ctx): Promise<GatewayConfig> {
-  const { row, config } = await readConfig(db, ctx);
+  const { row, config, adminKeyError } = await readConfig(db, ctx);
   if (!row || !config) throw new HttpError(409, '先にLiteLLMの接続設定を保存してください。');
+  if (adminKeyError) throw new HttpError(503, adminKeyError + ' 接続設定から管理者キーを再入力して保存してください。');
   if (!config.adminKey) throw new HttpError(409, 'LiteLLMの管理者キーを設定してください。');
   return config;
 }
@@ -251,16 +350,20 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
         newCipher = encryptSecret(trimmed); newLast4 = trimmed.slice(-4);
       }
     }
-    const budget = parseBudget(b.monthlyBudgetUsd);
+    const hasBudget = Object.prototype.hasOwnProperty.call(b, 'monthlyBudgetUsd');
+    const parsedBudget = hasBudget ? parseBudget(b.monthlyBudgetUsd) : null;
     const saved = await db.write(async (q) => {
-      const existing = (await q('select admin_key_cipher, admin_key_last4 from rock.ai_gateway_settings where tenant_id = $1 for update', [ctx.tenantId])).rows[0];
+      const existing = (await q('select base_url, admin_key_cipher, admin_key_last4, monthly_budget_usd from rock.ai_gateway_settings where tenant_id = $1 for update', [ctx.tenantId])).rows[0];
       let cipher: string | null = existing?.admin_key_cipher ?? null; let last4: string | null = existing?.admin_key_last4 ?? null;
+      if (existing?.admin_key_cipher && !clear && !newCipher) {
+        let sameOrigin = false;
+        try { sameOrigin = new URL(existing.base_url).origin === new URL(baseUrl).origin; } catch { sameOrigin = false; }
+        if (!sameOrigin) throw new HttpError(422, '接続先のオリジン（スキーム・ホスト・ポート）を変更する場合は、LiteLLMの管理者キーを再入力して保存してください。');
+      }
       if (clear) { cipher = null; last4 = null; }
       if (newCipher) { cipher = newCipher; last4 = newLast4; }
-      await q(
-        `insert into rock.ai_gateway_settings (tenant_id, base_url, admin_key_cipher, admin_key_last4, monthly_budget_usd, updated_by, updated_at) values ($1,$2,$3,$4,$5,$6,now())
-         on conflict (tenant_id) do update set base_url = excluded.base_url, admin_key_cipher = excluded.admin_key_cipher, admin_key_last4 = excluded.admin_key_last4, monthly_budget_usd = excluded.monthly_budget_usd, updated_by = excluded.updated_by, updated_at = now()`,
-        [ctx.tenantId, baseUrl, cipher, last4, budget, ctx.userId]);
+      const budget = hasBudget ? parsedBudget : existing && existing.monthly_budget_usd !== null && existing.monthly_budget_usd !== undefined ? Number(existing.monthly_budget_usd) : null;
+      await q('insert into rock.ai_gateway_settings (tenant_id, base_url, admin_key_cipher, admin_key_last4, monthly_budget_usd, updated_by, updated_at) values ($1,$2,$3,$4,$5,$6,now()) on conflict (tenant_id) do update set base_url = excluded.base_url, admin_key_cipher = excluded.admin_key_cipher, admin_key_last4 = excluded.admin_key_last4, monthly_budget_usd = excluded.monthly_budget_usd, updated_by = excluded.updated_by, updated_at = now()', [ctx.tenantId, baseUrl, cipher, last4, budget, ctx.userId]);
       await recordAudit(q, ctx, { action: 'ai_gateway.settings_update', objectType: 'ai_gateway', objectId: 'settings', detail: { baseUrl, adminKeyChanged: Boolean(newCipher), adminKeyCleared: clear, monthlyBudgetUsd: budget } });
       return (await q('select s.*, u.name as updated_by_name from rock.ai_gateway_settings s left join rock.app_user u on u.id = s.updated_by where s.tenant_id = $1', [ctx.tenantId])).rows[0] as SettingsRow;
     });
@@ -278,26 +381,45 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
       for (const m of b.models) { if (typeof m !== 'string' || !m.trim() || m.trim().length > 128) throw new HttpError(422, '対象モデルの指定が正しくありません。'); }
       models = [...new Set((b.models as string[]).map((m) => m.trim()))];
     }
-    const maxBudgetUsd = parseBudget(b.maxBudgetUsd);
+    const maxBudgetUsd = parseKeyBudget(b.maxBudgetUsd);
     let budgetDuration: string | null = null;
     if (b.budgetDuration !== undefined && b.budgetDuration !== null && b.budgetDuration !== '') { if (typeof b.budgetDuration !== 'string' || !KEY_DURATIONS.has(b.budgetDuration)) throw new HttpError(422, '予算期間の指定が正しくありません。'); budgetDuration = b.budgetDuration; }
     const expiresDays = parseOptionalPositiveInt(b.expiresDays, '有効日数', 3650);
     const rpmLimit = parseOptionalPositiveInt(b.rpmLimit, 'RPM上限', 1_000_000_000);
     const tpmLimit = parseOptionalPositiveInt(b.tpmLimit, 'TPM上限', 1_000_000_000);
     if (models.length) {
-      let available: ModelRow[];
-      try { available = await loadModels(config); } catch (e) { throw e; }
+      const available = await loadModels(config);
       const known = new Set(available.map((m) => m.name));
       if (models.some((m) => !known.has(m))) throw new HttpError(422, 'LiteLLMに接続されているモデルから選択してください。');
     }
     const payload: Record<string, unknown> = { key_alias: alias };
     if (models.length) payload.models = models; if (maxBudgetUsd !== null) payload.max_budget = maxBudgetUsd; if (budgetDuration) payload.budget_duration = budgetDuration;
     if (expiresDays !== null) payload.duration = expiresDays + 'd'; if (rpmLimit !== null) payload.rpm_limit = rpmLimit; if (tpmLimit !== null) payload.tpm_limit = tpmLimit;
-    const created = await remoteFetch<Record<string, unknown>>(config, 'POST', '/key/generate', payload);
+    const auditBase = { alias, models, maxBudgetUsd, budgetDuration, expiresDays, rpmLimit, tpmLimit };
+    // Write a request audit before calling LiteLLM so an issued key is never invisible if a later write fails.
+    await db.write((q) => recordAudit(q, ctx, { action: 'ai_gateway.key_create_requested', objectType: 'ai_gateway_key', objectId: alias, detail: auditBase }));
+    let created: Record<string, unknown>;
+    try { created = await remoteFetch<Record<string, unknown>>(config, 'POST', '/key/generate', payload); }
+    catch (e) {
+      await bestEffortAudit(db, ctx, { action: 'ai_gateway.key_create_failed', objectType: 'ai_gateway_key', objectId: alias, outcome: 'failure', detail: { ...auditBase, reason: e instanceof Error ? e.message : 'unknown' } });
+      throw e;
+    }
     const rawKey = typeof created.key === 'string' ? created.key : '';
-    if (!rawKey) throw new HttpError(502, 'LiteLLMからAPIキーが返されませんでした。');
+    if (!rawKey) {
+      await bestEffortAudit(db, ctx, { action: 'ai_gateway.key_create_failed', objectType: 'ai_gateway_key', objectId: alias, outcome: 'failure', detail: { ...auditBase, reason: 'missing_key_in_response' } });
+      throw new HttpError(502, 'LiteLLMからAPIキーが返されませんでした。');
+    }
     // Audit metadata only; never persist or log the one-time raw key.
-    await db.write((q) => recordAudit(q, ctx, { action: 'ai_gateway.key_create', objectType: 'ai_gateway_key', objectId: alias, detail: { alias, models, maxBudgetUsd, budgetDuration, expiresDays, rpmLimit, tpmLimit } }));
+    try {
+      await db.write((q) => recordAudit(q, ctx, { action: 'ai_gateway.key_create', objectType: 'ai_gateway_key', objectId: alias, detail: auditBase }));
+    } catch (auditError) {
+      const cleanupToken = typeof created.token === 'string' && created.token ? created.token : rawKey;
+      let cleanup = 'failed';
+      try { await remoteFetch(config, 'POST', '/key/delete', { keys: [cleanupToken] }); cleanup = 'succeeded'; } catch (cleanupError) { cleanup = 'failed'; }
+      await bestEffortAudit(db, ctx, { action: 'ai_gateway.key_create_failed', objectType: 'ai_gateway_key', objectId: alias, outcome: 'failure', detail: { ...auditBase, reason: 'audit_write_failed', cleanup } });
+      if (cleanup === 'succeeded') throw new HttpError(500, 'APIキーの発行後に監査記録へ書き込めなかったため、LiteLLM側のキーを取り消しました。');
+      throw new HttpError(500, 'APIキーの発行後に監査記録へ書き込めませんでした。LiteLLM側にキーが残っている可能性があるため、管理画面で確認してください。');
+    }
     return c.json({ key: rawKey, token: typeof created.token === 'string' ? created.token : null, alias, notice: 'APIキーはこの画面でのみ表示されます。安全な場所に保管してください。' }, 201);
   });
 
@@ -306,8 +428,25 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
     const config = await requireGateway(db, ctx);
     const b = only(await readJson(c), ['token']);
     const token = cleanString(b.token, 'キー', 512);
-    await remoteFetch(config, 'POST', '/key/delete', { keys: [token] });
-    await db.write((q) => recordAudit(q, ctx, { action: 'ai_gateway.key_revoke', objectType: 'ai_gateway_key', objectId: token.slice(-8), detail: { keySuffix: token.slice(-6) } }));
+    const auditMeta = { objectType: 'ai_gateway_key', objectId: token.slice(-8), detail: { keySuffix: token.slice(-6) } };
+    await db.write((q) => recordAudit(q, ctx, { action: 'ai_gateway.key_revoke_requested', ...auditMeta }));
+    let deleted: Record<string, unknown>;
+    try {
+      deleted = await remoteFetch<Record<string, unknown>>(config, 'POST', '/key/delete', { keys: [token] });
+      const deletedCount = typeof deleted?.deleted_count === 'number' ? deleted.deleted_count : null;
+      const deletedKeys = Array.isArray(deleted?.deleted_keys) ? deleted.deleted_keys : null;
+      if (deletedCount === 0 || (deletedKeys !== null && !deletedKeys.includes(token))) throw new HttpError(404, '指定されたAPIキーが見つかりませんでした。');
+    } catch (e) {
+      const mapped = e instanceof HttpError && e.status === 404 ? new HttpError(404, '指定されたAPIキーが見つかりませんでした。') : e;
+      await bestEffortAudit(db, ctx, { action: 'ai_gateway.key_revoke_failed', ...auditMeta, outcome: 'failure', detail: { ...auditMeta.detail, reason: mapped instanceof Error ? mapped.message : 'unknown' } });
+      throw mapped;
+    }
+    try {
+      await db.write((q) => recordAudit(q, ctx, { action: 'ai_gateway.key_revoke', ...auditMeta }));
+    } catch (auditError) {
+      await bestEffortAudit(db, ctx, { action: 'ai_gateway.key_revoke_failed', ...auditMeta, outcome: 'failure', detail: { ...auditMeta.detail, reason: 'audit_write_failed_after_delete' } });
+      throw new HttpError(500, 'APIキーの失効はLiteLLM側で完了しましたが、監査記録へ書き込めませんでした。');
+    }
     return c.json({ revoked: true });
   });
 }

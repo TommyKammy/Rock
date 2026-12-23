@@ -15,8 +15,16 @@ const DEFAULT_REMOTE_TIMEOUT_MS = 8_000;
 const remoteTimeoutMs = (): number => { const raw = Number(process.env.ROCK_AI_REMOTE_TIMEOUT_MS); return Number.isFinite(raw) && raw >= 100 && raw <= 30_000 ? raw : DEFAULT_REMOTE_TIMEOUT_MS; };
 const MAX_REMOTE_BYTES = 2_000_000;
 const KEY_DURATIONS = new Set(['1d', '7d', '30d', '90d', '1mo']);
-type SettingsRow = { tenant_id: string; base_url: string; admin_key_cipher: string | null; admin_key_last4: string | null; monthly_budget_usd: string | number | null; updated_at: string; updated_by: string | null; updated_by_name?: string | null };
+type SettingsRow = {
+  tenant_id: string; base_url: string; admin_key_cipher: string | null; admin_key_last4: string | null;
+  monthly_budget_usd: string | number | null; updated_at: string; updated_by: string | null; updated_by_name?: string | null;
+  assistant_model: string | null; assistant_key_cipher: string | null; assistant_key_token_cipher: string | null;
+  assistant_key_last4: string | null; assistant_key_alias: string | null; assistant_key_created_at: string | null;
+  assistant_updated_at: string | null; assistant_updated_by_name?: string | null;
+};
 type GatewayConfig = { baseUrl: string; adminKey: string | null; monthlyBudgetUsd: number | null };
+export type AssistantRuntime = { baseUrl: string; model: string; virtualKey: string };
+export type AssistantView = { configured: boolean; available: boolean; model: string | null; keyLast4: string | null; keyAlias: string | null; createdAt: string | null; updatedAt: string | null; updatedBy: string | null; error: string | null };
 type ModelRow = { id: string; name: string; providerModel: string; provider: string };
 type KeyRow = { token: string; alias: string; keyPrefix: string; models: string[]; spendUsd: number; maxBudgetUsd: number | null; budgetDuration: string | null; expiresAt: string | null; createdAt: string | null; rpmLimit: number | null; tpmLimit: number | null; status: 'active' | 'expired' | 'blocked' };
 type UsageLogRow = { id: string; createdAt: string; model: string; keyToken: string; keyAlias: string; spendUsd: number; promptTokens: number; completionTokens: number; tokens: number };
@@ -26,27 +34,35 @@ const numberOr0 = (v: unknown) => { const n = typeof v === 'number' ? v : Number
 const optionalNumber = (v: unknown): number | null => { if (v === null || v === undefined) return null; const n = typeof v === 'number' ? v : Number(v); return Number.isFinite(n) ? n : null; };
 const isoOrNull = (v: unknown): string | null => { if (v === null || v === undefined || v === '') return null; if (typeof v === 'number' && Number.isFinite(v)) return new Date(v > 1e12 ? v : v * 1000).toISOString(); if (typeof v !== 'string') return null; const raw = v.trim(); const naive = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/u.test(raw); const t = naive ? Date.parse(raw.replace(' ', 'T') + 'Z') : Date.parse(raw); return Number.isNaN(t) ? null : new Date(t).toISOString(); };
 
+let cachedEncryptionKey: { raw: string; key: Buffer } | null = null;
 function encryptionKey(): Buffer {
   const raw = process.env.ROCK_AI_ENCRYPTION_KEY?.trim();
   if (raw) {
     if (raw.length < 16) throw new HttpError(503, 'ROCK_AI_ENCRYPTION_KEY は16文字以上にしてください。');
-    return scryptSync(raw, 'rock-ai-gateway-v1', 32);
+    if (cachedEncryptionKey?.raw === raw) return cachedEncryptionKey.key;
+    const key = scryptSync(raw, 'rock-ai-gateway-v1', 32);
+    cachedEncryptionKey = { raw, key };
+    return key;
   }
   if (isProduction()) throw new HttpError(503, 'AIゲートウェイの暗号化キー（ROCK_AI_ENCRYPTION_KEY）が設定されていません。');
-  return scryptSync('rock-local-development-ai-key', 'rock-ai-gateway-v1', 32);
+  const fallback = 'rock-local-development-ai-key';
+  if (cachedEncryptionKey?.raw === fallback) return cachedEncryptionKey.key;
+  const key = scryptSync(fallback, 'rock-ai-gateway-v1', 32);
+  cachedEncryptionKey = { raw: fallback, key };
+  return key;
 }
 function encryptSecret(plain: string): string {
   const iv = randomBytes(12); const cipher = createCipheriv('aes-256-gcm', encryptionKey(), iv);
   const ct = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
   return ['v1', iv.toString('base64url'), cipher.getAuthTag().toString('base64url'), ct.toString('base64url')].join('.');
 }
-function decryptSecret(blob: string): string {
+function decryptSecret(blob: string, label = '管理者キー'): string {
   try {
     const [version, iv, tag, ct] = blob.split('.'); if (version !== 'v1' || !iv || !tag || !ct) throw new Error('bad format');
     const decipher = createDecipheriv('aes-256-gcm', encryptionKey(), Buffer.from(iv, 'base64url'));
     decipher.setAuthTag(Buffer.from(tag, 'base64url'));
     return Buffer.concat([decipher.update(Buffer.from(ct, 'base64url')), decipher.final()]).toString('utf8');
-  } catch (e) { if (e instanceof HttpError) throw e; throw new HttpError(500, '保存された管理者キーを復号できませんでした。暗号化キーの設定を確認してください。'); }
+  } catch (e) { if (e instanceof HttpError) throw e; throw new HttpError(500, '保存された' + label + 'を復号できませんでした。暗号化キーの設定を確認してください。'); }
 }
 
 function gatewayAllowedHosts(): string[] {
@@ -90,9 +106,43 @@ function settingsView(row: SettingsRow) {
   return { baseUrl: row.base_url, hasAdminKey: Boolean(row.admin_key_cipher), adminKeyLast4: row.admin_key_last4, monthlyBudgetUsd: row.monthly_budget_usd === null ? null : Number(row.monthly_budget_usd), updatedAt: row.updated_at, updatedBy: row.updated_by_name ?? null };
 }
 
+function hasAssistantKey(row: SettingsRow | null | undefined): boolean {
+  return Boolean(row && (row.assistant_key_cipher || row.assistant_key_token_cipher));
+}
+
+/** Admin-facing status of the Rock assistant. Never includes ciphertext, token, or plaintext key material. */
+function assistantView(row: SettingsRow | null | undefined, options: { adminKeyError?: string | null; keys?: KeyRow[] | null; keysTruncated?: boolean; gatewayError?: string | null; models?: ModelRow[] | null } = {}): AssistantView {
+  const rawCipher = row?.assistant_key_cipher ?? null;
+  const configured = Boolean(row?.assistant_model && rawCipher);
+  const base: AssistantView = {
+    configured, available: false, model: row?.assistant_model ?? null, keyLast4: row?.assistant_key_last4 ?? null,
+    keyAlias: row?.assistant_key_alias ?? null, createdAt: row?.assistant_key_created_at ?? null,
+    updatedAt: row?.assistant_updated_at ?? null, updatedBy: row?.assistant_updated_by_name ?? null, error: null,
+  };
+  if (!configured || !row || !rawCipher) return base;
+  if (options.adminKeyError) return { ...base, error: options.adminKeyError + ' 接続設定から管理者キーを再入力して保存してください。' };
+  if (!row?.admin_key_cipher) return { ...base, error: 'LiteLLMの管理者キーが設定されていません。' };
+  try {
+    decryptSecret(rawCipher, 'AIアシスタント用キー');
+    if (row.assistant_key_token_cipher) decryptSecret(row.assistant_key_token_cipher, 'AIアシスタント用キー');
+  } catch {
+    return { ...base, error: '保存されたAIアシスタント用キーを復号できませんでした。暗号化キーの設定を確認し、キーを再発行してください。' };
+  }
+  if (options.gatewayError) return { ...base, error: 'LiteLLMの状態を確認できないため、AIアシスタントの利用可否を確認できません。接続設定を確認してください。' };
+  if (options.models && !options.models.some((m) => m.name === row.assistant_model)) return { ...base, error: '設定されたモデルがLiteLLMに見つかりません。モデルを選び直すか、キーを再発行してください。' };
+  if (options.keys && !options.keysTruncated) {
+    const found = options.keys.find((k) => k.alias === row.assistant_key_alias);
+    if (!found) return { ...base, error: 'Rock専用の仮想キーがLiteLLMに見つかりません。キーを再発行してください。' };
+    if (found.status !== 'active') return { ...base, error: 'Rock専用の仮想キーが無効または期限切れです。キーを再発行してください。' };
+  }
+  return { ...base, available: true };
+}
+
+const EMPTY_ASSISTANT = (): AssistantView => assistantView(null);
+
 async function readConfig(db: Db, ctx: Ctx): Promise<{ row: SettingsRow | null; config: GatewayConfig | null; adminKeyError: string | null }> {
   return db.read(async (q) => {
-    const row = (await q('select s.*, u.name as updated_by_name from rock.ai_gateway_settings s left join rock.app_user u on u.id = s.updated_by where s.tenant_id = $1', [ctx.tenantId])).rows[0] as SettingsRow | undefined;
+    const row = (await q('select s.*, u.name as updated_by_name, au.name as assistant_updated_by_name from rock.ai_gateway_settings s left join rock.app_user u on u.id = s.updated_by left join rock.app_user au on au.id = s.assistant_updated_by where s.tenant_id = $1', [ctx.tenantId])).rows[0] as SettingsRow | undefined;
     if (!row) return { row: null, config: null, adminKeyError: null };
     let adminKey: string | null = null; let adminKeyError: string | null = null;
     if (row.admin_key_cipher) {
@@ -121,9 +171,12 @@ async function readTextLimited(res: Response, maxBytes: number): Promise<string>
 
 async function remoteFetch<T = unknown>(config: GatewayConfig, method: string, path: string, body?: unknown): Promise<T> {
   if (!config.adminKey) throw new HttpError(409, 'LiteLLMの管理者キーが設定されていません。');
+  let baseUrl: string;
+  try { baseUrl = normalizeBaseUrl(config.baseUrl); }
+  catch { throw new HttpError(503, 'LiteLLMの接続先URLが現在のポリシーで許可されていません。接続設定を確認してください。'); }
   const ac = new AbortController(); const timer = setTimeout(() => ac.abort(), remoteTimeoutMs());
   try {
-    const res = await fetch(config.baseUrl + path, {
+    const res = await fetch(baseUrl + path, {
       method, redirect: 'manual', signal: ac.signal,
       headers: { authorization: 'Bearer ' + config.adminKey, accept: 'application/json', ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
       body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -318,14 +371,14 @@ async function buildOverview(db: Db, ctx: Ctx) {
   const checkedAt = new Date().toISOString();
   const budgets = config?.monthlyBudgetUsd ?? null;
   if (!row || !config) {
-    return { configured: false, settings: { baseUrl: '', hasAdminKey: false, adminKeyLast4: null, monthlyBudgetUsd: null, updatedAt: null, updatedBy: null }, connection: { connected: false, latencyMs: null, error: null, checkedAt }, models: [] as ModelRow[], keys: [] as KeyRow[], keysTruncated: false, keyLimit: KEY_PAGE_SIZE * MAX_KEY_PAGES, usage: emptyUsage(null), errors: {} as Record<string, string> };
+    return { configured: false, settings: { baseUrl: '', hasAdminKey: false, adminKeyLast4: null, monthlyBudgetUsd: null, updatedAt: null, updatedBy: null }, connection: { connected: false, latencyMs: null, error: null, checkedAt }, models: [] as ModelRow[], keys: [] as KeyRow[], keysTruncated: false, keyLimit: KEY_PAGE_SIZE * MAX_KEY_PAGES, usage: emptyUsage(null), assistant: EMPTY_ASSISTANT(), errors: {} as Record<string, string> };
   }
   const settings = settingsView(row); const errors: Record<string, string> = {};
   if (adminKeyError) {
-    return { configured: true, settings, connection: { connected: false, latencyMs: null, error: adminKeyError + ' 接続設定から管理者キーを再入力して保存してください。', checkedAt }, models: [], keys: [], keysTruncated: false, keyLimit: KEY_PAGE_SIZE * MAX_KEY_PAGES, usage: emptyUsage(budgets), errors };
+    return { configured: true, settings, connection: { connected: false, latencyMs: null, error: adminKeyError + ' 接続設定から管理者キーを再入力して保存してください。', checkedAt }, models: [], keys: [], keysTruncated: false, keyLimit: KEY_PAGE_SIZE * MAX_KEY_PAGES, usage: emptyUsage(budgets), assistant: assistantView(row, { adminKeyError }), errors };
   }
   if (!config.adminKey) {
-    return { configured: true, settings, connection: { connected: false, latencyMs: null, error: 'LiteLLMの管理者キーが設定されていません。', checkedAt }, models: [], keys: [], usage: emptyUsage(budgets), errors };
+    return { configured: true, settings, connection: { connected: false, latencyMs: null, error: 'LiteLLMの管理者キーが設定されていません。', checkedAt }, models: [], keys: [], usage: emptyUsage(budgets), assistant: assistantView(row), errors };
   }
   const [modelsAttempt, keysAttempt] = await Promise.all([tryRun(() => loadModels(config)), tryRun(() => loadKeys(config))]);
   if (!modelsAttempt.ok) errors.models = modelsAttempt.error;
@@ -338,6 +391,11 @@ async function buildOverview(db: Db, ctx: Ctx) {
     configured: true, settings,
     connection: { connected: modelsAttempt.ok, latencyMs: modelsAttempt.ms, error: modelsAttempt.ok ? null : modelsAttempt.error, checkedAt },
     models: modelsAttempt.ok ? modelsAttempt.data : [], keys, keysTruncated: keyList.truncated, keyLimit: keyList.limit, usage: usageAttempt.ok ? usageAttempt.data : emptyUsage(budgets), errors,
+    assistant: assistantView(row, {
+      keys: keysAttempt.ok ? keys : null, keysTruncated: keyList.truncated,
+      models: modelsAttempt.ok ? modelsAttempt.data : null,
+      gatewayError: keysAttempt.ok && modelsAttempt.ok ? null : 'gateway_unavailable',
+    }),
   };
 }
 
@@ -347,6 +405,44 @@ async function requireGateway(db: Db, ctx: Ctx): Promise<GatewayConfig> {
   if (adminKeyError) throw new HttpError(503, adminKeyError + ' 接続設定から管理者キーを再入力して保存してください。');
   if (!config.adminKey) throw new HttpError(409, 'LiteLLMの管理者キーを設定してください。');
   return config;
+}
+
+/**
+ * Resolves the server-side runtime for Rock's read-only AI assistant. Regular users never receive key material or
+ * upstream error details; admins get the detailed status in the AI gateway overview instead.
+ */
+export async function loadAssistantRuntime(db: Db, ctx: Ctx): Promise<{ ok: true; runtime: AssistantRuntime } | { ok: false; reason: 'not_configured' | 'unavailable' }> {
+  return db.read(async (q) => {
+    const row = (await q('select s.* from rock.ai_gateway_settings s where s.tenant_id = $1', [ctx.tenantId])).rows[0] as SettingsRow | undefined;
+    if (!row || !row.assistant_model || !hasAssistantKey(row)) return { ok: false, reason: 'not_configured' as const };
+    if (!row.admin_key_cipher) return { ok: false, reason: 'unavailable' as const };
+    try {
+      const baseUrl = normalizeBaseUrl(row.base_url);
+      decryptSecret(row.admin_key_cipher);
+      const virtualKey = row.assistant_key_cipher ? decryptSecret(row.assistant_key_cipher, 'AIアシスタント用キー') : '';
+      if (!virtualKey) return { ok: false, reason: 'unavailable' as const };
+      return { ok: true as const, runtime: { baseUrl, model: row.assistant_model, virtualKey } };
+    } catch { return { ok: false, reason: 'unavailable' as const }; }
+  });
+}
+
+/** Deletes a virtual key in LiteLLM after Rock has swapped or invalidated it. 404 means it is already gone. */
+async function deleteGatewayKey(config: GatewayConfig, token: string | null, rawKey: string | null): Promise<{ ok: boolean; error?: HttpError | Error }> {
+  const target = token || rawKey;
+  if (!target) return { ok: false, error: new Error('missing_key_material') };
+  try {
+    const deleted = await remoteFetch<Record<string, unknown>>(config, 'POST', '/key/delete', { keys: [target] });
+    const deletedCount = typeof deleted?.deleted_count === 'number' ? deleted.deleted_count : null;
+    const deletedKeys = Array.isArray(deleted?.deleted_keys) ? deleted.deleted_keys : null;
+    if (deletedCount === 0 || (deletedKeys !== null && !deletedKeys.includes(target))) {
+      // Some LiteLLM versions key deleted_keys by token even when the raw key was supplied.
+      if (!rawKey || token || !deletedKeys || !deletedKeys.length) throw new HttpError(404, '対象のキーが見つかりませんでした。');
+    }
+    return { ok: true };
+  } catch (e) {
+    if (e instanceof HttpError && e.status === 404) return { ok: true };
+    return { ok: false, error: e instanceof Error ? e : new Error('unknown') };
+  }
 }
 const cleanString = (v: unknown, label: string, max: number): string => { if (typeof v !== 'string' || !v.trim() || v.trim().length > max) throw new HttpError(422, label + 'は1〜' + max + '文字で入力してください。'); return v.trim(); };
 
@@ -375,21 +471,39 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
     const hasBudget = Object.prototype.hasOwnProperty.call(b, 'monthlyBudgetUsd');
     const parsedBudget = hasBudget ? parseBudget(b.monthlyBudgetUsd) : null;
     const saved = await db.write(async (q) => {
-      const existing = (await q('select base_url, admin_key_cipher, admin_key_last4, monthly_budget_usd from rock.ai_gateway_settings where tenant_id = $1 for update', [ctx.tenantId])).rows[0];
+      const existing = (await q('select base_url, admin_key_cipher, admin_key_last4, monthly_budget_usd, assistant_model, assistant_key_cipher, assistant_key_token_cipher, assistant_key_alias from rock.ai_gateway_settings where tenant_id = $1 for update', [ctx.tenantId])).rows[0];
       let cipher: string | null = existing?.admin_key_cipher ?? null; let last4: string | null = existing?.admin_key_last4 ?? null;
+      let sameOrigin = true;
+      try { sameOrigin = existing ? new URL(existing.base_url).origin === new URL(baseUrl).origin : true; } catch { sameOrigin = false; }
       if (existing?.admin_key_cipher && !clear && !newCipher) {
-        let sameOrigin = false;
-        try { sameOrigin = new URL(existing.base_url).origin === new URL(baseUrl).origin; } catch { sameOrigin = false; }
         if (!sameOrigin) throw new HttpError(422, '接続先のオリジン（スキーム・ホスト・ポート）を変更する場合は、LiteLLMの管理者キーを再入力して保存してください。');
       }
+      // A new admin key, a cleared key, or any base URL change (including path changes on the same origin) invalidates
+      // the assistant's gateway binding. The previous row is captured under FOR UPDATE for post-commit revocation.
+      const invalidateAssistant = Boolean(existing && (existing.assistant_model || existing.assistant_key_cipher || existing.assistant_key_token_cipher) && (clear || Boolean(newCipher) || existing.base_url !== baseUrl));
+      const previous = existing ? { baseUrl: existing.base_url as string, adminKeyCipher: existing.admin_key_cipher as string | null, assistantKeyCipher: existing.assistant_key_cipher as string | null, assistantTokenCipher: existing.assistant_key_token_cipher as string | null, assistantAlias: existing.assistant_key_alias as string | null } : null;
       if (clear) { cipher = null; last4 = null; }
       if (newCipher) { cipher = newCipher; last4 = newLast4; }
       const budget = hasBudget ? parsedBudget : existing && existing.monthly_budget_usd !== null && existing.monthly_budget_usd !== undefined ? Number(existing.monthly_budget_usd) : null;
       await q('insert into rock.ai_gateway_settings (tenant_id, base_url, admin_key_cipher, admin_key_last4, monthly_budget_usd, updated_by, updated_at) values ($1,$2,$3,$4,$5,$6,now()) on conflict (tenant_id) do update set base_url = excluded.base_url, admin_key_cipher = excluded.admin_key_cipher, admin_key_last4 = excluded.admin_key_last4, monthly_budget_usd = excluded.monthly_budget_usd, updated_by = excluded.updated_by, updated_at = now()', [ctx.tenantId, baseUrl, cipher, last4, budget, ctx.userId]);
-      await recordAudit(q, ctx, { action: 'ai_gateway.settings_update', objectType: 'ai_gateway', objectId: 'settings', detail: { baseUrl, adminKeyChanged: Boolean(newCipher), adminKeyCleared: clear, monthlyBudgetUsd: budget } });
-      return (await q('select s.*, u.name as updated_by_name from rock.ai_gateway_settings s left join rock.app_user u on u.id = s.updated_by where s.tenant_id = $1', [ctx.tenantId])).rows[0] as SettingsRow;
+      if (invalidateAssistant) {
+        await q('update rock.ai_gateway_settings set assistant_model = null, assistant_key_cipher = null, assistant_key_token_cipher = null, assistant_key_last4 = null, assistant_key_alias = null, assistant_key_created_at = null, assistant_updated_by = $2, assistant_updated_at = now() where tenant_id = $1', [ctx.tenantId, ctx.userId]);
+      }
+      await recordAudit(q, ctx, { action: 'ai_gateway.settings_update', objectType: 'ai_gateway', objectId: 'settings', detail: { baseUrl, adminKeyChanged: Boolean(newCipher), adminKeyCleared: clear, monthlyBudgetUsd: budget, assistantInvalidated: invalidateAssistant } });
+      const savedRow = (await q('select s.*, u.name as updated_by_name, au.name as assistant_updated_by_name from rock.ai_gateway_settings s left join rock.app_user u on u.id = s.updated_by left join rock.app_user au on au.id = s.assistant_updated_by where s.tenant_id = $1', [ctx.tenantId])).rows[0] as SettingsRow;
+      return { row: savedRow, invalidateAssistant, previous };
     });
-    return c.json({ settings: settingsView(saved) });
+    if (saved.invalidateAssistant && saved.previous && saved.previous.adminKeyCipher && (saved.previous.assistantKeyCipher || saved.previous.assistantTokenCipher)) {
+      // Revoke the exact key from the locked snapshot, against the previous gateway connection, best-effort.
+      try {
+        const oldConfig: GatewayConfig = { baseUrl: normalizeBaseUrl(saved.previous.baseUrl), adminKey: decryptSecret(saved.previous.adminKeyCipher), monthlyBudgetUsd: null };
+        const oldToken = saved.previous.assistantTokenCipher ? decryptSecret(saved.previous.assistantTokenCipher, 'AIアシスタント用キー') : null;
+        const oldRaw = saved.previous.assistantKeyCipher ? decryptSecret(saved.previous.assistantKeyCipher, 'AIアシスタント用キー') : null;
+        const removed = await deleteGatewayKey(oldConfig, oldToken, oldRaw);
+        if (!removed.ok) await bestEffortAudit(db, ctx, { action: 'ai_gateway.assistant_key_revoke_failed', objectType: 'ai_gateway_assistant', objectId: 'assistant', outcome: 'failure', detail: { reason: 'gateway_settings_changed' } });
+      } catch { await bestEffortAudit(db, ctx, { action: 'ai_gateway.assistant_key_revoke_failed', objectType: 'ai_gateway_assistant', objectId: 'assistant', outcome: 'failure', detail: { reason: 'old_key_decrypt_or_delete_failed' } }); }
+    }
+    return c.json({ settings: settingsView(saved.row) });
   });
 
   app.post('/ai-gateway/keys', async (c) => {
@@ -473,5 +587,130 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
       throw new HttpError(500, 'APIキーの失効はLiteLLM側で完了しましたが、監査記録へ書き込めませんでした。');
     }
     return c.json({ revoked: true });
+  });
+
+  const readAssistantRow = (tenantId: string) => db.read(async (q) => (await q('select s.*, u.name as updated_by_name, au.name as assistant_updated_by_name from rock.ai_gateway_settings s left join rock.app_user u on u.id = s.updated_by left join rock.app_user au on au.id = s.assistant_updated_by where s.tenant_id = $1', [tenantId])).rows[0] as SettingsRow | undefined);
+
+  app.put('/ai-gateway/assistant', async (c) => {
+    const ctx = c.var.ctx; await requireAdmin(db, ctx, 'ai_gateway.assistant_update');
+    const b = only(await readJson(c), ['model', 'rotate']);
+    const model = cleanString(b.model, 'モデル', 128);
+    if (b.rotate !== undefined && typeof b.rotate !== 'boolean') throw new HttpError(422, 'rotateは真偽値で指定してください。');
+    const rotate = b.rotate === true;
+    const config = await requireGateway(db, ctx);
+    const models = await loadModels(config);
+    if (!models.some((m) => m.name === model)) throw new HttpError(422, 'LiteLLMに接続されているモデルから選択してください。');
+    const current = await readAssistantRow(ctx.tenantId);
+    if (current?.assistant_model === model && hasAssistantKey(current) && !rotate) {
+      // Idempotent save only when the stored virtual key still exists and is active in LiteLLM.
+      const keyList = await loadKeys(config);
+      const activeKey = keyList.keys.find((k) => k.alias === current.assistant_key_alias);
+      if (activeKey && activeKey.status === 'active') {
+        return c.json({ assistant: assistantView(current, { models, keys: keyList.keys, keysTruncated: keyList.truncated }), oldKeyRevoked: null });
+      }
+      // Missing/blocked/expired key: fall through and issue a fresh key below.
+    }
+    const alias = 'rock-assistant-' + ctx.tenantId.slice(0, 8) + '-' + Date.now().toString(36) + '-' + randomBytes(3).toString('hex');
+    const payload = { key_alias: alias, models: [model], metadata: { rock_assistant: true } };
+    const hadOldKey = hasAssistantKey(current);
+    await db.write((q) => recordAudit(q, ctx, { action: 'ai_gateway.assistant_key_create_requested', objectType: 'ai_gateway_assistant', objectId: 'assistant', detail: { model, alias, rotate, hadKey: hadOldKey } }));
+    let created: Record<string, unknown>;
+    try { created = await remoteFetch<Record<string, unknown>>(config, 'POST', '/key/generate', payload); }
+    catch (e) {
+      const unknown = e instanceof HttpError && e.status === 504;
+      await bestEffortAudit(db, ctx, { action: unknown ? 'ai_gateway.assistant_key_create_result_unknown' : 'ai_gateway.assistant_key_create_failed', objectType: 'ai_gateway_assistant', objectId: 'assistant', outcome: 'failure', detail: { model, alias, reason: unknown ? 'timeout_result_unknown' : e instanceof Error ? e.message : 'unknown' } });
+      if (unknown) throw new HttpError(504, 'LiteLLMへの接続がタイムアウトしました。キーが発行済みの可能性があるため、管理画面のキー一覧を確認してください。');
+      throw e;
+    }
+    const rawKey = typeof created.key === 'string' ? created.key : '';
+    const token = typeof created.token === 'string' && created.token ? created.token : null;
+    if (!rawKey) {
+      await bestEffortAudit(db, ctx, { action: 'ai_gateway.assistant_key_create_failed', objectType: 'ai_gateway_assistant', objectId: 'assistant', outcome: 'failure', detail: { model, alias, reason: 'missing_key_in_response' } });
+      throw new HttpError(502, 'LiteLLMからAPIキーが返されませんでした。');
+    }
+    const keyCipher = encryptSecret(rawKey); const tokenCipher = token ? encryptSecret(token) : null; const last4 = rawKey.slice(-4);
+    let savedRow: SettingsRow | null = null;
+    let previousAssistant: { tokenCipher: string | null; rawCipher: string | null; alias: string | null } | null = null;
+    try {
+      const saved = await db.write(async (q) => {
+        const existing = (await q('select s.base_url, s.admin_key_cipher, s.assistant_key_cipher, s.assistant_key_token_cipher, s.assistant_key_alias from rock.ai_gateway_settings s where s.tenant_id = $1 for update', [ctx.tenantId])).rows[0] as Pick<SettingsRow, 'base_url' | 'admin_key_cipher' | 'assistant_key_cipher' | 'assistant_key_token_cipher' | 'assistant_key_alias'> | undefined;
+        if (!existing) throw new HttpError(409, '先にLiteLLMの接続設定を保存してください。');
+        if (existing.base_url !== config.baseUrl) throw new HttpError(409, 'ゲートウェイ接続設定が変更されました。内容を確認してからもう一度お試しください。');
+        let existingAdminKey = '';
+        try { existingAdminKey = existing.admin_key_cipher ? decryptSecret(existing.admin_key_cipher) : ''; } catch { existingAdminKey = ''; }
+        if (!existingAdminKey || existingAdminKey !== config.adminKey) throw new HttpError(409, 'ゲートウェイ接続設定が変更されました。内容を確認してからもう一度お試しください。');
+        const hadLockedKey = Boolean(existing.assistant_key_cipher || existing.assistant_key_token_cipher);
+        const previous = { tokenCipher: existing.assistant_key_token_cipher, rawCipher: existing.assistant_key_cipher, alias: existing.assistant_key_alias };
+        await q('update rock.ai_gateway_settings set assistant_model = $2, assistant_key_cipher = $3, assistant_key_token_cipher = $4, assistant_key_last4 = $5, assistant_key_alias = $6, assistant_key_created_at = now(), assistant_updated_by = $7, assistant_updated_at = now() where tenant_id = $1', [ctx.tenantId, model, keyCipher, tokenCipher, last4, alias, ctx.userId]);
+        await recordAudit(q, ctx, { action: hadLockedKey ? 'ai_gateway.assistant_key_rotated' : 'ai_gateway.assistant_enabled', objectType: 'ai_gateway_assistant', objectId: 'assistant', detail: { model, alias, hadKey: hadLockedKey } });
+        return { row: (await q('select s.*, u.name as updated_by_name, au.name as assistant_updated_by_name from rock.ai_gateway_settings s left join rock.app_user u on u.id = s.updated_by left join rock.app_user au on au.id = s.assistant_updated_by where s.tenant_id = $1', [ctx.tenantId])).rows[0] as SettingsRow, previous };
+      });
+      savedRow = saved.row; previousAssistant = saved.previous;
+    } catch (e) {
+      const removed = await deleteGatewayKey(config, token, rawKey);
+      const conflict = e instanceof HttpError && e.status === 409;
+      await bestEffortAudit(db, ctx, { action: 'ai_gateway.assistant_key_create_failed', objectType: 'ai_gateway_assistant', objectId: 'assistant', outcome: 'failure', detail: { model, alias, reason: conflict ? 'gateway_settings_changed' : 'save_failed', cleanup: removed.ok ? 'succeeded' : 'failed' } });
+      throw e instanceof HttpError ? e : new HttpError(500, 'AIアシスタント設定の保存に失敗しました。もう一度お試しください。');
+    }
+    let oldKeyRevoked: boolean | null = null;
+    if (previousAssistant && (previousAssistant.rawCipher || previousAssistant.tokenCipher)) {
+      try {
+        const oldToken = previousAssistant.tokenCipher ? decryptSecret(previousAssistant.tokenCipher, 'AIアシスタント用キー') : null;
+        const oldRaw = previousAssistant.rawCipher ? decryptSecret(previousAssistant.rawCipher, 'AIアシスタント用キー') : null;
+        const removed = await deleteGatewayKey(config, oldToken, oldRaw);
+        oldKeyRevoked = removed.ok;
+        if (!removed.ok) await bestEffortAudit(db, ctx, { action: 'ai_gateway.assistant_key_revoke_failed', objectType: 'ai_gateway_assistant', objectId: 'assistant', outcome: 'failure', detail: { reason: 'rotation_old_key_delete_failed', alias: previousAssistant.alias } });
+      } catch {
+        oldKeyRevoked = false;
+        await bestEffortAudit(db, ctx, { action: 'ai_gateway.assistant_key_revoke_failed', objectType: 'ai_gateway_assistant', objectId: 'assistant', outcome: 'failure', detail: { reason: 'rotation_old_key_decrypt_failed', alias: previousAssistant.alias } });
+      }
+    }
+    return c.json({ assistant: assistantView(savedRow!), oldKeyRevoked });
+  });
+
+  app.delete('/ai-gateway/assistant', async (c) => {
+    const ctx = c.var.ctx; await requireAdmin(db, ctx, 'ai_gateway.assistant_disable');
+    const config = await requireGateway(db, ctx);
+    const current = await readAssistantRow(ctx.tenantId);
+    if (!hasAssistantKey(current)) return c.json({ assistant: assistantView(current) });
+    const alias = current?.assistant_key_alias ?? null;
+    const snapshotRaw = current?.assistant_key_cipher ?? null;
+    const snapshotToken = current?.assistant_key_token_cipher ?? null;
+    await db.write((q) => recordAudit(q, ctx, { action: 'ai_gateway.assistant_disable_requested', objectType: 'ai_gateway_assistant', objectId: 'assistant', detail: { alias } }));
+    let oldToken: string | null; let oldRaw: string | null;
+    try {
+      oldToken = current?.assistant_key_token_cipher ? decryptSecret(current.assistant_key_token_cipher, 'AIアシスタント用キー') : null;
+      oldRaw = current?.assistant_key_cipher ? decryptSecret(current.assistant_key_cipher, 'AIアシスタント用キー') : null;
+    } catch {
+      await bestEffortAudit(db, ctx, { action: 'ai_gateway.assistant_key_revoke_failed', objectType: 'ai_gateway_assistant', objectId: 'assistant', outcome: 'failure', detail: { alias, reason: 'decrypt_failed' } });
+      throw new HttpError(500, '保存されたAIアシスタント用キーを復号できませんでした。暗号化キーの設定を確認してください。');
+    }
+    if (!oldToken && !oldRaw) throw new HttpError(409, 'AIアシスタント用の仮想キーが保存されていません。');
+    const removed = await deleteGatewayKey(config, oldToken, oldRaw);
+    if (!removed.ok) {
+      const timeout = removed.error instanceof HttpError && removed.error.status === 504;
+      await bestEffortAudit(db, ctx, { action: timeout ? 'ai_gateway.assistant_key_revoke_result_unknown' : 'ai_gateway.assistant_key_revoke_failed', objectType: 'ai_gateway_assistant', objectId: 'assistant', outcome: 'failure', detail: { alias, reason: timeout ? 'timeout_result_unknown' : 'delete_failed' } });
+      throw timeout ? new HttpError(504, 'LiteLLMへの接続がタイムアウトしました。失効が完了したか不明なため、「状態を更新」してキー一覧を確認してください。') : new HttpError(502, 'LiteLLM側の仮想キーを失効できませんでした。時間をおいて再度お試しください。');
+    }
+    let savedRow: SettingsRow;
+    try {
+      savedRow = await db.write(async (q) => {
+        const locked = (await q('select s.assistant_key_cipher, s.assistant_key_token_cipher, s.assistant_key_alias from rock.ai_gateway_settings s where s.tenant_id = $1 for update', [ctx.tenantId])).rows[0] as { assistant_key_cipher: string | null; assistant_key_token_cipher: string | null; assistant_key_alias: string | null } | undefined;
+        if (!locked || (!locked.assistant_key_cipher && !locked.assistant_key_token_cipher)) {
+          return (await q('select s.*, u.name as updated_by_name, au.name as assistant_updated_by_name from rock.ai_gateway_settings s left join rock.app_user u on u.id = s.updated_by left join rock.app_user au on au.id = s.assistant_updated_by where s.tenant_id = $1', [ctx.tenantId])).rows[0] as SettingsRow;
+        }
+        if (locked.assistant_key_cipher !== snapshotRaw || locked.assistant_key_token_cipher !== snapshotToken || locked.assistant_key_alias !== alias) {
+          throw new HttpError(409, 'AIアシスタントの設定が別の操作で更新されました。状態を更新して確認してください。');
+        }
+        await q('update rock.ai_gateway_settings set assistant_model = null, assistant_key_cipher = null, assistant_key_token_cipher = null, assistant_key_last4 = null, assistant_key_alias = null, assistant_key_created_at = null, assistant_updated_by = $2, assistant_updated_at = now() where tenant_id = $1', [ctx.tenantId, ctx.userId]);
+        await recordAudit(q, ctx, { action: 'ai_gateway.assistant_disabled', objectType: 'ai_gateway_assistant', objectId: 'assistant', detail: { alias } });
+        return (await q('select s.*, u.name as updated_by_name, au.name as assistant_updated_by_name from rock.ai_gateway_settings s left join rock.app_user u on u.id = s.updated_by left join rock.app_user au on au.id = s.assistant_updated_by where s.tenant_id = $1', [ctx.tenantId])).rows[0] as SettingsRow;
+      });
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 409) throw e;
+      await bestEffortAudit(db, ctx, { action: 'ai_gateway.assistant_key_revoke_failed', objectType: 'ai_gateway_assistant', objectId: 'assistant', outcome: 'failure', detail: { alias, reason: 'state_write_failed_after_delete' } });
+      throw new HttpError(500, 'AIアシスタント用キーの失効はLiteLLM側で完了しましたが、設定の更新に失敗しました。');
+    }
+    return c.json({ assistant: assistantView(savedRow) });
   });
 }

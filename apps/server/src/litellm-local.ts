@@ -57,6 +57,72 @@ function seededDemoState(): LocalLiteLlmState {
   };
 }
 
+const localYen = (value: unknown): string => '¥' + Math.round(Number(value) || 0).toLocaleString('ja-JP');
+
+/** Deterministic demo answer built from the tool results Rock actually returned (never from hard-coded CRM facts). */
+function localToolAnswer(results: any[], modelName: string): string {
+  const lines: string[] = [];
+  for (const r of results) {
+    if (!r || typeof r !== 'object') { lines.push('ツール結果: ' + String(r).slice(0, 300)); continue; }
+    if (typeof r.error === 'string') { lines.push('データを取得できませんでした（' + r.error + '）'); continue; }
+    if (r.kpi && typeof r.kpi === 'object') {
+      const k = r.kpi;
+      lines.push('パイプライン概要です。進行中の商談は' + k.open_count + '件（' + localYen(k.open_amount) + '）、停滞' + k.stalled_count + '件、期限超過' + k.overdue_count + '件です。');
+      const attention = Array.isArray(r.attention) ? r.attention : [];
+      if (attention.length) lines.push('要注意の商談: ' + attention.slice(0, 3).map((d: any) => '「' + d.name + '」（' + d.account + ' / ' + d.owner + '）次の一手: ' + (d.nextStep || '未設定')).join('、'));
+      else lines.push('現在、要注意の商談はありません。');
+      continue;
+    }
+    if (Array.isArray(r.deals)) {
+      lines.push('閲覧できる商談は' + (r.total ?? r.deals.length) + '件です。');
+      if (r.deals.length) lines.push(r.deals.slice(0, 3).map((d: any) => '「' + d.name + '」（' + d.account + ' / ' + d.owner + '）ステージ ' + d.stage + (d.amount !== undefined ? ' / ' + localYen(d.amount) : '') + ' / 次の一手: ' + (d.nextStep || '未設定')).join('、'));
+      continue;
+    }
+    if (r.deal && typeof r.deal === 'object') {
+      const d = r.deal;
+      lines.push('商談「' + d.name + '」の詳細です。取引先 ' + d.account + '、担当 ' + d.owner + '、ステージ ' + d.stage + (d.amount !== undefined ? '、金額 ' + localYen(d.amount) : '') + '、完了予定日 ' + (d.closeDate ?? '未設定') + '、次の一手「' + (d.nextStep || '未設定') + '」です。');
+      if (Array.isArray(r.recentEvents) && r.recentEvents.length) lines.push('直近の経緯は' + r.recentEvents.length + '件あります（最新: ' + (r.recentEvents[0].kind || '') + ' ' + String(r.recentEvents[0].body || '').slice(0, 80) + '）。');
+      continue;
+    }
+    if (Array.isArray(r.tasks)) {
+      lines.push('タスクは' + (r.total ?? r.tasks.length) + '件です。');
+      if (r.tasks.length) lines.push(r.tasks.slice(0, 3).map((t: any) => '「' + t.title + '」（' + (t.status === 'open' ? '未完了' : '完了') + (t.dueDate ? ' / 期限 ' + t.dueDate : '') + '）').join('、'));
+      continue;
+    }
+    if (Array.isArray(r.accounts)) {
+      lines.push('取引先は' + (r.total ?? r.accounts.length) + '件です。');
+      if (r.accounts.length) lines.push(r.accounts.slice(0, 3).map((a: any) => '「' + a.name + '」（進行中の商談 ' + a.openCount + '件 / ' + localYen(a.openAmount) + '）').join('、'));
+      continue;
+    }
+    lines.push('ツール結果: ' + JSON.stringify(r).slice(0, 300));
+  }
+  return 'ローカル互換API（model: ' + modelName + '）からの回答です。\n' + lines.join('\n');
+}
+
+/** Chooses one deterministic function call for local demos/tests when a request advertises tools. */
+function pickLocalToolCall(messages: any[], tools: string[]): { name: string; args: Record<string, unknown> } | null {
+  let userText = '';
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role !== 'user') continue;
+    const c = messages[i].content;
+    userText = typeof c === 'string' ? c : Array.isArray(c) ? c.map((part: any) => typeof part?.text === 'string' ? part.text : '').join(' ') : '';
+    break;
+  }
+  const has = (name: string) => tools.includes(name);
+  const uuid = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.exec(userText)?.[0];
+  if (uuid && has('get_deal_details')) return { name: 'get_deal_details', args: { dealId: uuid } };
+  if (/(タスク|ToDo|TODO|todo|やること|対応事項)/.test(userText) && has('list_tasks')) return { name: 'list_tasks', args: { status: /完了/.test(userText) ? 'done' : 'open' } };
+  if (/(取引先|顧客|会社)/.test(userText) && has('search_accounts')) return { name: 'search_accounts', args: {} };
+  if (/(失注|受注|提案|交渉|初回|ヒアリング)/.test(userText) && has('search_deals')) {
+    const stage = /失注/.test(userText) ? 'lost' : /受注|成約/.test(userText) ? 'won' : /提案/.test(userText) ? 'proposal' : /交渉/.test(userText) ? 'negotiation' : /初回/.test(userText) ? 'contact' : 'discovery';
+    return { name: 'search_deals', args: { stage, limit: 5 } };
+  }
+  if (/(優先|停滞|リスク|要注意|概要|パイプライン|レビュー|今月|状況|サマリー|分析)/.test(userText) && has('get_pipeline_overview')) return { name: 'get_pipeline_overview', args: {} };
+  if (has('search_deals')) return { name: 'search_deals', args: { limit: 5 } };
+  if (has('get_pipeline_overview')) return { name: 'get_pipeline_overview', args: {} };
+  return null;
+}
+
 export type LocalLiteLlmOptions = { adminKey?: string; seedDemoData?: boolean; stateFile?: string | null; quiet?: boolean };
 export type StartedLocalLiteLlm = { url: string; port: number; adminKey: string; server: Server; close: () => Promise<void> };
 
@@ -244,10 +310,29 @@ export function createLocalLiteLlmHandler(options: LocalLiteLlmOptions & { state
         if (!model) throw new LocalHttpError(400, 'Unknown model: ' + modelName);
         if (key && key.models.length && !key.models.includes(modelName)) throw new LocalHttpError(403, 'Key is not allowed to use model ' + modelName, 'permission_error');
         if (!Array.isArray(body.messages) || !body.messages.length) throw new LocalHttpError(422, 'messages must be a non-empty array');
-        const promptText = JSON.stringify(body.messages);
+        const rawMessages = Array.isArray(body.messages) ? body.messages as any[] : [];
+        const toolsList = Array.isArray(body.tools)
+          ? (body.tools as any[]).map((t) => typeof t?.function?.name === 'string' ? t.function.name : null).filter((name): name is string => Boolean(name))
+          : [];
+        const trailingToolMessages: any[] = [];
+        for (let i = rawMessages.length - 1; i >= 0 && rawMessages[i]?.role === 'tool'; i--) trailingToolMessages.unshift(rawMessages[i]);
+        let toolCall: { name: string; args: Record<string, unknown> } | null = null;
+        let messageObject: Record<string, unknown> = { role: 'assistant', content: null };
+        if (toolsList.length > 0 && trailingToolMessages.length > 0) {
+          const results = trailingToolMessages.map((m) => { try { return JSON.parse(String(m.content)); } catch { return { error: 'ツール結果を読み取れませんでした。' }; } });
+          messageObject = { role: 'assistant', content: localToolAnswer(results, modelName) };
+        } else if (toolsList.length > 0) {
+          toolCall = pickLocalToolCall(rawMessages, toolsList);
+          messageObject = toolCall
+            ? { role: 'assistant', content: null, tool_calls: [{ id: 'call_' + randomUUID().slice(0, 8), type: 'function', function: { name: toolCall.name, arguments: JSON.stringify(toolCall.args) } }] }
+            : { role: 'assistant', content: 'ローカル互換APIからの応答です（model: ' + modelName + '）。' };
+        } else {
+          messageObject = { role: 'assistant', content: 'ローカル互換APIからの応答です（model: ' + modelName + '）。' };
+        }
+        const promptText = JSON.stringify(body.messages) + (toolsList.length ? JSON.stringify(body.tools) : '');
         const promptTokens = Math.max(1, Math.ceil(promptText.length / 4));
-        const answer = 'ローカル互換APIからの応答です（model: ' + modelName + '）。';
-        const completionTokens = Math.max(1, Math.ceil(answer.length / 2));
+        const completionText = toolCall ? JSON.stringify(toolCall) : String(messageObject.content ?? '');
+        const completionTokens = Math.max(1, Math.ceil(completionText.length / 2));
         const spend = round((promptTokens / 1000) * model.inputPer1k + (completionTokens / 1000) * model.outputPer1k, 6);
         if (key && key.maxBudgetUsd !== null && key.spendUsd + spend > key.maxBudgetUsd + 1e-9) throw new LocalHttpError(429, 'Budget exceeded for key ' + key.alias, 'budget_exceeded');
         let window: { requests: number[]; tokens: { at: number; tokens: number }[] } | null = null;
@@ -260,7 +345,7 @@ export function createLocalLiteLlmHandler(options: LocalLiteLlmOptions & { state
         const started = nowIso(); const requestId = 'chatcmpl-' + randomUUID(); const finished = nowIso();
         if (key) { key.spendUsd = round(key.spendUsd + spend); if (window) { const nowMs = Date.now(); window.requests.push(nowMs); window.tokens.push({ at: nowMs, tokens: promptTokens + completionTokens }); } }
         state.logs.push({ request_id: requestId, api_key: key?.token ?? 'admin', model: modelName, spend, prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: promptTokens + completionTokens, startTime: started, endTime: finished, status: 'success' }); persist();
-        sendJson(res, 200, { id: requestId, object: 'chat.completion', created: Math.floor(Date.now() / 1000), model: modelName, choices: [{ index: 0, message: { role: 'assistant', content: answer }, finish_reason: 'stop' }], usage: { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: promptTokens + completionTokens } }); return;
+        sendJson(res, 200, { id: requestId, object: 'chat.completion', created: Math.floor(Date.now() / 1000), model: modelName, choices: [{ index: 0, message: messageObject, finish_reason: toolCall ? 'tool_calls' : 'stop' }], usage: { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: promptTokens + completionTokens } }); return;
       }
       throw new LocalHttpError(404, 'Not found: ' + method + ' ' + path, 'not_found');
     } catch (e) {

@@ -1,4 +1,4 @@
-import { BarChart3, Building2, Contact as ContactIcon, LineChart, ListTodo, type LucideIcon, Mountain, Plus, Receipt, Search as SearchIcon, Settings as SettingsIcon, SquareKanban, Table2, Target, TrendingUp } from 'lucide-react';
+import { BarChart3, Building2, Contact as ContactIcon, LineChart, ListTodo, type LucideIcon, Mountain, Plus, Receipt, Search as SearchIcon, Settings as SettingsIcon, Sparkles, SquareKanban, Table2, Target, TrendingUp } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { type Me, type Person, api, currentUser, switchUser, useData } from '@/lib/api';
 import { cn } from '@/lib/utils';
@@ -12,6 +12,7 @@ import { DealsTable } from '@/views/DealsTable';
 import { Contacts } from '@/views/Contacts';
 import { Forecast } from '@/views/Forecast';
 import { Insights } from '@/views/Insights';
+import { AiAssistant } from '@/views/AiAssistant';
 import { Leads } from '@/views/Leads';
 import { Quotes } from '@/views/Quotes';
 import { Settings } from '@/views/Settings';
@@ -30,6 +31,7 @@ const PAGES = {
   quotes: { label: '見積', icon: Receipt, note: '明細から見積を作成。値引きが基準を超えると上長の承認が必要です' },
   forecast: { label: '予測', icon: LineChart, note: '確率で加重した見込みと、過去の予測スナップショット' },
   insights: { label: '分析・レビュー', icon: BarChart3, note: '週次の案件レビュー、転換・失注・滞留レポート、予測差分' },
+  assistant: { label: 'AIアシスタント', icon: Sparkles, note: '閲覧権限のあるRockのデータをもとに、商談やタスクを調べます' },
   settings: { label: '設定・管理', icon: SettingsIcon, note: '営業プロセス・データ連携・組織と監査の設定' },
 } satisfies Record<string, { label: string; icon: LucideIcon; note: string }>;
 export type PageId = keyof typeof PAGES;
@@ -112,7 +114,7 @@ function Shell({ pick, sso, onLogout }: { pick: (id: string | null) => void; sso
   const at: PageId = page ?? (me.isManager ? 'overview' : 'board');
   const go = (p: PageId) => { location.hash = `/${p}`; };
   const view: ViewProps = { me, owner, setOwner, open: setDeal, go, rev, changed, say };
-  const View = { overview: Overview, board: Board, deals: DealsTable, accounts: Accounts, contacts: Contacts, leads: Leads, tasks: Tasks, quotes: Quotes, forecast: Forecast, insights: Insights, settings: Settings }[at];
+  const View = { overview: Overview, board: Board, deals: DealsTable, accounts: Accounts, contacts: Contacts, leads: Leads, tasks: Tasks, quotes: Quotes, forecast: Forecast, insights: Insights, assistant: AiAssistant, settings: Settings }[at];
   return (
     <div className="min-h-dvh lg:pl-60">
       <aside className="flex flex-wrap items-center gap-3 border-b border-fu-line bg-fu-surface p-3 lg:fixed lg:inset-y-0 lg:left-0 lg:w-60 lg:flex-col lg:items-stretch lg:gap-5 lg:border-r lg:border-b-0">

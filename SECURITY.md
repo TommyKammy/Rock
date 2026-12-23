@@ -16,6 +16,7 @@ Rock は合成データで試すための実験プロジェクトです。次は
 - **outbox は配送しない。** `outbox_event` は記録するだけで、外部通知・ワーカーは実装していません。
 - **Draflow の既定台帳はローカルの SQLite。** プロセス内 NodeHost の単一プロセス運用が前提です。本番は PostgreSQL 共有台帳の設計・検証が必要です（[vendor/draflow/README.md](vendor/draflow/README.md)）。
 - **Nobita はビルド済みファイルを同梱。** source map は除去し bare import を相対化していますが、npm の依存監査とは別管理です。実行時ネットワークや CDN は使いません。
+- **AIアシスタントは読み取り専用の実験機能。** 管理者が設定したLiteLLM/モデルへ、質問文とログインユーザーが閲覧できる範囲のCRMデータが送信されます。ツールは既存のRLS・AccessKit可視範囲で実行し書き込み系は提供しませんが、プロンプトインジェクション・モデル提供者のデータ取扱い・ユーザー単位のレート制限は完全には対策していません（[docs/oss-integration.md](docs/oss-integration.md) 第28章）。
 - `scripts/db.sh` と CI にあるデータベースのパスワードは、手元の 127.0.0.1 と CI の使い捨てサービスだけで使う固定値で、秘密ではありません。SCIM の Bearer トークン、OIDC のクライアントシークレット、SAML の秘密鍵、`ROCK_TIMELINE_CURSOR_SECRET`、`ROCK_AI_ENCRYPTION_KEY`、LiteLLMの管理者キーは本物の秘密として管理し、リポジトリやログに出さないでください。
 
 ローカル開発ではサーバーとデータベースを 127.0.0.1 の外に公開しないでください。限定パイロットでは顧客ごとに独立した環境を用意し、TLS 終端リバースプロキシの背後に置いて DB ポートを公開しない構成を前提とします（[docs/operations.md](docs/operations.md)）。対応するのは `main` の最新版だけです。残課題の全体像は [docs/oss-integration.md](docs/oss-integration.md) の第 6〜8 章にあります。

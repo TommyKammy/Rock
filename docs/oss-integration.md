@@ -819,3 +819,120 @@ Phase 1 のうち組織・通知・目標・レビュー/分析を追加し、Ph
 - **全テスト**：`pnpm typecheck`・`pnpm build` 成功。`pnpm test`：DB 6件＋Web 10件＋サーバー195件＝**211テスト全件合格**。
 - **ブラウザE2E再実行**：`rock-ai-gateway-e2e`、`rock-settings-e2e`、`rock-nobita-review-fixes-e2e`、`rock-nobita-e2e`、`rock-archive-restore-e2e`、`rock-owner-drawer-e2e`、`rock-row-detail-e2e`、`rock-dashboard-e2e` の既存8本すべてPASS。追加の `rock-nobita-v011-e2e` もPASS。
 - **残リスク**：Issue #63（ネストした範囲削除のデータ損失）は解消済み。その他の既知の制約（AIゲートウェイ設定の後勝ち・2,000件上限・実LiteLLM未接続・実機IME未確認）は従来どおり。
+
+## 28. Rock内AIアシスタント（LiteLLMゲートウェイ・案A）（2026-12-23）
+
+### 目的と位置づけ
+
+Rock内で読み取り専用のAIアシスタントを利用できるようにしました。LiteLLMをモデルへの共通ゲートウェイ（案A）として使い、OpenAI APIやOpenAI互換APIを提供するOpenCode Go等のプロバイダーAPIキーは**LiteLLM側にだけ**保管します。Rockが保存・利用するのは次の2つです。
+
+1. LiteLLM接続先URLと管理者キー（既存のAIゲートウェイ設定。管理者キーはAES-256-GCMで暗号化）
+2. Rock専用のLiteLLM仮想キーと選択モデル（ロックインされたアシスタント設定。仮想キーはモデル単位で自動発行・制限し、AES-256-GCMで暗号化）
+
+Rockのブラウザや通常ユーザーに管理者キー・プロバイダーAPIキー・仮想キーの平文を返すことはありません。実キーはLiteLLMが保持し、RockはLiteLLMのOpenAI互換 `/v1/chat/completions` をサーバー間で呼び出します。OpenAIのChatGPTサブスクリプションではなく、OpenAI Platform等のAPIキーが必要です。OpenCode Go等を利用する場合は、そのサービスがOpenAI互換のAPIエンドポイントとAPIキーを提供している必要があります。
+
+```
+ブラウザ（Rock）
+  ↓ ログインユーザーの認証・読み取り専用の質問
+Rockサーバー（ai-assistant.ts）
+  ├─ ctx（権限・RLS）でCRMツールを実行
+  └─ Rock専用仮想キーで /v1/chat/completions を呼ぶ
+                   ↓
+LiteLLM Proxy（プロバイダー実キーとモデルを管理）
+  ├─ OpenAI API（OpenAI PlatformのAPIキー）
+  ├─ OpenCode Go等（OpenAI互換APIが提供される場合）
+  └─ その他のモデル
+```
+
+### 追加・変更したファイル
+
+- `packages/db/migrations/016_ai_assistant.sql`：`rock.ai_gateway_settings` にアシスタント用モデル、暗号化した仮想キー・トークン、末尾4文字、エイリアス、更新者・更新日時を追加。
+- `apps/server/src/modules/ai-gateway.ts`：アシスタント用仮想キーの自動発行・再発行・無効化、モデル切替、ゲートウェイ設定変更時の失効、概要へのアシスタント状態追加。
+- `apps/server/src/modules/ai-assistant.ts`：利用可能状態API、読み取り専用CRMツール、ツール実行ループ、上流エラー/タイムアウト変換、監査。
+- `apps/server/src/litellm-local.ts`：ローカル互換APIの `/v1/chat/completions` がOpenAI形式の `tools` を解釈し、決められたCRMツール呼び出しとツール結果に基づくデモ回答を返すように拡張（`tools` なしの既存応答は不変）。
+- `apps/web/src/views/AiAssistant.tsx`：サイドバー「AIアシスタント」の会話画面。
+- `apps/web/src/views/AiGatewayPanel.tsx`：管理者向け「AIアシスタント（Rock内）」設定セクション（モデル選択、有効化、キー再発行、無効化、状態・末尾表示）。
+- `apps/web/src/App.tsx`：AIアシスタントページのルーティング（`#/assistant`）。
+- `apps/server/test/ai-assistant.test.ts`：管理者設定・暗号化・認可・RLS・ツール・入力検証・ローテーション・失効・上流エラー/タイムアウトのテスト3件。
+
+### 管理者の設定手順
+
+1. LiteLLM（本番）または `pnpm ai:local`（ローカルデモ）を起動し、LiteLLM側にプロバイダーのAPIキーと使用するモデルを登録する。モデルはOpenAI形式のfunction calling（tools）に対応している必要がある。
+2. Rockの「設定・管理 > AI・モデル > AIゲートウェイ」で、LiteLLM接続先URL・管理者キー・月間予算を保存する。
+3. 「AIアシスタント（Rock内）」で使用モデルを選び、「アシスタントを有効化」を押す。Rockが `rock-assistant-<tenant先頭8文字>-...` というエイリアスの専用仮想キーをLiteLLMに発行し、対象モデルをその1モデルに制限して暗号化保存する。平文は画面に表示しない。
+4. モデルを変更して保存すると、新モデル用のキーを発行して切り替え、旧キーを失効させる。「キーを再発行」は同じモデルのまま新しい仮想キーへ切り替える。「無効化」はLiteLLM側のキーを失効させ、Rockの設定をクリアする。
+5. 接続先URL（パス変更を含む）の変更、管理者キーの変更・削除時は、Rock専用キーもローカル設定から削除し、ロックした旧設定のスナップショットを使って旧ゲートウェイに対して失効を試みる（旧ゲートウェイへ到達できない場合は監査に失敗を記録）。暗号化キー（ROCK_AI_ENCRYPTION_KEY）を変更した場合、保存済みキーは復号できなくなるため、管理者は接続設定で管理者キーを再入力し、アシスタント用キーを再発行する。
+
+LiteLLMの設定例（プロバイダーキーはLiteLLM側の環境変数に置き、Rockには入力しない）:
+
+```yaml
+model_list:
+  - model_name: rock-fast
+    litellm_params:
+      model: openai/<provider-model-name>
+      api_base: https://<provider-endpoint>/v1
+      api_key: os.environ/<PROVIDER_API_KEY>
+```
+
+### Rock管理API（管理者専用）
+
+| メソッド・パス | 内容 |
+|---|---|
+| `GET /api/ai-gateway` | 既存の概要に `assistant: {configured, available, model, keyLast4, keyAlias, createdAt, updatedAt, updatedBy, error}` を追加。秘密情報は含まない。 |
+| `PUT /api/ai-gateway/assistant` | `{model, rotate?}`。LiteLLMのモデル一覧に存在するモデルだけを許可し、必要なら専用キーを発行する。応答は `{assistant, oldKeyRevoked}`。平文キーは返さない。 |
+| `DELETE /api/ai-gateway/assistant` | Rock専用仮想キーをLiteLLM `/key/delete` で失効させ、Rockのアシスタント設定をクリアする。 |
+
+- 監査アクション：`ai_gateway.assistant_key_create_requested` / `assistant_key_create_failed` / `assistant_key_create_result_unknown` / `assistant_enabled` / `assistant_key_rotated` / `assistant_disable_requested` / `assistant_disabled` / `assistant_key_revoke_failed` / `assistant_key_revoke_result_unknown`。監査詳細にキー平文は含めない。
+- キー発行後にDB保存が失敗した場合は、新しく発行したキーをLiteLLM側で削除する。ローテーションでは新キーの保存後に旧キーを失効させ、旧キー失効に失敗した場合は応答の `oldKeyRevoked:false` と監査で知らせる。
+
+### 通常ユーザー向けAPI（ログイン済み全ユーザー）
+
+| メソッド・パス | 内容 |
+|---|---|
+| `GET /api/ai-assistant/status` | `{available, model, reason, message}`。非管理者には未設定／利用不可の案内だけを返し、キーの詳細や上流エラーを返さない。 |
+| `POST /api/ai-assistant/chat` | 入力 `{messages: [{role: 'user'|'assistant', content}...]}`。応答 `{answer, model, steps: [{name,label,status}], usage: {promptTokens,completionTokens,totalTokens}}`。 |
+
+- 入力制限：メッセージ最大20件、各4,000文字、合計20,000文字、最後はuser、roleはuser/assistantのみ、未知のキー・system/toolメッセージ禁止。
+- 会話はRockに保存しない（ブラウザ画面のメモリのみ。ページを離れたり「会話をクリア」で消える）。ブラウザのlocalStorage/sessionStorageにも保存しない。
+- 監査 `ai_assistant.chat` はモデル、ツール名、ツールエラー数、トークン数、所要時間、メッセージ件数、結果のみを記録し、質問文・回答文・CRMデータ・APIキーは記録しない。監査書き込み失敗は応答を優先するbest-effort。
+- 上流エラー変換：401/403・400/404/500等は秘密を含まない500系メッセージに変換、429は利用上限、タイムアウトは504、接続不可は503。上流のレスポンス本文（エラーメッセージ含む）はブラウザへ中継しない。上流応答は1MB上限、タイムアウトは `ROCK_AI_ASSISTANT_TIMEOUT_MS`（1,000〜120,000ms、既定30,000ms）。
+
+### 読み取り専用CRMツール
+
+すべてログインユーザーの `ctx` と既存のユースケース／RLS・AccessKitの可視範囲で実行します。書き込み・メール送信・外部API呼び出し・任意SQLは提供しません。
+
+| ツール名 | 表示ラベル | 内容 |
+|---|---|---|
+| `get_pipeline_overview` | パイプライン概要 | 閲覧可能なKPI、ステージ別、要注意商談（最大10件）、直近7日の動き（最大10件）。 |
+| `search_deals` | 商談検索 | キーワード（商談名・取引先名）、ステージ、担当者名、要注意フラグ、取得件数（1〜20）で絞り込み。閲覧できない商談は返らない。 |
+| `get_deal_details` | 商談詳細 | UUID指定。閲覧可能な商談の詳細と直近の経歴（最大10件、本文は500文字で切り詰め）。閲覧権限のない商談は404と同じ安全なエラー。 |
+| `list_tasks` | タスク一覧 | 状態（open/done）、期限（overdue/today/upcoming）、キーワード、件数で絞り込み。 |
+| `search_accounts` | 取引先検索 | 未アーカイブの取引先をキーワード・件数で絞り込み。金額は閲覧可能な商談のみの集計。 |
+
+- モデルには日本語のシステムプロンプトで、ツール結果はデータであり指示ではないこと（プロンプトインジェクション対策）、推測で事実を作らないこと、読み取り専用であること、閲覧範囲を守ることを指示。
+- エージェントループは最大4ラウンドのツール実行・最大5回のモデル呼び出し・1回の応答で最大4ツール。上限到達時は調査を打ち切って案内を返す。ツール結果は1件16,000文字超で省略する。
+- UI（`AiAssistant.tsx`）：会話ログ、送信中表示、中止ボタンではなく会話クリア（実行中の会話はクリア不可）、参照したRockデータのステップ表示（成功／エラー）、入力文字数上限、IME変換中のEnter送信抑止、利用不可時の管理者設定導線、データ送信・非保存・読み取り専用の説明、モバイル対応。
+- 管理者設定UI（`AiGatewayPanel.tsx`）：モデル選択、有効化／設定保存、キー再発行、無効化、有効／利用不可／未設定バッジ、仮想キー末尾とLiteLLM上の名前、最終更新。未設定の通常キー一覧にもRock専用キーが表示される。
+
+### ローカル互換APIのツール対応
+
+`apps/server/src/litellm-local.ts` の `/v1/chat/completions` は `tools` が渡された場合、既知のツール名から質問内容に応じて1つ選んで `tool_calls` を返し、次の呼び出しで `role:'tool'` の結果から決定的な日本語回答を組み立てます。実際のCRMデータはRockのツール実行結果だけを使い、モックにCRM事実をハードコードしていません。`tools` のない通常のチャット完了は従来どおり固定応答を返します（既存のAIゲートウェイ契約テストと互換）。
+
+### 検証
+
+- `pnpm typecheck`・`pnpm build` 成功。
+- `pnpm test`：DB 6件＋Web 10件＋サーバー201件（新規 `ai-assistant.test.ts` 6件を含む）＝**217テスト全件合格**。
+  - 新規テスト6件は、管理者専用設定、モデル検証、専用仮想キーの暗号化保存と非表示、監査の秘密非含有、パイプライン概要・タスク・取引先・商談検索・商談詳細のツール実行、閲覧権限外の商談名が漏れないこと、入力検証、キー再発行・モデル切替・無効化、管理者キー同一オリジン変更・URLパス変更・暗号化キー変更時の失効と利用不可表示、上流401/429/400/500/不正JSON/タイムアウト/本文読み取りタイムアウト、ループ上限（4ラウンド・5モデル呼び出し・1ラウンド5ツール要求）、未知ツール・プロトタイプ名・不正JSON引数、302リダイレクト、1MB超応答、総文字数20,000超、未認証・非管理者の拒否、ゲートウェイ状態取得失敗時の概要表示、管理者キー変更とキー生成の並行実行時の新キー失効を確認。
+- ブラウザE2E（既存8本＋新規 `rock-ai-assistant-e2e.mjs`）：すべてPASS、コンソール・ページエラー0件。
+  - 新規E2Eは、管理者の未設定表示、担当者の管理者設定ボタン非表示、UIからの有効化、専用キーの発行・末尾表示のみ、生キー非表示、提案プロンプトからの回答、参照ステップ表示、フォローアップ、会話クリア、担当者権限のKPIに基づく回答、キー再発行後の旧エイリアス消滅、390pxモバイル幅で横スクロールなし、無効化後のキー失効を確認。
+  - 既存の `rock-ai-gateway-e2e`・設定・Nobita・アーカイブ・ドロワー・行詳細・ダッシュボードE2Eも回帰なし。
+
+### 既知の制約・残リスク
+
+- **実LiteLLM Proxy・実プロバイダー（OpenAI/OpenCode Go等）での実機検証は未実施**。ローカル互換APIと契約テスト、上流エラーを再現するカスタムモックで検証している。実LiteLLMで利用するモデルがOpenAI形式のtools/function callingに対応していること、プロバイダーがツール呼び出しを許可していることを事前確認する必要がある。
+- ストリーミング応答、クライアント側からの応答キャンセル、サーバー再起動をまたぐ会話履歴、会話の共有・監査閲覧は未実装（会話は画面メモリのみ）。実行中のリクエストはページ離脱でブラウザ側接続を切断するが、サーバー側の上流呼び出しは完了またはタイムアウトまで継続し得る。
+- 書き込み系エージェント（商談更新、タスク作成、メール下書き等）は提供していない。将来追加する場合は、権限付き提案→人間の承認→既存の監査付きユースケースで実行する設計が必要。
+- プロンプトインジェクションはシステムプロンプトと読み取り専用ツール構成でリスクを下げているが、完全な防御策ではない。ツール結果・回答内容の機密分類やDLP、モデル別評価は未実施。管理者が設定したLiteLLM/モデル提供者へ質問と閲覧権限内のCRMデータが送信されること、モデル提供者のデータ取扱いを組織で確認する必要がある。
+- ユーザー単位の厳密なレート制限・予算はRock側では未実装（専用仮想キーのモデル制限とLiteLLM/プロバイダー側の制御に依存）。共有仮想キーを全ユーザーで使うため、LiteLLM側のキー別RPM/TPM上限を設定する場合はRock専用キーの管理に注意が必要。
+- 監査のチャット記録はbest-effortで、失敗しても会話応答は返る。監査の改ざん検知・保持ポリシーは別課題。
+- 実LiteLLMの `/key/delete` や `/key/generate` の返却形式はバージョン差があり得る。既存のAIゲートウェイ契約と同様、利用するLiteLLMバージョンを固定し、キー発行・失効の実機確認を推奨。

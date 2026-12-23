@@ -187,8 +187,12 @@ export function isOpenAiReasoningModel(id: string): boolean {
  */
 export function openaiEffortsFor(id: string): string[] {
   const lower = id.trim().toLowerCase();
+  if (/chat-latest|deep-research|search-api/.test(lower)) return [];
   if (/codex/.test(lower)) return ['low', 'medium', 'high'];
   if (/^o[1-9](?:-|$)/.test(lower)) return ['low', 'medium', 'high'];
+  if (/^gpt-5-pro(?:-|$)/.test(lower)) return ['high'];
+  const pro5 = /^gpt-5\.(\d+)-pro(?:-|$)/.exec(lower);
+  if (pro5) return Number(pro5[1]) >= 2 ? ['medium', 'high', 'xhigh'] : ['medium', 'high'];
   const g5 = /^gpt-5\.(\d+)(?:-|$)/.exec(lower);
   if (g5) {
     const minor = Number(g5[1]);
@@ -370,7 +374,6 @@ async function readConfig(db: Db, ctx: Ctx): Promise<{ row: SettingsRow | null; 
   });
 }
 
-/** Reads a fetch response body up to maxBytes without buffering an unbounded upstream response. */
 async function remoteFetch<T = unknown>(config: GatewayConfig, method: string, path: string, body?: unknown): Promise<T> {
   if (!config.adminKey) throw new HttpError(409, 'LiteLLMの管理者キーが設定されていません。');
   let baseUrl: string;

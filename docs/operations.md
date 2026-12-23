@@ -31,15 +31,16 @@ Rock を「1顧客1環境」の独立クラウド環境で限定パイロット�
 | `ROCK_SESSION_COOKIE_SECURE` | 未設定（HTTPSなら true）または `true`。`false` は起動拒否 |
 | `ROCK_TIMELINE_CURSOR_SECRET` | 32文字以上のランダム秘密値 |
 | `ROCK_AI_ENCRYPTION_KEY` | 16文字以上のランダム秘密値。AIゲートウェイのLiteLLM管理者キー、Rock内AIアシスタント用の仮想キー（平文・トークン）、およびRockに登録したAIプロバイダーAPIキー（ChatGPT/OpenAI・OpenCode・OpenCode Go・OpenAI互換）をAES-256-GCMで暗号化する鍵。本番は必須（未設定・16文字未満は起動拒否）。変更すると保存済みの鍵は復号不能になるため、変更後は設定画面でLiteLLM管理者キーの再入力、プロバイダーAPIキーの再入力、アシスタント用仮想キーの再発行を行う |
-| `ROCK_AI_ALLOWED_HOSTS` | AIゲートウェイの接続先（LiteLLMおよびAIプロバイダーの接続先URL）として許可する内部ホストのカンマ区切りリスト（ホスト名またはhost:port、例: `litellm.internal:4000,10.0.0.5`）。単一ラベル名・プライベートIP・内部アドレスへ解決されるホスト名は、LiteLLMの管理通信・接続確認を含めDNS解決時に拒否されるため、社内DNS名やプライベートIPのLiteLLM・社内OpenAI互換APIへ接続する場合は本番・開発を問わず明示が必要（`localhost`・`127.0.0.1`・`::1` の明示loopbackは設定不要）。 |
+| `ROCK_AI_ALLOWED_HOSTS` | AIゲートウェイの接続先（LiteLLMおよびAIプロバイダーの接続先URL）として許可する内部ホストのカンマ区切りリスト（ホスト名またはhost:port、例: `litellm.internal:4000,10.0.0.5`）。単一ラベル名・プライベートIP・内部アドレスへ解決されるホスト名は、LiteLLMの管理通信・接続確認を含めDNS解決時に拒否されるため、社内DNS名やプライベートIPのLiteLLM・社内OpenAI互換APIへ接続する場合は本番・開発を問わず明示が必要（`localhost`・`127.0.0.1`・`::1` の明示loopbackが許可リスト不要なのは開発環境のみで、本番ではloopbackも許可リストへの明示が必要）。 |
 | `ROCK_AI_REMOTE_TIMEOUT_MS` | 任意。LiteLLM管理API（接続確認・モデル一覧・仮想キー発行/失効・利用量取得）のタイムアウト（ミリ秒、100〜30,000、既定8,000）。通常は変更不要 |
 | `ROCK_AI_ASSISTANT_TIMEOUT_MS` | 任意。Rock内AIアシスタントの1回のモデル呼び出しタイムアウトを固定する上書き（ミリ秒、1,000〜300,000）。未設定時はEffort別の既定値（auto/minimal/low 60,000、medium 90,000、high 180,000、xhigh 240,000、max 300,000）。通常は変更不要 |
-| `ROCK_AI_ASSISTANT_TOTAL_TIMEOUT_MS` | 任意。1回のAIアシスタント質問に対する全体の制限時間（ミリ秒、5,000〜900,000、既定360,000）。残り時間は各モデル呼び出しのタイムアウトに反映され、不足した場合は追加のモデル呼び出しを行わず504を返す。通常は変更不要 |
+| `ROCK_AI_ASSISTANT_TOTAL_TIMEOUT_MS` | 任意。1回のAIアシスタント質問に対する全体の制限時間（ミリ秒、1,000〜900,000、既定360,000）。残り時間は各モデル呼び出しのタイムアウトに反映され、不足した場合は追加のモデル呼び出しを行わず504を返す。通常は変更不要 |
 | `ROCK_AI_PROVIDER_TIMEOUT_MS` | 任意。AIプロバイダー接続の登録・更新・再確認時のモデル一覧取得タイムアウト（ミリ秒、1,000〜60,000、既定15,000）。チャット呼び出しは Effort別の既定値または `ROCK_AI_ASSISTANT_TIMEOUT_MS` を使用 |
 | `ROCK_OIDC_*` または `ROCK_SAML_*` | いずれか一方以上。設定項目は [docs/identity.md](</Users/jp.infra/Dev/Rock/docs/identity.md>) を参照 |
 | `ROCK_HOST` / `PORT` | 例: `0.0.0.0` / `8790`。TLS終端プロキシの背後に置き、DBポートは公開しない |
 | `ROCK_SCIM_TOKENS` など | SCIM を使う場合のみ。必要最小限のトークンとロールを設定 |
 
+- AIアシスタントの応答は完成するまで一括で送信され、全体の制限時間は既定で最長360秒です。リバースプロキシの読み取り（無通信）タイムアウトを `ROCK_AI_ASSISTANT_TOTAL_TIMEOUT_MS` より長く設定してください。プロキシ側で先に切断されると、Rockは上流呼び出しも中断するため高いEffortの回答を取得できません。
 - `ROCK_ADMIN_URL`（所有者接続）は**実行時プロセスには渡さない**のが基本です。`pnpm db:migrate` / `pnpm db:setup` を実行する移行ジョブだけが持ちます。
 - 初回のみ、所有者ロールに `CREATEROLE` 相当の権限が必要です（`rock_app` ロールの作成・パスワード同期のため）。2回目以降のアプリ起動には不要です。
 - `ROCK_APP_PASSWORD` をローテーションする場合は、新しい値で `pnpm db:migrate` を実行して `rock_app` のパスワードを同期してから、新しい値でアプリを再起動します。旧パスワードのアプリを残さないよう、ローリングではなく一時停止を推奨します。

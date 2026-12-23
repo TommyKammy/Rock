@@ -28,7 +28,7 @@ const EFFORT_TIMEOUT_MS: Record<string, number> = { minimal: 60_000, low: 60_000
 const DEFAULT_TOTAL_TIMEOUT_MS = 360_000;
 const MAX_TOTAL_TIMEOUT_MS = 900_000;
 export const assistantTimeoutMs = (effort: string | null): number => { const n = Number(process.env.ROCK_AI_ASSISTANT_TIMEOUT_MS); if (Number.isFinite(n) && n >= 1000 && n <= MAX_TIMEOUT_MS) return n; return effort && EFFORT_TIMEOUT_MS[effort] ? EFFORT_TIMEOUT_MS[effort] : DEFAULT_TIMEOUT_MS; };
-export const assistantTotalTimeoutMs = (): number => { const n = Number(process.env.ROCK_AI_ASSISTANT_TOTAL_TIMEOUT_MS); return Number.isFinite(n) && n >= 5000 && n <= MAX_TOTAL_TIMEOUT_MS ? n : DEFAULT_TOTAL_TIMEOUT_MS; };
+export const assistantTotalTimeoutMs = (): number => { const n = Number(process.env.ROCK_AI_ASSISTANT_TOTAL_TIMEOUT_MS); return Number.isFinite(n) && n >= 1000 && n <= MAX_TOTAL_TIMEOUT_MS ? n : DEFAULT_TOTAL_TIMEOUT_MS; };
 const clientAborted = (): HttpError => new HttpError(499, 'AIアシスタントのリクエストが中断されました。');
 
 type ChatMessage = { role: 'user' | 'assistant'; content: string };
@@ -344,7 +344,7 @@ async function runResponsesAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, hi
           const name = typeof item.name === 'string' ? item.name : '';
           const args = typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments ?? {});
           safeCalls.push({ callId, name, args });
-          if (validId && typeof item.name === 'string' && typeof item.arguments === 'string') input.push(item);
+          if (validId && item.call_id === callId && typeof item.name === 'string' && typeof item.arguments === 'string') input.push(item);
           else input.push({ ...item, type: 'function_call', call_id: callId, name, arguments: args });
         }
       }

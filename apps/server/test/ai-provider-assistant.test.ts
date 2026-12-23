@@ -261,7 +261,7 @@ test('switching between LiteLLM virtual-key route and provider route revokes old
 test('provider security: destination changes require a new key, URL smuggling is rejected, label-only updates preserve credentials and DNS safety rejects private/rebound targets', async () => {
   assert.equal(isPublicAddress('93.184.216.34'), true);
   assert.equal(isPublicAddress('2606:2800:220:1:248:1893:25c8:1946'), true);
-  for (const bad of ['127.0.0.1', '10.0.0.1', '172.16.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '224.0.0.1', '::1', '::', 'fe80::1', 'fd00::1', '::ffff:127.0.0.1', '64:ff9b::a9fe:a9fe', '2002:7f00:1::', '::7f00:1', 'fec0::1', '2001:db8::1', 'not-an-ip']) assert.equal(isPublicAddress(bad), false, bad);
+  for (const bad of ['127.0.0.1', '10.0.0.1', '172.16.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '224.0.0.1', '::1', '::', 'fe80::1', 'fd00::1', '::ffff:127.0.0.1', '64:ff9b::a9fe:a9fe', '2002:7f00:1::', '::7f00:1', 'fec0::1', '2001:db8::1', '2001:11::1', '2001:1f::1', '2001:21::1', '2001:2f::1', '3fff::1', '3fff:0fff::1', 'not-an-ip']) assert.equal(isPublicAddress(bad), false, bad);
   let lookupCalls = 0;
   await assert.rejects(() => safeRequest('https://rebind.example/v1/models', { timeoutMs: 1000, maxBytes: 1024, lookupImpl: ((_host: string, _opts: any, cb: any) => { lookupCalls++; cb(null, [{ address: '127.0.0.1', family: 4 }]); }) as any }), (e: any) => e instanceof UnsafeProviderHostError);
   await assert.rejects(() => safeRequest('https://rebind.example/v1/models', { timeoutMs: 1000, maxBytes: 1024, lookupImpl: ((_host: string, _opts: any, cb: any) => { lookupCalls++; cb(null, [{ address: '93.184.216.34', family: 4 }, { address: '10.0.0.5', family: 4 }]); }) as any }), (e: any) => e instanceof UnsafeProviderHostError);
@@ -347,6 +347,10 @@ test('OpenAI reasoning models use the Responses API for tools and Effort, non-re
   assert.deepEqual(openaiEffortsFor('gpt-5.4'), ['low', 'medium', 'high', 'xhigh']);
   assert.deepEqual(openaiEffortsFor('gpt-5.6-terra'), ['low', 'medium', 'high', 'xhigh', 'max']);
   assert.deepEqual(openaiEffortsFor('gpt-6.1-terra'), ['low', 'medium', 'high', 'xhigh', 'max']);
+  assert.deepEqual(openaiEffortsFor('gpt-5.2-pro'), ['medium', 'high', 'xhigh']);
+  assert.deepEqual(openaiEffortsFor('gpt-5.4-pro'), ['medium', 'high', 'xhigh']);
+  assert.deepEqual(openaiEffortsFor('gpt-5-pro'), ['high']);
+  for (const noEffort of ['gpt-5-chat-latest', 'o3-deep-research', 'gpt-5-search-api']) assert.deepEqual(openaiEffortsFor(noEffort), [], noEffort);
   assert.deepEqual(openaiEffortsFor('o3'), ['low', 'medium', 'high']);
   assert.deepEqual(openaiEffortsFor('gpt-7-preview'), ['low', 'medium', 'high'], 'unknown future reasoning models use a conservative set');
   assert.equal(isOpenAiReasoningModel('gpt-7-preview'), true); assert.equal(isOpenAiReasoningModel('gpt-4.1-mini'), false);
@@ -401,9 +405,103 @@ test('assistant model-call timeouts scale with Effort and total timeout is bound
     process.env.ROCK_AI_ASSISTANT_TIMEOUT_MS = '1500'; assert.equal(assistantTimeoutMs('max'), 1500, 'explicit per-call override still wins');
     process.env.ROCK_AI_ASSISTANT_TIMEOUT_MS = '999999'; assert.equal(assistantTimeoutMs('low'), 60_000, 'out-of-range env falls back to Effort default');
     process.env.ROCK_AI_ASSISTANT_TOTAL_TIMEOUT_MS = '5000'; assert.equal(assistantTotalTimeoutMs(), 5000);
+    process.env.ROCK_AI_ASSISTANT_TOTAL_TIMEOUT_MS = '1000'; assert.equal(assistantTotalTimeoutMs(), 1000);
     process.env.ROCK_AI_ASSISTANT_TOTAL_TIMEOUT_MS = '10'; assert.equal(assistantTotalTimeoutMs(), 360_000, 'out-of-range total env falls back to default');
   } finally {
     if (prevCall === undefined) delete process.env.ROCK_AI_ASSISTANT_TIMEOUT_MS; else process.env.ROCK_AI_ASSISTANT_TIMEOUT_MS = prevCall;
     if (prevTotal === undefined) delete process.env.ROCK_AI_ASSISTANT_TOTAL_TIMEOUT_MS; else process.env.ROCK_AI_ASSISTANT_TOTAL_TIMEOUT_MS = prevTotal;
+  }
+});
+
+test('provider assistant disable rejects a concurrent configuration change with 409 and preserves the newer setting', async () => {
+  const created = await ok(USER.director, 'POST', '/ai-gateway/providers', { provider: 'openai', label: '無効化競合検証', baseUrl: local.url + '/mock/openai/v1', apiKey: OPENAI_KEY }, 201);
+  const pid = created.provider.id;
+  try {
+    await ok(USER.director, 'PUT', '/ai-gateway/assistant', { route: 'provider', providerId: pid, model: 'gpt-5-mini', effort: 'high' });
+    let enteredResolve!: () => void; const entered = new Promise<void>((resolve) => { enteredResolve = resolve; });
+    let releaseHold!: () => void; const hold = new Promise<void>((resolve) => { releaseHold = resolve; });
+    const tx = db.write(async (q) => {
+      const updated = await q("update rock.ai_assistant_config set model = 'gpt-5', effort = 'medium', updated_at = now() where route = 'provider' returning tenant_id");
+      assert.equal(updated.rows.length, 1);
+      enteredResolve();
+      await hold;
+    });
+    await entered;
+    const pending = call(USER.director, 'DELETE', '/ai-gateway/assistant');
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    releaseHold();
+    await tx;
+    const res = await pending;
+    assert.equal(res.status, 409, 'stale provider disable is rejected: ' + res.text);
+    const cfg = (await db.read((q) => q("select route, provider_id, model, effort from rock.ai_assistant_config where route = 'provider'"))).rows[0] as any;
+    assert.deepEqual([cfg.route, cfg.provider_id, cfg.model, cfg.effort], ['provider', pid, 'gpt-5', 'medium'], 'the newer concurrent configuration is not deleted');
+  } finally {
+    await call(USER.director, 'DELETE', '/ai-gateway/assistant');
+    await call(USER.director, 'DELETE', '/ai-gateway/providers/' + pid);
+  }
+});
+
+test('assistant total time budget bounds a slow provider call and returns 504', async () => {
+  const slow = await startCapture((req, res, body, url) => {
+    if (req.method === 'GET' && url === '/v1/models') { json(res, 200, { object: 'list', data: [{ id: 'slow-model', type: 'chat' }] }); return; }
+    if (req.method === 'POST' && url === '/v1/chat/completions') {
+      const timer = setTimeout(() => { if (!res.destroyed && !res.writableEnded) json(res, 200, { model: 'slow-model', choices: [{ index: 0, message: { role: 'assistant', content: 'too late' }, finish_reason: 'stop' }] }); }, 3000);
+      timer.unref(); req.on('close', () => clearTimeout(timer)); return;
+    }
+    json(res, 404, { error: 'not found' });
+  });
+  const provider = await ok(USER.director, 'POST', '/ai-gateway/providers', { provider: 'custom', label: '全体タイムアウト検証', baseUrl: slow.url + '/v1', apiKey: 'sk-custom-total-timeout-1234' }, 201);
+  const prevTotal = process.env.ROCK_AI_ASSISTANT_TOTAL_TIMEOUT_MS;
+  try {
+    await ok(USER.director, 'PUT', '/ai-gateway/assistant', { route: 'provider', providerId: provider.provider.id, model: 'slow-model', effort: null });
+    process.env.ROCK_AI_ASSISTANT_TOTAL_TIMEOUT_MS = '1000';
+    const started = Date.now();
+    const res = await call(USER.aoki, 'POST', '/ai-assistant/chat', { messages: [{ role: 'user', content: '遅い応答を返して' }] });
+    const elapsed = Date.now() - started;
+    assert.equal(res.status, 504, res.text); assert.match(res.body.error, /タイムアウト/);
+    assert.ok(elapsed < 2600, 'total time budget aborts well before the slow provider finishes (elapsed ' + elapsed + 'ms)');
+  } finally {
+    if (prevTotal === undefined) delete process.env.ROCK_AI_ASSISTANT_TOTAL_TIMEOUT_MS; else process.env.ROCK_AI_ASSISTANT_TOTAL_TIMEOUT_MS = prevTotal;
+    await call(USER.director, 'DELETE', '/ai-gateway/assistant');
+    await call(USER.director, 'DELETE', '/ai-gateway/providers/' + provider.provider.id);
+  }
+});
+
+test('aborting the client chat request closes the upstream provider request', async () => {
+  let upstreamAborted = false; let chatHits = 0;
+  let seenResolve!: () => void; const seen = new Promise<void>((resolve) => { seenResolve = resolve; });
+  const upstream = await startCapture((req, res, body, url) => {
+    if (req.method === 'GET' && url === '/v1/models') { json(res, 200, { object: 'list', data: [{ id: 'abort-model', type: 'chat' }] }); return; }
+    if (req.method === 'POST' && url === '/v1/chat/completions') {
+      chatHits += 1; seenResolve();
+      res.on('close', () => { if (!res.writableEnded) upstreamAborted = true; });
+      const timer = setTimeout(() => { if (!res.destroyed && !res.writableEnded) json(res, 200, { model: 'abort-model', choices: [{ index: 0, message: { role: 'assistant', content: 'too late' }, finish_reason: 'stop' }] }); }, 3000);
+      timer.unref(); req.on('close', () => clearTimeout(timer)); return;
+    }
+    json(res, 404, { error: 'not found' });
+  });
+  const provider = await ok(USER.director, 'POST', '/ai-gateway/providers', { provider: 'custom', label: '中断検証', baseUrl: upstream.url + '/v1', apiKey: 'sk-custom-abort-key-123456' }, 201);
+  try {
+    await ok(USER.director, 'PUT', '/ai-gateway/assistant', { route: 'provider', providerId: provider.provider.id, model: 'abort-model', effort: null });
+    const ac = new AbortController();
+    const pending = Promise.resolve(app.request('/api/ai-assistant/chat', { method: 'POST', headers: { 'content-type': 'application/json', 'x-rock-user': USER.aoki }, body: JSON.stringify({ messages: [{ role: 'user', content: '切断テスト' }] }), signal: ac.signal })).catch((error: unknown) => ({ abortedError: error }));
+    await Promise.race([seen, new Promise((_, reject) => setTimeout(() => reject(new Error('upstream was never reached')), 1500))]);
+    ac.abort();
+    await pending;
+    const deadline = Date.now() + 1500;
+    while (!upstreamAborted && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(chatHits, 1);
+    assert.equal(upstreamAborted, true, 'upstream socket is closed after the browser aborts');
+    let auditStatus: unknown = null;
+    const auditDeadline = Date.now() + 1000;
+    while (auditStatus !== 499 && Date.now() < auditDeadline) {
+      const row = (await db.read((q) => q("select detail from rock.audit_event where action = 'ai_assistant.chat' and outcome = 'failure' order by id desc limit 1"))).rows[0] as any;
+      auditStatus = row?.detail?.status ?? null;
+      if (auditStatus !== 499) await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(auditStatus, 499, 'aborted request is audited as a failed 499 request');
+  } finally {
+    await call(USER.director, 'DELETE', '/ai-gateway/assistant');
+    await call(USER.director, 'DELETE', '/ai-gateway/providers/' + provider.provider.id);
   }
 });

@@ -69,3 +69,16 @@ test('short conversations are preserved, and long prompts still fit the total ch
   assert.ok(built.length < CHAT_MAX_MESSAGES);
   assert.equal(built[built.length - 1].content.length, CHAT_MAX_MESSAGE_CHARS);
 });
+
+test('truncation never leaves a lone surrogate when an emoji spans the limit', () => {
+  const lone = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+  const assistant = 'a'.repeat(CHAT_HISTORY_ASSISTANT_CHARS - 1) + '😀' + 'b'.repeat(100);
+  const built = buildChatHistory([{ role: 'user', content: '質問' }, { role: 'assistant', content: assistant }], '次');
+  assert.ok(!lone.test(built[1].content), 'assistant truncation is surrogate-safe');
+  assert.equal(built[1].content, 'a'.repeat(CHAT_HISTORY_ASSISTANT_CHARS - 1) + '…（省略）');
+  const prompt = 'x'.repeat(CHAT_MAX_MESSAGE_CHARS - 1) + '😀' + 'tail';
+  const builtPrompt = buildChatHistory([], prompt);
+  assert.ok(!lone.test(builtPrompt[0].content), 'prompt truncation is surrogate-safe');
+  assert.equal(builtPrompt[0].content.length, CHAT_MAX_MESSAGE_CHARS - 1);
+  assertServerRequestValid(builtPrompt);
+});

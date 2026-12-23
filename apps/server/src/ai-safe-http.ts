@@ -44,8 +44,9 @@ export function isPublicAddress(address: string): boolean {
     if (first === 0x2002) return false; // 6to4 embeds IPv4 (often private)
     if (first === 0x2001) {
       const second = parseInt(groups[1] || '0', 16);
-      if ([0x0000, 0x0002, 0x0010, 0x0020, 0x0db8].includes(second)) return false; // Teredo, benchmarking, ORCHID, ORCHIDv2, documentation
+      if ([0x0000, 0x0002, 0x0db8].includes(second) || (second & 0xfff0) === 0x0010 || (second & 0xfff0) === 0x0020) return false; // Teredo, benchmarking, ORCHID/ORCHIDv2 ranges, documentation
     }
+    if (first === 0x3fff && (parseInt(groups[1] || '0', 16) & 0xf000) === 0) return false; // 3fff::/20 documentation range
     return true;
   }
   return false;

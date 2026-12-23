@@ -11,7 +11,8 @@
     "typecheck": "pnpm -r typecheck",
     "db:setup": "pnpm --filter @rock/db setup-db",
     "db:reset": "pnpm --filter @rock/db setup-db --reset",
-    "db:migrate": "pnpm --filter @rock/db migrate"
+    "db:migrate": "pnpm --filter @rock/db migrate",
+    "ai:local": "node apps/server/src/litellm-local.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

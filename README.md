@@ -17,7 +17,7 @@
 - **見積（CPQ-lite）**：商品カタログ、スナップショット定価、明細、値引き率・金額のサーバー計算。基準（既定10%）を超える値引きや自由明細は上長承認が必要
 - **活動と議事録**：[TimelineKit](https://github.com/TommyKammy/TimelineKit) の活動フィード、[Nobita](https://github.com/TommyKammy/Nobita) のリッチ文書エディタによる議事録
  - **権限・監査・テナント分離**：[AccessKit](https://github.com/TommyKammy/AccessKit) による層①の機能・項目権限（部下に上長メモを見せない）と SQL の可視範囲（層②）。HTTP アプリは非所有者ロール `rock_app` で接続し、業務22表に PostgreSQL のテナント RLS、監査テーブルは追記専用（権限剥奪＋トリガー）
-- **設定・管理・検索**：Proodの管理画面を参考にしたグループ化ナビゲーション（営業設定／データ・連携／組織・監査）で、営業プロセス、カスタム項目、データ保持、CSV入出力、重複統合、Webhook、APIトークン、SCIMロール同期、利用者・ロール、担当の一括移管、監査ログを1カテゴリずつ表示。横断検索（ヘッダーの「検索」から商談・取引先・担当者・リードを検索）
+- **設定・管理・検索**：Proodの管理画面を参考にしたグループ化ナビゲーション（営業設定／AI・モデル／データ・連携／組織・監査）で、営業プロセス、カスタム項目、データ保持、AIゲートウェイ（LiteLLM／ローカル互換API）、CSV入出力、重複統合、Webhook、APIトークン、SCIMロール同期、利用者・ロール、担当の一括移管、監査ログを1カテゴリずつ表示。横断検索（ヘッダーの「検索」から商談・取引先・担当者・リードを検索）
  - **組織管理・通知・予実・分析**：管理者による利用者追加・編集・ロール変更（最後の管理者保護、セッション失効）と担当の一括移管。承認依頼/結果・タスク割当/期限・移管の通知センターと再試行付き outbox ワーカー。月別目標と着地見込み（予測画面）、次の一手の期限と超過表示。分析・レビュー画面（週次案件レビュー、受注率・失注理由・滞留・活動の定型レポート、予測ブリッジ。EChartsグラフの選択と、GridStack.jsによるウィジェットのドラッグ・リサイズ・ユーザー別レイアウト保存に対応）
 - **ID 連携**：OIDC（Authorization Code + PKCE）、SAML（SP-initiated）、SCIM 2.0 Users / Groups（[mock-idp](https://github.com/ssojet/mock-idp) で検証）
 
@@ -54,6 +54,12 @@ node apps/server/src/main.ts
 - `ROCK_APPROVAL_ENGINE=host`：組み込みの簡易エンジン（テスト・障害時の比較用）。
 - 値引き閾値：`ROCK_DISCOUNT_APPROVAL_THRESHOLD_BP`（既定 `1000` = 10%）。承認の正本は常に Rock の `quote_approval` で、確定時に内容ハッシュ・版・ポリシー版を再検証します。
 
+### AIゲートウェイ（LiteLLM／ローカル互換API）
+
+- 設定・管理 > **AI・モデル > AIゲートウェイ**（管理者のみ）：LiteLLM Proxyの接続先URL・管理者キー（Master Key）・月間予算を保存し、接続モデル一覧、仮想キーの発行／失効（対象モデル・最大予算・予算期間・有効日数・RPM/TPM上限）、今月の利用量と予算（モデル別・キー別・最近のログ）を確認できます。
+- 管理者キーは `ROCK_AI_ENCRYPTION_KEY`（16文字以上、本番必須・未設定時は保存/復号を拒否）でAES-256-GCM暗号化して保存します。仮想キーの平文は発行直後に一度だけ表示し、Rockには保存しません。
+- ローカルで試す場合：別ターミナルで `pnpm ai:local` を起動（既定 `http://127.0.0.1:4010`、既定の管理者キー `sk-rock-local-admin`、状態は環境変数 `ROCK_LITELLM_LOCAL_STATE_FILE` 指定時のみ永続化）。設定画面には上記URLと管理者キーを入力します。ローカル互換APIはLiteLLM Admin APIとOpenAI互換チャット完了のサブセットを同じHTTP契約で提供する開発・デモ用モックです。詳細と契約の一覧は [docs/oss-integration.md](docs/oss-integration.md) 第27章。
+
 ## 開発
 
 | すること | コマンド |
@@ -69,7 +75,7 @@ node apps/server/src/main.ts
 | バックアップ復元（訓練は検証用 DB へ） | `./scripts/restore.sh <backup.dump> rock_mvp_test_restore_check` |
 | mock-idp を起動（ID 連携テスト用） | `docker run --rm -d --name rock-mock-idp -p 127.0.0.1:7070:7070 --add-host=host.docker.internal:host-gateway -e MOCKIDP_BASE_URL=http://127.0.0.1:7070 ghcr.io/ssojet/mock-idp@sha256:d92068e81b94fe465953dc198080ce9005a53518a3e1637bb953349deab76f14` |
 
- `pnpm test` は `packages/db/test/*.test.ts`（移行・RLS・監査追記専用の5テスト）と `apps/server/test/*.test.ts`（182テスト）を順に実行します（合計 **187テスト**）。OIDC / SAML / SCIM のテストは `127.0.0.1:7070` の mock-idp に接続します。Docker Desktop では mock-idp コンテナからホストの SCIM 受信サーバーへ `host.docker.internal` で届くよう `--add-host=host.docker.internal:host-gateway` を付けます。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）でも同じイメージを digest 固定でサービスとして起動します。
+ `pnpm test` は `packages/db/test/*.test.ts`（移行・RLS・監査追記専用の5テスト）と `apps/server/test/*.test.ts`（186テスト）を順に実行します（合計 **191テスト**）。OIDC / SAML / SCIM のテストは `127.0.0.1:7070` の mock-idp に接続します。Docker Desktop では mock-idp コンテナからホストの SCIM 受信サーバーへ `host.docker.internal` で届くよう `--add-host=host.docker.internal:host-gateway` を付けます。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）でも同じイメージを digest 固定でサービスとして起動します。
 
 mise をシェルで有効にしていない場合は、`pnpm` の前に `mise exec --` を付けます。テストを並列で走らせる場合は `ROCK_DB=rock_mvp_test_<slug>` を指定すると専用 DB を使えます。
 

@@ -617,3 +617,81 @@ Phase 1 のうち組織・通知・目標・レビュー/分析を追加し、Ph
   - 担当者（青木 陽）：ナビなしで管理者向け案内カードのみ表示されることを確認。
   - コンソールエラー・ページエラー0件。
 - スクリーンショット：`.local/evidence/settings-before.png`（改修前）、`settings-after-sales.png`（営業プロセス）、`settings-custom-fields.png`（カスタム項目）、`settings-after-webhooks.png`（Webhook）、`settings-users.png`（利用者とロール）、`settings-scim.png`、`settings-manager.png`、`settings-rep.png`、`settings-mobile-handover.png`（モバイル）。
+
+## 27. AIゲートウェイ設定（LiteLLM）とローカル互換API（2026-12-23）
+
+### 目的と位置づけ
+- 設定・管理画面に **AI・モデル > AIゲートウェイ（LiteLLM）** カテゴリを追加した（管理者のみ表示）。設定画面は4グループ・12カテゴリになる。
+- Rock は LiteLLM Proxy の Admin API（OpenAI互換の管理APIサブセット）に接続し、モデル接続・仮想キー・利用量／予算を設定画面から管理する。
+- 実 LiteLLM を用意できないローカル開発・デモ・契約テスト向けに、**同じHTTP契約を実装したローカル互換API**（`apps/server/src/litellm-local.ts`）を同梱した。接続先URLを変えるだけで、実 LiteLLM とローカル互換APIを同じ設定画面・同じRock実装で扱える。
+- 認証情報の扱い：RockのDBに保存するのは、接続先URL・AES-256-GCMで暗号化した管理者キー・末尾4文字・月間予算のみ。発行した仮想キーの平文はRockに保存せず、発行直後のレスポンスと画面に一度だけ表示する。
+
+### 追加・変更したファイル
+- `packages/db/migrations/015_ai_gateway.sql`：`rock.ai_gateway_settings`（tenant_id PK、base_url、admin_key_cipher、admin_key_last4、monthly_budget_usd numeric(12,4)、updated_by、updated_at）＋テナントRLS。
+- `apps/server/src/modules/ai-gateway.ts`：Rockの管理API（管理者専用）。
+- `apps/server/src/litellm-local.ts`：ローカル互換API（Node標準のHTTPサーバー、追加依存なし）。
+- `apps/server/src/app.ts`：`mountAiGateway` を追加。
+- `apps/web/src/views/AiGatewayPanel.tsx`：設定画面のAIゲートウェイパネル。
+- `apps/web/src/ui/SettingsChrome.tsx`：既存の `SettingsHeader` / `SettingsBody` を共通化して切り出し（既存カテゴリの見た目は不変）。
+- `apps/web/src/views/Settings.tsx`：`AI・モデル` グループと `ai-gateway` カテゴリを追加（管理者のみ許可）。
+- `apps/server/test/ai-gateway.test.ts`：バックエンド・ローカル互換API契約のテスト（4テスト）。
+- `package.json`：`pnpm ai:local` スクリプトを追加。
+
+### 設定画面でできること
+1. **LiteLLM接続**：接続先URL、管理者キー（Master Key／パスワード入力・保存後は末尾4文字のみ表示）、月間予算（USD）を保存。接続状態（接続済み／接続エラー／未設定）、モデル数、応答時間、最終確認時刻を表示。管理者キーの削除チェックボックスあり。
+2. **モデル接続**：`/model/info` から取得した接続済みモデル（モデル名・プロバイダー・上流モデル名）を一覧表示。
+3. **APIキー（仮想キー）**：キー名、対象モデル（未選択＝全モデル）、最大予算（USD）、予算期間（30日ごと／毎月／7日ごと／90日ごと／指定なし）、有効日数（無期限可）、RPM上限、TPM上限を指定して `POST /key/generate` で発行。発行した平文キーは一度だけ表示し、コピー・閉じる操作を用意。一覧では利用額／予算と消化バー、有効期限、状態、RPM/TPMを表示し、失効（`POST /key/delete`）できる。
+4. **利用量と予算**：今月（UTC）の `/spend/logs` を集計し、今月の利用額、月間予算、残額、予算消化率バー、リクエスト数、入力／出力／合計トークン、モデル別・キー別の内訳、最近の利用ログ（最大10件）を表示。月間予算を超過すると「超過」バッジと警告文を表示。
+5. 既存の設定画面と同じく、モバイルではセレクトピッカーに切替、管理者以外にはカテゴリ自体を表示しない（APIも403）。
+
+### Rock 管理API（すべて管理者専用・未認証401／権限なし403）
+| メソッド・パス | 内容 |
+|---|---|
+| `GET /api/ai-gateway` | 設定（キーは末尾4文字と有無のみ）・接続状態・モデル・キー一覧・今月の利用量／予算を返す。未設定でも `configured:false` で正常応答。ゲートウェイ到達不能や認証失敗時は `connection.connected:false` とセクション別エラーを返し、画面全体は落とさない。 |
+| `PUT /api/ai-gateway/settings` | `{baseUrl, adminKey?, clearAdminKey?, monthlyBudgetUsd}` を保存。URLはhttp/httpsのみ・ユーザー情報／クエリ／フラグメント禁止。`adminKey` 省略時は既存を保持。保存・変更・削除・予算は監査ログ `ai_gateway.settings_update` に記録（秘密は含めない）。 |
+| `POST /api/ai-gateway/keys` | `{alias, models?, maxBudgetUsd?, budgetDuration?, expiresDays?, rpmLimit?, tpmLimit?}` を検証し、LiteLLM `/key/generate` に転送。平文キーを201で一度だけ返す。監査 `ai_gateway.key_create`（秘密なし）。 |
+| `POST /api/ai-gateway/keys/revoke` | `{token}` を LiteLLM `/key/delete` に転送。監査 `ai_gateway.key_revoke`（秘密なし）。 |
+- 入力検証：URL最大512文字、管理者キー8〜512文字、キー名1〜60文字、予算0〜1,000,000 USD（小数4桁まで）、有効日数1〜3650、RPM/TPMは正の整数、対象モデルはLiteLLMのモデル一覧に存在すること。
+- 暗号化：管理者キーは `ROCK_AI_ENCRYPTION_KEY`（16文字以上）からscryptで鍵導出したAES-256-GCM（IV・認証タグ付き）で暗号化。本番（`NODE_ENV=production`）では未設定時に保存・復号を503で拒否。開発・テストではローカル用フォールバック鍵を使用。
+- 上流通信は8秒タイムアウト・リダイレクト拒否・応答2MB上限・トランザクション外で実行。管理者キーや仮想キーを監査ログ・エラーメッセージ・APIレスポンス（発行時を除く）へ含めない。
+
+### ローカル互換API（LiteLLM Admin APIサブセット）
+- 起動：`pnpm ai:local`（実体は `node apps/server/src/litellm-local.ts`）。既定は `http://127.0.0.1:4010`、既定の管理者キーは `sk-rock-local-admin`。
+- 環境変数：`ROCK_LITELLM_LOCAL_PORT`（既定4010）、`ROCK_LITELLM_LOCAL_ADMIN_KEY`、`ROCK_LITELLM_LOCAL_STATE_FILE`（指定時はJSONへ永続化。デモでは `.local/litellm-local-state.json`）。
+- デモ用の初期データ：モデル `rock-fast` / `rock-reasoning` / `rock-embedding`、仮想キー「デモアプリ」（月額予算25 USD）、今月の合成利用ログ3件。
+- 実装するHTTP契約（Rockが利用するサブセット）：
+
+| エンドポイント | 認証 | 契約の要点 |
+|---|---|---|
+| `GET /health/liveliness` | 不要 | `{"status":"healthy"}` |
+| `GET /model/info` | Admin Bearer | `{data:[{model_name, litellm_params:{model}, model_info:{id, db_model}}]}` |
+| `GET /key/list?return_full_object=true&page=1&size=100` | Admin Bearer | `{keys:[{token, key_alias, key_prefix, models, spend, max_budget, budget_duration, expires, created_at, rpm_limit, tpm_limit}], total_count, current_page, total_pages}`（`return_full_object` なしはtoken配列） |
+| `POST /key/generate` | Admin Bearer | `{key_alias, models?, max_budget?, budget_duration?, duration?("30d"), rpm_limit?, tpm_limit?}` → `{key: "sk-local-…"（一度だけ）, token, key_alias, expires, …}`。不明モデル・不正予算は422。 |
+| `POST /key/delete` | Admin Bearer | `{keys:[tokenまたは平文キー]}` → `{message, deleted_count, deleted_keys}`。失効キーは即座に401。 |
+| `GET /key/info?key=…` | Admin Bearer | `{key_info:{…}}`、存在しなければ404。 |
+| `GET /spend/logs?start_date=YYYY-MM-DD&end_date=YYYY-MM-DD` | Admin Bearer | 利用ログの配列 `{request_id, api_key, model, spend, prompt_tokens, completion_tokens, total_tokens, startTime, endTime, status}` |
+| `GET /v1/models` | Adminまたは仮想キー | OpenAI形式のモデル一覧。仮想キーの `models` 制限を反映。 |
+| `POST /v1/chat/completions` | 仮想キー（Adminも可） | `{model, messages}` を受け、合成応答・トークン数・利用額を返し、キーの `spend` と利用ログを更新。対象外モデルは403、キー予算超過は429 `budget_exceeded`、失効・期限切れ・不明キーは401。 |
+- エラーは `{error:{message,type,code,param}}` 形式。ローカル互換APIは開発・デモ・契約検証用のモックであり、実際のLLM推論は行わない。本番では実LiteLLM Proxyへ接続する。
+
+### 検証
+- `pnpm typecheck`・`pnpm build` 成功。
+- `pnpm test`：DB 5件＋サーバー186件（新規AIゲートウェイ4件を含む）＝**191テスト、全件合格**。
+  - `apps/server/test/ai-gateway.test.ts`：管理者専用アクセス（未認証401／一般・課長403）、設定バリデーション、管理者キーの暗号化保存（DBに平文なし・レスポンス／監査に秘密なし）、キー削除・再設定、ローカル互換APIのHTTP契約（health・model info・認証エラー・キー発行／一覧／削除・キー制約）、仮想キー発行→チャット完了での利用額／リクエスト／ログ更新、モデル制限403、キー予算超過、キー失効後の401、月間予算超過・復帰、到達不能・認証失敗時の部分表示、を確認。
+- Playwright実ブラウザ E2E（`.local/research/timelinekit/scripts/rock-ai-gateway-e2e.mjs`、PASS）：
+  - 管理者で設定ナビに `AI・モデル` グループと `AIゲートウェイ` が表示され、12カテゴリ中このパネルのみ表示される。
+  - 画面からローカル互換APIへ接続保存→「接続済み」、管理者キー入力欄がクリアされ、プレースホルダーには末尾4文字のみ表示、DOM・inputに平文管理者キーなし。3モデルと既存キー・利用量を表示。
+  - 画面から仮想キーを発行（対象 `rock-fast`、予算0.50 USD、30日ごと、有効日数30日、RPM60）→平文キーの一度だけ表示と注意書き、フォーム初期化、一覧行にモデル制限・予算・期間を表示。
+  - 発行したキーでローカル互換APIのチャット完了を2回実行→画面更新後にキー行の利用額が非ゼロ、最近のログにキー名、利用額・リクエスト数が増加。対象外モデルは403。
+  - 月間予算を0に下げると「予算を超過しています」を表示、5 USDに戻すと解除。
+  - キーを失効→一覧から消え、一度だけ表示のコールアウトも閉じ、失効済み平文キーでのチャット完了は401。
+  - モバイル幅390px：左ナビ非表示、セレクトにAIゲートウェイが含まれ、1パネルのみ表示、横スクロールなし（overflow 0px）。
+  - 課長は設定ナビにAIゲートウェイが表示されず（3カテゴリのみ）、一般担当者・課長のAPIアクセスは403。コンソール・ページエラー0件。
+- 既存の設定画面E2E（`rock-settings-e2e.mjs`）も12カテゴリ・4グループに更新して再実行し、PASS（モーダル・下書き保持・遅延マウント・権限別表示・モバイルに回帰なし）。
+- スクリーンショット：`.local/evidence/settings-ai-gateway.png`（デスクトップ）、`settings-ai-gateway-full.png`（全体）、`settings-ai-gateway-mobile.png`（モバイル）、`settings-ai-gateway-overbudget.png`（予算超過状態）。
+
+### 既知の制約・残リスク
+- 実LiteLLM Proxyの実インスタンスはこの環境に無いため、実機接続は未検証。ローカル互換APIとの契約テストとE2Eで検証している。実LiteLLM側のバージョンにより `/key/list` の返却形式等が異なる場合は、アダプタの正規化処理で調整が必要。
+- キー一覧は先頭100件（`page=1&size=100`）のみ表示。それ以上のキーはUI上の一覧・失効ができない。
+- 月間予算はRock側での集計・警告用のソフト予算であり、RockからLiteLLMの全体利用を自動停止するものではない。キー単位の `max_budget` はLiteLLM（ローカル互換APIではチャット完了時）が強制する。
+- 管理者キーのローテーションは画面から上書き可能。監査ログに秘密は残らない。`ROCK_AI_ENCRYPTION_KEY` を変更すると既存の暗号化キーは復号できないため、再設定が必要。

@@ -1,0 +1,236 @@
+// Local LiteLLM-compatible Admin/OpenAI API used for local development, demos and contract tests.
+// The HTTP contract mirrors the subset of LiteLLM proxy endpoints Rock's AI gateway settings call:
+//   GET /health/liveliness, GET /model/info, GET /key/list, POST /key/generate, POST /key/delete,
+//   GET /key/info, GET /spend/logs, GET /v1/models, POST /v1/chat/completions.
+// Production can point Rock at a real LiteLLM proxy instead of this in-memory/file-backed implementation.
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+export type LocalModel = { id: string; model_name: string; upstream: string; inputPer1k: number; outputPer1k: number; created: number };
+export type LocalKey = { token: string; keyHash: string; keyPrefix: string; alias: string; models: string[]; maxBudgetUsd: number | null; budgetDuration: string | null; spendUsd: number; expiresAt: string | null; createdAt: string; rpmLimit: number | null; tpmLimit: number | null };
+export type LocalLog = { request_id: string; api_key: string; model: string; spend: number; prompt_tokens: number; completion_tokens: number; total_tokens: number; startTime: string; endTime: string; status: string };
+export type LocalLiteLlmState = { models: LocalModel[]; keys: LocalKey[]; logs: LocalLog[] };
+
+const nowIso = () => new Date().toISOString();
+const round = (n: number, digits = 6) => Math.round(n * 10 ** digits) / 10 ** digits;
+const sha256 = (value: string) => createHash('sha256').update(value, 'utf8').digest('hex');
+
+export const LOCAL_DEFAULT_ADMIN_KEY = 'sk-rock-local-admin';
+const DEFAULT_MODELS: LocalModel[] = [
+  { id: 'model-rock-fast', model_name: 'rock-fast', upstream: 'local/mock-fast', inputPer1k: 0.0005, outputPer1k: 0.0015, created: 1760000000 },
+  { id: 'model-rock-reasoning', model_name: 'rock-reasoning', upstream: 'local/mock-reasoning', inputPer1k: 0.003, outputPer1k: 0.015, created: 1760000000 },
+  { id: 'model-rock-embedding', model_name: 'rock-embedding', upstream: 'local/mock-embedding', inputPer1k: 0.0001, outputPer1k: 0, created: 1760000000 },
+];
+const MODEL_ALLOWED_DURATIONS = new Set(['1d', '7d', '30d', '90d', '1mo']);
+
+function seededDemoState(): LocalLiteLlmState {
+  const now = Date.now();
+  const rawKey = 'sk-local-demo-app-key-0001';
+  const day = 24 * 60 * 60 * 1000;
+  const logs: LocalLog[] = [
+    { request_id: 'chatcmpl-demo-1', api_key: 'tok_demo_app', model: 'rock-fast', spend: 0.0018, prompt_tokens: 620, completion_tokens: 730, total_tokens: 1350, startTime: new Date(now - 3 * 3600 * 1000).toISOString(), endTime: new Date(now - 3 * 3600 * 1000 + 800).toISOString(), status: 'success' },
+    { request_id: 'chatcmpl-demo-2', api_key: 'tok_demo_app', model: 'rock-reasoning', spend: 0.0234, prompt_tokens: 1240, completion_tokens: 980, total_tokens: 2220, startTime: new Date(now - day).toISOString(), endTime: new Date(now - day + 1200).toISOString(), status: 'success' },
+    { request_id: 'chatcmpl-demo-3', api_key: 'tok_demo_app', model: 'rock-fast', spend: 0.0009, prompt_tokens: 210, completion_tokens: 420, total_tokens: 630, startTime: new Date(now - 2 * day).toISOString(), endTime: new Date(now - 2 * day + 500).toISOString(), status: 'success' },
+  ];
+  const spend = round(logs.reduce((a, l) => a + l.spend, 0));
+  return {
+    models: DEFAULT_MODELS.map((m) => ({ ...m })),
+    keys: [{ token: 'tok_demo_app', keyHash: sha256(rawKey), keyPrefix: '0001', alias: 'デモアプリ', models: [], maxBudgetUsd: 25, budgetDuration: '1mo', spendUsd: spend, expiresAt: null, createdAt: new Date(now - 10 * day).toISOString(), rpmLimit: null, tpmLimit: null }],
+    logs,
+  };
+}
+
+export type LocalLiteLlmOptions = { adminKey?: string; seedDemoData?: boolean; stateFile?: string | null; quiet?: boolean };
+export type StartedLocalLiteLlm = { url: string; port: number; adminKey: string; server: Server; close: () => Promise<void> };
+
+class LocalHttpError extends Error {
+  status: number; type: string;
+  constructor(status: number, message: string, type = 'invalid_request_error') { super(message); this.status = status; this.type = type; }
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  if (res.headersSent) return;
+  const payload = JSON.stringify(body);
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(payload), 'cache-control': 'no-store' });
+  res.end(payload);
+}
+function sendError(res: ServerResponse, e: LocalHttpError): void {
+  sendJson(res, e.status, { error: { message: e.message, type: e.type, code: e.status, param: null } });
+}
+
+async function readBody(req: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = []; let size = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk); size += buf.length;
+    if (size > 1024 * 1024) throw new LocalHttpError(413, 'Request body too large');
+    chunks.push(buf);
+  }
+  if (!size) return {};
+  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw new LocalHttpError(400, 'Invalid JSON body'); }
+}
+
+function authToken(req: IncomingMessage): string {
+  const auth = String(req.headers.authorization ?? '').trim();
+  if (auth.toLowerCase().startsWith('bearer ')) return auth.slice(7).trim();
+  return String(req.headers['x-litellm-api-key'] ?? '').trim();
+}
+
+function keyObject(k: LocalKey) {
+  return { token: k.token, key_name: k.alias, key_alias: k.alias, key_prefix: k.keyPrefix, models: k.models.length ? k.models : null, spend: round(k.spendUsd), max_budget: k.maxBudgetUsd, budget_duration: k.budgetDuration, expires: k.expiresAt, created_at: k.createdAt, updated_at: k.createdAt, rpm_limit: k.rpmLimit, tpm_limit: k.tpmLimit, user_id: null, metadata: { alias: k.alias } };
+}
+
+export function createLocalLiteLlmHandler(options: LocalLiteLlmOptions & { state?: LocalLiteLlmState } = {}) {
+  const adminKey = options.adminKey ?? LOCAL_DEFAULT_ADMIN_KEY;
+  let state: LocalLiteLlmState;
+  if (options.state) state = options.state;
+  else if (options.stateFile && existsSync(options.stateFile)) {
+    try { state = JSON.parse(readFileSync(options.stateFile, 'utf8')) as LocalLiteLlmState; } catch { state = options.seedDemoData === false ? { models: DEFAULT_MODELS.map((m) => ({ ...m })), keys: [], logs: [] } : seededDemoState(); }
+  } else state = options.seedDemoData === false ? { models: DEFAULT_MODELS.map((m) => ({ ...m })), keys: [], logs: [] } : seededDemoState();
+  if (!Array.isArray(state.models) || !state.models.length) state.models = DEFAULT_MODELS.map((m) => ({ ...m }));
+  if (!Array.isArray(state.keys)) state.keys = [];
+  if (!Array.isArray(state.logs)) state.logs = [];
+  const persist = () => {
+    if (!options.stateFile) return;
+    try { mkdirSync(dirname(options.stateFile), { recursive: true }); const tmp = options.stateFile + '.tmp'; writeFileSync(tmp, JSON.stringify(state, null, 2)); renameSync(tmp, options.stateFile); }
+    catch { console.error('[litellm-local] state file could not be saved'); }
+  };
+  const isAdmin = (req: IncomingMessage) => authToken(req) === adminKey;
+  const requireAdmin = (req: IncomingMessage) => { if (!isAdmin(req)) throw new LocalHttpError(401, 'Authentication Error: invalid admin key', 'authentication_error'); };
+  const findVirtualKey = (req: IncomingMessage): LocalKey | null => {
+    const raw = authToken(req); if (!raw || raw === adminKey) return null;
+    return state.keys.find((k) => k.keyHash === sha256(raw)) ?? null;
+  };
+  const pageParams = (url: URL) => { const page = Math.max(1, Number.parseInt(url.searchParams.get('page') ?? '1', 10) || 1); const size = Math.min(100, Math.max(1, Number.parseInt(url.searchParams.get('size') ?? '100', 10) || 100)); return { page, size }; };
+
+  return async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    try {
+      const url = new URL(req.url ?? '/', 'http://litellm.local');
+      const path = url.pathname.replace(/\/+$/, '') || '/';
+      const method = (req.method ?? 'GET').toUpperCase();
+      if (path === '/health/liveliness' || path === '/health/readiness') {
+        if (method !== 'GET') throw new LocalHttpError(405, 'Method not allowed'); sendJson(res, 200, { status: 'healthy' }); return;
+      }
+      if (path === '/model/info' && method === 'GET') {
+        requireAdmin(req);
+        sendJson(res, 200, { data: state.models.map((m) => ({ model_name: m.model_name, litellm_params: { model: m.upstream }, model_info: { id: m.id, db_model: true } })) }); return;
+      }
+      if (path === '/spend/logs' && method === 'GET') {
+        requireAdmin(req);
+        const start = url.searchParams.get('start_date'); const end = url.searchParams.get('end_date'); const apiKey = url.searchParams.get('api_key');
+        const rows = state.logs.filter((l) => {
+          const day = l.startTime.slice(0, 10);
+          if (start && day < start) return false; if (end && day > end) return false; if (apiKey && l.api_key !== apiKey) return false; return true;
+        }).sort((a, b) => b.startTime.localeCompare(a.startTime));
+        sendJson(res, 200, rows); return;
+      }
+      if (path === '/key/list' && method === 'GET') {
+        requireAdmin(req);
+        const { page, size } = pageParams(url); const full = url.searchParams.get('return_full_object') === 'true';
+        const sorted = [...state.keys].sort((a, b) => b.createdAt.localeCompare(a.createdAt)); const slice = sorted.slice((page - 1) * size, page * size);
+        sendJson(res, 200, { keys: full ? slice.map(keyObject) : slice.map((k) => k.token), total_count: sorted.length, current_page: page, total_pages: Math.max(1, Math.ceil(sorted.length / size)) }); return;
+      }
+      if (path === '/key/info' && method === 'GET') {
+        requireAdmin(req);
+        const raw = url.searchParams.get('key') ?? ''; const k = state.keys.find((x) => x.token === raw || x.keyHash === sha256(raw));
+        if (!k) throw new LocalHttpError(404, 'Key not found', 'not_found');
+        sendJson(res, 200, { key_info: keyObject(k) }); return;
+      }
+      if (path === '/key/generate' && method === 'POST') {
+        requireAdmin(req);
+        const body = (await readBody(req)) as Record<string, unknown>;
+        if (body === null || typeof body !== 'object' || Array.isArray(body)) throw new LocalHttpError(422, 'Invalid key request');
+        const aliasRaw = body.key_alias ?? body.key_name ?? (body.metadata as Record<string, unknown> | undefined)?.alias;
+        const alias = typeof aliasRaw === 'string' ? aliasRaw.trim() : '';
+        if (!alias || alias.length > 60) throw new LocalHttpError(422, 'key_alias is required (1-60 characters)');
+        let models: string[] = [];
+        if (body.models !== undefined && body.models !== null) {
+          if (!Array.isArray(body.models) || body.models.some((m) => typeof m !== 'string')) throw new LocalHttpError(422, 'models must be an array of model names');
+          models = [...new Set(body.models as string[])]; const known = new Set(state.models.map((m) => m.model_name));
+          if (models.some((m) => !known.has(m))) throw new LocalHttpError(422, 'Unknown model in key request');
+        }
+        let maxBudget: number | null = null;
+        if (body.max_budget !== undefined && body.max_budget !== null) { if (typeof body.max_budget !== 'number' || !Number.isFinite(body.max_budget) || body.max_budget < 0 || body.max_budget > 1_000_000) throw new LocalHttpError(422, 'max_budget must be between 0 and 1000000'); maxBudget = round(body.max_budget, 4); }
+        let budgetDuration: string | null = null;
+        if (body.budget_duration !== undefined && body.budget_duration !== null) { if (typeof body.budget_duration !== 'string' || !MODEL_ALLOWED_DURATIONS.has(body.budget_duration)) throw new LocalHttpError(422, 'Unsupported budget_duration'); budgetDuration = body.budget_duration; }
+        let expiresAt: string | null = null;
+        if (body.duration !== undefined && body.duration !== null) {
+          if (typeof body.duration !== 'string') throw new LocalHttpError(422, 'duration must be a string like 30d');
+          const m = /^(\d+)d$/.exec(body.duration.trim()); if (!m) throw new LocalHttpError(422, 'Unsupported duration (expected e.g. 30d)');
+          const days = Number(m[1]); if (!Number.isSafeInteger(days) || days < 1 || days > 3650) throw new LocalHttpError(422, 'duration is out of range'); expiresAt = new Date(Date.now() + days * 86400000).toISOString();
+        }
+        if (body.expires !== undefined && body.expires !== null) { if (typeof body.expires !== 'string' || Number.isNaN(Date.parse(body.expires))) throw new LocalHttpError(422, 'expires must be an ISO timestamp'); expiresAt = new Date(body.expires).toISOString(); }
+        const intOrNull = (v: unknown, label: string): number | null => { if (v === undefined || v === null) return null; if (typeof v !== 'number' || !Number.isInteger(v) || v < 1 || v > 1_000_000_000) throw new LocalHttpError(422, label + ' must be a positive integer'); return v; };
+        const rpmLimit = intOrNull(body.rpm_limit, 'rpm_limit'); const tpmLimit = intOrNull(body.tpm_limit, 'tpm_limit');
+        const rawKey = 'sk-local-' + randomBytes(18).toString('hex'); const token = 'tok_' + randomBytes(8).toString('hex'); const createdAt = nowIso();
+        const record: LocalKey = { token, keyHash: sha256(rawKey), keyPrefix: rawKey.slice(-4), alias, models, maxBudgetUsd: maxBudget, budgetDuration, spendUsd: 0, expiresAt, createdAt, rpmLimit, tpmLimit };
+        state.keys.push(record); persist();
+        sendJson(res, 200, { key: rawKey, token, key_alias: alias, key_name: alias, models: models.length ? models : null, max_budget: maxBudget, budget_duration: budgetDuration, expires: expiresAt, created_at: createdAt, rpm_limit: rpmLimit, tpm_limit: tpmLimit }); return;
+      }
+      if (path === '/key/delete' && method === 'POST') {
+        requireAdmin(req);
+        const body = (await readBody(req)) as Record<string, unknown>;
+        if (!Array.isArray(body.keys) || body.keys.length === 0 || body.keys.some((k) => typeof k !== 'string' || !k.trim())) throw new LocalHttpError(422, 'keys must be a non-empty array of key tokens');
+        const wanted = body.keys as string[]; const removedTokens: string[] = [];
+        state.keys = state.keys.filter((k) => { const hit = wanted.includes(k.token) || wanted.includes(k.keyHash) || wanted.some((w) => sha256(w) === k.keyHash); if (hit) removedTokens.push(k.token); return !hit; });
+        persist(); sendJson(res, 200, { message: 'Keys deleted successfully', deleted_count: removedTokens.length, deleted_keys: removedTokens }); return;
+      }
+      if (path === '/v1/models' && method === 'GET') {
+        const admin = isAdmin(req); const key = admin ? null : findVirtualKey(req); if (!admin && !key) throw new LocalHttpError(401, 'Authentication Error: invalid API key', 'authentication_error');
+        if (key && key.expiresAt && Date.parse(key.expiresAt) <= Date.now()) throw new LocalHttpError(401, 'This key has expired', 'authentication_error');
+        const allowed = key && key.models.length ? state.models.filter((m) => key.models.includes(m.model_name)) : state.models;
+        sendJson(res, 200, { object: 'list', data: allowed.map((m) => ({ id: m.model_name, object: 'model', created: m.created, owned_by: 'rock-local' })) }); return;
+      }
+      if (path === '/v1/chat/completions' && method === 'POST') {
+        const admin = isAdmin(req); const key = admin ? null : findVirtualKey(req); if (!admin && !key) throw new LocalHttpError(401, 'Authentication Error: invalid API key', 'authentication_error');
+        if (key?.expiresAt && Date.parse(key.expiresAt) <= Date.now()) throw new LocalHttpError(401, 'This key has expired', 'authentication_error');
+        const body = (await readBody(req)) as Record<string, unknown>;
+        const modelName = typeof body.model === 'string' ? body.model : ''; const model = state.models.find((m) => m.model_name === modelName);
+        if (!model) throw new LocalHttpError(400, 'Unknown model: ' + modelName);
+        if (key && key.models.length && !key.models.includes(modelName)) throw new LocalHttpError(403, 'Key is not allowed to use model ' + modelName, 'permission_error');
+        if (!Array.isArray(body.messages) || !body.messages.length) throw new LocalHttpError(422, 'messages must be a non-empty array');
+        const promptText = JSON.stringify(body.messages);
+        const promptTokens = Math.max(1, Math.ceil(promptText.length / 4));
+        const answer = 'ローカル互換APIからの応答です（model: ' + modelName + '）。';
+        const completionTokens = Math.max(1, Math.ceil(answer.length / 2));
+        const spend = round((promptTokens / 1000) * model.inputPer1k + (completionTokens / 1000) * model.outputPer1k, 6);
+        if (key && key.maxBudgetUsd !== null && key.spendUsd + spend > key.maxBudgetUsd + 1e-9) throw new LocalHttpError(429, 'Budget exceeded for key ' + key.alias, 'budget_exceeded');
+        const started = nowIso(); const requestId = 'chatcmpl-' + randomUUID(); const finished = nowIso();
+        if (key) key.spendUsd = round(key.spendUsd + spend);
+        state.logs.push({ request_id: requestId, api_key: key?.token ?? 'admin', model: modelName, spend, prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: promptTokens + completionTokens, startTime: started, endTime: finished, status: 'success' }); persist();
+        sendJson(res, 200, { id: requestId, object: 'chat.completion', created: Math.floor(Date.now() / 1000), model: modelName, choices: [{ index: 0, message: { role: 'assistant', content: answer }, finish_reason: 'stop' }], usage: { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: promptTokens + completionTokens } }); return;
+      }
+      throw new LocalHttpError(404, 'Not found: ' + method + ' ' + path, 'not_found');
+    } catch (e) {
+      if (e instanceof LocalHttpError) sendError(res, e);
+      else { console.error('[litellm-local] unexpected error', e); sendJson(res, 500, { error: { message: 'Internal server error', type: 'server_error', code: 500 } }); }
+    }
+  };
+}
+
+/** Starts the local compatible API on a loopback port. Pass port 0 in tests to pick an ephemeral port. */
+export function startLocalLiteLlmServer(options: LocalLiteLlmOptions & { port?: number; host?: string } = {}): Promise<StartedLocalLiteLlm> {
+  const adminKey = options.adminKey ?? LOCAL_DEFAULT_ADMIN_KEY;
+  const handler = createLocalLiteLlmHandler({ ...options, adminKey });
+  const server = createServer((req, res) => { void handler(req, res); });
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(options.port ?? 0, options.host ?? '127.0.0.1', () => {
+      const address = server.address(); const port = typeof address === 'object' && address ? address.port : 0;
+      resolve({ url: 'http://127.0.0.1:' + port, port, adminKey, server, close: () => new Promise<void>((ok) => server.close(() => ok())) });
+    });
+  });
+}
+
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  const port = Number(process.env.ROCK_LITELLM_LOCAL_PORT ?? 4010);
+  const adminKey = process.env.ROCK_LITELLM_LOCAL_ADMIN_KEY?.trim() || LOCAL_DEFAULT_ADMIN_KEY;
+  const stateFile = process.env.ROCK_LITELLM_LOCAL_STATE_FILE?.trim() || null;
+  startLocalLiteLlmServer({ port, adminKey, stateFile, seedDemoData: true }).then((started) => {
+    console.log('[litellm-local] listening on ' + started.url + ' (admin key from ' + (process.env.ROCK_LITELLM_LOCAL_ADMIN_KEY ? 'env' : 'default') + (stateFile ? ', state ' + stateFile : ', in-memory') + ')');
+    const stop = () => { void started.close().then(() => process.exit(0)); };
+    process.once('SIGINT', stop); process.once('SIGTERM', stop);
+  }).catch((e) => { console.error('[litellm-local] failed to start', e); process.exit(1); });
+}

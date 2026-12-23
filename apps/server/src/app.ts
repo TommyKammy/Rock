@@ -25,6 +25,7 @@ import { mountTokens } from './modules/tokens.ts';
 import { mountAssistant } from './modules/assistant.ts';
 import { mountScimSettings } from './modules/scim-roles.ts';
 import { mountDashboards } from './modules/dashboards.ts';
+import { mountAiGateway } from './modules/ai-gateway.ts';
 import { mountAuth } from './modules/auth.ts';
 import { mountScim } from './modules/scim.ts';
 import { authMiddleware } from './request-auth.ts';
@@ -87,5 +88,6 @@ export function createApp(ownerDb: Db) {
   mountAssistant(app, db);
   mountScimSettings(app, db);
   mountDashboards(app, db);
+  mountAiGateway(app, db);
   return app;
 }

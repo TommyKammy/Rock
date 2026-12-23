@@ -1,5 +1,5 @@
-import { Archive, ArrowRightLeft, Copy, Download, FileSpreadsheet, FileUp, KeyRound, Link2, LockKeyhole, Pencil, RefreshCw, ShieldCheck, SlidersHorizontal, UserPlus, Users, Webhook, Workflow, type LucideIcon } from 'lucide-react';
-import { type FormEvent, type ReactNode, useEffect, useState } from 'react';
+import { Archive, ArrowRightLeft, Bot, Copy, Download, FileSpreadsheet, FileUp, KeyRound, Link2, LockKeyhole, Pencil, RefreshCw, ShieldCheck, SlidersHorizontal, UserPlus, Users, Webhook, Workflow, type LucideIcon } from 'lucide-react';
+import { type FormEvent, useEffect, useState } from 'react';
 import type { ViewProps } from '@/App';
 import { api, currentUser, useData } from '@/lib/api';
 import { stageLabel, when } from '@/lib/format';
@@ -7,6 +7,8 @@ import { Badge, Button, CloseButton, Empty, Field, FormFooter, Loading, Modal, S
 import { cn } from '@/lib/utils';
 import type { CustomDef } from '@/ui/CustomFields';
 import { NobitaTextInput } from '@/ui/NobitaField';
+import { SettingsBody, SettingsHeader } from '@/ui/SettingsChrome';
+import { AiGatewayPanel } from './AiGatewayPanel';
 
 const OBJECT_LABEL: Record<string, string> = { deal: '商談', account: '取引先', contact: '担当者', lead: 'リード' };
 const TYPE_LABEL: Record<string, string> = { text: 'テキスト', textarea: '長文', number: '数値', integer: '整数', date: '日付', boolean: 'はい/いいえ', select: '選択肢' };
@@ -25,6 +27,9 @@ const SETTINGS_GROUPS: SettingsGroup[] = [
     { id: 'custom-fields', label: 'カスタム項目', icon: SlidersHorizontal },
     { id: 'retention', label: 'データ保持・匿名化', icon: Archive },
   ] },
+  { label: 'AI・モデル', items: [
+    { id: 'ai-gateway', label: 'AIゲートウェイ', icon: Bot },
+  ] },
   { label: 'データ・連携', items: [
     { id: 'data', label: 'データの入出力', icon: FileSpreadsheet },
     { id: 'duplicates', label: '重複候補の統合', icon: Copy },
@@ -40,31 +45,12 @@ const SETTINGS_GROUPS: SettingsGroup[] = [
 ];
 const ADMIN_ONLY_NOTICE = 'カスタム項目の定義、監査ログ、利用者一覧は部長（管理者）だけが開けます。データのCSV出力・リード取込は部長と課長が使えます。';
 
-function SettingsHeader({ icon: Icon, title, description, actions }: { icon: LucideIcon; title: string; description: ReactNode; actions?: ReactNode }) {
-  return (
-    <header className="flex flex-wrap items-start justify-between gap-4 border-b border-fu-line px-5 py-5 sm:px-7">
-      <div className="flex min-w-[min(100%,280px)] flex-1 items-start gap-3">
-        <span className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-fu-sm border border-fu-accent/20 bg-fu-accent-soft text-fu-accent-text" aria-hidden="true"><Icon className="size-4" /></span>
-        <div className="min-w-0">
-          <h2 className="text-[17px] leading-6 font-medium tracking-[-0.01em] text-fu-ink">{title}</h2>
-          <div className="mt-1 max-w-3xl text-[13px] leading-6 text-fu-muted">{description}</div>
-        </div>
-      </div>
-      {actions && <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div>}
-    </header>
-  );
-}
-
-function SettingsBody({ children, className }: { children: ReactNode; className?: string }) {
-  return <div className={cn('px-5 py-5 sm:px-7 sm:py-6', className)}>{children}</div>;
-}
-
 export function Settings({ me, rev, changed, say }: ViewProps) {
   const canExport = Boolean(me.capabilities.Deal?.export);
   const canImport = Boolean(me.capabilities.Lead?.import) || Boolean(me.isManager);
   const allowed = new Set<string>();
   if (me.isManager || me.isAdmin) allowed.add('sales-process');
-  if (me.isAdmin) { allowed.add('custom-fields'); allowed.add('retention'); allowed.add('webhooks'); allowed.add('tokens'); allowed.add('scim'); allowed.add('users'); allowed.add('handover'); allowed.add('audit'); }
+  if (me.isAdmin) { allowed.add('ai-gateway'); allowed.add('custom-fields'); allowed.add('retention'); allowed.add('webhooks'); allowed.add('tokens'); allowed.add('scim'); allowed.add('users'); allowed.add('handover'); allowed.add('audit'); }
   if (canExport || canImport) allowed.add('data');
   if (canImport) allowed.add('duplicates');
   const groups = SETTINGS_GROUPS.map((g) => ({ ...g, items: g.items.filter((i) => allowed.has(i.id)) })).filter((g) => g.items.length > 0);
@@ -94,6 +80,7 @@ export function Settings({ me, rev, changed, say }: ViewProps) {
     switch (id) {
       case 'sales-process': return <SalesProcessPanel changed={changed} say={say} />;
       case 'custom-fields': return <CustomFieldsPanel rev={rev} changed={changed} say={say} />;
+      case 'ai-gateway': return <AiGatewayPanel />;
       case 'retention': return <RetentionPanel say={say} />;
       case 'data': return <DataPanel canExport={canExport} canImport={canImport} changed={changed} say={say} />;
       case 'duplicates': return <DuplicatePanel changed={changed} say={say} />;

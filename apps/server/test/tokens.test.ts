@@ -5,10 +5,12 @@ import { openDb } from '@rock/db';
 import { USER } from '@rock/db/seed';
 import { setup } from '@rock/db/setup';
 import { createApp } from '../src/app.ts';
+import { enableSyntheticTestPolicy } from './helpers/data-policy-env.ts';
 import { dispatchOutbox } from '../src/outbox.ts';
 
 const DB = 'rock_mvp_test_tokens';
 process.env.ROCK_DB = DB;
+enableSyntheticTestPolicy({ mcp: true });
 let db: ReturnType<typeof openDb>; let app: ReturnType<typeof createApp>;
 before(async () => { await setup(DB, true); db = openDb(DB); app = createApp(db); await dispatchOutbox(db.app!); });
 after(async () => { await db.close(); });

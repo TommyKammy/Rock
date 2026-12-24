@@ -9,6 +9,7 @@ import { readJson } from '../http.ts';
 import { sha256Hex } from '../request-auth.ts';
 import { getDeal, listAccounts, listDeals, me, overview } from '../usecases.ts';
 import { only, text, uuid } from '../validation.ts';
+import { evaluateMcpGate } from '../data-policy.ts';
 
 // Admin-issued, read-only bearer tokens for MCP agents. Every tool call runs through the same
 // least-privilege app-role/RLS context and AccessKit projection as the linked human user.
@@ -119,10 +120,16 @@ export function mountTokens(app: Hono<AppEnv>, db: Db): void {
       `select t.id, t.name, t.user_id, u.name as user_name, t.token_prefix, t.scopes, t.expires_at, t.revoked_at, t.last_used_at, t.created_at, cu.name as created_by_name
          from rock.api_token t join rock.app_user u on u.id = t.user_id and u.tenant_id = t.tenant_id left join rock.app_user cu on cu.id = t.created_by and cu.tenant_id = t.tenant_id
         where t.tenant_id = $1 order by t.created_at desc, t.id desc limit 200`, [ctx.tenantId])).rows.map((r) => ({ ...r, expired: new Date(r.expires_at).getTime() <= Date.now(), active: !r.revoked_at && new Date(r.expires_at).getTime() > Date.now() })));
-    return c.json({ items });
+    const gate = await evaluateMcpGate(db);
+    return c.json({ items, mcp: { available: gate.allowed, reason: gate.reason, message: gate.message } });
   });
   app.post('/tokens', async (c) => {
     const ctx = c.var.ctx; await requireAdmin(ctx, 'api_token.create');
+    const gate = await evaluateMcpGate(db);
+    if (!gate.allowed) {
+      await recordDenied(db, ctx, 'api_token.create', 'api_token', '', { reason: gate.reason });
+      throw new HttpError(403, gate.message ?? 'MCPは現在無効です。');
+    }
     const b = only(await readJson(c), ['name', 'userId', 'expiresInDays']);
     const name = text(b.name, 'トークン名', 80);
     const userId = b.userId === undefined ? ctx.userId : uuid(b.userId, '利用者');
@@ -157,6 +164,12 @@ export function mountTokens(app: Hono<AppEnv>, db: Db): void {
     const m = /^Bearer\s+(.+)$/i.exec(auth);
     const token = await resolveToken(db, m?.[1]);
     if (!token) return c.json({ jsonrpc: '2.0', id: null, error: { code: -32001, message: '有効なAPIトークンが必要です。' } }, 401);
+    // ADR-0006 Issue #2: MCP is permitted only in an explicitly declared synthetic-only environment with ROCK_MCP_ENABLED=true, and never while the environment emergency stop is active.
+    const gate = await evaluateMcpGate(db);
+    if (!gate.allowed) {
+      await recordDenied(db, token, 'mcp.request', 'api_token', token.tokenId, { reason: gate.reason });
+      return c.json({ jsonrpc: '2.0', id: null, error: { code: -32003, message: gate.message ?? 'MCPは現在無効です。' } }, 403);
+    }
     const raw = await c.req.text(); if (Buffer.byteLength(raw, 'utf8') > MAX_BODY) return c.json({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'リクエストが大きすぎます。' } }, 413);
     let req: any; try { req = JSON.parse(raw); } catch { return c.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'JSONを読み取れません。' } }, 400); }
     if (!req || typeof req !== 'object' || Array.isArray(req) || req.jsonrpc !== '2.0' || typeof req.method !== 'string') return c.json({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'JSON-RPC 2.0のリクエストが正しくありません。' } }, 400);

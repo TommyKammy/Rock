@@ -451,7 +451,7 @@ function RetentionPanel({ say }: { say: (m: string, bad?: boolean) => void }) {
 type ApiTokenRow = { id: string; name: string; user_id: string; user_name: string; token_prefix: string; scopes: string[]; expires_at: string; revoked_at: string | null; last_used_at: string | null; created_at: string; active: boolean; expired: boolean };
 
 function TokensPanel({ say }: { say: (m: string, bad?: boolean) => void }) {
-  const { data, error, reload } = useData<{ items: ApiTokenRow[] }>('/tokens');
+  const { data, error, reload } = useData<{ items: ApiTokenRow[]; mcp?: { available: boolean; reason: string; message: string | null } }>('/tokens');
   const { data: users } = useData<AdminUser[]>('/admin/org/users');
   const [name, setName] = useState(''); const [userId, setUserId] = useState(''); const [days, setDays] = useState('90');
   const [secret, setSecret] = useState(''); const [busy, setBusy] = useState('');
@@ -468,6 +468,7 @@ function TokensPanel({ say }: { say: (m: string, bad?: boolean) => void }) {
       <SettingsHeader icon={KeyRound} title="APIトークン" description={<>&#40;読み取り専用MCPエージェント用&#41; 発行したトークンは、紐づけた利用者の権限・閲覧範囲のまま <code>/api/mcp</code>（JSON-RPC 2.0、読み取り専用ツールのみ：現在の利用者・商談一覧/詳細・概要・取引先・予測）にアクセスできます。書き込みツールはありません。トークンはSHA-256ハッシュのみ保存し、平文は発行時に一度だけ表示します。</>} />
       <SettingsBody>
         <Stale error={error} />
+        {data?.mcp?.available === false && <div role="alert" className="mb-4 rounded-fu-md border border-fu-warning/25 bg-fu-warning-soft px-3 py-2.5 text-xs leading-5 text-fu-warning-text">MCPは現在無効です。{data.mcp.message}</div>}
         {secret && <div role="status" className="mb-4 rounded-fu-md border border-fu-line-strong bg-fu-sunken p-3 text-xs"><p className="font-medium">APIトークン（この画面を離れると再表示できません）</p><p className="mt-1 break-all font-mono">{secret}</p><p className="mt-1 text-fu-muted">Authorization: Bearer &lt;トークン&gt; で /api/mcp にPOST（initialize → tools/list → tools/call）。</p></div>}
         <section aria-label="APIトークンを発行" className="grid gap-4 md:grid-cols-[minmax(0,220px)_minmax(0,1fr)] md:gap-8">
           <div><h3 className="text-sm font-medium">トークンを発行</h3><p className="mt-1 text-xs leading-5 text-fu-muted">用途と有効日数を指定して発行します。発行直後に一度だけ平文が表示されます。</p></div>
@@ -475,7 +476,7 @@ function TokensPanel({ say }: { say: (m: string, bad?: boolean) => void }) {
             <label className="text-xs text-fu-muted">トークン名<input aria-label="APIトークン名" value={name} onChange={(e) => setName(e.target.value)} required maxLength={80} placeholder="例：議事録アシスタント" className={cn(inputClass, 'mt-1 w-full')} /></label>
             <label className="text-xs text-fu-muted">紐づける利用者<select aria-label="APIトークンの利用者" value={userId} onChange={(e) => setUserId(e.target.value)} className={cn(selectClass, 'mt-1 w-full rounded-fu-sm')}><option value="">自分（管理者）</option>{users?.filter((u) => u.active).map((u) => <option key={u.id} value={u.id}>{u.name}（{u.role}）</option>)}</select></label>
             <label className="text-xs text-fu-muted">有効日数（1〜365）<input aria-label="APIトークン有効日数" type="number" min={1} max={365} value={days} onChange={(e) => setDays(e.target.value)} className={cn(inputClass, 'mt-1 w-full tabular-nums')} /></label>
-            <div className="sm:col-span-2 lg:col-span-3"><Button type="submit" variant="primary" size="sm" disabled={Boolean(busy)}>{busy === 'create' ? '発行中…' : 'トークンを発行'}</Button></div>
+            <div className="sm:col-span-2 lg:col-span-3"><Button type="submit" variant="primary" size="sm" disabled={Boolean(busy) || data?.mcp?.available === false}>{busy === 'create' ? '発行中…' : 'トークンを発行'}</Button></div>
           </form>
         </section>
         <div className="mt-6 border-t border-fu-line pt-5">

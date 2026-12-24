@@ -31,6 +31,12 @@ Rock を「1顧客1環境」の独立クラウド環境で限定パイロット�
 | `ROCK_SESSION_COOKIE_SECURE` | 未設定（HTTPSなら true）または `true`。`false` は起動拒否 |
 | `ROCK_TIMELINE_CURSOR_SECRET` | 32文字以上のランダム秘密値 |
 | `ROCK_AI_ENCRYPTION_KEY` | 16文字以上のランダム秘密値。AIゲートウェイのLiteLLM管理者キー、Rock内AIアシスタント用の仮想キー（平文・トークン）、およびRockに登録したAIプロバイダーAPIキー（ChatGPT/OpenAI・OpenCode・OpenCode Go・OpenAI互換）をAES-256-GCMで暗号化する鍵。本番は必須（未設定・16文字未満は起動拒否）。変更すると保存済みの鍵は復号不能になるため、変更後は設定画面でLiteLLM管理者キーの再入力、プロバイダーAPIキーの再入力、アシスタント用仮想キーの再発行を行う |
+| `ROCK_DATA_MODE` | 任意。`synthetic-only` または `real`（大文字小文字は区別しない）。未設定・不正値は実データ環境として扱う。`synthetic-only` は下記3つの合成データ専用宣言がすべて揃い、有効期限内のときだけ成立する |
+| `ROCK_SYNTHETIC_ONLY_APPROVER` | `ROCK_DATA_MODE=synthetic-only` のとき必須。合成データ専用環境の承認者（1〜200文字） |
+| `ROCK_SYNTHETIC_ONLY_PURPOSE` | 同上。評価・デモの用途（1〜500文字） |
+| `ROCK_SYNTHETIC_ONLY_EXPIRES_AT` | 同上。タイムゾーン付きISO-8601（例: `2026-12-31T23:59:59+09:00`）。期限切れは実データ環境として扱い、起動検証でも拒否する |
+| `ROCK_EXTERNAL_AI_ENABLED` | 任意・既定 `false`。環境単位の外部送信スイッチ。`true` は有効な合成データ専用宣言がある環境でのみ許可され、実データ環境で `true` にすると起動検証エラー。OFFではLiteLLM経由を含むすべてのAIモデル呼び出しを拒否する（通常のCRM操作は継続） |
+| `ROCK_MCP_ENABLED` | 任意・既定 `false`。`true` は有効な合成データ専用宣言がある評価環境でのみ許可。実データ環境では常に無効で、`true` にすると起動検証エラー。MCPのトークン発行と `/api/mcp` を制御する |
 | `ROCK_AI_ALLOWED_HOSTS` | AIゲートウェイの接続先（LiteLLMおよびAIプロバイダーの接続先URL）として許可する内部ホストのカンマ区切りリスト（ホスト名またはhost:port、例: `litellm.internal:4000,10.0.0.5`）。単一ラベル名・プライベートIP・内部アドレスへ解決されるホスト名は、LiteLLMの管理通信・接続確認を含めDNS解決時に拒否されるため、社内DNS名やプライベートIPのLiteLLM・社内OpenAI互換APIへ接続する場合は本番・開発を問わず明示が必要（`localhost`・`127.0.0.1`・`::1` の明示loopbackが許可リスト不要なのは開発環境のみで、本番ではloopbackも許可リストへの明示が必要）。 |
 | `ROCK_AI_REMOTE_TIMEOUT_MS` | 任意。LiteLLM管理API（接続確認・モデル一覧・仮想キー発行/失効・利用量取得）のタイムアウト（ミリ秒、100〜30,000、既定8,000）。通常は変更不要 |
 | `ROCK_AI_ASSISTANT_TIMEOUT_MS` | 任意。Rock内AIアシスタントの1回のモデル呼び出しタイムアウトを固定する上書き（ミリ秒、1,000〜300,000）。未設定時はEffort別の既定値（auto/minimal/low 60,000、medium 90,000、high 180,000、xhigh 240,000、max 300,000）。通常は変更不要 |
@@ -40,6 +46,9 @@ Rock を「1顧客1環境」の独立クラウド環境で限定パイロット�
 | `ROCK_HOST` / `PORT` | 例: `0.0.0.0` / `8790`。TLS終端プロキシの背後に置き、DBポートは公開しない |
 | `ROCK_SCIM_TOKENS` など | SCIM を使う場合のみ。必要最小限のトークンとロールを設定 |
 
+- **ADR-0006 環境ゲート（Issue #1/#2、2026-12-24実装）**：環境は `ROCK_DATA_MODE` と合成データ専用宣言（承認者・用途・有効期限）で判定します。宣言が未設定・不正・期限切れの環境は実データ環境として扱い、`ROCK_EXTERNAL_AI_ENABLED` と `ROCK_MCP_ENABLED` は既定OFFです。AIアシスタントのモデル呼び出しは初回だけでなく各ループの直前にRockのゲートを確認し、環境スイッチOFF・緊急停止中・実データ環境ではLiteLLM経由を含めて送信しません。MCPは有効な合成データ専用宣言と `ROCK_MCP_ENABLED=true` の両方が揃い、緊急停止中でないときだけトークン発行と `/api/mcp` を許可します。
+- **緊急停止・状態確認（管理者専用）**：`GET /api/ai-gateway/policy` で環境の判定・スイッチ・停止状態を確認できます。`POST /api/ai-gateway/emergency-stop` はRockのDB（`rock.ai_environment_control`）に環境単位の停止を即時記録し、次のモデル呼び出しとMCP応答を拒否します。`POST /api/ai-gateway/emergency-resume` で再開します。停止・再開は同じトランザクションで監査ログ（`ai_policy.emergency_stop` / `ai_policy.emergency_resume`）に記録され、LiteLLMやプロバイダーのキー削除APIの成否には依存しません。緊急停止は全テナントに適用されます。
+- **合成データ評価の設定例**（開発・評価環境のみ。実データを入れない）：`ROCK_DATA_MODE=synthetic-only`、`ROCK_SYNTHETIC_ONLY_APPROVER=...`、`ROCK_SYNTHETIC_ONLY_PURPOSE=...`、`ROCK_SYNTHETIC_ONLY_EXPIRES_AT=2026-12-31T23:59:59+09:00`、AI評価時は `ROCK_EXTERNAL_AI_ENABLED=true`、MCP評価時のみ `ROCK_MCP_ENABLED=true`。プロバイダー接続・アシスタント有効化のテナント設定は従来どおり別途必要です。
 - AIアシスタントの応答は完成するまで一括で送信され、全体の制限時間は既定で最長360秒です。リバースプロキシの読み取り（無通信）タイムアウトを `ROCK_AI_ASSISTANT_TOTAL_TIMEOUT_MS` より長く設定してください。プロキシ側で先に切断されると、Rockは上流呼び出しも中断するため高いEffortの回答を取得できません。
 - `ROCK_ADMIN_URL`（所有者接続）は**実行時プロセスには渡さない**のが基本です。`pnpm db:migrate` / `pnpm db:setup` を実行する移行ジョブだけが持ちます。
 - 初回のみ、所有者ロールに `CREATEROLE` 相当の権限が必要です（`rock_app` ロールの作成・パスワード同期のため）。2回目以降のアプリ起動には不要です。
@@ -111,4 +120,5 @@ ROCK_RESTORE_FORCE=1 ./scripts/restore.sh .local/backups/rock_mvp-YYYYMMDDTHHMMS
 - 2026-12-24のPO判断B（方針改訂）により、Obsidian Vaultの `Dev/Rock/adr/ADR-0006_External_LLM_Data_Transmission.md` を正本として制定した。外部LLM（AIゲートウェイ、LiteLLM経由の外部プロバイダー、外部埋め込み等）、MCP／APIトークン経由の外部クライアント、AIサービス宛てWebhookへのデータ送出は**デフォルト拒否**とし、承認済みルート・Purpose・データ区分・テナント有効化・DLP・送信前監査・上限・緊急停止を条件とする。
 - **実データ投入前の必須条件（外部LLMを使わない場合も必要）**：Rock内の環境単位外部送信スイッチ（実データ環境は既定OFF、未宣言環境は実データ扱い、起動時・投入時に検証）と、実データ環境でのMCPトークン発行・`/api/mcp`無効化を実装・検証する。加えて登録済みWebhookの宛先を棚卸しし、AIサービス宛てがないことを確認する。
 - **実データで外部LLMを使う前の受入条件**：承認済みルート台帳（契約主体・組織／プロジェクト・キー識別子・上流・URL・モデル・リージョン・保持条件）、経路の `local / external / unknown` 判定（unknownは外部扱い）、Purpose別allow-list、local-only（上長メモ本体・履歴、`contact`／`custom`／`management_note`履歴、Contact／Lead等）の除外、段階1の構造化allow-list、DLP、送信前監査（書けなければ送らない）、Rock内で完結する緊急停止、ユーザー別・テナント別の回数／トークン上限、会話履歴の束縛。段階1はP-AI-01・構造化項目・承認済み直接ルート1本に限定し、自由記述・要約・下書きは段階2の評価・残余リスク承認後。
-- **現行実装とのギャップ**：上記の承認ルート台帳・Purpose別allow-list・DLP・送信前監査・緊急停止・上限は未実装。現行のAIアシスタントは管理者が設定したプロバイダーへ質問文と閲覧可能なCRMデータを送信し、プロバイダー直結の利用量はLiteLLM集計外である。**受入条件を満たすまで実顧客データを外部LLM等へ送信しないこと。** 詳細は [SECURITY.md](../SECURITY.md)、[docs/oss-integration.md](oss-integration.md) 第30章、およびADR-0006を参照。
+- **実装済み（Issue #1/#2、2026-12-24）**：環境データモードの判定（未宣言・不正・期限切れは実データ扱い）、合成データ専用宣言（承認者・用途・有効期限）、環境単位の外部送信スイッチ（既定OFF）、Rock DBに永続化する環境単位の緊急停止・再開と監査、AIモデル呼び出し前のゲート（LiteLLM経由・プロバイダー直結・実行中ループの次呼び出し前）、実データ環境・スイッチOFF・緊急停止中のMCPトークン発行および `/api/mcp` の拒否と拒否監査を実装した。
+- **未実装（実データ外部利用の受入条件）**：承認済みルート台帳（契約主体・キー・上流・保持/ZDR）、経路のローカル／外部判定（現行は全経路を `unknown` として扱う）、Purpose別allow-list、local-only除外・利用者氏名の除去、DLP、送信前監査fail-closed（AI送信前・MCPツール返却前）、ユーザー別・テナント別の回数／トークン上限と概算費用記録、会話履歴バインディング、AI宛てWebhookの承認制、プロンプトインジェクション回帰試験。実データ環境では環境設定でも外部AI・MCPを有効化できない。現行のAIアシスタントは管理者が設定したプロバイダーへ質問文と閲覧可能なCRMデータを送信し、プロバイダー直結の利用量はLiteLLM集計外である。**受入条件を満たすまで実顧客データを外部LLM等へ送信しないこと。** 詳細は [SECURITY.md](../SECURITY.md)、[docs/oss-integration.md](oss-integration.md) 第30章、およびADR-0006を参照。

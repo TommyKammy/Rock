@@ -93,6 +93,17 @@ function isStaleProposalError(e: unknown): boolean {
   return e instanceof ApiError && (e.code === 'PROPOSAL_EXPIRED' || e.code === 'PROPOSAL_NOT_OPEN');
 }
 
+function isOpenHumanRevision(p: ProposalDto): boolean {
+  return p.status === 'open' && !p.isExpired && (p.derivedFromId !== null || p.humanEditedFields.length > 0);
+}
+
+function revisionSummary(p: ProposalDto): string {
+  if (!p.proposedValues) return '（値を表示できません）';
+  return p.fieldNames.map((f) => `${fieldLabel(f)}: ${displayValue(f, p.proposedValues?.[f])}`).join(' / ');
+}
+
+type RevisionConfirmation = { mode: 'create' | 'regenerate'; text: string; revisions: ProposalDto[]; changed: boolean };
+
 function generationNotice(result: ProposalGenerationResponse['result'] | undefined): string {
   const created = result?.created?.length ?? 0;
   const replaced = result?.replaced?.length ?? 0;
@@ -126,7 +137,7 @@ export function ProposalPanel({ dealId, dealVersion }: { dealId: string; dealVer
 
 function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: string; dealVersion: number; availability: ProposalAvailability }) {
   const titleId = useId();
-  const tenantEnabled = availability.tenantEnabled;
+  const [tenantEnabled, setTenantEnabled] = useState(availability.tenantEnabled);
   const [text, setText] = useState('');
   const [list, setList] = useState<ProposalListResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -136,6 +147,8 @@ function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: stri
   const [notice, setNotice] = useState('');
   const [editingId, setEditingId] = useState<string | null>(null);
   const [proposalErrors, setProposalErrors] = useState<Record<string, string>>({});
+  const [revisionConfirm, setRevisionConfirm] = useState<RevisionConfirmation | null>(null);
+  const [dealUpdatedNotice, setDealUpdatedNotice] = useState(false);
   const seq = useRef(0);
   const alive = useRef(true);
   const seenDealVersion = useRef(dealVersion);
@@ -143,6 +156,15 @@ function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: stri
   useEffect(() => {
     alive.current = true;
     return () => { alive.current = false; seq.current += 1; };
+  }, []);
+
+  const refreshAvailability = useCallback(async () => {
+    try {
+      const a = await api<ProposalAvailability>('GET', '/proposals/availability');
+      if (alive.current) setTenantEnabled(a.available === true && a.tenantEnabled === true);
+    } catch {
+      if (alive.current) setTenantEnabled(false);
+    }
   }, []);
 
   const loadProposals = useCallback(async (silent = false) => {
@@ -161,6 +183,7 @@ function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: stri
   useEffect(() => {
     // A different deal must never show the previous deal's proposals or draft text.
     setList(null); setListError(''); setEditingId(null); setProposalErrors({}); setNotice(''); setInputError(''); setText('');
+    setRevisionConfirm(null); setDealUpdatedNotice(false);
     void loadProposals();
   }, [loadProposals]);
 
@@ -168,6 +191,7 @@ function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: stri
     // F2: when the deal is updated (for example by the old assistant during stage 1), refresh currentValues without clearing the draft.
     if (seenDealVersion.current === dealVersion) return;
     seenDealVersion.current = dealVersion;
+    setDealUpdatedNotice(true);
     void loadProposals(true);
   }, [dealVersion, loadProposals]);
 
@@ -183,24 +207,61 @@ function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: stri
     setText(next);
     if (inputError) setInputError('');
     if (notice) setNotice('');
+    if (revisionConfirm) setRevisionConfirm(null);
   };
 
-  const clearText = () => { setText(''); setInputError(''); };
+  const clearText = () => { setText(''); setInputError(''); setRevisionConfirm(null); };
 
-  const submitText = async (mode: 'create' | 'regenerate') => {
-    if (!canSubmitText) return;
-    const submitted = text;
+  const submitText = async (mode: 'create' | 'regenerate', options: { text?: string; replaceRevisionIds?: string[] } = {}) => {
+    const submitted = options.text ?? text;
+    if (!tenantEnabled || busy || submitted.trim().length === 0 || submitted.length > MAX_INPUT_LENGTH) return;
+    const replacing = options.replaceRevisionIds !== undefined;
     setPending({ kind: mode }); setInputError(''); setNotice('');
+    if (!replacing) setRevisionConfirm(null);
     try {
-      const r = await api<ProposalGenerationResponse>('POST', `/deals/${encodeURIComponent(dealId)}/proposals`, { text: submitted });
+      const payload = replacing ? { text: submitted, replaceRevisionIds: options.replaceRevisionIds } : { text: submitted };
+      const r = await api<ProposalGenerationResponse>('POST', `/deals/${encodeURIComponent(dealId)}/proposals`, payload);
       if (!alive.current) return;
+      setRevisionConfirm(null);
       setNotice(generationNotice(r?.result));
       await loadProposals(true);
     } catch (e) {
-      if (alive.current) setInputError(errorText(e, '提案を作成できませんでした。'));
+      if (!alive.current) return;
+      if (e instanceof ApiError && e.code === 'HUMAN_REVISION_EXISTS') {
+        // F7: show the exact human revisions currently on the server. Confirmation sends only the IDs shown on screen;
+        // if another revision appears meanwhile, the server returns 409 again and this list is refreshed before retry.
+        const latest = await api<ProposalListResponse>('GET', `/deals/${encodeURIComponent(dealId)}/proposals`).catch(() => null);
+        if (!alive.current) return;
+        if (latest) setList(latest);
+        const revisions = (latest?.proposals ?? []).filter(isOpenHumanRevision);
+        if (revisions.length > 0) {
+          setRevisionConfirm({ mode, text: submitted, revisions, changed: replacing });
+          setInputError('');
+        } else {
+          setRevisionConfirm(null);
+          setInputError('人間修正版の最新の状態を取得できませんでした。再読み込みしてからもう一度お試しください。');
+        }
+      } else if (e instanceof ApiError && e.code === 'PROPOSALS_TENANT_DISABLED') {
+        // N6: a stop response makes the local tenant state stale; re-read availability and disable the UI.
+        setRevisionConfirm(null);
+        setInputError(errorText(e, '提案機能はこのテナントでは停止中です。'));
+        await refreshAvailability();
+      } else {
+        setInputError(errorText(e, '提案を作成できませんでした。'));
+      }
     } finally {
       if (alive.current) setPending(null);
     }
+  };
+
+  const confirmReplaceRevisions = async () => {
+    if (!revisionConfirm || busy) return;
+    await submitText(revisionConfirm.mode, { text: revisionConfirm.text, replaceRevisionIds: revisionConfirm.revisions.map((r) => r.id) });
+  };
+
+  const cancelReplaceRevisions = () => {
+    if (busy) return;
+    setRevisionConfirm(null);
   };
 
   const rejectProposal = async (id: string) => {
@@ -238,6 +299,7 @@ function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: stri
       setProposalErrors((prev) => ({ ...prev, [id]: errorText(e, '修正版を作成できませんでした。') }));
       // A closed, expired or disabled proposal cannot be revised: show the error on the refreshed card instead of a dead editor.
       if (isStaleProposalError(e)) { setEditingId(null); await loadProposals(true); }
+      else if (e instanceof ApiError && e.code === 'PROPOSALS_TENANT_DISABLED') { setEditingId(null); await refreshAvailability(); }
     } finally {
       if (alive.current) setPending(null);
     }
@@ -262,7 +324,7 @@ function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: stri
             <h3 id={titleId} className="text-sm leading-5 font-medium tracking-[-0.01em]">保存済み提案（プレビュー専用）</h3>
             <Badge tone="blue">段階1・保存のみ</Badge>
           </div>
-          <p className="mt-1 text-xs leading-5 text-fu-muted">サーバーに保存された変更案を確認する専用のカードです。既存の「議事録から更新案」とは別の機能で、ここでの操作が商談やタスクに反映されることはありません。</p>
+          <p className="mt-1 text-xs leading-5 text-fu-muted">サーバーに保存された変更案を確認する専用のカードです。ここでの操作が商談やタスクに反映されることはありません。</p>
         </div>
       </div>
 
@@ -275,6 +337,13 @@ function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: stri
         <div role="status" className="mt-2 rounded-fu-md border border-fu-warning/25 bg-fu-warning-soft px-3 py-2.5">
           <p className="text-xs font-medium text-fu-warning-text">このテナントでは提案機能が停止中です</p>
           <p className="mt-0.5 text-xs leading-5 text-fu-warning-text">新しい提案の作成と修正版の作成はできません。保存済みの提案の閲覧と却下は引き続き行えます。</p>
+        </div>
+      )}
+
+      {dealUpdatedNotice && (
+        <div role="status" className="mt-2 flex flex-wrap items-center gap-2 rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-2 text-xs leading-5 text-fu-body">
+          <span className="min-w-0 flex-1">商談が更新されたため、現在値を再読み込みしました。生成時の値と現在値を比べて確認してください。</span>
+          <Button type="button" size="sm" disabled={busy} onClick={() => setDealUpdatedNotice(false)}>確認しました</Button>
         </div>
       )}
 
@@ -297,7 +366,7 @@ function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: stri
           className="mt-2"
           disabled={!tenantEnabled || busy}
         />
-        <p className="mt-1 text-[11px] leading-4 text-fu-muted">タスクは「タスク[電話]: …」のように種別を明示します（電話・会議・メール・ToDo）。優先度は「【至急】」または「優先度:高」と書いたときだけ高になります。日付は年付きの日付か「今日・明日」等の明示だけで解釈します。</p>
+        <p className="mt-1 text-[11px] leading-4 text-fu-muted">タスクは「タスク[電話]: …」のように種別を明示します（電話・会議・メール・ToDo）。優先度は「【至急】」または「優先度:高」と書いたときだけ高になります。日付は年付きの日付・「M月D日」・「今日・明日」等を解釈します（和暦や2桁年は解釈しません）。最初の日付候補が過去日・無効日などの場合は期限を提案しません。</p>
         {overLimit && <p className="mt-1 text-xs leading-5 text-fu-negative-text">5,000文字を超えているため作成できません。テキストを減らしてください（現在 {text.length.toLocaleString('ja-JP')} 文字）。</p>}
         <div className="mt-2 flex flex-wrap items-center gap-2">
           <Button type="button" size="sm" variant="primary" disabled={!canSubmitText} onClick={() => void submitText('create')}>
@@ -315,6 +384,21 @@ function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: stri
         {pending?.kind === 'create' && <p role="status" className="mt-2 text-xs leading-5 text-fu-muted">提案を作成しています…</p>}
         {inputError && <p role="alert" className="mt-2 rounded-fu-md bg-fu-negative-soft px-3 py-2 text-xs leading-5 text-fu-negative-text">{inputError}</p>}
         {notice && !inputError && <p role="status" className="mt-2 rounded-fu-md bg-fu-positive-soft px-3 py-2 text-xs leading-5 text-fu-positive-text">{notice}</p>}
+        {revisionConfirm && (
+          <div role="alertdialog" aria-label="人間修正版の置き換え確認" className="mt-2 rounded-fu-md border border-fu-warning/30 bg-fu-warning-soft px-3 py-2.5 text-xs leading-5 text-fu-warning-text">
+            <p className="font-medium">人間修正版があります。再生成すると、表示中の修正版は「再生成による却下」として置き換わります。</p>
+            <ul className="mt-1 list-disc space-y-0.5 pl-4">
+              {revisionConfirm.revisions.map((r) => (
+                <li key={r.id} className="break-words"><span className="font-medium">{EFFECT_META[r.effectKind].label}</span>（修正項目: {r.humanEditedFields.map(fieldLabel).join('、') || '（なし）'}）: {revisionSummary(r)}</li>
+              ))}
+            </ul>
+            {revisionConfirm.changed && <p role="alert" className="mt-1 font-medium">修正版が更新されました。表示中の版だけを置き換えます。内容を確認してください。</p>}
+            <div className="mt-2 flex flex-wrap items-center justify-end gap-2">
+              <Button type="button" size="sm" disabled={busy} autoFocus onClick={cancelReplaceRevisions}>やめる</Button>
+              <Button type="button" size="sm" variant="primary" disabled={busy} onClick={() => void confirmReplaceRevisions()}>{busy ? '再生成中…' : '表示中の修正版を置き換えて再生成'}</Button>
+            </div>
+          </div>
+        )}
       </div>
 
       <div className="mt-4 border-t border-fu-line pt-4">
@@ -339,6 +423,7 @@ function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: stri
                 key={p.id}
                 proposal={p}
                 currentValues={list.currentValues}
+                currentVersion={list.version}
                 tenantEnabled={tenantEnabled}
                 pending={pending}
                 editing={editingId === p.id}
@@ -359,6 +444,7 @@ function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: stri
 type ProposalCardProps = {
   proposal: ProposalDto;
   currentValues: CurrentDealValues;
+  currentVersion: number;
   tenantEnabled: boolean;
   pending: Pending | null;
   editing: boolean;
@@ -369,7 +455,7 @@ type ProposalCardProps = {
   onRevise: (id: string, proposedValues: Record<string, unknown>) => void;
 };
 
-function ProposalCard({ proposal: p, currentValues, tenantEnabled, pending, editing, error, onReject, onStartEdit, onCancelEdit, onRevise }: ProposalCardProps) {
+function ProposalCard({ proposal: p, currentValues, currentVersion, tenantEnabled, pending, editing, error, onReject, onStartEdit, onCancelEdit, onRevise }: ProposalCardProps) {
   const busy = pending !== null;
   const rejecting = pending?.kind === 'reject' && pending.id === p.id;
   const revising = pending?.kind === 'revise' && pending.id === p.id;
@@ -464,7 +550,11 @@ function ProposalCard({ proposal: p, currentValues, tenantEnabled, pending, edit
         )
       )}
 
-      {nextStepOnly && <p className="mt-2 text-xs leading-5 text-fu-muted">「次の一手」のみの提案です。次の一手の期限は変更されません。</p>}
+      {p.effectKind === 'deal.update' && p.status === 'open' && p.baseVersion !== currentVersion && (
+        <p role="alert" className="mt-2 rounded-fu-md border border-fu-warning/25 bg-fu-warning-soft px-3 py-2 text-xs leading-5 text-fu-warning-text">商談は生成時から更新されています（生成時の版 v{p.baseVersion} → 現在の版 v{currentVersion}）。現在値と生成時の値を確認してください。</p>
+      )}
+
+      {nextStepOnly && <p className="mt-2 text-xs leading-5 text-fu-muted">「次の一手」のみの提案です。次の一手の期限は変更されません。現在の次の一手期限: <span className="font-medium text-fu-body">{displayValue('next_step_due_date', currentValues.next_step_due_date)}</span></p>}
 
       {actionable && (
         <div className="mt-3 flex flex-wrap items-center justify-end gap-2 border-t border-fu-line pt-3">

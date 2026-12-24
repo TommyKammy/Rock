@@ -1,5 +1,6 @@
 // Pure startup configuration checks. Production refuses the synthetic dev sign-in and insecure defaults.
 import { resolveDataPolicy } from './data-policy.ts';
+import { legacyMinutesAssistantEnabled } from './features.ts';
 export type RuntimeEnv = Record<string, string | undefined>;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -21,6 +22,8 @@ export function validateRuntimeConfig(env: RuntimeEnv = process.env): string[] {
   if (!isProduction(env)) return errors;
 
   if (mode !== 'sso') errors.push('本番構成（ROCK_ENV=production）では ROCK_AUTH_MODE=sso が必須です。dev の仮ログインでは起動しません。');
+  // ADR-0007 D6/WP1: the legacy minutes assistant may open deal amount/stage updates; never allow it in production.
+  if (legacyMinutesAssistantEnabled(env)) errors.push('本番構成（ROCK_ENV=production）では ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED=true を使用できません。旧議事録アシスタントは隔離された開発・評価環境専用です。');
   const publicRaw = env.ROCK_PUBLIC_URL?.trim() ?? '';
   if (!publicRaw) errors.push('本番構成では ROCK_PUBLIC_URL（https://...）が必要です。');
   else {

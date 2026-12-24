@@ -38,7 +38,11 @@ export function createApp(ownerDb: Db) {
   const db: Db = ownerDb.app ?? ownerDb;
   const app = new Hono<AppEnv>().basePath('/api');
   // 1 MiB for JSON payloads (rich notes and CSV imports are larger than the MVP's 64 KiB).
-  app.use(bodyLimit({ maxSize: 1024 * 1024 }));
+  app.use(bodyLimit({
+    maxSize: 1024 * 1024,
+    // Hono's HTTPException would otherwise be caught by the generic 500 handler (Opus review W1).
+    onError: (c) => c.json({ error: '送信データが大きすぎます。', code: 'PAYLOAD_TOO_LARGE' }, 413),
+  }));
   app.onError((e, c) => {
     if (e instanceof HttpError) return c.json({ error: e.message }, e.status as 400);
     console.error(e);

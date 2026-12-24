@@ -164,6 +164,11 @@ test('D6/WP1: legacy minutes assistant is default-off, returns fixed-code 410 be
     const unchanged = await one('select version, next_step from rock.deal where id=$1', [deal.id]);
     assert.equal(unchanged.version, deal.version); assert.equal(unchanged.next_step, deal.next_step);
 
+    // W1: the global 1 MiB body limit runs before the route but now returns a fixed 413 code instead of a generic 500. It also writes no audit.
+    const oversized = await call(USER.aoki, 'POST', '/deals/' + deal.id + '/assistant/suggestions', { text: 'x'.repeat(1024 * 1024) });
+    assert.equal(oversized.status, 413, JSON.stringify(oversized.body)); assert.deepEqual(oversized.body, { error: '送信データが大きすぎます。', code: 'PAYLOAD_TOO_LARGE' });
+    assert.equal((await rows("select id from rock.audit_event where action='deal.assistant_blocked'")).length, blockedBefore + 5, 'oversized request is rejected before the legacy handler and writes no denial audit');
+
     // The isolated legacy tests (and a deliberately enabled old environment) still get the old behavior only with exact 'true'.
     process.env.ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED = 'true';
     assert.deepEqual(await get(USER.aoki, '/assistant/status'), { enabled: true });

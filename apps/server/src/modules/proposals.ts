@@ -6,13 +6,14 @@ import type { AppEnv } from '../env.ts';
 import { type Ctx, HttpError } from '../access.ts';
 import { check } from '../authz.ts';
 import { recordAudit, recordDenied } from '../audit.ts';
+import { resolveDataPolicy } from '../data-policy.ts';
 import { p03ProposalsEnabled } from '../features.ts';
 import { readJson, requireId } from '../http.ts';
 import { bool, isUuid, only } from '../validation.ts';
 import {
   PROPOSAL_APPLIED_RETENTION_DAYS, PROPOSAL_DAILY_GENERATION_LIMIT, PROPOSAL_EXPIRY_DAYS, PROPOSAL_MAX_PER_GENERATION,
   PROPOSAL_RULE_SET, PROPOSAL_UNJUDGED_RETENTION_DAYS, TASK_KINDS, TASK_PRIORITIES, buildEvidence, buildGenerator,
-  canonicalJson, generateRuleCandidates, normalizeText, reasonLabels, sha256Hex, validateProposalValues,
+  canonicalJson, generateRuleCandidates, normalizeComparableText, normalizeText, reasonLabels, sha256Hex, validateProposalValues,
 } from '../proposal-rules.ts';
 
 const OPEN_STAGES = ['contact', 'discovery', 'proposal', 'negotiation'];
@@ -187,13 +188,22 @@ export async function getProposal(db: Db, ctx: Ctx, id: string): Promise<Proposa
   });
 }
 
-export function parseProposalText(body: unknown): string {
-  const b = only(body, ['text']);
+export function parseProposalText(body: unknown): { text: string; replaceRevisionIds: string[] } {
+  const b = only(body, ['text', 'replaceRevisionIds']);
   if (typeof b.text !== 'string') throw new HttpError(422, '議事録テキストを入力してください。', 'INVALID_VALUE');
   const text = b.text.trim();
   if (!text) throw new HttpError(422, '議事録テキストを入力してください。', 'INVALID_VALUE');
   if (text.length > 5000) throw new HttpError(422, '議事録テキストは5000文字以内にしてください。', 'INVALID_VALUE');
-  return text;
+  let replaceRevisionIds: string[] = [];
+  if (b.replaceRevisionIds !== undefined) {
+    if (!Array.isArray(b.replaceRevisionIds) || b.replaceRevisionIds.length > 2) throw new HttpError(422, '置き換える人間修正版の指定が正しくありません。', 'INVALID_VALUE');
+    for (const id of b.replaceRevisionIds) {
+      if (typeof id !== 'string' || !isUuid(id)) throw new HttpError(422, '置き換える人間修正版の指定が正しくありません。', 'INVALID_VALUE');
+      if (replaceRevisionIds.includes(id)) throw new HttpError(422, '置き換える人間修正版の指定が重複しています。', 'INVALID_VALUE');
+      replaceRevisionIds.push(id);
+    }
+  }
+  return { text, replaceRevisionIds };
 }
 
 function sameDraft(row: Record<string, any>, draft: { proposedValues: Record<string, unknown>; baseValues: Record<string, unknown>; baseVersion: number; evidence: Record<string, unknown>; generator: Record<string, unknown> }): boolean {
@@ -214,7 +224,14 @@ async function openProposalsFor(q: Q, ctx: Ctx, dealId: string, nowMs: number): 
   return rows.map((r) => dto(r, nowMs));
 }
 
-const PROPOSAL_DENIAL_CODES = new Set(['NO_GRANT', 'PROPOSALS_TENANT_DISABLED']);
+const PROPOSAL_DENIAL_CODES = new Set(['NO_GRANT', 'PROPOSALS_TENANT_DISABLED', 'SYNTHETIC_ONLY_REQUIRED']);
+
+/** N11/D7: generation and revision require a valid synthetic-only declaration on every request; reads/rejects/purges stay available. */
+function assertSyntheticProposalEnvironment(env: Record<string, string | undefined> = process.env, now: Date = new Date()): void {
+  if (resolveDataPolicy(env, now).effectiveMode !== 'synthetic-only') {
+    throw new HttpError(403, '合成データ専用宣言が有効な環境でのみ、提案の生成・修正を行えます。', 'SYNTHETIC_ONLY_REQUIRED');
+  }
+}
 
 /** F5: permission/stopped denials roll the business tx back, so record the fixed-code denial audit in its own tx. */
 async function auditProposalDenial<T>(db: Db, ctx: Ctx, meta: { action: string; objectType: string; objectId: string }, fn: () => Promise<T>): Promise<T> {
@@ -229,97 +246,136 @@ async function auditProposalDenial<T>(db: Db, ctx: Ctx, meta: { action: string; 
 
 export async function generateProposals(db: Db, ctx: Ctx, dealId: string, body: unknown) {
   if (!isUuid(dealId)) throw new HttpError(404, '商談が見つかりません。');
-  const text = parseProposalText(body);
-  return auditProposalDenial(db, ctx, { action: 'ai_proposal.generate', objectType: 'deal', objectId: dealId }, () => db.write(async (q) => {
-    const deal = await visibleDeal(q, ctx, dealId, { requireOpen: true });
-    const dealDecision = check(ctx, 'Deal', 'update', { id: deal.id, version: Number(deal.version), tenant_id: ctx.tenantId });
-    const canUpdateDeal = dealDecision.allow && dealDecision.fields.includes('next_step');
-    const taskDecision = check(ctx, 'Task', 'create');
-    const canCreateTask = taskDecision.allow && ['title', 'kind', 'priority', 'due_date', 'assignee_id', 'deal_id'].every((f) => taskDecision.fields.includes(f));
-    if (!canUpdateDeal && !canCreateTask) throw new HttpError(403, '提案を作成する権限がありません。', 'NO_GRANT');
+  return auditProposalDenial(db, ctx, { action: 'ai_proposal.generate', objectType: 'deal', objectId: dealId }, async () => {
+    // N11: a valid synthetic-only declaration is required on every generation request (before parsing or opening a tx).
+    assertSyntheticProposalEnvironment();
+    const { text, replaceRevisionIds } = parseProposalText(body);
+    return db.write(async (q) => {
+      const deal = await visibleDeal(q, ctx, dealId, { requireOpen: true });
+      const dealDecision = check(ctx, 'Deal', 'update', { id: deal.id, version: Number(deal.version), tenant_id: ctx.tenantId });
+      const canUpdateDeal = dealDecision.allow && dealDecision.fields.includes('next_step');
+      const taskDecision = check(ctx, 'Task', 'create');
+      const canCreateTask = taskDecision.allow && ['title', 'kind', 'priority', 'due_date', 'assignee_id', 'deal_id'].every((f) => taskDecision.fields.includes(f));
+      if (!canUpdateDeal && !canCreateTask) throw new HttpError(403, '提案を作成する権限がありません。', 'NO_GRANT');
 
-    // Locking the tenant control row serializes generation operations for this tenant (and enforces the default-off switch).
-    const ctl = (await q('select enabled from rock.ai_proposal_control where tenant_id = $1 for update', [ctx.tenantId])).rows[0];
-    if (!ctl?.enabled) throw new HttpError(409, '提案機能はこのテナントでは停止中です。', 'PROPOSALS_TENANT_DISABLED');
-    const today = (await q('select current_date::text as d')).rows[0].d as string;
-    const nowMs = await dbNowMs(q);
-    const used = Number((await q(
-      `select count(*)::int as n from rock.audit_event
-        where tenant_id = $1 and actor_id = $2 and action = 'ai_proposal.generated'
-          and (occurred_at at time zone 'Asia/Tokyo')::date = $3::date`,
-      [ctx.tenantId, ctx.userId, today],
-    )).rows[0].n);
-    if (used >= PROPOSAL_DAILY_GENERATION_LIMIT) throw new HttpError(429, `本日の提案生成の上限（${PROPOSAL_DAILY_GENERATION_LIMIT}回）に達しました。明日もう一度お試しください。`, 'GENERATION_LIMIT_REACHED');
+      // Locking the tenant control row serializes generation operations for this tenant (and enforces the default-off switch).
+      const ctl = (await q('select enabled from rock.ai_proposal_control where tenant_id = $1 for update', [ctx.tenantId])).rows[0];
+      if (!ctl?.enabled) throw new HttpError(409, '提案機能はこのテナントでは停止中です。', 'PROPOSALS_TENANT_DISABLED');
+      const today = (await q('select current_date::text as d')).rows[0].d as string;
+      const nowMs = await dbNowMs(q);
+      const used = Number((await q(
+        `select count(*)::int as n from rock.audit_event
+          where tenant_id = $1 and actor_id = $2 and action = 'ai_proposal.generated'
+            and (occurred_at at time zone 'Asia/Tokyo')::date = $3::date`,
+        [ctx.tenantId, ctx.userId, today],
+      )).rows[0].n);
+      if (used >= PROPOSAL_DAILY_GENERATION_LIMIT) throw new HttpError(429, '本日の提案生成の上限（' + PROPOSAL_DAILY_GENERATION_LIMIT + '回）に達しました。明日もう一度お試しください。', 'GENERATION_LIMIT_REACHED');
 
-    // Normalized text is used only in memory for rule extraction and its hash; it is never persisted.
-    const normalizedText = normalizeText(text);
-    const generatedCandidates = generateRuleCandidates({
-      deal: { id: deal.id, version: Number(deal.version), next_step: deal.next_step ?? '', next_step_due_date: deal.next_step_due_date ?? null },
-      text: normalizedText, today, canUpdateDeal, canCreateTask,
-    }).slice(0, PROPOSAL_MAX_PER_GENERATION);
-    // D5: do not propose a new task when the same user already has an unfinished task with the same title on this deal.
-    const candidates: typeof generatedCandidates = [];
-    for (const candidate of generatedCandidates) {
-      if (candidate.effectKind === 'task.create') {
-        const title = String(candidate.proposedValues.title ?? '');
-        const duplicate = await q(
-          `select 1 from rock.task t
-            where t.tenant_id = $1 and t.deal_id = $2 and t.assignee_id = $3 and t.title = $4
-              and t.status = 'open' and t.archived_at is null limit 1`,
-          [ctx.tenantId, dealId, ctx.userId, title],
-        );
-        if (duplicate.rowCount) continue;
-      }
-      candidates.push(candidate);
-    }
-    const evidence = buildEvidence(text, Number(deal.version));
-    const created: ProposalDto[] = []; const replaced: ProposalDto[] = []; const unchanged: ProposalDto[] = [];
+      // D25: a saved unexpired open next-step proposal counts as pending when this generation does not create a new next step.
+      const openNextSteps = (await q(
+        `select proposed_values->>'next_step' as next_step from rock.ai_change_proposal
+          where tenant_id = $1 and created_by = $2 and target_id = $3 and effect_kind = 'deal.update'
+            and status = 'open' and expires_at > clock_timestamp()`,
+        [ctx.tenantId, ctx.userId, dealId],
+      )).rows.map((r: any) => String(r.next_step ?? '')).filter(Boolean);
 
-    for (const candidate of candidates) {
-      const proposedValues = validateProposalValues(candidate.effectKind, candidate.proposedValues, today);
-      const fieldNames = candidate.fieldNames;
-      const baseValues = candidate.baseValues;
-      const generator = buildGenerator(candidate.ruleIds);
-      const draft = { proposedValues, baseValues, baseVersion: Number(deal.version), evidence, generator };
-      const existing = (await q(
-        `select p.* from rock.ai_change_proposal p
-          where p.tenant_id = $1 and p.created_by = $2 and p.target_id = $3 and p.effect_kind = $4 and p.status = 'open'
-          for update`,
-        [ctx.tenantId, ctx.userId, dealId, candidate.effectKind],
-      )).rows[0];
-      let previous = existing;
-      if (previous && new Date(previous.expires_at).getTime() <= nowMs) {
-        await expireProposal(q, ctx, previous);
-        previous = undefined;
+      // Normalized text is used only in memory for rule extraction and its hash; it is never persisted.
+      const normalizedText = normalizeText(text);
+      const generatedCandidates = generateRuleCandidates({
+        deal: { id: deal.id, version: Number(deal.version), next_step: deal.next_step ?? '', next_step_due_date: deal.next_step_due_date ?? null },
+        text: normalizedText, today, canUpdateDeal, canCreateTask, pendingNextSteps: openNextSteps,
+      }).slice(0, PROPOSAL_MAX_PER_GENERATION);
+
+      // D5/N5: compare existing unfinished task titles with the same NFKC + whitespace normalization used by the rules.
+      const openTasks = (await q(
+        `select title from rock.task t
+          where t.tenant_id = $1 and t.deal_id = $2 and t.assignee_id = $3
+            and t.status = 'open' and t.archived_at is null`,
+        [ctx.tenantId, dealId, ctx.userId],
+      )).rows;
+      const existingTaskKeys = new Set(openTasks.map((r: any) => normalizeComparableText(String(r.title ?? ''))));
+      const candidates: typeof generatedCandidates = [];
+      for (const candidate of generatedCandidates) {
+        if (candidate.effectKind === 'task.create') {
+          const titleKey = normalizeComparableText(String(candidate.proposedValues.title ?? ''));
+          if (existingTaskKeys.has(titleKey)) continue;
+        }
+        candidates.push(candidate);
       }
-      if (previous && sameDraft(previous, draft)) {
-        unchanged.push(dto(previous, nowMs));
-        continue;
-      }
-      if (previous) {
-        const upd = (await q(
-          `update rock.ai_change_proposal
-              set status = 'rejected', decision_reason_code = 'REGENERATED', decided_by = $3, decided_at = clock_timestamp(), updated_at = clock_timestamp(),
-                  retention_until = clock_timestamp() + make_interval(days => $4::int)
-            where tenant_id = $1 and id = $2 and status = 'open' returning *`,
-          [ctx.tenantId, previous.id, ctx.userId, PROPOSAL_UNJUDGED_RETENTION_DAYS],
+      const evidence = buildEvidence(text, Number(deal.version));
+      const created: ProposalDto[] = []; const replaced: ProposalDto[] = []; const unchanged: ProposalDto[] = [];
+
+      type Prepared = {
+        candidate: (typeof candidates)[number];
+        proposedValues: Record<string, unknown>;
+        fieldNames: string[];
+        baseValues: Record<string, unknown>;
+        draft: { proposedValues: Record<string, unknown>; baseValues: Record<string, unknown>; baseVersion: number; evidence: Record<string, unknown>; generator: Record<string, unknown> };
+        existingRow: Record<string, any> | undefined;
+        previous: Record<string, any> | undefined;
+      };
+      const prepared: Prepared[] = [];
+      const revisionConflicts: string[] = [];
+      const replaceSet = new Set(replaceRevisionIds);
+      // F7: inspect every candidate before any write (including expiry and the generated count audit). A different open human revision needs explicit confirmation.
+      for (const candidate of candidates) {
+        const proposedValues = validateProposalValues(candidate.effectKind, candidate.proposedValues, today);
+        const fieldNames = candidate.fieldNames;
+        const baseValues = candidate.baseValues;
+        const generator = buildGenerator(candidate.ruleIds);
+        const draft = { proposedValues, baseValues, baseVersion: Number(deal.version), evidence, generator };
+        const existingRow = (await q(
+          `select p.* from rock.ai_change_proposal p
+            where p.tenant_id = $1 and p.created_by = $2 and p.target_id = $3 and p.effect_kind = $4 and p.status = 'open'
+            for update`,
+          [ctx.tenantId, ctx.userId, dealId, candidate.effectKind],
         )).rows[0];
-        await auditProposalState(q, ctx, upd, 'ai_proposal.rejected', 'rejected', { decisionReasonCode: 'REGENERATED' });
-        replaced.push(dto(upd, nowMs));
+        const previous = existingRow && new Date(existingRow.expires_at).getTime() > nowMs ? existingRow : undefined;
+        const isHumanRevision = !!previous && (previous.derived_from_id !== null || [...(previous.human_edited_fields ?? [])].length > 0);
+        if (previous && isHumanRevision && !sameDraft(previous, draft) && !replaceSet.has(String(previous.id))) revisionConflicts.push(String(previous.id));
+        prepared.push({ candidate, proposedValues, fieldNames, baseValues, draft, existingRow, previous });
       }
-      const inserted = (await q(
-        `insert into rock.ai_change_proposal
-          (tenant_id, target_type, target_id, effect_kind, base_version, base_values, proposed_values, evidence, field_names, generator, origin_kind, human_edited_fields, status, expires_at, created_by)
-         values ($1, 'deal', $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::text[], $9::jsonb, 'rule', '{}'::text[], 'open', clock_timestamp() + make_interval(days => $10::int), $11)
-         returning *`,
-        [ctx.tenantId, dealId, candidate.effectKind, Number(deal.version), JSON.stringify(baseValues), JSON.stringify(proposedValues), JSON.stringify(evidence), fieldNames, JSON.stringify(generator), PROPOSAL_EXPIRY_DAYS, ctx.userId],
-      )).rows[0];
-      await recordAudit(q, ctx, { action: 'ai_proposal.created', objectType: 'ai_proposal', objectId: String(inserted.id), detail: { effectKind: candidate.effectKind, fields: fieldNames, originKind: 'rule', result: 'created' } });
-      created.push(dto(inserted, nowMs));
-    }
-    await recordAudit(q, ctx, { action: 'ai_proposal.generated', objectType: 'ai_proposal', objectId: dealId, detail: { fields: Array.from(new Set(candidates.flatMap((c) => c.fieldNames))), originKind: 'rule' } });
-    return { result: { created, replaced, unchanged }, openProposals: await openProposalsFor(q, ctx, dealId, nowMs) };
-  }));
+      if (revisionConflicts.length > 0) {
+        throw new HttpError(409, '人間修正版があります。内容を確認してから、置き換える修正版を指定して再生成してください。', 'HUMAN_REVISION_EXISTS');
+      }
+
+      for (const item of prepared) {
+        if (item.previous && sameDraft(item.previous, item.draft)) {
+          unchanged.push(dto(item.previous, nowMs));
+          continue;
+        }
+        let previousRow = item.existingRow;
+        if (previousRow && !item.previous) {
+          await expireProposal(q, ctx, previousRow);
+          previousRow = undefined;
+        }
+        if (previousRow) {
+          const humanEditedFields = [...(previousRow.human_edited_fields ?? [])].map(String);
+          const upd = (await q(
+            `update rock.ai_change_proposal
+                set status = 'rejected', decision_reason_code = 'REGENERATED', decided_by = $3, decided_at = clock_timestamp(), updated_at = clock_timestamp(),
+                    retention_until = clock_timestamp() + make_interval(days => $4::int)
+              where tenant_id = $1 and id = $2 and status = 'open' returning *`,
+            [ctx.tenantId, previousRow.id, ctx.userId, PROPOSAL_UNJUDGED_RETENTION_DAYS],
+          )).rows[0];
+          await auditProposalState(q, ctx, upd, 'ai_proposal.rejected', 'rejected', { decisionReasonCode: 'REGENERATED', humanEditedFields });
+          replaced.push(dto(upd, nowMs));
+        }
+        const inserted = (await q(
+          `insert into rock.ai_change_proposal
+            (tenant_id, target_type, target_id, effect_kind, base_version, base_values, proposed_values, evidence, field_names, generator, origin_kind, human_edited_fields, status, expires_at, created_by)
+           values ($1, 'deal', $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::text[], $9::jsonb, 'rule', '{}'::text[], 'open', clock_timestamp() + make_interval(days => $10::int), $11)
+           returning *`,
+          [ctx.tenantId, dealId, item.candidate.effectKind, Number(deal.version), JSON.stringify(item.baseValues), JSON.stringify(item.proposedValues), JSON.stringify(evidence), item.fieldNames, JSON.stringify(item.draft.generator), PROPOSAL_EXPIRY_DAYS, ctx.userId],
+        )).rows[0];
+        await recordAudit(q, ctx, { action: 'ai_proposal.created', objectType: 'ai_proposal', objectId: String(inserted.id), detail: { effectKind: item.candidate.effectKind, fields: item.fieldNames, originKind: 'rule', result: 'created' } });
+        created.push(dto(inserted, nowMs));
+      }
+      // N10: the generation-count audit belongs to the deal target, not an ai_proposal id.
+      await recordAudit(q, ctx, { action: 'ai_proposal.generated', objectType: 'deal', objectId: dealId, detail: { fields: Array.from(new Set(candidates.flatMap((c) => c.fieldNames))), originKind: 'rule' } });
+      return { result: { created, replaced, unchanged }, openProposals: await openProposalsFor(q, ctx, dealId, nowMs) };
+    });
+  });
 }
 
 type Rejection = { ok: true; proposal: ProposalDto } | { ok: false; status: number; error: string; code: string };
@@ -350,7 +406,10 @@ export async function reviseProposal(db: Db, ctx: Ctx, id: string, body: unknown
   if (!isUuid(id)) throw new HttpError(404, '提案が見つかりません。');
   const b = only(body, ['proposedValues']);
   if (!b.proposedValues || typeof b.proposedValues !== 'object' || Array.isArray(b.proposedValues)) throw new HttpError(422, '修正する提案値を指定してください。', 'INVALID_VALUE');
-  return auditProposalDenial(db, ctx, { action: 'ai_proposal.revise', objectType: 'ai_proposal', objectId: id }, () => db.write(async (q) => {
+  return auditProposalDenial(db, ctx, { action: 'ai_proposal.revise', objectType: 'ai_proposal', objectId: id }, async () => {
+    // N11: revision also requires a valid synthetic-only declaration on every request.
+    assertSyntheticProposalEnvironment();
+    return db.write(async (q) => {
     const parent = await lockOwnedProposal(q, ctx, id);
     const ctl = (await q('select enabled from rock.ai_proposal_control where tenant_id = $1', [ctx.tenantId])).rows[0];
     if (!ctl?.enabled) throw new HttpError(409, '提案機能はこのテナントでは停止中です。', 'PROPOSALS_TENANT_DISABLED');
@@ -405,7 +464,8 @@ export async function reviseProposal(db: Db, ctx: Ctx, id: string, body: unknown
       detail: { effectKind: parent.effect_kind, fields: parent.field_names, originKind: 'rule', result: 'revised', derivedFromId: String(parent.id), humanEditedFields },
     });
     return { ok: true, proposal: dto(inserted, nowMs), supersededProposalId: String(parent.id) };
-  }));
+    });
+  });
 }
 
 export async function purgeProposals(db: Db, ctx: Ctx): Promise<{ expired: number; purged: number }> {

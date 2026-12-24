@@ -49,6 +49,10 @@ test('runtime config: development accepts defaults; production rejects dev auth 
   }
   // NODE_ENV=production is treated the same as ROCK_ENV=production.
   assert.match(validateRuntimeConfig({ NODE_ENV: 'production' }).join('\n'), /ROCK_AUTH_MODE=sso/);
+  // W2: the legacy minutes assistant flag is never allowed in production, but stays opt-in in isolated development/test environments.
+  assert.match(validateRuntimeConfig({ ...validProduction(), ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED: 'true' }).join('\n'), /ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED/);
+  assert.deepEqual(validateRuntimeConfig({ ...validProduction(), ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED: '1' }), []);
+  assert.deepEqual(validateRuntimeConfig({ ROCK_ENV: 'development', ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED: 'true' }), []);
 });
 
 test('the real entrypoint refuses to start in production with dev auth (exit 1, no listener)', () => {

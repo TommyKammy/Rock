@@ -4,6 +4,8 @@ import { VISIBLE_DEALS, HttpError } from '../access.ts';
 import { check } from '../authz.ts';
 import type { AppEnv } from '../env.ts';
 import { readableDealEventKinds } from '../usecases.ts';
+import { p02PriorityRulesEnabled } from '../features.ts';
+import { PRIORITY_RULES, rankPriorityDeals, type PriorityRuleDeal } from '../priority-rules.ts';
 
 // Read-only management insights: weekly deal review, standard reports, and forecast bridge.
 // Every query starts from the caller's visible deals; hidden rows never contribute to any figure.
@@ -128,6 +130,46 @@ export function mountInsights(app: Hono<AppEnv>, db: Db): void {
       return row;
     });
     return c.json({ since_date: data.bounds.since_date, today: data.bounds.today, items, summary: { open_count: items.length, stalled_count: items.filter((d) => d.is_stalled).length, next_step_overdue_count: items.filter((d) => d.is_next_step_overdue).length, overdue_count: items.filter((d) => d.is_overdue).length, with_changes_count: items.filter((d) => d.changes.length > 0).length } });
+  });
+
+  // P0-2 rule-based priority prototype. Deterministic only: no model/LLM calls, no persistence, no writes.
+  // Disabled by default until explicitly enabled for pre-validation synthetic evaluation (ROCK_P0_2_PRIORITY_RULES_ENABLED=true).
+  app.get('/priority-review', async (c) => {
+    if (!p02PriorityRulesEnabled()) return c.json({ enabled: false as const });
+    const ctx = c.var.ctx;
+    const rows = await db.read(async (q) => (await q(
+      `with ${VISIBLE_DEALS} select id, name, account_name, owner_id, owner_name, stage, amount, close_date::text as close_date,
+         next_step, next_step_due_date::text as next_step_due_date, last_contact_at, quiet_days, is_stalled, is_overdue, is_next_step_overdue
+       from v where is_open order by id`, [ctx.tenantId, ctx.userId],
+    )).rows as Row[]);
+    const amountOk = canAmount(ctx);
+    const deals: PriorityRuleDeal[] = rows.map((r) => ({
+      id: String(r.id), name: String(r.name), account_name: String(r.account_name ?? ''), owner_id: String(r.owner_id), owner_name: String(r.owner_name ?? ''), stage: String(r.stage),
+      ...(amountOk ? { amount: num(r.amount) } : {}),
+      close_date: String(r.close_date), next_step: r.next_step === null || r.next_step === undefined ? null : String(r.next_step),
+      next_step_due_date: r.next_step_due_date === null || r.next_step_due_date === undefined ? null : String(r.next_step_due_date),
+      last_contact_at: r.last_contact_at ? new Date(r.last_contact_at).toISOString() : null,
+      quiet_days: num(r.quiet_days), is_stalled: r.is_stalled === true, is_overdue: r.is_overdue === true, is_next_step_overdue: r.is_next_step_overdue === true,
+    }));
+    const ranking = rankPriorityDeals(deals, 5);
+    const items = ranking.top.map((d, i) => ({ rank: i + 1, ...d }));
+    return c.json({
+      enabled: true as const,
+      method: 'deterministic-rules-v1',
+      uses_llm: false,
+      evaluation_status: 'pre-validation-prototype',
+      generated_at: new Date().toISOString(),
+      rules: PRIORITY_RULES,
+      items,
+      summary: {
+        visible_open_count: ranking.ranked_count,
+        returned_count: items.length,
+        baseline_source: '/review',
+        baseline_top_ids: ranking.baseline_top_ids,
+        baseline_top5_overlap: ranking.overlap_count,
+        same_top_order_as_baseline: ranking.same_top_order,
+      },
+    });
   });
 
   app.get('/forecast/bridge', async (c) => {

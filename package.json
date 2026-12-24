@@ -12,7 +12,8 @@
     "db:setup": "pnpm --filter @rock/db setup-db",
     "db:reset": "pnpm --filter @rock/db setup-db --reset",
     "db:migrate": "pnpm --filter @rock/db migrate",
-    "ai:local": "node apps/server/src/litellm-local.ts"
+    "ai:local": "node apps/server/src/litellm-local.ts",
+    "eval:f1": "node apps/server/src/evaluation/f1-cli.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

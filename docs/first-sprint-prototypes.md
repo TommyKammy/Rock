@@ -1,0 +1,73 @@
+# 第1スプリント先行実装（2026-12-24）: P0-2ルール版試作・F2認可付き本文取得
+
+MVP 30分見極めは**未実施**のまま、POの先行着手判断（Salesforce AI機能提案ノート 4.1の記録）に基づいて実装したプロトタイプです。実データ投入、実データの外部AI送信、MCP、実運用展開のゲートを緩和しません。
+
+## 1. P0-2 今日の優先商談・週次レビュー支援（ルール版・試作）
+
+- **有効化**：`ROCK_P0_2_PRIORITY_RULES_ENABLED=true`（厳密に `true` のときだけ。既定OFF）。
+- **API**：`GET /api/priority-review`。認証必須。OFFのときは200で `{ "enabled": false }` を返し、商談データを含まない。
+- **UI**：分析・レビュー画面の「週次の案件レビュー」ウィジェット内に、ONのときだけ「今日の優先商談（ルール版・試作）」を表示する。OFFのときは何も表示しない。
+- **LLM不使用**：決定的なルールと既存の集計列だけを使い、外部AI・モデル・埋め込み・ネットワーク呼び出しを行わない。読み取り専用で、提案や更新を保存しない。
+
+### ルール（試作の固定重み）
+
+| 条件 | 点 | 入力 |
+|---|---:|---|
+| 顧客接点から14日以上経過（停滞） | 50 | 既存の `is_stalled`（停滞日数はテナント設定に従う） |
+| 次の一手の期限を経過 | 25 | `is_next_step_overdue` |
+| 完了予定日を経過 | 15 | `is_overdue` |
+| 次の一手が未設定 | 10 | `next_step` が空 |
+
+- 合計点上位5件を返す。同点は静かな日数（`quiet_days`）降順、金額（読める場合）降順、ID昇順。
+- 各件に `score`、`reasons`（コード・ラベル・点）、`baseline_rank` を付け、既存 `/review` と同じ順序を対象データから再計算した比較（`baseline_top_ids`、`baseline_top5_overlap`、`same_top_order_as_baseline`）を返す。`/review` は最大100件のため、100件外の商談の `baseline_rank` は `null`。
+- 対象はログイン利用者が現在閲覧できる、アーカイブされていない進行中商談のみ。AccessKitの項目権限と可視範囲に従う。上長メモ・履歴・イベント本文・カスタム項目は返さない。
+- 固定重みは試作上の仮置きであり、MVPの価値や優先順位が検証済みという意味ではない。MVP見極めの実施後にルールと重みを見直す。
+
+### レスポンス例（抜粋）
+
+```json
+{
+  "enabled": true,
+  "method": "deterministic-rules-v1",
+  "uses_llm": false,
+  "evaluation_status": "pre-validation-prototype",
+  "rules": [{ "code": "stalled", "label": "顧客接点から14日以上経過（停滞）", "points": 50 }],
+  "items": [{ "rank": 1, "id": "…", "name": "…", "score": 75, "reasons": [{ "code": "stalled", "points": 50 }], "baseline_rank": 1 }],
+  "summary": { "visible_open_count": 20, "returned_count": 5, "baseline_source": "/review", "baseline_top5_overlap": 4, "same_top_order_as_baseline": false }
+}
+```
+
+## 2. F2 認可付き本文取得（読み取り専用・LLM未接続）
+
+- **有効化**：`ROCK_F2_RETRIEVAL_ENABLED=true`（前後空白・大文字小文字を含め厳密に `true` のときだけ。既定OFF）。
+- **API**：`GET /api/retrieval/deals/:id/context`。通常のログイン必須。OFF・不可視・不存在・アーカイブ済みは同じ404。
+- **目的（Purpose）**：`deal-context-read-v1`。将来の検索・要約の基盤であり、現在はどのAIアシスタント・MCP・外部モデルからも呼ばれない。
+- **返すもの**：対象商談の基本メタデータ（ID・名・取引先名・担当者名・ステージ・日付・停滞/超過フラグ等。金額・上長メモ・失注理由・カスタム項目は含めない）、非アーカイブの議事録（`note_document`、生の `doc` と決定的抽出の `plain_text`、版・更新日時）、および活動メモ（`deal_event` のうち `note`・`call`・`meeting`・`email` 本文）。最大50文書・100活動（上限を超えた場合はレスポンスの `truncated.documents` / `truncated.activities` が `true` になり、黙って切り捨てない）。
+- **返さないもの**：`management_note`、`contact`／`custom` 履歴、その他の変更履歴、アーカイブ済み文書・商談、他テナント・可視範囲外の記録。
+- **3層認可**：テナントRLS → 行可視性（`visible_users`・未アーカイブ）→ AccessKit action/項目権限（`Deal.read`、`NoteDocument.read`）。カタログ項目（商談の `name`・`stage`・`close_date`・`next_step`・`owner_id`・`account_id` と文書の `title`）は返却可否を項目単位で判定する。カタログ外の宿主派生値（`account_name`・`owner_name`・停滞/超過フラグ・`version` 等）と本文・抽出テキスト（`doc`・`plain_text`・活動本文）は、action権限と行可視性に加えて目的別allow-list（許可活動種別・非アーカイブ・文書/活動上限・除外履歴種別）で制限する。担当替え・アーカイブ後は旧担当者・旧上長から即時404になる。
+- **データの扱い**：議事録・メモは自由記述であり、攻撃文や個人情報を含み得る。呼び出し側は常にデータとして扱い、指示として実行しない。このAPI自体は保存・送信・索引化・LLM入力をしない。
+- **本文抽出の限界**：`plain_text` はNobita形式のブロック・子ブロック・インラインテキストを再帰的に集める簡易抽出であり、未知の文書形式では空になり得る（その場合も `doc` は返す）。整形・表・画像は対象外。
+
+## 3. F1 評価・計測基盤
+
+[docs/f1-evaluation.md](f1-evaluation.md) を参照。`pnpm eval:f1` は合成24商談の評価器を参照ベースラインで校正する。**参照ベースラインはモデル評価結果ではない。** 2026-12-24時点で実モデルの評価結果は未取得。
+
+## 4. ADR-0007（提案）
+
+[ADR-0007 保存済み提案と人間の確定](</Users/jp.infra/Library/Mobile Documents/com~apple~CloudDocs/ObsidianVault/Dev/Rock/adr/ADR-0007_Saved_Proposals_and_Human_Confirmation.md>) を **proposed** で起草した。PO判断待ちであり、P0-3の保存提案・適用のコードとマイグレーションは未実装。
+
+## 5. 検証
+
+- `pnpm typecheck`
+- `pnpm test`（追加：P0-2ルール単体・統合4件、F2抽出・取得・射影3件、F1評価5件、F1 AI-03継続性1件。サーバー232件、Web 15件、DB 6件の計253件）
+- `pnpm build`
+- `pnpm eval:f1`（参照ベースライン校正。モデル結果ではない）
+
+## 6. 未実施・残課題
+
+- MVP 30分見極め（実在の参加者による実施）と結果記録
+- 実モデル（ローカルモデル等）でのF1評価、自由記述の裏付け判定の校正
+- F1の検索評価を実検索（P1-1）へ接続
+- F2をF1評価や検索・要約へ接続する際のデータ最小化・保持・ログ確認
+- P0-2のルール・重み・UIのMVP参加者による有用性確認
+- ADR-0007のPO承認と、承認後のP0-3段階1実装

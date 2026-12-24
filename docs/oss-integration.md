@@ -1103,3 +1103,13 @@ PO判断B（方針改訂）を採用し、Obsidian Vaultの `Dev/Rock/adr/ADR-00
 - ADR-0006（Vault）：`Dev/Rock/adr/ADR-0006_External_LLM_Data_Transmission.md`
 - リポジトリ：[README.md](../README.md)、[SECURITY.md](../SECURITY.md)、[docs/operations.md](operations.md)、[docs/access-control.md](access-control.md)
 - Vault：`Project_Profile.md`、`Architecture_Plan.md`、`Salesforce_AI_Features_Rock_Proposal_2026-12-24.md`
+
+## 31. 第1スプリント先行実装（P0-2ルール版試作・F2本文取得・F1評価基盤、2026-12-24）
+
+MVP 30分見極めは未実施のまま、POの先行着手判断（Salesforce AI機能分析提案ノート 4.1に記録）に基づく試作・評価基盤。実データ・外部AI・MCP・実運用のゲートは緩和していない。詳細は [docs/first-sprint-prototypes.md](first-sprint-prototypes.md) と [docs/f1-evaluation.md](f1-evaluation.md)。
+
+- **P0-2 ルール版試作**：`GET /api/priority-review` と週次レビュー内のTop5・理由表示。停滞50・次の一手期限切れ25・完了予定日超過15・次の一手未設定10の固定点、既存 `/review` 順位との比較。LLM・外部送信・書込みなし。`ROCK_P0_2_PRIORITY_RULES_ENABLED=true` のときだけ有効（既定OFF）。
+- **F2 認可付き本文取得**：`GET /api/retrieval/deals/:id/context`。テナントRLS・行可視性・AccessKit action/項目権限・Purpose allow-listの下で、非アーカイブ議事録（`doc` と簡易 `plain_text`）と活動メモ（`note`/`call`/`meeting`/`email`）だけを返す。上長メモ・`contact`/`custom` 履歴・アーカイブ済み・可視範囲外は除外。LLM未接続・読取り専用。`ROCK_F2_RETRIEVAL_ENABLED=true` のときだけ有効（既定OFF）。
+- **F1 評価基盤**：`apps/server/src/evaluation/f1.ts` と `pnpm eval:f1`。合成商談24件・期待事実48件・攻撃文カナリア4件・日本語検索クエリ48件の評価セット、引用ID実在率100%・ラベル付き裏付け率95%以上・権限外0件・攻撃文0件などの評価器、参照ベースライン（評価器の校正専用でモデル結果ではない）、P1-1向け検索評価アダプター。
+- **AI-03回帰**：外部AI・MCPが既定OFFの環境でも、通常の商談閲覧・更新・週次レビューが継続することを統合テストで確認。
+- **ADR-0007（proposed）**：保存済み提案と人間の確定の境界、初期許可フィールド（次の一手・その期限、計測後のタスク作成案）、版CAS・再認可・二重適用防止・原子的適用・監査・保持・計測・停止条件をVaultに起草。PO未承認でありP0-3の保存提案・適用コードは未実装。

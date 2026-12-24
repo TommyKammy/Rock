@@ -20,6 +20,9 @@ type Reports = {
 };
 type ReviewItem = { id: string; name: string; account_name: string; owner_id: string; owner_name: string; stage: string; amount?: number; close_date: string; next_step: string; next_step_due_date: string | null; last_contact_at: string | null; quiet_days: number; is_stalled: boolean; is_overdue: boolean; is_next_step_overdue: boolean; changes: { id: number; kind: string; body: string; old_value: string | null; new_value: string | null; created_at: string; actor: string }[] };
 type Review = { since_date: string; today: string; items: ReviewItem[]; summary: { open_count: number; stalled_count: number; next_step_overdue_count: number; overdue_count: number; with_changes_count: number } };
+type PriorityReason = { code: string; label: string; points: number };
+type PriorityItem = { rank: number; id: string; name: string; account_name: string; owner_id: string; owner_name: string; stage: string; amount?: number; close_date: string; next_step: string | null; next_step_due_date: string | null; last_contact_at: string | null; quiet_days: number; is_stalled: boolean; is_overdue: boolean; is_next_step_overdue: boolean; score: number; reasons: PriorityReason[]; baseline_rank: number | null };
+type PriorityReview = { enabled: false } | { enabled: true; method: string; uses_llm: false; evaluation_status: string; generated_at: string; rules: PriorityReason[]; items: PriorityItem[]; summary: { visible_open_count: number; returned_count: number; baseline_source: string; baseline_top_ids: string[]; baseline_top5_overlap: number; same_top_order_as_baseline: boolean } };
 type SnapshotSummary = { id: string; label: string; captured_at: string; weighted_amount?: number };
 type Bridge = { from: { id: string; label: string; captured_at: string; weighted_amount: number; row_count: number }; to: { kind: 'snapshot' | 'current'; id?: string; label?: string; captured_at?: string; weighted_amount: number; row_count: number }; delta: number; reconciled: boolean; unchanged_count: number; categories: { key: string; label: string; count: number; delta: number }[]; won_count: number; won_amount?: number };
 const KIND_LABEL: Record<string, string> = { call: '電話', meeting: '面談', email: 'メール', note: 'メモ', stage: 'ステージ', amount: '金額', close_date: '完了予定日', owner: '担当者', created: '作成', next_step: '次の一手', task: 'タスク', quote: '見積', document: '議事録', contact: '主な担当者', lost_reason: '失注理由', management_note: '上長メモ', custom: 'カスタム項目' };
@@ -38,13 +41,14 @@ const DEFAULT_INSIGHTS_LAYOUT: WidgetLayout[] = [
 export function Insights({ rev, open }: ViewProps) {
   const { data: report, error: reportError, reload: reloadReport } = useData<Reports>('/reports');
   const { data: review, error: reviewError, reload: reloadReview } = useData<Review>('/review');
+  const { data: priority, error: priorityError, reload: reloadPriority } = useData<PriorityReview>('/priority-review');
   const { savedLayout, loaded, error: layoutError, clearError, save } = useDashboardLayout('insights', DEFAULT_INSIGHTS_LAYOUT);
   const [editing, setEditing] = useState(false);
   const [draftLayout, setDraftLayout] = useState<WidgetLayout[]>(() => DEFAULT_INSIGHTS_LAYOUT.map((x) => ({ ...x })));
   const [renderLayout, setRenderLayout] = useState<WidgetLayout[]>(() => DEFAULT_INSIGHTS_LAYOUT.map((x) => ({ ...x })));
   const [gridKey, setGridKey] = useState(0);
   const [saving, setSaving] = useState(false);
-  useEffect(() => { if (rev) { reloadReport(); reloadReview(); } }, [rev, reloadReport, reloadReview]);
+  useEffect(() => { if (rev) { reloadReport(); reloadReview(); reloadPriority(); } }, [rev, reloadReport, reloadReview, reloadPriority]);
 
   const startEdit = () => { clearError(); setDraftLayout(savedLayout.map((x) => ({ ...x }))); setRenderLayout(savedLayout.map((x) => ({ ...x }))); setEditing(true); };
   const cancelEdit = () => { clearError(); setEditing(false); setRenderLayout(savedLayout.map((x) => ({ ...x }))); setGridKey((k) => k + 1); };
@@ -57,7 +61,7 @@ export function Insights({ rev, open }: ViewProps) {
 
   if (!loaded) return <Loading error={layoutError || undefined} />;
   const widgets: DashboardWidget[] = [
-    { id: 'weekly-review', title: '週次の案件レビュー', note: '停滞・次の一手の期限切れ・完了予定日超過・直近の変化をまとめて確認します', minW: 8, minH: 4, body: <WeeklyReviewWidget review={review} error={reviewError} open={open} /> },
+    { id: 'weekly-review', title: '週次の案件レビュー', note: '停滞・次の一手の期限切れ・完了予定日超過・直近の変化をまとめて確認します', minW: 8, minH: 4, body: <WeeklyReviewWidget review={review} error={reviewError} priority={priority} priorityError={priorityError} open={open} /> },
     { id: 'stage-aging', title: 'ステージ別の滞留', note: '進行中商談の件数・顧客接点なし・次の一手超過。棒をクリックすると内訳を表示', minW: 4, minH: 3, body: <StageAgingWidget data={report?.stageAging} error={report ? undefined : reportError} loading={!report} /> },
     { id: 'forecast-bridge', title: '予測ブリッジ（スナップショット → 現在）', note: '前回の予測から加重額がどう変わったかを要因別に分解', minW: 4, minH: 4, body: <BridgeWidget /> },
     { id: 'loss-reasons', title: '失注理由', note: '対象期間に失注した商談の理由別内訳。棒をクリックすると詳細を表示', minW: 4, minH: 3, body: <LossReasonsWidget data={report?.lossReasons} error={report ? undefined : reportError} loading={!report} /> },
@@ -107,10 +111,39 @@ function Stat({ label, value, sub }: { label: string; value: string; sub: string
   return <div className={cn(cardClass, 'p-4')}><dt className="text-[13px] font-medium text-fu-body">{label}</dt><dd className="mt-2 text-[20px] leading-7 font-medium whitespace-nowrap tabular-nums">{value}</dd><p className="mt-1 text-xs text-fu-muted">{sub}</p></div>;
 }
 
-function WeeklyReviewWidget({ review, error, open }: { review?: Review; error?: string; open: (id: string) => void }) {
+function WeeklyReviewWidget({ review, error, priority, priorityError, open }: { review?: Review; error?: string; priority?: PriorityReview; priorityError?: string; open: (id: string) => void }) {
   return (
     <>
       <Stale error={error} />
+      {priorityError && !priority && <p role="alert" className="mb-3 rounded-fu-md bg-fu-negative-soft px-3 py-2 text-xs leading-5 text-fu-negative-text">優先商談ルールを読み込めませんでした：{priorityError}</p>}
+      {priority?.enabled && (
+        <section aria-label="今日の優先商談（ルール版）" className="mb-4 rounded-fu-md border border-fu-line bg-fu-sunken/60 p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h4 className="text-xs font-medium">今日の優先商談（ルール版・試作）</h4>
+            <Badge tone="plain">LLM不使用・MVP見極め前</Badge>
+          </div>
+          <p className="mt-1 text-[11px] leading-5 text-fu-muted">停滞・次の一手期限切れ・完了予定日超過・次の一手未設定を固定点で並べた決定ルールです。外部AIへの送信や書き込みは行いません。</p>
+          {priority.items.length === 0 ? <p className="mt-2 text-xs text-fu-muted">対象の進行中商談はありません。</p> : (
+            <ol className="mt-2 space-y-2">
+              {priority.items.map((d) => (
+                <li key={d.id} className="rounded-fu-md border border-fu-line bg-fu-surface px-3 py-2">
+                  <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1">
+                    <div className="min-w-0">
+                      <button type="button" onClick={() => open(d.id)} className="text-left text-sm font-medium text-fu-ink underline decoration-fu-line-strong underline-offset-2 hover:decoration-fu-ink">{d.rank}. {d.name}</button>
+                      <p className="mt-0.5 text-xs text-fu-muted">{d.account_name}・<Avatar id={d.owner_id} name={d.owner_name} />{d.owner_name}・{stageLabel(d.stage)}{typeof d.amount === 'number' ? '・' + money(d.amount) : ''}・顧客接点 {d.last_contact_at ? d.quiet_days + '日前' : '記録なし'}</p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2 text-xs"><span className="font-medium tabular-nums">{d.score}点</span><span className="text-fu-muted">既存レビュー {d.baseline_rank === null ? '対象外（100件超）' : d.baseline_rank + '位'}</span></div>
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap gap-1.5">
+                    {d.reasons.length === 0 ? <Badge tone="plain">該当ルールなし</Badge> : d.reasons.map((r) => <Badge key={r.code} tone={r.code === 'stalled' ? 'red' : r.code === 'next_step_overdue' || r.code === 'close_date_overdue' ? 'yellow' : 'blue'}>{r.label} +{r.points}</Badge>)}
+                  </div>
+                </li>
+              ))}
+            </ol>
+          )}
+          <p className="mt-2 text-[11px] leading-5 text-fu-muted">既存レビューTop5との一致 {priority.summary.baseline_top5_overlap}/{priority.items.length}件（順序一致: {priority.summary.same_top_order_as_baseline ? 'はい' : 'いいえ'}）・表示は見える範囲の進行中商談のみ・最大5件。</p>
+        </section>
+      )}
       {!review ? <Loading error={error} /> : (
         <>
           <div className="mb-3 flex flex-wrap gap-2 text-xs">

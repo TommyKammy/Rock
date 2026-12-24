@@ -5,7 +5,7 @@
 ## 位置づけ
 
 - **評価用コードのみ**で、製品のAI機能ではありません。モデル呼び出し・外部API通信・実データ投入は行いません。
-- MVP 30分見極めは**未実施**です。実データ投入、実データの外部AI送信、MCP有効化を許可するものではありません。
+- MVP 30分見極めは、**PO追加決定（2026-12-24）により実施しない方針**です（仮説は未検証）。実データ投入、実データの外部AI送信、MCP有効化を許可するものではありません。
 - [Salesforce AI機能分析とRockへの取り込み提案](</Users/jp.infra/Library/Mobile Documents/com~apple~CloudDocs/ObsidianVault/Dev/Rock/Salesforce_AI_Features_Rock_Proposal_2026-12-24.md>) の F1（Phase 0）を、第1スプリントとして先に実装した評価基盤です。
 
 ## 実装したもの

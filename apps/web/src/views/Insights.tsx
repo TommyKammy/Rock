@@ -120,7 +120,7 @@ function WeeklyReviewWidget({ review, error, priority, priorityError, open }: { 
         <section aria-label="今日の優先商談（ルール版）" className="mb-4 rounded-fu-md border border-fu-line bg-fu-sunken/60 p-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h4 className="text-xs font-medium">今日の優先商談（ルール版・試作）</h4>
-            <Badge tone="plain">LLM不使用・MVP見極め前</Badge>
+            <Badge tone="plain">LLM不使用・ルール版試作</Badge>
           </div>
           <p className="mt-1 text-[11px] leading-5 text-fu-muted">停滞・次の一手期限切れ・完了予定日超過・次の一手未設定を固定点で並べた決定ルールです。外部AIへの送信や書き込みは行いません。</p>
           {priority.items.length === 0 ? <p className="mt-2 text-xs text-fu-muted">対象の進行中商談はありません。</p> : (

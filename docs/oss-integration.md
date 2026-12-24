@@ -1106,7 +1106,7 @@ PO判断B（方針改訂）を採用し、Obsidian Vaultの `Dev/Rock/adr/ADR-00
 
 ## 31. 第1スプリント先行実装（P0-2ルール版試作・F2本文取得・F1評価基盤、2026-12-24）
 
-MVP 30分見極めは未実施のまま、POの先行着手判断（Salesforce AI機能分析提案ノート 4.1に記録）に基づく試作・評価基盤。実データ・外部AI・MCP・実運用のゲートは緩和していない。詳細は [docs/first-sprint-prototypes.md](first-sprint-prototypes.md) と [docs/f1-evaluation.md](f1-evaluation.md)。
+MVP 30分見極めは2026-12-24のPO追加決定により実施しない方針のまま、POの先行着手判断（Salesforce AI機能分析提案ノート 4.1に記録）に基づく試作・評価基盤（仮説は未検証）。実データ・外部AI・MCP・実運用のゲートは緩和していない。詳細は [docs/first-sprint-prototypes.md](first-sprint-prototypes.md) と [docs/f1-evaluation.md](f1-evaluation.md)。
 
 - **P0-2 ルール版試作**：`GET /api/priority-review` と週次レビュー内のTop5・理由表示。停滞50・次の一手期限切れ25・完了予定日超過15・次の一手未設定10の固定点、既存 `/review` 順位との比較。LLM・外部送信・書込みなし。`ROCK_P0_2_PRIORITY_RULES_ENABLED=true` のときだけ有効（既定OFF）。
 - **F2 認可付き本文取得**：`GET /api/retrieval/deals/:id/context`。テナントRLS・行可視性・AccessKit action/項目権限・Purpose allow-listの下で、非アーカイブ議事録（`doc` と簡易 `plain_text`）と活動メモ（`note`/`call`/`meeting`/`email`）だけを返す。上長メモ・`contact`/`custom` 履歴・アーカイブ済み・可視範囲外は除外。LLM未接続・読取り専用。`ROCK_F2_RETRIEVAL_ENABLED=true` のときだけ有効（既定OFF）。

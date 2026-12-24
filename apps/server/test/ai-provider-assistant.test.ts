@@ -5,6 +5,7 @@ import { openDb } from '@rock/db';
 import { setup } from '@rock/db/setup';
 import { USER } from '@rock/db/seed';
 import { createApp } from '../src/app.ts';
+import { enableSyntheticTestPolicy } from './helpers/data-policy-env.ts';
 import { startLocalLiteLlmServer, LOCAL_PROVIDER_MOCK, type StartedLocalLiteLlm } from '../src/litellm-local.ts';
 import { safeRequest, UnsafeProviderHostError, isPublicAddress } from '../src/ai-safe-http.ts';
 import { openaiEffortsFor, isOpenAiReasoningModel, parseProviderModels } from '../src/modules/ai-gateway.ts';
@@ -15,6 +16,7 @@ const ADMIN_KEY = 'sk-test-provider-admin-key';
 const OPENAI_KEY = LOCAL_PROVIDER_MOCK.openai.sampleKey;
 const OPENCODE_GO_KEY = LOCAL_PROVIDER_MOCK.opencodeGo.sampleKey;
 process.env.ROCK_DB = DB;
+enableSyntheticTestPolicy({ externalAi: true });
 let db: ReturnType<typeof openDb>; let app: ReturnType<typeof createApp>; let local: StartedLocalLiteLlm;
 const started: Server[] = [];
 before(async () => {

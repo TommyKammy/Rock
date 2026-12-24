@@ -1,4 +1,5 @@
 // Pure startup configuration checks. Production refuses the synthetic dev sign-in and insecure defaults.
+import { resolveDataPolicy } from './data-policy.ts';
 export type RuntimeEnv = Record<string, string | undefined>;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -15,6 +16,8 @@ export function validateRuntimeConfig(env: RuntimeEnv = process.env): string[] {
   if (envName && !['development', 'production', 'test'].includes(envName)) errors.push('ROCK_ENV は development / production / test のいずれかにしてください。');
   const mode = (env.ROCK_AUTH_MODE ?? '').trim().toLowerCase() || 'dev';
   if (!['dev', 'sso'].includes(mode)) errors.push('ROCK_AUTH_MODE は dev または sso にしてください。');
+  // ADR-0006: invalid/expired synthetic-only declarations and unsafe switch combinations are startup errors in every environment.
+  errors.push(...resolveDataPolicy(env).errors);
   if (!isProduction(env)) return errors;
 
   if (mode !== 'sso') errors.push('本番構成（ROCK_ENV=production）では ROCK_AUTH_MODE=sso が必須です。dev の仮ログインでは起動しません。');

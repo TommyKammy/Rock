@@ -7,7 +7,7 @@ import { Badge, Button, Card, Loading, Tile, cardClass } from '@/ui/kit';
 import { cn } from '@/lib/utils';
 import { EFFORT_LABELS } from './aiGatewayTypes';
 
-type AssistantStatus = { available: boolean; model: string | null; effort: string | null; route: 'provider' | 'litellm' | null; providerLabel: string | null; reason: 'not_configured' | 'unavailable' | null; message: string | null };
+type AssistantStatus = { available: boolean; model: string | null; effort: string | null; route: 'provider' | 'litellm' | null; providerLabel: string | null; reason: 'not_configured' | 'unavailable' | 'policy_blocked' | null; message: string | null };
 type Step = { name: string; label: string; status: 'ok' | 'error' };
 type ChatTurn = { id: number; role: 'user' | 'assistant'; content: string; steps?: Step[] };
 type ChatResponse = { answer: string; model: string; effort: string | null; steps: Step[]; usage: { promptTokens: number; completionTokens: number; totalTokens: number } };

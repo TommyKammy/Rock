@@ -8,6 +8,7 @@ import { readJson } from '../http.ts';
 import { isUuid, only } from '../validation.ts';
 import { safeRequest, UnsafeProviderHostError, ResponseTooLargeError } from '../ai-safe-http.ts';
 import { isProduction } from '../runtime-config.ts';
+import { evaluateExternalAiGate, readAiPolicyStatus, setEmergencyStop } from '../data-policy.ts';
 import { isLoopbackHostname, isPrivateHostname } from '../host-policy.ts';
 
 // Admin-only LiteLLM gateway settings. Rock stores only the tenant's gateway URL, encrypted admin key and optional
@@ -576,17 +577,22 @@ async function bestEffortAudit(db: Db, ctx: Ctx, entry: AuditEntry): Promise<voi
 async function buildOverview(db: Db, ctx: Ctx) {
   const { row, config, adminKeyError } = await readConfig(db, ctx);
   const extra = await readProviderExtra(db, ctx);
+  const policyGate = await evaluateExternalAiGate(db);
+  const present = (view: AssistantView): AssistantView => {
+    if (policyGate.allowed || !view.configured) return view;
+    return { ...view, available: false, error: view.error ?? policyGate.message ?? '環境の外部送信ポリシーによりAIアシスタントは無効です。' };
+  };
   const checkedAt = new Date().toISOString();
   const budgets = config?.monthlyBudgetUsd ?? null;
   if (!row || !config) {
-    return { configured: false, settings: { baseUrl: '', hasAdminKey: false, adminKeyLast4: null, monthlyBudgetUsd: null, updatedAt: null, updatedBy: null }, connection: { connected: false, latencyMs: null, error: null, checkedAt }, models: [] as ModelRow[], keys: [] as KeyRow[], keysTruncated: false, keyLimit: KEY_PAGE_SIZE * MAX_KEY_PAGES, usage: emptyUsage(null), providers: extra.providers, assistant: assistantViewFor(null, extra), errors: {} as Record<string, string> };
+    return { configured: false, settings: { baseUrl: '', hasAdminKey: false, adminKeyLast4: null, monthlyBudgetUsd: null, updatedAt: null, updatedBy: null }, connection: { connected: false, latencyMs: null, error: null, checkedAt }, models: [] as ModelRow[], keys: [] as KeyRow[], keysTruncated: false, keyLimit: KEY_PAGE_SIZE * MAX_KEY_PAGES, usage: emptyUsage(null), providers: extra.providers, assistant: present(assistantViewFor(null, extra)), errors: {} as Record<string, string> };
   }
   const settings = settingsView(row); const errors: Record<string, string> = {};
   if (adminKeyError) {
-    return { configured: true, settings, connection: { connected: false, latencyMs: null, error: adminKeyError + ' 接続設定から管理者キーを再入力して保存してください。', checkedAt }, models: [], keys: [], keysTruncated: false, keyLimit: KEY_PAGE_SIZE * MAX_KEY_PAGES, usage: emptyUsage(budgets), providers: extra.providers, assistant: assistantViewFor(row, extra, { adminKeyError }), errors };
+    return { configured: true, settings, connection: { connected: false, latencyMs: null, error: adminKeyError + ' 接続設定から管理者キーを再入力して保存してください。', checkedAt }, models: [], keys: [], keysTruncated: false, keyLimit: KEY_PAGE_SIZE * MAX_KEY_PAGES, usage: emptyUsage(budgets), providers: extra.providers, assistant: present(assistantViewFor(row, extra, { adminKeyError })), errors };
   }
   if (!config.adminKey) {
-    return { configured: true, settings, connection: { connected: false, latencyMs: null, error: 'LiteLLMの管理者キーが設定されていません。', checkedAt }, models: [], keys: [], usage: emptyUsage(budgets), providers: extra.providers, assistant: assistantViewFor(row, extra), errors };
+    return { configured: true, settings, connection: { connected: false, latencyMs: null, error: 'LiteLLMの管理者キーが設定されていません。', checkedAt }, models: [], keys: [], usage: emptyUsage(budgets), providers: extra.providers, assistant: present(assistantViewFor(row, extra)), errors };
   }
   const [modelsAttempt, keysAttempt] = await Promise.all([tryRun(() => loadModels(config)), tryRun(() => loadKeys(config))]);
   if (!modelsAttempt.ok) errors.models = modelsAttempt.error;
@@ -600,11 +606,11 @@ async function buildOverview(db: Db, ctx: Ctx) {
     connection: { connected: modelsAttempt.ok, latencyMs: modelsAttempt.ms, error: modelsAttempt.ok ? null : modelsAttempt.error, checkedAt },
     models: modelsAttempt.ok ? modelsAttempt.data : [], keys, keysTruncated: keyList.truncated, keyLimit: keyList.limit, usage: usageAttempt.ok ? usageAttempt.data : emptyUsage(budgets), errors,
     providers: extra.providers,
-    assistant: assistantViewFor(row, extra, {
+    assistant: present(assistantViewFor(row, extra, {
       keys: keysAttempt.ok ? keys : null, keysTruncated: keyList.truncated,
       models: modelsAttempt.ok ? modelsAttempt.data : null,
       gatewayError: keysAttempt.ok && modelsAttempt.ok ? null : 'gateway_unavailable',
-    }),
+    })),
   };
 }
 
@@ -620,7 +626,9 @@ async function requireGateway(db: Db, ctx: Ctx): Promise<GatewayConfig> {
  * Resolves the server-side runtime for Rock's read-only AI assistant. Regular users never receive key material or
  * upstream error details; admins get the detailed status in the AI gateway overview instead.
  */
-export async function loadAssistantRuntime(db: Db, ctx: Ctx): Promise<{ ok: true; runtime: AssistantRuntime } | { ok: false; reason: 'not_configured' | 'unavailable' }> {
+export async function loadAssistantRuntime(db: Db, ctx: Ctx): Promise<{ ok: true; runtime: AssistantRuntime } | { ok: false; reason: 'not_configured' | 'unavailable' | 'policy_blocked'; message?: string }> {
+  const gate = await evaluateExternalAiGate(db);
+  if (!gate.allowed) return { ok: false, reason: 'policy_blocked' as const, message: gate.message ?? '環境の外部送信ポリシーによりAIアシスタントは無効です。' };
   return db.read(async (q) => {
     const cfg = (await q('select c.* from rock.ai_assistant_config c where c.tenant_id = $1', [ctx.tenantId])).rows[0] as AssistantConfigRow | undefined;
     if (cfg?.route === 'provider') {
@@ -674,6 +682,24 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
   app.get('/ai-gateway', async (c) => {
     const ctx = c.var.ctx; await requireAdmin(db, ctx, 'ai_gateway.read');
     return c.json(await buildOverview(db, ctx));
+  });
+
+  // ADR-0006 environment-level controls. The emergency stop is stored in Rock and checked before each model call/MCP response.
+  app.get('/ai-gateway/policy', async (c) => {
+    const ctx = c.var.ctx; await requireAdmin(db, ctx, 'ai_policy.read');
+    return c.json(await readAiPolicyStatus(db));
+  });
+
+  app.post('/ai-gateway/emergency-stop', async (c) => {
+    const ctx = c.var.ctx; await requireAdmin(db, ctx, 'ai_policy.emergency_stop');
+    await setEmergencyStop(db, ctx, true);
+    return c.json(await readAiPolicyStatus(db));
+  });
+
+  app.post('/ai-gateway/emergency-resume', async (c) => {
+    const ctx = c.var.ctx; await requireAdmin(db, ctx, 'ai_policy.emergency_resume');
+    await setEmergencyStop(db, ctx, false);
+    return c.json(await readAiPolicyStatus(db));
   });
 
   app.put('/ai-gateway/settings', async (c) => {

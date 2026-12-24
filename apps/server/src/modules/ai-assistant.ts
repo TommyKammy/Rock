@@ -9,6 +9,7 @@ import { only } from '../validation.ts';
 import * as uc from '../usecases.ts';
 import { listTasks } from './tasks.ts';
 import { loadAssistantRuntime, type AssistantRuntime } from './ai-gateway.ts';
+import { evaluateExternalAiGate } from '../data-policy.ts';
 import { safeRequest, UnsafeProviderHostError, ResponseTooLargeError } from '../ai-safe-http.ts';
 
 // Rock's read-only AI assistant uses a tenant's LiteLLM gateway (Plan A). The browser never sees the gateway
@@ -308,6 +309,11 @@ async function executeToolCall(db: Db, ctx: Ctx, name: string, rawArgs: string, 
   return content;
 }
 
+async function assertModelCallAllowed(db: Db): Promise<void> {
+  const gate = await evaluateExternalAiGate(db);
+  if (!gate.allowed) throw new HttpError(503, gate.message ?? '環境の外部送信ポリシーによりAIアシスタントは停止されています。');
+}
+
 async function runResponsesAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, history: ChatMessage[], opencodeSession: string | null, signal?: AbortSignal): Promise<{ answer: string; model: string; effort: string | null; steps: Step[]; usage: Usage }> {
   const now = new Intl.DateTimeFormat('ja-JP', { timeZone: 'Asia/Tokyo', year: 'numeric', month: 'long', day: 'numeric', weekday: 'short', hour: '2-digit', minute: '2-digit' }).format(new Date());
   const instructions = systemPrompt(ctx, now);
@@ -320,6 +326,7 @@ async function runResponsesAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, hi
   const deadline = Date.now() + assistantTotalTimeoutMs();
   for (let call = 0; call < MAX_MODEL_CALLS; call++) {
     if (signal?.aborted) throw clientAborted();
+    await assertModelCallAllowed(db);
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new HttpError(504, 'AIの応答が全体の制限時間を超えました。しばらくしてから再度お試しください。');
     const payload: Record<string, unknown> = { model: runtime.model, instructions, input, tools, store: false, ...(runtime.effort ? { reasoning: { effort: runtime.effort } } : {}) };
@@ -376,6 +383,7 @@ async function runAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, history: Ch
   const deadline = Date.now() + assistantTotalTimeoutMs();
   for (let call = 0; call < MAX_MODEL_CALLS; call++) {
     if (signal?.aborted) throw clientAborted();
+    await assertModelCallAllowed(db);
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new HttpError(504, 'AIの応答が全体の制限時間を超えました。しばらくしてから再度お試しください。');
     const payload: Record<string, unknown> = { model: runtime.model, messages, tools: TOOL_DEFINITIONS, tool_choice: 'auto', ...(runtime.effort ? { reasoning_effort: runtime.effort } : {}) };
@@ -428,7 +436,7 @@ export function mountAiAssistant(app: Hono<AppEnv>, db: Db): void {
     const notConfigured = resolved.reason === 'not_configured';
     return c.json({
       available: false, model: null, effort: null, route: null, providerLabel: null, reason: resolved.reason,
-      message: notConfigured ? '管理者がAIゲートウェイの設定でAIアシスタントを有効化すると利用できます。' : 'AIアシスタントを現在利用できません。管理者に設定の確認を依頼してください。',
+      message: resolved.reason === 'policy_blocked' ? resolved.message : notConfigured ? '管理者がAIゲートウェイの設定でAIアシスタントを有効化すると利用できます。' : 'AIアシスタントを現在利用できません。管理者に設定の確認を依頼してください。',
     });
   });
 
@@ -444,6 +452,7 @@ export function mountAiAssistant(app: Hono<AppEnv>, db: Db): void {
     const resolved = await loadAssistantRuntime(db, ctx);
     if (!resolved.ok) {
       if (resolved.reason === 'not_configured') throw new HttpError(409, 'AIアシスタントはまだ有効化されていません。管理者がAIゲートウェイの設定で有効化してください。');
+      if (resolved.reason === 'policy_blocked') throw new HttpError(503, resolved.message ?? '環境の外部送信ポリシーによりAIアシスタントは停止されています。');
       throw new HttpError(503, 'AIアシスタントを現在利用できません。管理者に設定の確認を依頼してください。');
     }
     const runtime = resolved.runtime; const started = Date.now();

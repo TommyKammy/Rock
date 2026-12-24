@@ -18,6 +18,60 @@ const usd = (v: number | null | undefined): string => {
 const pctText = (v: number) => (v > 0 && v < 0.01 ? v.toFixed(4) + '%' : v.toFixed(1) + '%');
 const BUDGET_LABEL: Record<string, string> = { '30d': '30日ごと', '1mo': '毎月', '7d': '7日ごと', '1d': '毎日', '90d': '90日ごと' };
 
+type EnvironmentPolicyStatus = {
+  declaredMode: string; effectiveMode: 'synthetic-only' | 'real'; syntheticOnly: { approver: string; purpose: string; expiresAt: string } | null;
+  externalAiEnvEnabled: boolean; externalAiAllowed: boolean; externalAiReason: string; externalAiMessage: string | null;
+  mcpEnvEnabled: boolean; mcpAllowed: boolean; mcpReason: string; mcpMessage: string | null;
+  runtimeStopped: boolean; stoppedAt: string | null; updatedAt: string | null; routeClass: string; errors: string[];
+};
+
+/** Environment-level external transmission gate (ADR-0006). The kill switch is stored in Rock, independent of LiteLLM/provider state. */
+function AiPolicyPanel({ onChanged }: { onChanged: () => void }) {
+  const { data, error, reload } = useData<EnvironmentPolicyStatus>('/ai-gateway/policy', { pollMs: null });
+  const [busy, setBusy] = useState('');
+  const [notice, setNotice] = useState('');
+  const toggle = async (stop: boolean) => {
+    if (!window.confirm(stop ? '環境単位の緊急停止を実行しますか？全テナントのAIアシスタントのモデル呼び出しとMCP応答が即時に拒否されます。' : '環境単位の緊急停止を解除しますか？')) return;
+    setBusy(stop ? 'stop' : 'resume'); setNotice('');
+    try { await api('POST', stop ? '/ai-gateway/emergency-stop' : '/ai-gateway/emergency-resume'); setNotice(stop ? '環境単位の緊急停止を設定しました。' : '環境単位の緊急停止を解除しました。'); await reload(); onChanged(); }
+    catch (e) { setNotice((e as Error).message); }
+    finally { setBusy(''); }
+  };
+  if (!data) return error ? <p role="alert" className="rounded-fu-md bg-fu-negative-soft px-3 py-2 text-xs text-fu-negative-text">{error}</p> : null;
+  const externalLabel = data.externalAiAllowed ? '有効（合成データ評価）' : data.runtimeStopped ? '緊急停止中' : data.externalAiReason === 'external_ai_disabled' ? '停止中（環境スイッチOFF）' : '停止中（実データ環境または未宣言）';
+  const mcpLabel = data.mcpAllowed ? '有効（合成データ評価）' : data.runtimeStopped ? '緊急停止中' : data.mcpReason === 'mcp_disabled' ? '無効（ROCK_MCP_ENABLED=false）' : '無効（実データ環境または未宣言）';
+  return (
+    <section aria-label="外部送信ポリシー" className="rounded-fu-md border border-fu-line bg-fu-sunken/60 p-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h3 className="flex items-center gap-1.5 text-sm font-medium"><ShieldCheck className="size-4" />外部送信ポリシー（環境ゲート）</h3>
+          <p className="mt-1 text-xs leading-5 text-fu-muted">ADR-0006の環境データモード・外部送信スイッチ・緊急停止です。未宣言・期限切れの環境は実データ環境として扱われ、LiteLLM経由を含むAI呼び出しとMCPが停止します。</p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <Badge tone={data.effectiveMode === 'synthetic-only' ? 'blue' : 'yellow'}>{data.effectiveMode === 'synthetic-only' ? '合成データ専用' : '実データ環境扱い'}</Badge>
+          <Badge tone={data.runtimeStopped ? 'red' : 'plain'}>{data.runtimeStopped ? '緊急停止中' : '停止スイッチOFF'}</Badge>
+        </div>
+      </div>
+      <dl className="mt-3 grid gap-2 text-xs leading-5 sm:grid-cols-2">
+        <div className="flex gap-2"><dt className="shrink-0 text-fu-muted">外部AI：</dt><dd>{externalLabel}</dd></div>
+        <div className="flex gap-2"><dt className="shrink-0 text-fu-muted">MCP：</dt><dd>{mcpLabel}</dd></div>
+        <div className="flex gap-2"><dt className="shrink-0 text-fu-muted">経路区分：</dt><dd>{data.routeClass}（外部扱い）</dd></div>
+        <div className="flex gap-2"><dt className="shrink-0 text-fu-muted">宣言の有効期限：</dt><dd>{data.syntheticOnly ? when(data.syntheticOnly.expiresAt) : '—'}</dd></div>
+      </dl>
+      {data.syntheticOnly && <p className="mt-2 text-[11px] leading-5 text-fu-muted">承認者: {data.syntheticOnly.approver}／用途: {data.syntheticOnly.purpose}</p>}
+      {data.errors.length > 0 && <ul role="alert" className="mt-2 list-disc rounded-fu-md bg-fu-warning-soft px-5 py-2 text-xs leading-5 text-fu-warning-text">{data.errors.map((e, i) => <li key={i}>{e}</li>)}</ul>}
+      {data.externalAiMessage && !data.externalAiAllowed && <p className="mt-2 rounded-fu-md bg-fu-sunken px-3 py-2 text-xs leading-5 text-fu-body">{data.externalAiMessage}</p>}
+      {notice && <p role="status" className="mt-2 text-xs text-fu-body">{notice}</p>}
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        {data.runtimeStopped ? <Button type="button" size="sm" variant="primary" disabled={Boolean(busy)} onClick={() => void toggle(false)}>{busy === 'resume' ? '解除中…' : '緊急停止を解除'}</Button> : <Button type="button" size="sm" variant="outline" disabled={Boolean(busy)} onClick={() => void toggle(true)}>{busy === 'stop' ? '停止中…' : '環境単位の緊急停止'}</Button>}
+        <Button type="button" size="sm" disabled={Boolean(busy)} onClick={() => void reload()}><RefreshCw className="size-3.5" />ポリシー状態を更新</Button>
+        {data.stoppedAt && <span className="text-[11px] text-fu-muted">最終停止: {when(data.stoppedAt)}</span>}
+      </div>
+    </section>
+  );
+}
+
+
 /** Admin-only LiteLLM gateway settings: connection, models, virtual keys, and monthly usage/budget. */
 export function AiGatewayPanel() {
   // Manual refresh only: this overview makes several upstream LiteLLM calls and stays mounted while hidden in Settings.
@@ -110,6 +164,7 @@ export function AiGatewayPanel() {
         {notice && <p role="status" className="mb-4 rounded-fu-md bg-fu-positive-soft px-3 py-2.5 text-xs text-fu-positive-text">{notice}</p>}
         {!data ? <Loading error={error} /> : (
           <div className="space-y-7">
+            <AiPolicyPanel onChanged={() => { void reload(); }} />
             <AiProvidersSection providers={data.providers ?? []} reload={reload} onAction={clearParentNotices} />
             <AiAssistantSettings overview={data} reload={reload} onAction={clearParentNotices} />
 

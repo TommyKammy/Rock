@@ -1,0 +1,177 @@
+// Environment-level data policy for external AI and MCP transmission (ADR-0006).
+// Fail closed: unset/unknown modes are treated as real data; invalid or expired synthetic declarations
+// are not accepted, and an unreadable runtime control table blocks outbound model/MCP calls.
+import type { Db } from '@rock/db';
+import type { Ctx } from './access.ts';
+import { recordAudit } from './audit.ts';
+
+export type PolicyEnv = Record<string, string | undefined>;
+export type DataMode = 'synthetic-only' | 'real';
+export type DeclaredDataMode = 'synthetic-only' | 'real' | 'unset' | 'invalid';
+export type RouteClass = 'local' | 'external' | 'unknown';
+export type SyntheticOnlyDeclaration = { approver: string; purpose: string; expiresAt: string };
+export type DataPolicy = {
+  declaredMode: DeclaredDataMode;
+  effectiveMode: DataMode;
+  syntheticOnly: SyntheticOnlyDeclaration | null;
+  externalAiEnvEnabled: boolean;
+  mcpEnvEnabled: boolean;
+  errors: string[];
+};
+
+export type ExternalAiReason = 'allowed' | 'policy_store_unavailable' | 'emergency_stopped' | 'real_data_policy_not_ready' | 'external_ai_disabled';
+export type McpReason = 'allowed' | 'policy_store_unavailable' | 'emergency_stopped' | 'real_data_mcp_disabled' | 'mcp_disabled';
+export type RuntimeControl = { ok: true; runtimeStopped: boolean; stoppedAt: string | null; stoppedBy: string | null; updatedAt: string | null } | { ok: false; error: 'policy_store_unavailable' };
+export type ExternalAiGate = { allowed: boolean; reason: ExternalAiReason; message: string | null; routeClass: RouteClass; policy: DataPolicy };
+export type McpGate = { allowed: boolean; reason: McpReason; message: string | null; policy: DataPolicy };
+
+export const DATA_POLICY_MESSAGES = {
+  policyStoreUnavailable: '外部送信ポリシーの停止状態を確認できないため、処理を中止しました。管理者に確認してください。',
+  emergencyStopped: '環境単位の緊急停止が有効なため、外部送信を停止しています。管理者が再開するまで利用できません。',
+  realDataExternalNotReady: '実データ環境（または合成データ専用宣言がない・期限切れの環境）では、外部LLM等へのデータ送出は許可されていません。合成データ専用環境の宣言を確認してください。',
+  externalAiDisabled: '環境の外部送信スイッチ（ROCK_EXTERNAL_AI_ENABLED）がOFFのため、外部送信を停止しています。',
+  realDataMcpDisabled: '実データ環境（または合成データ専用宣言がない・期限切れの環境）では、MCPのトークン発行と /api/mcp は無効です。',
+  mcpDisabled: '環境のMCPスイッチ（ROCK_MCP_ENABLED）がOFFのため、MCPは無効です。',
+} as const;
+
+const ISO_WITH_ZONE_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
+const MAX_APPROVER = 200;
+const MAX_PURPOSE = 500;
+
+function parseSwitch(raw: string | undefined, name: string, errors: string[]): boolean {
+  const value = (raw ?? '').trim().toLowerCase();
+  if (!value || value === 'false') return false;
+  if (value === 'true') return true;
+  errors.push(name + ' は true または false を指定してください（未設定は false として扱います）。');
+  return false;
+}
+
+/**
+ * Resolves the data-handling environment. Any environment that does not carry a complete, unexpired
+ * synthetic-only declaration is treated as a real-data environment. No network or database access here.
+ */
+export function resolveDataPolicy(env: PolicyEnv = process.env, now: Date = new Date()): DataPolicy {
+  const errors: string[] = [];
+  const modeRaw = (env.ROCK_DATA_MODE ?? '').trim().toLowerCase();
+  let declaredMode: DeclaredDataMode;
+  if (!modeRaw) declaredMode = 'unset';
+  else if (modeRaw === 'synthetic-only' || modeRaw === 'real') declaredMode = modeRaw;
+  else {
+    declaredMode = 'invalid';
+    errors.push('ROCK_DATA_MODE は synthetic-only または real を指定してください（未設定・不正値は実データ環境として扱います）。');
+  }
+  const externalAiEnvEnabled = parseSwitch(env.ROCK_EXTERNAL_AI_ENABLED, 'ROCK_EXTERNAL_AI_ENABLED', errors);
+  const mcpEnvEnabled = parseSwitch(env.ROCK_MCP_ENABLED, 'ROCK_MCP_ENABLED', errors);
+
+  let syntheticOnly: SyntheticOnlyDeclaration | null = null;
+  if (declaredMode === 'synthetic-only') {
+    const approver = (env.ROCK_SYNTHETIC_ONLY_APPROVER ?? '').trim();
+    const purpose = (env.ROCK_SYNTHETIC_ONLY_PURPOSE ?? '').trim();
+    const expiresRaw = (env.ROCK_SYNTHETIC_ONLY_EXPIRES_AT ?? '').trim();
+    let approverOk = true; let purposeOk = true; let expiryOk = true;
+    if (!approver) { approverOk = false; errors.push('ROCK_DATA_MODE=synthetic-only には ROCK_SYNTHETIC_ONLY_APPROVER（承認者）が必要です。'); }
+    else if (approver.length > MAX_APPROVER) { approverOk = false; errors.push('ROCK_SYNTHETIC_ONLY_APPROVER は' + MAX_APPROVER + '文字以内にしてください。'); }
+    if (!purpose) { purposeOk = false; errors.push('ROCK_DATA_MODE=synthetic-only には ROCK_SYNTHETIC_ONLY_PURPOSE（用途）が必要です。'); }
+    else if (purpose.length > MAX_PURPOSE) { purposeOk = false; errors.push('ROCK_SYNTHETIC_ONLY_PURPOSE は' + MAX_PURPOSE + '文字以内にしてください。'); }
+    let expiresIso: string | null = null;
+    if (!expiresRaw) { expiryOk = false; errors.push('ROCK_DATA_MODE=synthetic-only には ROCK_SYNTHETIC_ONLY_EXPIRES_AT（有効期限）が必要です。'); }
+    else if (!ISO_WITH_ZONE_RE.test(expiresRaw) || !Number.isFinite(Date.parse(expiresRaw))) {
+      expiryOk = false;
+      errors.push('ROCK_SYNTHETIC_ONLY_EXPIRES_AT はタイムゾーン付きISO-8601（例: 2026-12-31T23:59:59+09:00）で指定してください。');
+    } else if (Date.parse(expiresRaw) <= now.getTime()) {
+      expiryOk = false;
+      errors.push('合成データ専用宣言（ROCK_SYNTHETIC_ONLY_EXPIRES_AT）の有効期限が切れています。実データ環境として扱います。');
+    } else {
+      expiresIso = new Date(Date.parse(expiresRaw)).toISOString();
+    }
+    if (approverOk && purposeOk && expiryOk && expiresIso) syntheticOnly = { approver, purpose, expiresAt: expiresIso };
+  }
+
+  const effectiveMode: DataMode = declaredMode === 'synthetic-only' && syntheticOnly ? 'synthetic-only' : 'real';
+  if (effectiveMode !== 'synthetic-only') {
+    if (externalAiEnvEnabled) errors.push('実データ環境（未宣言・期限切れを含む）では ROCK_EXTERNAL_AI_ENABLED=true を設定できません。実データでの外部AI利用はADR-0006の受入条件が整うまで許可されません。');
+    if (mcpEnvEnabled) errors.push('実データ環境（未宣言・期限切れを含む）では ROCK_MCP_ENABLED=true を設定できません。');
+  }
+  return { declaredMode, effectiveMode, syntheticOnly, externalAiEnvEnabled, mcpEnvEnabled, errors };
+}
+
+export async function readRuntimeControl(db: Db): Promise<RuntimeControl> {
+  try {
+    return await db.read(async (q) => {
+      const row = (await q('select runtime_stopped, stopped_at, stopped_by, updated_at from rock.ai_environment_control where id = 1')).rows[0] as { runtime_stopped?: boolean; stopped_at?: string | Date | null; stopped_by?: string | null; updated_at?: string | Date | null } | undefined;
+      const iso = (value: string | Date | null | undefined): string | null => value ? new Date(value).toISOString() : null;
+      return { ok: true as const, runtimeStopped: row?.runtime_stopped === true, stoppedAt: iso(row?.stopped_at), stoppedBy: row?.stopped_by ?? null, updatedAt: iso(row?.updated_at) };
+    });
+  } catch (e) {
+    console.error('AI policy control read failed:', (e as Error).message);
+    return { ok: false, error: 'policy_store_unavailable' };
+  }
+}
+
+export function externalAiGateForPolicy(policy: DataPolicy, control: RuntimeControl): ExternalAiGate {
+  const deny = (reason: ExternalAiReason, message: string): ExternalAiGate => ({ allowed: false, reason, message, routeClass: 'unknown', policy });
+  if (!control.ok) return deny('policy_store_unavailable', DATA_POLICY_MESSAGES.policyStoreUnavailable);
+  if (control.runtimeStopped) return deny('emergency_stopped', DATA_POLICY_MESSAGES.emergencyStopped);
+  if (policy.effectiveMode !== 'synthetic-only') return deny('real_data_policy_not_ready', DATA_POLICY_MESSAGES.realDataExternalNotReady);
+  if (!policy.externalAiEnvEnabled) return deny('external_ai_disabled', DATA_POLICY_MESSAGES.externalAiDisabled);
+  // Until a route can be proven local or approved, every current route is unknown and therefore gated as external.
+  return { allowed: true, reason: 'allowed', message: null, routeClass: 'unknown', policy };
+}
+
+export function mcpGateForPolicy(policy: DataPolicy, control: RuntimeControl): McpGate {
+  const deny = (reason: McpReason, message: string): McpGate => ({ allowed: false, reason, message, policy });
+  if (!control.ok) return deny('policy_store_unavailable', DATA_POLICY_MESSAGES.policyStoreUnavailable);
+  if (control.runtimeStopped) return deny('emergency_stopped', DATA_POLICY_MESSAGES.emergencyStopped);
+  if (policy.effectiveMode !== 'synthetic-only') return deny('real_data_mcp_disabled', DATA_POLICY_MESSAGES.realDataMcpDisabled);
+  if (!policy.mcpEnvEnabled) return deny('mcp_disabled', DATA_POLICY_MESSAGES.mcpDisabled);
+  return { allowed: true, reason: 'allowed', message: null, policy };
+}
+
+export async function evaluateExternalAiGate(db: Db, options: { env?: PolicyEnv; now?: Date } = {}): Promise<ExternalAiGate> {
+  const policy = resolveDataPolicy(options.env ?? process.env, options.now ?? new Date());
+  const control = await readRuntimeControl(db);
+  return externalAiGateForPolicy(policy, control);
+}
+
+export async function evaluateMcpGate(db: Db, options: { env?: PolicyEnv; now?: Date } = {}): Promise<McpGate> {
+  const policy = resolveDataPolicy(options.env ?? process.env, options.now ?? new Date());
+  const control = await readRuntimeControl(db);
+  return mcpGateForPolicy(policy, control);
+}
+
+export type AiPolicyStatus = {
+  declaredMode: DeclaredDataMode; effectiveMode: DataMode; syntheticOnly: SyntheticOnlyDeclaration | null;
+  externalAiEnvEnabled: boolean; externalAiAllowed: boolean; externalAiReason: ExternalAiReason; externalAiMessage: string | null;
+  mcpEnvEnabled: boolean; mcpAllowed: boolean; mcpReason: McpReason; mcpMessage: string | null;
+  runtimeStopped: boolean; stoppedAt: string | null; updatedAt: string | null; routeClass: RouteClass; errors: string[];
+};
+
+export async function readAiPolicyStatus(db: Db, options: { env?: PolicyEnv; now?: Date } = {}): Promise<AiPolicyStatus> {
+  const policy = resolveDataPolicy(options.env ?? process.env, options.now ?? new Date());
+  const control = await readRuntimeControl(db);
+  const external = externalAiGateForPolicy(policy, control);
+  const mcp = mcpGateForPolicy(policy, control);
+  return {
+    declaredMode: policy.declaredMode, effectiveMode: policy.effectiveMode, syntheticOnly: policy.syntheticOnly,
+    externalAiEnvEnabled: policy.externalAiEnvEnabled, externalAiAllowed: external.allowed, externalAiReason: external.reason, externalAiMessage: external.message,
+    mcpEnvEnabled: policy.mcpEnvEnabled, mcpAllowed: mcp.allowed, mcpReason: mcp.reason, mcpMessage: mcp.message,
+    runtimeStopped: control.ok ? control.runtimeStopped : true, stoppedAt: control.ok ? control.stoppedAt : null, updatedAt: control.ok ? control.updatedAt : null,
+    routeClass: 'unknown', errors: policy.errors,
+  };
+}
+
+/** Sets the environment-wide emergency stop. The change is stored in Rock's DB (not LiteLLM) and audited atomically. */
+export async function setEmergencyStop(db: Db, ctx: Ctx, stopped: boolean, options: { env?: PolicyEnv; now?: Date } = {}): Promise<void> {
+  const policy = resolveDataPolicy(options.env ?? process.env, options.now ?? new Date());
+  await db.write(async (q) => {
+    await q(
+      `insert into rock.ai_environment_control (id, runtime_stopped, stopped_at, stopped_by, updated_at) values (1, $1, case when $1 then now() else null end, $2, now()) on conflict (id) do update set runtime_stopped = excluded.runtime_stopped, stopped_at = excluded.stopped_at, stopped_by = excluded.stopped_by, updated_at = now()`,
+      [stopped, ctx.userId],
+    );
+    await recordAudit(q, ctx, {
+      action: stopped ? 'ai_policy.emergency_stop' : 'ai_policy.emergency_resume',
+      objectType: 'ai_environment_control', objectId: 'environment', outcome: 'success',
+      detail: { scope: 'environment', stopped, declaredMode: policy.declaredMode, effectiveMode: policy.effectiveMode, externalAiEnvEnabled: policy.externalAiEnvEnabled, mcpEnvEnabled: policy.mcpEnvEnabled },
+    });
+  });
+}

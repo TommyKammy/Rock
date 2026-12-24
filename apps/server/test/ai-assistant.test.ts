@@ -5,11 +5,13 @@ import { openDb } from '@rock/db';
 import { setup } from '@rock/db/setup';
 import { USER } from '@rock/db/seed';
 import { createApp } from '../src/app.ts';
+import { enableSyntheticTestPolicy } from './helpers/data-policy-env.ts';
 import { startLocalLiteLlmServer, type StartedLocalLiteLlm } from '../src/litellm-local.ts';
 
 const DB = 'rock_mvp_test_ai_assistant';
 const ADMIN_KEY = 'sk-test-assistant-admin-key';
 process.env.ROCK_DB = DB;
+enableSyntheticTestPolicy({ externalAi: true });
 let db: ReturnType<typeof openDb>; let app: ReturnType<typeof createApp>; let local: StartedLocalLiteLlm;
 
 before(async () => {

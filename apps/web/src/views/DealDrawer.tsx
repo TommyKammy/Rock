@@ -8,6 +8,7 @@ import { TimelineFeed } from '@/ui/TimelineFeed';
 import { DocumentsDialog } from '@/ui/DocumentsDialog';
 import { CustomFields, type CustomDef, customFromForm } from '@/ui/CustomFields';
 import { NobitaTextInput } from '@/ui/NobitaField';
+import { ProposalPanel } from '@/ui/ProposalPanel';
 
 const NOTE = { note: ['メモ', StickyNote], call: ['電話', Phone], meeting: ['面談', Users], email: ['メール', Mail] } as const;
 type ContactRow = { id: string; name: string; title: string; department: string; email: string; phone: string };
@@ -118,6 +119,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
             </form>
 
             <MinutesAssistant deal={deal} onApplied={(d) => { setDeal(d); setBase(d); setFresh((x) => x + 1); setFeedRev((x) => x + 1); changed(); say('議事録から更新案を反映しました。'); }} />
+            <ProposalPanel dealId={deal.id} />
 
             <h3 className="mt-3 border-t border-fu-line pt-4 text-sm font-medium">活動と経緯</h3>
             <div className="mt-1"><TimelineFeed dealId={id} refreshToken={feedRev} onDraftChange={setCommentDraft} onChanged={() => changed()} /></div>
@@ -145,7 +147,7 @@ function MinutesAssistant({ deal, onApplied }: { deal: DealDetail; onApplied: (d
     setBusy('suggest'); setError(''); setSuggestions([]); setSelected([]);
     try {
       const r = await api<AssistantResponse>('POST', '/deals/' + deal.id + '/assistant/suggestions', { text });
-      setSuggestions(r.suggestions); setSelected(r.suggestions.map((s) => s.field)); setFingerprint(r.fingerprint); setNotice(r.suggestions.length ? r.notice : '議事録から更新できる項目は見つかりませんでした。');
+      setSuggestions(r.suggestions); setSelected([]); setFingerprint(r.fingerprint); setNotice(r.suggestions.length ? r.notice : '議事録から更新できる項目は見つかりませんでした。');
     } catch (e) { setError((e as Error).message); } finally { setBusy(''); }
   };
   const apply = async () => {

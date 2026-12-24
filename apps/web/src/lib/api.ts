@@ -31,7 +31,10 @@ const KEY = 'rock-mvp-user';
 export const currentUser = () => sessionStorage.getItem(KEY);
 export const switchUser = (id: string | null) => { if (id) sessionStorage.setItem(KEY, id); else sessionStorage.removeItem(KEY); };
 
-export class ApiError extends Error { status: number; constructor(status: number, message: string) { super(message); this.status = status; } }
+export class ApiError extends Error {
+  status: number; code?: string;
+  constructor(status: number, message: string, code?: string) { super(message); this.status = status; this.code = code; }
+}
 
 export async function api<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   let r: Response;
@@ -47,7 +50,7 @@ export async function api<T>(method: string, path: string, body?: unknown, signa
     if ((e as Error).name === 'AbortError' || signal?.aborted) throw e;
     throw new ApiError(r.status, 'サーバーの応答を読み取れません。');
   }
-  if (!r.ok) throw new ApiError(r.status, typeof data?.error === 'string' ? data.error : 'サーバーの応答を読み取れません。');
+  if (!r.ok) throw new ApiError(r.status, typeof data?.error === 'string' ? data.error : 'サーバーの応答を読み取れません。', typeof data?.code === 'string' ? data.code : undefined);
   return data as T;
 }
 

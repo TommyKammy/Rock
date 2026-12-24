@@ -28,6 +28,7 @@ import { mountDashboards } from './modules/dashboards.ts';
 import { mountAiGateway } from './modules/ai-gateway.ts';
 import { mountAiAssistant } from './modules/ai-assistant.ts';
 import { mountRetrieval } from './modules/retrieval.ts';
+import { mountProposals } from './modules/proposals.ts';
 import { mountAuth } from './modules/auth.ts';
 import { mountScim } from './modules/scim.ts';
 import { authMiddleware } from './request-auth.ts';
@@ -93,5 +94,6 @@ export function createApp(ownerDb: Db) {
   mountAiGateway(app, db);
   mountAiAssistant(app, db);
   mountRetrieval(app, db);
+  mountProposals(app, db);
   return app;
 }

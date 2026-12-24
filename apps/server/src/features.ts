@@ -13,3 +13,8 @@ export function p02PriorityRulesEnabled(env: FeatureEnv = process.env): boolean 
 export function f2RetrievalEnabled(env: FeatureEnv = process.env): boolean {
   return enabled(env.ROCK_F2_RETRIEVAL_ENABLED);
 }
+
+/** ADR-0007 stage 1 saved proposals: preview/reject/revise/purge only. Default-off; exact "true" required. */
+export function p03ProposalsEnabled(env: FeatureEnv = process.env): boolean {
+  return enabled(env.ROCK_P0_3_PROPOSALS_ENABLED);
+}

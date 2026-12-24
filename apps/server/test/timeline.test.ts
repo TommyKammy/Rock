@@ -487,7 +487,9 @@ test('cursor 拒否: 改ざん・期限切れ・閲覧者/商談/フィルタ不
   await refused(USER.aoki, deal.id, '?limit=2&cursor=' + encodeURIComponent(tampered));
   // Tampered signature.
   const sig = validCursor.split('.')[2]!;
-  const badSig = sig.slice(0, -1) + (sig.endsWith('A') ? 'B' : 'A');
+  // Flip an actual signature bit instead of only the unused trailing base64 bits (which can decode to the same bytes).
+  const sigBytes = Buffer.from(sig, 'base64url'); sigBytes[0] ^= 0x01;
+  const badSig = sigBytes.toString('base64url');
   await refused(USER.aoki, deal.id, '?limit=2&cursor=' + encodeURIComponent('v1.' + validCursor.split('.')[1] + '.' + badSig));
   // Malformed / empty / long tokens.
   await refused(USER.aoki, deal.id, '?limit=2&cursor=');

@@ -1,0 +1,484 @@
+// ADR-0007 stage 1: saved proposals — generation, preview, reject, human revision, tenant control and purge.
+// Stage 1 never writes business records (deal/task/deal_event/outbox); no apply API is mounted here.
+import { type Context, Hono } from 'hono';
+import type { Db, Q } from '@rock/db';
+import type { AppEnv } from '../env.ts';
+import { type Ctx, HttpError } from '../access.ts';
+import { check } from '../authz.ts';
+import { recordAudit, recordDenied } from '../audit.ts';
+import { p03ProposalsEnabled } from '../features.ts';
+import { readJson, requireId } from '../http.ts';
+import { bool, isUuid, only } from '../validation.ts';
+import {
+  PROPOSAL_APPLIED_RETENTION_DAYS, PROPOSAL_DAILY_GENERATION_LIMIT, PROPOSAL_EXPIRY_DAYS, PROPOSAL_MAX_PER_GENERATION,
+  PROPOSAL_RULE_SET, PROPOSAL_UNJUDGED_RETENTION_DAYS, TASK_KINDS, TASK_PRIORITIES, buildEvidence, buildGenerator,
+  canonicalJson, generateRuleCandidates, normalizeText, reasonLabels, sha256Hex, validateProposalValues,
+} from '../proposal-rules.ts';
+
+const OPEN_STAGES = ['contact', 'discovery', 'proposal', 'negotiation'];
+const TERMINAL_STATUSES = ['applied', 'rejected', 'expired', 'conflict'];
+const REASON_CODE_RE = /^[A-Z][A-Z0-9_]{0,63}$/;
+
+export type ProposalDto = {
+  id: string; dealId: string; effectKind: 'deal.update' | 'task.create'; originKind: 'rule';
+  status: 'open' | 'applied' | 'rejected' | 'expired' | 'conflict' | 'superseded';
+  decisionReasonCode: 'HUMAN_REJECTED' | 'REGENERATED' | null;
+  baseVersion: number; fieldNames: string[]; baseValues: Record<string, unknown> | null; proposedValues: Record<string, unknown> | null;
+  reasons: string[]; derivedFromId: string | null; humanEditedFields: string[];
+  expiresAt: string; createdAt: string; updatedAt: string; payloadPurgedAt: string | null; isExpired: boolean;
+};
+
+function iso(v: unknown): string { return new Date(v as string | Date).toISOString(); }
+function dto(row: Record<string, any>, nowMs = Date.now()): ProposalDto {
+  const generator = row.generator && typeof row.generator === 'object' ? row.generator as Record<string, any> : {};
+  return {
+    id: String(row.id), dealId: String(row.target_id), effectKind: row.effect_kind, originKind: row.origin_kind,
+    status: row.status, decisionReasonCode: row.decision_reason_code ?? null,
+    baseVersion: Number(row.base_version), fieldNames: [...(row.field_names ?? [])].map(String),
+    baseValues: row.base_values ?? null, proposedValues: row.proposed_values ?? null,
+    reasons: reasonLabels(generator.ruleIds), derivedFromId: row.derived_from_id ?? null,
+    humanEditedFields: [...(row.human_edited_fields ?? [])].map(String),
+    expiresAt: iso(row.expires_at), createdAt: iso(row.created_at), updatedAt: iso(row.updated_at),
+    payloadPurgedAt: row.payload_purged_at ? iso(row.payload_purged_at) : null,
+    isExpired: row.status === 'open' && new Date(row.expires_at).getTime() <= nowMs,
+  };
+}
+
+async function dbNowMs(q: Q): Promise<number> {
+  const r = await q('select clock_timestamp() as now');
+  return new Date(r.rows[0].now).getTime();
+}
+
+async function visibleDeal(q: Q, ctx: Ctx, id: string, opts: { requireOpen?: boolean } = {}) {
+  if (!isUuid(id)) throw new HttpError(404, '商談が見つかりません。');
+  const row = (await q(
+    `select d.id, d.version, d.next_step, d.next_step_due_date::text as next_step_due_date, d.stage
+       from rock.deal d
+      where d.id = $3 and d.tenant_id = $1 and d.archived_at is null
+        and d.owner_id in (select user_id from rock.visible_users($1, $2))`,
+    [ctx.tenantId, ctx.userId, id],
+  )).rows[0];
+  if (!row) throw new HttpError(404, '商談が見つかりません。');
+  if (opts.requireOpen && !OPEN_STAGES.includes(row.stage)) throw new HttpError(409, '進行中の商談だけを提案の対象にできます。', 'DEAL_NOT_OPEN');
+  return row as { id: string; version: number; next_step: string | null; next_step_due_date: string | null; stage: string };
+}
+
+async function lockOwnedProposal(q: Q, ctx: Ctx, id: string): Promise<Record<string, any>> {
+  if (!isUuid(id)) throw new HttpError(404, '提案が見つかりません。');
+  const row = (await q(
+    `select p.* from rock.ai_change_proposal p
+       join rock.deal d on d.id = p.target_id and d.tenant_id = p.tenant_id
+      where p.id = $3 and p.tenant_id = $1 and p.created_by = $2 and d.archived_at is null
+        and d.owner_id in (select user_id from rock.visible_users($1, $2))
+      for update of p`,
+    [ctx.tenantId, ctx.userId, id],
+  )).rows[0];
+  if (!row) throw new HttpError(404, '提案が見つかりません。');
+  return row;
+}
+
+async function readOwnedProposal(q: Q, ctx: Ctx, id: string): Promise<Record<string, any> | undefined> {
+  if (!isUuid(id)) return undefined;
+  return (await q(
+    `select p.* from rock.ai_change_proposal p
+       join rock.deal d on d.id = p.target_id and d.tenant_id = p.tenant_id
+      where p.id = $3 and p.tenant_id = $1 and p.created_by = $2 and d.archived_at is null
+        and d.owner_id in (select user_id from rock.visible_users($1, $2))`,
+    [ctx.tenantId, ctx.userId, id],
+  )).rows[0];
+}
+
+async function auditProposalState(q: Q, ctx: Ctx, row: Record<string, any>, action: string, result: string, extra: Record<string, unknown> = {}): Promise<void> {
+  await recordAudit(q, ctx, {
+    action, objectType: 'ai_proposal', objectId: String(row.id),
+    detail: { effectKind: row.effect_kind, fields: [...(row.field_names ?? [])], result, ...extra },
+  });
+}
+
+async function expireProposal(q: Q, ctx: Ctx, row: Record<string, any>): Promise<void> {
+  await q(
+    `update rock.ai_change_proposal
+        set status = 'expired', decided_at = clock_timestamp(), updated_at = clock_timestamp(),
+            retention_until = expires_at + make_interval(days => $2::int)
+      where tenant_id = $1 and id = $3 and status = 'open'`,
+    [ctx.tenantId, PROPOSAL_UNJUDGED_RETENTION_DAYS, row.id],
+  );
+  await auditProposalState(q, ctx, row, 'ai_proposal.expired', 'expired');
+}
+
+export async function availability(db: Db, ctx: Ctx) {
+  const available = p03ProposalsEnabled();
+  const base = { available, tenantEnabled: false, stage: 'preview-only' as const, maxProposalsPerGeneration: PROPOSAL_MAX_PER_GENERATION, dailyGenerationLimit: PROPOSAL_DAILY_GENERATION_LIMIT };
+  if (!available) return base;
+  const row = await db.read((q) => q('select enabled from rock.ai_proposal_control where tenant_id = $1', [ctx.tenantId]));
+  return { ...base, tenantEnabled: row.rows[0]?.enabled === true };
+}
+
+async function requireAdmin(db: Db, ctx: Ctx, action: string): Promise<void> {
+  if (ctx.isAdmin) return;
+  await recordDenied(db, ctx, action, 'ai_proposal_control', ctx.tenantId, { reason: 'NOT_ADMIN' });
+  throw new HttpError(403, 'この操作には管理者の権限が必要です。', 'NOT_ADMIN');
+}
+
+export async function readControl(db: Db, ctx: Ctx) {
+  await requireAdmin(db, ctx, 'ai_proposal.control_view');
+  const row = await db.read((q) => q('select enabled, updated_at, reason_code from rock.ai_proposal_control where tenant_id = $1', [ctx.tenantId]));
+  const r = row.rows[0];
+  return { enabled: r?.enabled === true, updatedAt: r ? iso(r.updated_at) : null, reasonCode: r?.reason_code ?? null };
+}
+
+export async function updateControl(db: Db, ctx: Ctx, body: unknown) {
+  await requireAdmin(db, ctx, 'ai_proposal.control_update');
+  const b = only(body, ['enabled', 'reasonCode']);
+  const enabled = bool(b.enabled, 'enabled');
+  let reasonCode: string | null = null;
+  if (b.reasonCode !== undefined && b.reasonCode !== null) {
+    if (typeof b.reasonCode !== 'string' || !REASON_CODE_RE.test(b.reasonCode)) throw new HttpError(422, '理由コードは英大文字で始まる英大文字・数字・アンダースコア64文字以内で入力してください。', 'INVALID_VALUE');
+    reasonCode = b.reasonCode;
+  }
+  return db.write(async (q) => {
+    const r = (await q(
+      `insert into rock.ai_proposal_control (tenant_id, enabled, updated_by, updated_at, reason_code)
+       values ($1, $2, $3, clock_timestamp(), $4)
+       on conflict (tenant_id) do update set enabled = excluded.enabled, updated_by = excluded.updated_by, updated_at = clock_timestamp(), reason_code = excluded.reason_code
+       returning enabled, updated_at, reason_code`,
+      [ctx.tenantId, enabled, ctx.userId, reasonCode],
+    )).rows[0];
+    await recordAudit(q, ctx, {
+      action: enabled ? 'ai_proposal.control_enabled' : 'ai_proposal.control_disabled',
+      objectType: 'ai_proposal_control', objectId: ctx.tenantId, detail: { reasonCode },
+    });
+    return { enabled: r.enabled === true, updatedAt: iso(r.updated_at), reasonCode: r.reason_code ?? null };
+  });
+}
+
+export async function listDealProposals(db: Db, ctx: Ctx, dealId: string) {
+  if (!isUuid(dealId)) throw new HttpError(404, '商談が見つかりません。');
+  return db.read(async (q) => {
+    const deal = (await q(
+      `select d.id, d.version from rock.deal d
+        where d.id = $3 and d.tenant_id = $1 and d.archived_at is null
+          and d.owner_id in (select user_id from rock.visible_users($1, $2))`,
+      [ctx.tenantId, ctx.userId, dealId],
+    )).rows[0];
+    if (!deal) throw new HttpError(404, '商談が見つかりません。');
+    const nowMs = await dbNowMs(q);
+    const rows = (await q(
+      `select p.* from rock.ai_change_proposal p
+        where p.tenant_id = $1 and p.target_id = $3 and p.created_by = $2
+        order by p.created_at desc, p.id desc limit 50`,
+      [ctx.tenantId, ctx.userId, dealId],
+    )).rows;
+    return { dealId, version: Number(deal.version), proposals: rows.map((r) => dto(r, nowMs)) };
+  });
+}
+
+export async function getProposal(db: Db, ctx: Ctx, id: string): Promise<ProposalDto> {
+  if (!isUuid(id)) throw new HttpError(404, '提案が見つかりません。');
+  return db.read(async (q) => {
+    const row = await readOwnedProposal(q, ctx, id);
+    if (!row) throw new HttpError(404, '提案が見つかりません。');
+    return dto(row, await dbNowMs(q));
+  });
+}
+
+export function parseProposalText(body: unknown): string {
+  const b = only(body, ['text']);
+  if (typeof b.text !== 'string') throw new HttpError(422, '議事録テキストを入力してください。', 'INVALID_VALUE');
+  const text = b.text.trim();
+  if (!text) throw new HttpError(422, '議事録テキストを入力してください。', 'INVALID_VALUE');
+  if (text.length > 5000) throw new HttpError(422, '議事録テキストは5000文字以内にしてください。', 'INVALID_VALUE');
+  return text;
+}
+
+function sameDraft(row: Record<string, any>, draft: { proposedValues: Record<string, unknown>; baseValues: Record<string, unknown>; baseVersion: number; evidence: Record<string, unknown>; generator: Record<string, unknown> }): boolean {
+  return canonicalJson(row.proposed_values) === canonicalJson(draft.proposedValues)
+    && canonicalJson(row.base_values) === canonicalJson(draft.baseValues)
+    && Number(row.base_version) === draft.baseVersion
+    && canonicalJson(row.evidence) === canonicalJson(draft.evidence)
+    && canonicalJson(row.generator) === canonicalJson(draft.generator);
+}
+
+async function openProposalsFor(q: Q, ctx: Ctx, dealId: string, nowMs: number): Promise<ProposalDto[]> {
+  const rows = (await q(
+    `select p.* from rock.ai_change_proposal p
+      where p.tenant_id = $1 and p.target_id = $3 and p.created_by = $2 and p.status = 'open'
+      order by p.created_at asc, p.id asc limit 2`,
+    [ctx.tenantId, ctx.userId, dealId],
+  )).rows;
+  return rows.map((r) => dto(r, nowMs));
+}
+
+export async function generateProposals(db: Db, ctx: Ctx, dealId: string, body: unknown) {
+  if (!isUuid(dealId)) throw new HttpError(404, '商談が見つかりません。');
+  const text = parseProposalText(body);
+  return db.write(async (q) => {
+    const deal = await visibleDeal(q, ctx, dealId, { requireOpen: true });
+    const dealDecision = check(ctx, 'Deal', 'update', { id: deal.id, version: Number(deal.version), tenant_id: ctx.tenantId });
+    const canUpdateDeal = dealDecision.allow && dealDecision.fields.includes('next_step');
+    const taskDecision = check(ctx, 'Task', 'create');
+    const canCreateTask = taskDecision.allow && ['title', 'kind', 'priority', 'due_date', 'assignee_id', 'deal_id'].every((f) => taskDecision.fields.includes(f));
+    if (!canUpdateDeal && !canCreateTask) throw new HttpError(403, '提案を作成する権限がありません。', 'NO_GRANT');
+
+    // Locking the tenant control row serializes generation operations for this tenant (and enforces the default-off switch).
+    const ctl = (await q('select enabled from rock.ai_proposal_control where tenant_id = $1 for update', [ctx.tenantId])).rows[0];
+    if (!ctl?.enabled) throw new HttpError(409, '提案機能はこのテナントでは停止中です。', 'PROPOSALS_TENANT_DISABLED');
+    const today = (await q('select current_date::text as d')).rows[0].d as string;
+    const nowMs = await dbNowMs(q);
+    const used = Number((await q(
+      `select count(*)::int as n from rock.audit_event
+        where tenant_id = $1 and actor_id = $2 and action = 'ai_proposal.generated'
+          and (occurred_at at time zone 'Asia/Tokyo')::date = $3::date`,
+      [ctx.tenantId, ctx.userId, today],
+    )).rows[0].n);
+    if (used >= PROPOSAL_DAILY_GENERATION_LIMIT) throw new HttpError(429, `本日の提案生成の上限（${PROPOSAL_DAILY_GENERATION_LIMIT}回）に達しました。明日もう一度お試しください。`, 'GENERATION_LIMIT_REACHED');
+
+    // Normalized text is used only in memory for rule extraction and its hash; it is never persisted.
+    const normalizedText = normalizeText(text);
+    const candidates = generateRuleCandidates({
+      deal: { id: deal.id, version: Number(deal.version), next_step: deal.next_step ?? '', next_step_due_date: deal.next_step_due_date ?? null },
+      text: normalizedText, today, canUpdateDeal, canCreateTask,
+    }).slice(0, PROPOSAL_MAX_PER_GENERATION);
+    const evidence = buildEvidence(text, Number(deal.version));
+    const created: ProposalDto[] = []; const replaced: ProposalDto[] = []; const unchanged: ProposalDto[] = [];
+
+    for (const candidate of candidates) {
+      const proposedValues = validateProposalValues(candidate.effectKind, candidate.proposedValues, today);
+      const fieldNames = candidate.fieldNames;
+      const baseValues = candidate.baseValues;
+      const generator = buildGenerator(candidate.ruleIds);
+      const draft = { proposedValues, baseValues, baseVersion: Number(deal.version), evidence, generator };
+      const existing = (await q(
+        `select p.* from rock.ai_change_proposal p
+          where p.tenant_id = $1 and p.created_by = $2 and p.target_id = $3 and p.effect_kind = $4 and p.status = 'open'
+          for update`,
+        [ctx.tenantId, ctx.userId, dealId, candidate.effectKind],
+      )).rows[0];
+      let previous = existing;
+      if (previous && new Date(previous.expires_at).getTime() <= nowMs) {
+        await expireProposal(q, ctx, previous);
+        previous = undefined;
+      }
+      if (previous && sameDraft(previous, draft)) {
+        unchanged.push(dto(previous, nowMs));
+        continue;
+      }
+      if (previous) {
+        const upd = (await q(
+          `update rock.ai_change_proposal
+              set status = 'rejected', decision_reason_code = 'REGENERATED', decided_by = $3, decided_at = clock_timestamp(), updated_at = clock_timestamp(),
+                  retention_until = clock_timestamp() + make_interval(days => $4::int)
+            where tenant_id = $1 and id = $2 and status = 'open' returning *`,
+          [ctx.tenantId, previous.id, ctx.userId, PROPOSAL_UNJUDGED_RETENTION_DAYS],
+        )).rows[0];
+        await auditProposalState(q, ctx, upd, 'ai_proposal.rejected', 'rejected', { decisionReasonCode: 'REGENERATED' });
+        replaced.push(dto(upd, nowMs));
+      }
+      const inserted = (await q(
+        `insert into rock.ai_change_proposal
+          (tenant_id, target_type, target_id, effect_kind, base_version, base_values, proposed_values, evidence, field_names, generator, origin_kind, human_edited_fields, status, expires_at, created_by)
+         values ($1, 'deal', $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::text[], $9::jsonb, 'rule', '{}'::text[], 'open', clock_timestamp() + make_interval(days => $10::int), $11)
+         returning *`,
+        [ctx.tenantId, dealId, candidate.effectKind, Number(deal.version), JSON.stringify(baseValues), JSON.stringify(proposedValues), JSON.stringify(evidence), fieldNames, JSON.stringify(generator), PROPOSAL_EXPIRY_DAYS, ctx.userId],
+      )).rows[0];
+      await recordAudit(q, ctx, { action: 'ai_proposal.created', objectType: 'ai_proposal', objectId: String(inserted.id), detail: { effectKind: candidate.effectKind, fields: fieldNames, originKind: 'rule', result: 'created' } });
+      created.push(dto(inserted, nowMs));
+    }
+    await recordAudit(q, ctx, { action: 'ai_proposal.generated', objectType: 'ai_proposal', objectId: dealId, detail: { fields: Array.from(new Set(candidates.flatMap((c) => c.fieldNames))), originKind: 'rule' } });
+    return { result: { created, replaced, unchanged }, openProposals: await openProposalsFor(q, ctx, dealId, nowMs) };
+  });
+}
+
+type Rejection = { ok: true; proposal: ProposalDto } | { ok: false; status: number; error: string; code: string };
+export async function rejectProposal(db: Db, ctx: Ctx, id: string): Promise<Rejection> {
+  if (!isUuid(id)) throw new HttpError(404, '提案が見つかりません。');
+  return db.write(async (q) => {
+    const row = await lockOwnedProposal(q, ctx, id);
+    if (row.status !== 'open') throw new HttpError(409, 'この提案はすでに判断済みです。', 'PROPOSAL_NOT_OPEN');
+    const nowMs = await dbNowMs(q);
+    if (new Date(row.expires_at).getTime() <= nowMs) {
+      await expireProposal(q, ctx, row);
+      return { ok: false, status: 410, error: '提案の有効期限が切れています。', code: 'PROPOSAL_EXPIRED' };
+    }
+    const updated = (await q(
+      `update rock.ai_change_proposal
+          set status = 'rejected', decision_reason_code = 'HUMAN_REJECTED', decided_by = $3, decided_at = clock_timestamp(), updated_at = clock_timestamp(),
+              retention_until = clock_timestamp() + make_interval(days => $4::int)
+        where tenant_id = $1 and id = $2 and status = 'open' returning *`,
+      [ctx.tenantId, id, ctx.userId, PROPOSAL_UNJUDGED_RETENTION_DAYS],
+    )).rows[0];
+    await auditProposalState(q, ctx, updated, 'ai_proposal.rejected', 'rejected', { decisionReasonCode: 'HUMAN_REJECTED' });
+    return { ok: true, proposal: dto(updated, nowMs) };
+  });
+}
+
+type Revision = { ok: true; proposal: ProposalDto; supersededProposalId: string } | { ok: false; status: number; error: string; code: string };
+export async function reviseProposal(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Revision> {
+  if (!isUuid(id)) throw new HttpError(404, '提案が見つかりません。');
+  const b = only(body, ['proposedValues']);
+  if (!b.proposedValues || typeof b.proposedValues !== 'object' || Array.isArray(b.proposedValues)) throw new HttpError(422, '修正する提案値を指定してください。', 'INVALID_VALUE');
+  return db.write(async (q) => {
+    const parent = await lockOwnedProposal(q, ctx, id);
+    const ctl = (await q('select enabled from rock.ai_proposal_control where tenant_id = $1', [ctx.tenantId])).rows[0];
+    if (!ctl?.enabled) throw new HttpError(409, '提案機能はこのテナントでは停止中です。', 'PROPOSALS_TENANT_DISABLED');
+    if (parent.status !== 'open') throw new HttpError(409, 'この提案はすでに判断済みのため修正できません。', 'PROPOSAL_NOT_OPEN');
+    const nowMs = await dbNowMs(q);
+    if (new Date(parent.expires_at).getTime() <= nowMs) {
+      await expireProposal(q, ctx, parent);
+      return { ok: false, status: 410, error: '提案の有効期限が切れています。', code: 'PROPOSAL_EXPIRED' };
+    }
+    const deal = await visibleDeal(q, ctx, parent.target_id, { requireOpen: true });
+    const today = (await q('select current_date::text as d')).rows[0].d as string;
+    if (parent.effect_kind === 'deal.update') {
+      const d = check(ctx, 'Deal', 'update', { id: deal.id, version: Number(deal.version), tenant_id: ctx.tenantId });
+      if (!d.allow || !d.fields.includes('next_step')) throw new HttpError(403, '提案を修正する権限がありません。', 'NO_GRANT');
+    } else {
+      const t = check(ctx, 'Task', 'create');
+      if (!t.allow || !['title', 'kind', 'priority', 'due_date', 'assignee_id', 'deal_id'].every((f) => t.fields.includes(f))) throw new HttpError(403, '提案を修正する権限がありません。', 'NO_GRANT');
+    }
+    const submitted = b.proposedValues as Record<string, unknown>;
+    const parentKeys = [...(parent.field_names ?? [])].map(String).sort();
+    const submittedKeys = Object.keys(submitted).sort();
+    if (submittedKeys.length !== parentKeys.length || submittedKeys.some((k, i) => k !== parentKeys[i])) throw new HttpError(422, '修正版では元の提案項目を増減できません。', 'INVALID_VALUE');
+    const normalized = validateProposalValues(parent.effect_kind, submitted, today);
+    const normalizedKeys = Object.keys(normalized).sort();
+    if (normalizedKeys.length !== parentKeys.length || normalizedKeys.some((k, i) => k !== parentKeys[i])) throw new HttpError(422, '修正できない提案項目が含まれています。', 'INVALID_VALUE');
+    const humanEditedFields = parentKeys.filter((f) => canonicalJson(normalized[f]) !== canonicalJson((parent.proposed_values ?? {})[f]));
+    if (humanEditedFields.length === 0) throw new HttpError(422, '変更された項目がありません。', 'NO_CHANGES');
+    const inheritedEvidence = { ...(parent.evidence ?? {}), inheritedFromProposalId: String(parent.id), originalEvidenceDigest: sha256Hex(canonicalJson(parent.evidence ?? {})), basis: 'original_proposal_evidence' };
+    const superseded = (await q(
+      `update rock.ai_change_proposal set status = 'superseded', decided_by = $3, decided_at = clock_timestamp(), updated_at = clock_timestamp()
+       where tenant_id = $1 and id = $2 and status = 'open' returning *`,
+      [ctx.tenantId, parent.id, ctx.userId],
+    )).rows[0];
+    await auditProposalState(q, ctx, superseded, 'ai_proposal.superseded', 'superseded');
+    const inserted = (await q(
+      `insert into rock.ai_change_proposal
+        (tenant_id, target_type, target_id, effect_kind, base_version, base_values, proposed_values, evidence, field_names, generator, origin_kind, derived_from_id, human_edited_fields, status, expires_at, created_by)
+       values ($1, 'deal', $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::text[], $9::jsonb, 'rule', $10, $11::text[], 'open', $12, $13)
+       returning *`,
+      [ctx.tenantId, parent.target_id, parent.effect_kind, Number(parent.base_version), JSON.stringify(parent.base_values), JSON.stringify(normalized), JSON.stringify(inheritedEvidence), parent.field_names, JSON.stringify(parent.generator), String(parent.id), humanEditedFields, parent.expires_at, ctx.userId],
+    )).rows[0];
+    await recordAudit(q, ctx, {
+      action: 'ai_proposal.revised', objectType: 'ai_proposal', objectId: String(inserted.id),
+      detail: { effectKind: parent.effect_kind, fields: parent.field_names, originKind: 'rule', result: 'revised', derivedFromId: String(parent.id), humanEditedFields },
+    });
+    return { ok: true, proposal: dto(inserted, nowMs), supersededProposalId: String(parent.id) };
+  });
+}
+
+export async function purgeProposals(db: Db, ctx: Ctx): Promise<{ expired: number; purged: number }> {
+  return db.write(async (q) => {
+    const rows = (await q('select id, status, effect_kind, field_names, derived_from_id, expires_at, retention_until, payload_purged_at from rock.ai_change_proposal where tenant_id = $1 for update', [ctx.tenantId])).rows;
+    const nowMs = await dbNowMs(q);
+    let expired = 0; let purged = 0;
+    for (const row of rows) {
+      if (row.status === 'open' && new Date(row.expires_at).getTime() <= nowMs) {
+        const upd = (await q(
+          `update rock.ai_change_proposal
+              set status = 'expired', decided_at = clock_timestamp(), updated_at = clock_timestamp(),
+                  retention_until = expires_at + make_interval(days => $2::int)
+            where tenant_id = $1 and id = $3 and status = 'open' returning retention_until`,
+          [ctx.tenantId, PROPOSAL_UNJUDGED_RETENTION_DAYS, row.id],
+        )).rows[0];
+        if (upd) {
+          row.status = 'expired'; row.retention_until = upd.retention_until; expired += 1;
+          await auditProposalState(q, ctx, row, 'ai_proposal.expired', 'expired');
+        }
+      }
+    }
+    const childrenByParent = new Map<string, Record<string, any>[]>();
+    for (const r of rows) {
+      if (!r.derived_from_id) continue;
+      const key = String(r.derived_from_id);
+      childrenByParent.set(key, [...(childrenByParent.get(key) ?? []), r]);
+    }
+    const leafOf = (row: Record<string, any>): Record<string, any> | null => {
+      let cur = row; const seen = new Set<string>();
+      for (;;) {
+        if (seen.has(String(cur.id))) return null;
+        seen.add(String(cur.id));
+        const children = childrenByParent.get(String(cur.id)) ?? [];
+        if (children.length === 0) return cur;
+        if (children.length > 1) return null; // ambiguous lineage is never purged automatically
+        cur = children[0];
+      }
+    };
+    for (const row of rows) {
+      if (row.payload_purged_at) continue;
+      let due = false;
+      if (TERMINAL_STATUSES.includes(row.status)) {
+        due = row.retention_until != null && new Date(row.retention_until).getTime() <= nowMs;
+      } else if (row.status === 'superseded') {
+        const leaf = leafOf(row);
+        due = Boolean(leaf && TERMINAL_STATUSES.includes(leaf.status) && leaf.retention_until != null && new Date(leaf.retention_until).getTime() <= nowMs);
+      }
+      if (!due) continue;
+      const upd = (await q(
+        `update rock.ai_change_proposal
+            set base_values = null, proposed_values = null, evidence = null, payload_purged_at = clock_timestamp(), updated_at = clock_timestamp()
+          where tenant_id = $1 and id = $2 and payload_purged_at is null returning id`,
+        [ctx.tenantId, row.id],
+      ));
+      if (upd.rowCount) {
+        purged += 1;
+        row.payload_purged_at = new Date(nowMs).toISOString();
+        await auditProposalState(q, ctx, row, 'ai_proposal.purged', 'purged');
+      }
+    }
+    return { expired, purged };
+  });
+}
+
+async function readOptionalJson(c: Context<AppEnv>): Promise<unknown> {
+  const raw = await c.req.text();
+  if (!raw.trim()) return {};
+  try { return JSON.parse(raw); } catch { throw new HttpError(400, '入力を読み取れません。'); }
+}
+
+function proposalRoute(fn: (c: Context<AppEnv>) => Promise<Response>) {
+  return async (c: Context<AppEnv>) => {
+    try { return await fn(c); } catch (e) {
+      if (e instanceof HttpError) {
+        const body: Record<string, unknown> = { error: e.message }; if (e.code) body.code = e.code;
+        return c.json(body, e.status as any);
+      }
+      throw e;
+    }
+  };
+}
+
+export function mountProposals(app: Hono<AppEnv>, db: Db): void {
+  const gated = (fn: (c: Context<AppEnv>) => Promise<Response>) => proposalRoute(async (c) => {
+    if (!p03ProposalsEnabled()) throw new HttpError(404, '見つかりません。');
+    return fn(c);
+  });
+
+  // Availability is intentionally available even when the deploy flag is off, so the UI can stay hidden without errors.
+  app.get('/proposals/availability', proposalRoute(async (c) => c.json(await availability(db, c.var.ctx))));
+
+  app.get('/deals/:id/proposals', gated(async (c) => c.json(await listDealProposals(db, c.var.ctx, requireId(c.req.param('id') ?? '', '商談が見つかりません。')))));
+  app.post('/deals/:id/proposals', gated(async (c) => c.json(await generateProposals(db, c.var.ctx, requireId(c.req.param('id') ?? '', '商談が見つかりません。'), await readJson(c)), 201)));
+
+  app.get('/proposal-control', gated(async (c) => c.json(await readControl(db, c.var.ctx))));
+  app.put('/proposal-control', gated(async (c) => c.json(await updateControl(db, c.var.ctx, await readJson(c)))));
+  app.post('/proposals/purge', gated(async (c) => {
+    await requireAdmin(db, c.var.ctx, 'ai_proposal.purge');
+    const b = only(await readJson(c), ['confirm']);
+    if (b.confirm !== true) throw new HttpError(422, 'パージを実行するには confirm: true を指定してください。', 'INVALID_VALUE');
+    return c.json(await purgeProposals(db, c.var.ctx));
+  }));
+
+  app.post('/proposals/:id/reject', gated(async (c) => {
+    only(await readOptionalJson(c), []);
+    const r = await rejectProposal(db, c.var.ctx, requireId(c.req.param('id') ?? '', '提案が見つかりません。'));
+    if (!r.ok) return c.json({ error: r.error, code: r.code }, r.status as any);
+    return c.json({ proposal: r.proposal });
+  }));
+  app.post('/proposals/:id/revision', gated(async (c) => {
+    const r = await reviseProposal(db, c.var.ctx, requireId(c.req.param('id') ?? '', '提案が見つかりません。'), await readJson(c));
+    if (!r.ok) return c.json({ error: r.error, code: r.code }, r.status as any);
+    return c.json({ proposal: r.proposal, supersededProposalId: r.supersededProposalId }, 201);
+  }));
+  app.get('/proposals/:id', gated(async (c) => c.json(await getProposal(db, c.var.ctx, requireId(c.req.param('id') ?? '', '提案が見つかりません。')))));
+}

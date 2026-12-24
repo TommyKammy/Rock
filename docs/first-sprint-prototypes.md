@@ -52,14 +52,16 @@ MVP 30分見極めは**未実施**のまま、POの先行着手判断（Salesfor
 
 [docs/f1-evaluation.md](f1-evaluation.md) を参照。`pnpm eval:f1` は合成24商談の評価器を参照ベースラインで校正する。**参照ベースラインはモデル評価結果ではない。** 2026-12-24時点で実モデルの評価結果は未取得。
 
-## 4. ADR-0007（提案）
+## 4. ADR-0007 と P0-3段階1（保存済み提案・プレビュー専用）
 
-[ADR-0007 保存済み提案と人間の確定](</Users/jp.infra/Library/Mobile Documents/com~apple~CloudDocs/ObsidianVault/Dev/Rock/adr/ADR-0007_Saved_Proposals_and_Human_Confirmation.md>) を **proposed** で起草した。PO判断待ちであり、P0-3の保存提案・適用のコードとマイグレーションは未実装。
+[ADR-0007 保存済み提案と人間の確定](</Users/jp.infra/Library/Mobile Documents/com~apple~CloudDocs/ObsidianVault/Dev/Rock/adr/ADR-0007_Saved_Proposals_and_Human_Confirmation.md>) はClaude Opus 5.6のレビューとPO判断事項への追加判断を反映し、2026-12-24に **v3・accepted** となりました。PO判断は [ADR-0007 PO判断事項（決定記録）](</Users/jp.infra/Library/Mobile Documents/com~apple~CloudDocs/ObsidianVault/Dev/Rock/adr/ADR-0007_PO判断事項.md>) に記録済みです。
+
+同日、ADR-0007 v3の**段階1**（保存済み提案のDB・決定的ルール生成・プレビュー・却下・再生成・人間修正版・テナント制御・管理者パージ。**適用APIと適用UIはなし**）を実装しました。有効化は `ROCK_P0_3_PROPOSALS_ENABLED=true`（既定OFF）と管理者の `PUT /api/proposal-control` の両方が必要です。合成データ限定で、LLM・外部送信・実データ投入・MVP見極め・段階2a以降のゲートは緩和していません。詳細は [docs/proposal-stage1.md](proposal-stage1.md) を参照してください。
 
 ## 5. 検証
 
 - `pnpm typecheck`
-- `pnpm test`（追加：P0-2ルール単体・統合4件、F2抽出・取得・射影3件、F1評価5件、F1 AI-03継続性1件。サーバー232件、Web 15件、DB 6件の計253件）
+- `pnpm test`（第1スプリント分としてP0-2ルール単体・統合4件、F2抽出・取得・射影3件、F1評価5件、F1 AI-03継続性1件。P0-3段階1分としてサーバー6件、DB 4件を追加。**サーバー238件、Web 15件、DB 10件の計263件、全件合格**）
 - `pnpm build`
 - `pnpm eval:f1`（参照ベースライン校正。モデル結果ではない）
 
@@ -70,4 +72,5 @@ MVP 30分見極めは**未実施**のまま、POの先行着手判断（Salesfor
 - F1の検索評価を実検索（P1-1）へ接続
 - F2をF1評価や検索・要約へ接続する際のデータ最小化・保持・ログ確認
 - P0-2のルール・重み・UIのMVP参加者による有用性確認
-- ADR-0007のPO承認と、承認後のP0-3段階1実装
+- P0-3段階2a以降（適用API・UI、SSO通し確認、日次パージ自動化、MVP見極め後の限定パイロット）
+- 旧議事録アシスタントの全停止・移行、タスク案生成ルールの段階2a前PO確認

@@ -56,12 +56,12 @@ POの先行着手判断（Salesforce AI機能提案ノート 4.1の記録）に�
 
 [ADR-0007 保存済み提案と人間の確定](</Users/jp.infra/Library/Mobile Documents/com~apple~CloudDocs/ObsidianVault/Dev/Rock/adr/ADR-0007_Saved_Proposals_and_Human_Confirmation.md>) はClaude Opus 5.6のレビューとPO判断事項への追加判断を反映し、2026-12-24に **v3・accepted** となりました。PO判断は [ADR-0007 PO判断事項（決定記録）](</Users/jp.infra/Library/Mobile Documents/com~apple~CloudDocs/ObsidianVault/Dev/Rock/adr/ADR-0007_PO判断事項.md>) に記録済みです。
 
-同日、ADR-0007 v3の**段階1**（保存済み提案のDB・決定的ルール生成・プレビュー・却下・再生成・人間修正版・テナント制御・管理者パージ。**適用APIと適用UIはなし**）を実装しました。有効化は `ROCK_P0_3_PROPOSALS_ENABLED=true`（既定OFF）と管理者の `PUT /api/proposal-control` の両方が必要です。**2026-12-25にはPOが段階2a着手のためのD1〜D21を決定してADRをv3.2へ更新し、生成ルールv2（`task_line_v2`・`next_step_due_date_v2`、F1日付修正）とF2〜F6修正（現在値/生成時値の分離、累積修正項目、基準値同一拒否、生成・修正の拒否監査、ローカルパージCLI）を実装しました。**G1（実装着手）とG2（合成データでのパイロット開始。別途PO承認）を区分し、旧アシスタント全停止（D6）・適用API/UIは未実装、G2は未開始です。合成データ限定で、LLM・外部送信・実データ投入のゲートは緩和していません（MVP 30分見極めは2026-12-24 PO追加決定により実施しない方針）。詳細は [docs/proposal-stage1.md](proposal-stage1.md) を参照してください。
+同日、ADR-0007 v3の**段階1**（保存済み提案のDB・決定的ルール生成・プレビュー・却下・再生成・人間修正版・テナント制御・管理者パージ。**適用APIと適用UIはなし**）を実装しました。有効化は `ROCK_P0_3_PROPOSALS_ENABLED=true`（既定OFF）と管理者の `PUT /api/proposal-control` の両方が必要です。**2026-12-25にはPOがD1〜D30を決定してADRをv3.3へ更新し、生成ルールv2（`task_line_v2`・`next_step_due_date_v2`、F1日付修正）とF2〜F6修正（現在値/生成時値の分離、累積修正項目、基準値同一拒否、生成・修正の拒否監査、ローカルパージCLI）を実装しました。**G1（実装着手）とG2（合成データでのパイロット開始。別途PO承認）を区分し、**G1のWP1として旧議事録アシスタントを停止済み**です（専用フラグ`ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED`既定OFF、旧両APIは410 `LEGACY_ASSISTANT_DISABLED`、旧カード非表示、拒否監査）。WP2〜WP7（D25ルール補正、適用API/UI、D14等）は未実装、G2は未開始です。合成データ限定で、LLM・外部送信・実データ投入のゲートは緩和していません（MVP 30分見極めは2026-12-24 PO追加決定により実施しない方針）。詳細は [docs/proposal-stage1.md](proposal-stage1.md) を参照してください。
 
 ## 5. 検証
 
 - `pnpm typecheck`
-- `pnpm test`（第1スプリント分としてP0-2ルール単体・統合4件、F2抽出・取得・射影3件、F1評価5件、F1 AI-03継続性1件。P0-3段階1分としてサーバー6件、DB 4件、段階2a準備（ルールv2・F1〜F6・D5）分としてサーバー2件を追加。**サーバー240件、Web 15件、DB 10件の計265件、全件合格**）
+- `pnpm test`（第1スプリント分としてP0-2ルール単体・統合4件、F2抽出・取得・射影3件、F1評価5件、F1 AI-03継続性1件。P0-3段階1分としてサーバー6件、DB 4件、段階2a準備（ルールv2・F1〜F6・D5）分としてサーバー2件、G1・WP1（旧議事録アシスタント停止）分としてサーバー1件を追加。**サーバー241件、Web 15件、DB 10件の計266件、全件合格**）
 - `pnpm build`
 - `pnpm eval:f1`（参照ベースライン校正。モデル結果ではない）
 
@@ -72,5 +72,5 @@ POの先行着手判断（Salesforce AI機能提案ノート 4.1の記録）に�
 - F1の検索評価を実検索（P1-1）へ接続
 - F2をF1評価や検索・要約へ接続する際のデータ最小化・保持・ログ確認
 - P0-2のルール・重み・UIのMVP参加者による有用性確認
-- P0-3段階2a以降（適用API・UI、SSO通し確認、日次パージ自動化、旧アシスタント全停止後の限定パイロット）
-- 段階2aのG1/G2（旧議事録アシスタント全停止、適用API・UI、適用専用フラグ、D14事故停止区分等の実装とG2前の指名・訓練・環境・確認依頼）、および2b前のD22〜D24のPO判断
+- P0-3段階2a以降（WP2〜WP7：ルール補正・020移行・適用入口・適用API・調査CLI・適用UI、SSO通し確認、日次パージ自動化後の限定パイロット）
+- 段階2aのG1残り（WP2〜WP7）とG2前の指名・訓練・環境・確認依頼。D22〜D30は2026-12-25にPO決定済み（D22の聞き取りは2b内、D23の数値・D24の後半は2b前等）

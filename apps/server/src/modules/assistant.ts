@@ -1,13 +1,17 @@
-import type { Hono } from 'hono';
+import type { Context, Hono } from 'hono';
 import { createHash } from 'node:crypto';
 import type { Db } from '@rock/db';
 import { HttpError, type Ctx } from '../access.ts';
-import { recordAudit } from '../audit.ts';
+import { recordAudit, recordDenied } from '../audit.ts';
 import { check } from '../authz.ts';
 import type { AppEnv } from '../env.ts';
+import { legacyMinutesAssistantEnabled } from '../features.ts';
 import { readJson, requireId } from '../http.ts';
 import { getDeal, updateDeal } from '../usecases.ts';
-import { only } from '../validation.ts';
+import { isUuid, only } from '../validation.ts';
+
+/** D6/WP1 fixed error code returned when the legacy minutes assistant is stopped. */
+export const LEGACY_ASSISTANT_DISABLED_CODE = 'LEGACY_ASSISTANT_DISABLED';
 
 // Minutes -> proposed deal updates. Pure deterministic rules on this server; no external AI provider is called
 // and the text is never persisted. A human must explicitly choose fields and apply them with the current version.
@@ -117,7 +121,19 @@ function parseBody(b: any): string {
 function fingerprintOf(suggestions: Suggestion[]): string { return createHash('sha256').update(JSON.stringify(suggestions)).digest('hex'); }
 
 export function mountAssistant(app: Hono<AppEnv>, db: Db): void {
+  // D6/WP1: a dedicated UI-facing state endpoint, separate from the saved-proposal availability/control APIs.
+  app.get('/assistant/status', async (c) => c.json({ enabled: legacyMinutesAssistantEnabled() }));
+
+  // Check the stop switch before reading or validating any request body. Body text never reaches audit or this module when stopped.
+  const legacyBlocked = async (c: Context<AppEnv>): Promise<Response | null> => {
+    if (legacyMinutesAssistantEnabled()) return null;
+    const rawId = c.req.param('id') ?? '';
+    await recordDenied(db, c.var.ctx, 'deal.assistant_blocked', 'deal', isUuid(rawId) ? rawId : '', { reason: LEGACY_ASSISTANT_DISABLED_CODE });
+    return c.json({ error: '旧議事録アシスタントは停止しています。', code: LEGACY_ASSISTANT_DISABLED_CODE }, 410);
+  };
+
   app.post('/deals/:id/assistant/suggestions', async (c) => {
+    const blocked = await legacyBlocked(c); if (blocked) return blocked;
     const ctx = c.var.ctx; const id = requireId(c.req.param('id'), '商談');
     const b = only(await readJson(c), ['text']); const text = parseBody(b);
     const deal = await getDeal(db, ctx, id) as any;
@@ -131,6 +147,7 @@ export function mountAssistant(app: Hono<AppEnv>, db: Db): void {
   });
 
   app.post('/deals/:id/assistant/apply', async (c) => {
+    const blocked = await legacyBlocked(c); if (blocked) return blocked;
     const ctx = c.var.ctx; const id = requireId(c.req.param('id'), '商談');
     const b = only(await readJson(c), ['version', 'text', 'accept', 'fingerprint']);
     if (typeof b.version !== 'number' || !Number.isInteger(b.version) || b.version < 1) throw new HttpError(422, 'versionを指定してください。');

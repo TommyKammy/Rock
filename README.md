@@ -5,7 +5,7 @@
 *Rock is a small CRM/SFA experiment (UI and docs in Japanese). It runs on synthetic data only by default and is not production-hardened.*
 
 > [!WARNING]
- > **合成データ専用です。既定の `dev` 認証は、ブラウザが名乗った利用者をそのまま信じる仮のログインです。** `ROCK_AUTH_MODE=sso` で OIDC / SAML のセッション認証と SCIM プロビジョニングを使え、Phase 0 の土台改善（版付き DB 移行、実行時ロール分離、テナント RLS、監査の追記専用化、本番設定ガード、バックアップ/復元手順）を追加しました。ただし実顧客データの投入は、実 IdP での通し確認、クラウド環境での運用検証、オフサイトバックアップ、元の仮説の検証を終えるまで行わないでください（[docs/operations.md](docs/operations.md)）。`ROCK_ENV=production` では `dev` 認証の起動を拒否します。
+ > **合成データ専用です。既定の `dev` 認証は、ブラウザが名乗った利用者をそのまま信じる仮のログインです。** `ROCK_AUTH_MODE=sso` で OIDC / SAML のセッション認証と SCIM プロビジョニングを使え、Phase 0 の土台改善（版付き DB 移行、実行時ロール分離、テナント RLS、監査の追記専用化、本番設定ガード、バックアップ/復元手順）を追加しました。ただし実顧客データの投入は原則として、実 IdP での通し確認、クラウド環境での運用検証、オフサイトバックアップ等を終えるまで行わないでください（[docs/operations.md](docs/operations.md)）。元の仮説の検証は、ADR-0007 D22により限定的な段階2bの開始条件から外し、POが残余リスクを記録して2b内で上長・担当者への聞き取りを行い、本格展開はその結果または同等の検証をPOが確認するまで行わないこととしました。`ROCK_ENV=production` では `dev` 認証の起動を拒否します。
 
 ## できること
 
@@ -69,8 +69,8 @@ node apps/server/src/main.ts
 - **AIアシスタント（Rock内）**：サイドバーの「AIアシスタント」から、閲覧権限のある商談・タスク・取引先について質問できます。管理者が有効化すると、選んだプロバイダーへRockサーバーから読み取り専用ツール付きで問い合わせます（LiteLLM経由の場合はRock専用の仮想キーを自動発行して暗号化保存）。プロバイダー直結の利用状況はLiteLLMの利用量・予算画面には集計されません（監査ログ `ai_assistant.chat` にモデル・Effort・ツール名等を記録）。**外部送信は環境ゲート（後述）を満たす合成データの評価・デモに限定**され、実データを外部へ送信するための承認ルート台帳・Purpose別allow-list・local-only除外・DLP・送信前監査fail-closed・ユーザー別上限は未実装です。残るリスクは [SECURITY.md](SECURITY.md) を参照してください。
 - ローカル開発用モック：`pnpm ai:local` はLiteLLM互換APIに加えて、ChatGPTモック（`/mock/openai/v1`、キー `sk-local-openai-demo-key`）、OpenCodeモック（`/mock/opencode`、キー `oc_sk_local_opencode_demo_key`）、OpenCode Goモック（`/mock/opencode-go`、キー `oc_sk_local_go_demo_key`）を提供します。いずれも接続先ルートは `http://127.0.0.1:4010`。これらは開発・デモ専用の固定値で、本物のAPIキーを入力しないでください。詳細は [docs/oss-integration.md](docs/oss-integration.md) 第29章。
 - **第1スプリント先行実装（2026-12-24、PO判断で着手）**：F1評価・計測基盤（`pnpm eval:f1`、[docs/f1-evaluation.md](docs/f1-evaluation.md)）、P0-2今日の優先商談ルール版試作（固定ルールTop5＋理由、既存レビュー順との比較、LLMなし）、F2認可付き本文取得API（議事録・活動メモのみ、上長メモ／履歴除外、LLMなし）を追加しました。P0-2は `ROCK_P0_2_PRIORITY_RULES_ENABLED=true`、F2は `ROCK_F2_RETRIEVAL_ENABLED=true` のときだけ有効で、既定OFFです。MVP 30分見極めは2026-12-24のPO追加決定により実施しない方針（仮説は未検証）です。実データ・外部AI/MCPのゲートは緩和していません。F1の参照ベースラインは評価器の校正専用で、モデル評価結果ではありません。
-- **P0-3 段階1（保存済み提案・プレビュー専用、2026-12-24）／段階2a準備（2026-12-25）**：ADR-0007 v3.2に基づく段階1として、保存済み提案のDB・決定的ルール生成・プレビュー・却下・再生成・人間修正版・テナント制御・パージを実装しました（[docs/proposal-stage1.md](docs/proposal-stage1.md)）。`ROCK_P0_3_PROPOSALS_ENABLED=true` かつ管理者が `PUT /api/proposal-control` でテナント制御を有効にしたときだけ生成・修正できます（既定OFF）。**業務データへ適用するAPIとUIはまだありません。**2026-12-25にPOがD1〜D21を決定し、G1（実装着手。適用専用フラグOFFのまま）とG2（合成データでのパイロット開始。別途PO承認）を区分しました。同日、生成ルールv2（`task_line_v2`・`next_step_due_date_v2`、F1日付不具合修正）とF2〜F6修正（現在値/生成時値の分離表示、累積の修正項目、基準値同一拒否、生成・修正の拒否監査、管理者セッション不要のローカルパージCLI）を実装しました。**旧アシスタント全停止（D6）・適用API/UIは未実装で、G2は未承認・未開始です。**合成データ限定で、旧議事録アシスタントは維持しつつ候補の初期選択を「なし」に変更しています。MVP 30分見極めは2026-12-24のPO追加決定により実施しない方針（仮説は未検証）です。実データ・外部AI/MCPのゲートは緩和していません。
-- **合成データ評価で外部AI/MCPを有効にする場合（開発・評価のみ）**：未宣言の環境は実データ環境として扱われ、外部AIとMCPは無効です。合成データだけの評価環境では、用途・承認者・有効期限を宣言し、必要なスイッチを明示します（例：`ROCK_DATA_MODE=synthetic-only`、`ROCK_SYNTHETIC_ONLY_APPROVER=...`、`ROCK_SYNTHETIC_ONLY_PURPOSE=...`、`ROCK_SYNTHETIC_ONLY_EXPIRES_AT=2026-12-31T23:59:59+09:00`、外部AI評価時は `ROCK_EXTERNAL_AI_ENABLED=true`、MCP評価時のみ `ROCK_MCP_ENABLED=true`）。期限切れ・未宣言・不正値は実データ環境として扱われます。緊急停止は管理者が `POST /api/ai-gateway/emergency-stop`、再開は `POST /api/ai-gateway/emergency-resume`、状態確認は `GET /api/ai-gateway/policy` で行い、停止・再開は監査ログに記録されます。詳細は [docs/operations.md](docs/operations.md) 第2章を参照してください。
+- **P0-3 段階1（保存済み提案・プレビュー専用、2026-12-24）／G1着手（2026-12-25）**：ADR-0007 v3.3に基づく段階1として、保存済み提案のDB・決定的ルール生成・プレビュー・却下・再生成・人間修正版・テナント制御・パージを実装しました（[docs/proposal-stage1.md](docs/proposal-stage1.md)）。`ROCK_P0_3_PROPOSALS_ENABLED=true` かつ管理者が `PUT /api/proposal-control` でテナント制御を有効にしたときだけ生成・修正できます（既定OFF）。**業務データへ適用するAPIとUIはまだありません。**2026-12-25にPOがD1〜D30を決定し、G1（実装着手。適用専用フラグOFFのまま）とG2（合成データでのパイロット開始。別途PO承認）を区分しました。生成ルールv2・F1〜F6修正に続き、**G1のWP1として旧議事録アシスタントを停止しました**：`ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED`は既定OFF（厳密に`true`のときだけ旧機能を再有効化）で、旧`/assistant/suggestions`・`/assistant/apply`は410 `LEGACY_ASSISTANT_DISABLED`を返し、旧カードは表示されません。WP2以降（D25ルール補正、020移行・D14、適用入口・適用API・調査CLI・適用UI）は未実装で、G2は未承認・未開始です。合成データ限定で、実データ・外部AI/MCPのゲートは緩和していません。MVP 30分見極めは2026-12-24のPO追加決定により実施しない方針（仮説は未検証）です。
+- **合成データ評価で外部AI/MCPを有効にする場合（開発・評価のみ）**：未宣言の環境は実データ環境として扱われ、外部AIとMCPは無効です。合成データだけの評価環境では、用途・承認者・有効期限を宣言し、必要なスイッチを明示します（例：`ROCK_DATA_MODE=synthetic-only`、`ROCK_SYNTHETIC_ONLY_APPROVER=...`、`ROCK_SYNTHETIC_ONLY_PURPOSE=...`、`ROCK_SYNTHETIC_ONLY_EXPIRES_AT=2027-03-31T23:59:59+09:00`（終了予定日と延長分より後の日時を設定）、外部AI評価時は `ROCK_EXTERNAL_AI_ENABLED=true`、MCP評価時のみ `ROCK_MCP_ENABLED=true`）。期限切れ・未宣言・不正値は実データ環境として扱われます。緊急停止は管理者が `POST /api/ai-gateway/emergency-stop`、再開は `POST /api/ai-gateway/emergency-resume`、状態確認は `GET /api/ai-gateway/policy` で行い、停止・再開は監査ログに記録されます。詳細は [docs/operations.md](docs/operations.md) 第2章を参照してください。
 
 ## 開発
 
@@ -87,7 +87,7 @@ node apps/server/src/main.ts
 | バックアップ復元（訓練は検証用 DB へ） | `./scripts/restore.sh <backup.dump> rock_mvp_test_restore_check` |
 | mock-idp を起動（ID 連携テスト用） | `docker run --rm -d --name rock-mock-idp -p 127.0.0.1:7070:7070 --add-host=host.docker.internal:host-gateway -e MOCKIDP_BASE_URL=http://127.0.0.1:7070 ghcr.io/ssojet/mock-idp@sha256:d92068e81b94fe465953dc198080ce9005a53518a3e1637bb953349deab76f14` |
 
- `pnpm test` は `packages/db/test/*.test.ts`（移行・RLS・監査追記専用の6テスト）、`apps/web/test/*.test.ts`（Nobitaの10テストと、長い回答・多数ターンでも送信できるAIアシスタント会話履歴の5テスト）、`apps/server/test/*.test.ts`（212テスト。AIアシスタントの設定・権限・ツール・エラー処理・並行実行、プロバイダーAPIキー登録・モデル別Effort対応・OpenCodeセッション・OpenAI Responses API・タイムアウト・中断のテストを含む）を順に実行します（合計 **233テスト**）。OIDC / SAML / SCIM のテストは `127.0.0.1:7070` の mock-idp に接続します。Docker Desktop では mock-idp コンテナからホストの SCIM 受信サーバーへ `host.docker.internal` で届くよう `--add-host=host.docker.internal:host-gateway` を付けます。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）でも同じイメージを digest 固定でサービスとして起動します。
+ `pnpm test` は `packages/db/test/*.test.ts`（移行・RLS・監査追記専用を含む10テスト）、`apps/web/test/*.test.ts`（Nobitaの10テストとAIアシスタント会話履歴の5テスト）、`apps/server/test/*.test.ts`（241テスト。AIアシスタントの設定・権限・ツール・エラー処理・並行実行、プロバイダーAPIキー登録・モデル別Effort対応・OpenCodeセッション・OpenAI Responses API・タイムアウト・中断、P0-3提案、旧議事録アシスタント停止のテストを含む）を順に実行します（合計 **266テスト**）。OIDC / SAML / SCIM のテストは `127.0.0.1:7070` の mock-idp に接続します。Docker Desktop では mock-idp コンテナからホストの SCIM 受信サーバーへ `host.docker.internal` で届くよう `--add-host=host.docker.internal:host-gateway` を付けます。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）でも同じイメージを digest 固定でサービスとして起動します。
 
 mise をシェルで有効にしていない場合は、`pnpm` の前に `mise exec --` を付けます。テストを並列で走らせる場合は `ROCK_DB=rock_mvp_test_<slug>` を指定すると専用 DB を使えます。
 
@@ -105,7 +105,7 @@ mise をシェルで有効にしていない場合は、`pnpm` の前に `mise e
 ## 主な割り切り（詳細は各ドキュメント）
 
  - 既定の `dev` 認証は仮ログイン。本番・公開には `sso` と HTTPS が必須で、`ROCK_ENV=production` では設定不備や `dev` 認証を起動時に拒否。
-- `outbox_event` は記録のみで、配送ワーカー（pg-boss 等）は未実装。
+- `outbox_event` は通知・Webhookの配送ワーカーが処理します（イベントごとの再試行・指数バックオフあり）。
  - 監査ログは `rock_app` の UPDATE/DELETE/TRUNCATE 権限剥奪＋トリガーで追記専用。ただし同一テナント内の権限変更と読み取りの直列化（固定 epoch）や監査の完全網羅性・改ざん検知は未実装。
  - テナント RLS は業務22表に適用（コンテキストなしは0行、越境書込み拒否）。ログイン解決用の `tenant` / `sales_role` / `app_user` はディレクトリ表として対象外で、アプリ層のテナント条件に依存。
 - 限定パイロット前の残課題：実 IdP でのブラウザ E2E、クラウド環境での TLS/リバースプロキシ/監視、オフサイトバックアップ自動化、未実施の仮説検証、ペネトレーションテスト。詳細は [docs/operations.md](docs/operations.md)。

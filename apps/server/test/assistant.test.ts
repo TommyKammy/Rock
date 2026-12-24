@@ -4,12 +4,13 @@ import { openDb } from '@rock/db';
 import { TENANT, USER } from '@rock/db/seed';
 import { setup } from '@rock/db/setup';
 import { createApp } from '../src/app.ts';
+import { legacyMinutesAssistantEnabled } from '../src/features.ts';
 
 const DB = 'rock_mvp_test_assistant';
 process.env.ROCK_DB = DB;
 let db: ReturnType<typeof openDb>; let app: ReturnType<typeof createApp>;
-before(async () => { await setup(DB, true); db = openDb(DB); app = createApp(db); });
-after(async () => { await db.close(); });
+before(async () => { process.env.ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED = 'true'; await setup(DB, true); db = openDb(DB); app = createApp(db); });
+after(async () => { delete process.env.ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED; await db.close(); });
 async function call(user: string | null, method: string, path: string, body?: unknown): Promise<{ status: number; body: any }> {
   const r = await app.request('/api' + path, { method, headers: { 'content-type': 'application/json', ...(user ? { 'x-rock-user': user } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
   const text = await r.text(); let parsed: any; try { parsed = text ? JSON.parse(text) : undefined; } catch { parsed = text; }
@@ -118,4 +119,59 @@ test('minutes assistant handles lost (requires lost reason) and won signals; val
   }
   assert.equal((await call(USER.aoki, 'POST', '/deals/not-a-uuid/assistant/suggestions', { text: '受注' })).status, 404);
 });
+
+test('D6/WP1: legacy minutes assistant is default-off, returns fixed-code 410 before parsing, audits without body, and stays independent of proposal flags', async () => {
+  const prev = process.env.ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED;
+  const prevProposal = process.env.ROCK_P0_3_PROPOSALS_ENABLED;
+  try {
+    delete process.env.ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED;
+    for (const [env, expected] of [[{}, false], [{ ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED: '1' }, false], [{ ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED: 'TRUE' }, false], [{ ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED: 'true ' }, false], [{ ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED: 'false' }, false], [{ ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED: 'true' }, true]] as const) {
+      assert.equal(legacyMinutesAssistantEnabled(env as Record<string, string>), expected, JSON.stringify(env));
+    }
+    // New saved-proposal flags/control are independent and must not re-enable the legacy path.
+    process.env.ROCK_P0_3_PROPOSALS_ENABLED = 'true';
+    assert.equal((await call(null, 'GET', '/assistant/status')).status, 401);
+    assert.deepEqual(await get(USER.aoki, '/assistant/status'), { enabled: false });
+    const deals = await get(USER.aoki, '/deals');
+    const deal = deals[0]; assert.ok(deal?.id);
+    const marker = 'SECRET-BODY-MARKER-DO-NOT-AUDIT';
+    const blockedBefore = (await one("select count(*)::int as n from rock.audit_event where action='deal.assistant_blocked'")).n;
+    const suggestedAuditsBefore = (await one("select count(*)::int as n from rock.audit_event where action='deal.assistant_suggested'")).n;
+
+    const suggestions = await call(USER.aoki, 'POST', '/deals/' + deal.id + '/assistant/suggestions', { text: marker });
+    assert.equal(suggestions.status, 410); assert.deepEqual(suggestions.body, { error: '旧議事録アシスタントは停止しています。', code: 'LEGACY_ASSISTANT_DISABLED' });
+    const apply = await call(USER.aoki, 'POST', '/deals/' + deal.id + '/assistant/apply', { version: 999, text: marker, accept: ['stage'], fingerprint: 'a'.repeat(64) });
+    assert.equal(apply.status, 410); assert.deepEqual(apply.body, { error: '旧議事録アシスタントは停止しています。', code: 'LEGACY_ASSISTANT_DISABLED' });
+    // Stop is checked before id validation, body parsing or body-size/extra-key validation.
+    const badId = await call(USER.aoki, 'POST', '/deals/not-a-uuid/assistant/suggestions', { text: marker, extra: 1 });
+    assert.equal(badId.status, 410); assert.equal(badId.body.code, 'LEGACY_ASSISTANT_DISABLED');
+    const missingBody = await call(USER.aoki, 'POST', '/deals/' + deal.id + '/assistant/apply');
+    assert.equal(missingBody.status, 410); assert.equal(missingBody.body.code, 'LEGACY_ASSISTANT_DISABLED');
+    const malformed = await app.request('/api/deals/' + deal.id + '/assistant/suggestions', { method: 'POST', headers: { 'content-type': 'application/json', 'x-rock-user': USER.aoki }, body: '{not-json ' + marker });
+    assert.equal(malformed.status, 410); assert.equal((await malformed.json() as { code?: string }).code, 'LEGACY_ASSISTANT_DISABLED');
+
+    const blocked = await rows("select actor_id, outcome, object_type, object_id, detail from rock.audit_event where action='deal.assistant_blocked' order by id");
+    assert.equal(blocked.length, blockedBefore + 5);
+    const recent = blocked.slice(-5);
+    for (const a of recent) {
+      assert.equal(a.actor_id, USER.aoki); assert.equal(a.outcome, 'denied'); assert.equal(a.object_type, 'deal');
+      assert.deepEqual(a.detail, { reason: 'LEGACY_ASSISTANT_DISABLED' });
+      assert.equal(JSON.stringify(a).includes(marker), false, 'audit detail must not contain pasted body');
+      assert.equal(JSON.stringify(a).includes('fingerprint'), false);
+    }
+    assert.ok(recent.some((a: any) => a.object_id === ''), 'invalid uuid is not retained as an audit object id');
+    assert.equal((await one("select count(*)::int as n from rock.audit_event where action='deal.assistant_suggested'")).n, suggestedAuditsBefore, 'stopped legacy suggestions write no success audit');
+    const unchanged = await one('select version, next_step from rock.deal where id=$1', [deal.id]);
+    assert.equal(unchanged.version, deal.version); assert.equal(unchanged.next_step, deal.next_step);
+
+    // The isolated legacy tests (and a deliberately enabled old environment) still get the old behavior only with exact 'true'.
+    process.env.ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED = 'true';
+    assert.deepEqual(await get(USER.aoki, '/assistant/status'), { enabled: true });
+    assert.equal((await call(USER.aoki, 'POST', '/deals/not-a-uuid/assistant/suggestions', { text: 'x' })).status, 404);
+  } finally {
+    if (prev === undefined) delete process.env.ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED; else process.env.ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED = prev;
+    if (prevProposal === undefined) delete process.env.ROCK_P0_3_PROPOSALS_ENABLED; else process.env.ROCK_P0_3_PROPOSALS_ENABLED = prevProposal;
+  }
+});
+
 function dealtVersion(deal: any) { return deal.version; }

@@ -18,3 +18,8 @@ export function f2RetrievalEnabled(env: FeatureEnv = process.env): boolean {
 export function p03ProposalsEnabled(env: FeatureEnv = process.env): boolean {
   return enabled(env.ROCK_P0_3_PROPOSALS_ENABLED);
 }
+
+/** ADR-0007 D6/WP1: the legacy minutes assistant is stopped by default; only exact "true" re-enables it in an isolated environment. */
+export function legacyMinutesAssistantEnabled(env: FeatureEnv = process.env): boolean {
+  return enabled(env.ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED);
+}

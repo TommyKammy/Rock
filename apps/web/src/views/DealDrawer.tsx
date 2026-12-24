@@ -136,6 +136,8 @@ type AssistantSuggestion = { field: string; label: string; current: unknown; sug
 type AssistantResponse = { source: string; version: number; suggestions: AssistantSuggestion[]; notice: string; fingerprint: string };
 
 function MinutesAssistant({ deal, onApplied }: { deal: DealDetail; onApplied: (d: DealDetail) => void }) {
+  // D6/WP1: the legacy minutes assistant is stopped by default. Keep it hidden until the server confirms it is enabled.
+  const [legacyEnabled, setLegacyEnabled] = useState(false);
   const [text, setText] = useState('');
   const [suggestions, setSuggestions] = useState<AssistantSuggestion[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
@@ -143,6 +145,15 @@ function MinutesAssistant({ deal, onApplied }: { deal: DealDetail; onApplied: (d
   const [fingerprint, setFingerprint] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState('');
+  useEffect(() => {
+    let alive = true;
+    api<{ enabled: boolean }>('GET', '/assistant/status').then(
+      (r) => { if (alive) setLegacyEnabled(r.enabled === true); },
+      () => { if (alive) setLegacyEnabled(false); },
+    );
+    return () => { alive = false; };
+  }, []);
+  if (!legacyEnabled) return null;
   const suggest = async () => {
     setBusy('suggest'); setError(''); setSuggestions([]); setSelected([]);
     try {

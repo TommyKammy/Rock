@@ -6,7 +6,9 @@ import { TENANT, USER } from '@rock/db/seed';
 import { setup } from '@rock/db/setup';
 import { createApp } from '../src/app.ts';
 import { p03ProposalsEnabled } from '../src/features.ts';
-import { generateRuleCandidates, validateProposalValues } from '../src/proposal-rules.ts';
+import { buildGenerator, generateRuleCandidates, validateProposalValues } from '../src/proposal-rules.ts';
+import { generateProposals, reviseProposal } from '../src/modules/proposals.ts';
+import { runProposalPurgeCli } from '../src/proposal-purge-cli.ts';
 
 const DB = 'rock_mvp_test_proposals_api';
 process.env.ROCK_DB = DB;
@@ -92,7 +94,7 @@ test('stage 1 generation saves only allow-listed inert proposals; no business ro
   const t = await today(); const due = addDays(t, 10); const taskDue = addDays(t, 5); const close = addDays(t, 30);
   const deal = await createDeal(USER.aoki, '保存提案の生成検証', { nextStep: '初回ヒアリング', nextStepDueDate: null });
   const before = { deal: (await one('select version, stage, amount, close_date::text as close_date, next_step, next_step_due_date::text as next_step_due_date from rock.deal where id=$1', [deal.id])), events: (await one('select count(*)::int as n from rock.deal_event where deal_id=$1', [deal.id])).n, tasks: (await one('select count(*)::int as n from rock.task where deal_id=$1', [deal.id])).n, outbox: (await one('select count(*)::int as n from rock.outbox_event')).n };
-  const text = `ヒアリング実施。提案書を提出予定。金額は1,500万円へ変更。受注見込み。完了予定日: ${close}\n次回: 見積書を送付する\n次の一手期限: ${due}\nタスク: 電話で見積条件を確認する ${taskDue} 至急\n失注理由: 予算不足`;
+  const text = `ヒアリング実施。提案書を提出予定。金額は1,500万円へ変更。受注見込み。完了予定日: ${close}\n次回: 見積書を送付する\n次の一手期限: ${due}\nタスク[電話]: 見積条件を確認する ${taskDue} 【至急】\n失注理由: 予算不足`;
   const res = await call(USER.aoki, 'POST', '/deals/' + deal.id + '/proposals', { text });
   assert.equal(res.status, 201, res.text);
   assert.equal(res.body.result.created.length, 2); assert.equal(res.body.result.replaced.length, 0); assert.equal(res.body.result.unchanged.length, 0);
@@ -107,7 +109,7 @@ test('stage 1 generation saves only allow-listed inert proposals; no business ro
   assert.equal(dealProp.derivedFromId, null); assert.deepEqual(dealProp.humanEditedFields, []);
   assert.ok(dealProp.reasons.length > 0 && dealProp.reasons.every((r: string) => r.includes('定型ルール')));
   assert.equal(JSON.stringify(dealProp.reasons).includes('見積書'), false, 'reasons are static labels');
-  assert.deepEqual(taskProp.proposedValues, { title: '電話で見積条件を確認する ' + taskDue + ' 至急', kind: 'call', priority: 'high', due_date: taskDue });
+  assert.deepEqual(taskProp.proposedValues, { title: '見積条件を確認する', kind: 'call', priority: 'high', due_date: taskDue });
   assert.deepEqual(taskProp.baseValues, {}); assert.deepEqual(taskProp.fieldNames, ['title', 'kind', 'priority', 'due_date']);
 
   const stored = await rows('select * from rock.ai_change_proposal where target_id=$1 order by created_at, id', [deal.id]);
@@ -130,7 +132,7 @@ test('stage 1 generation saves only allow-listed inert proposals; no business ro
   // Only proposal audit events were added; details contain whitelisted keys only and no proposal values or pasted text.
   const audits = await rows("select action, detail from rock.audit_event where action like 'ai_proposal.%' order by id");
   const allowedKeys = new Set(['effectKind', 'fields', 'originKind', 'result', 'decisionReasonCode', 'derivedFromId', 'humanEditedFields', 'reasonCode', 'reason']);
-  const allowedActions = new Set(['ai_proposal.generated', 'ai_proposal.created', 'ai_proposal.rejected', 'ai_proposal.expired', 'ai_proposal.revised', 'ai_proposal.superseded', 'ai_proposal.purged', 'ai_proposal.control_enabled', 'ai_proposal.control_disabled', 'ai_proposal.control_view', 'ai_proposal.control_update', 'ai_proposal.purge']);
+  const allowedActions = new Set(['ai_proposal.generated', 'ai_proposal.created', 'ai_proposal.rejected', 'ai_proposal.expired', 'ai_proposal.revised', 'ai_proposal.superseded', 'ai_proposal.purged', 'ai_proposal.control_enabled', 'ai_proposal.control_disabled', 'ai_proposal.control_view', 'ai_proposal.control_update', 'ai_proposal.purge', 'ai_proposal.generate', 'ai_proposal.revise']);
   for (const a of audits) {
     assert.ok(allowedActions.has(a.action), a.action);
     for (const k of Object.keys(a.detail)) assert.ok(allowedKeys.has(k), 'unexpected audit detail key ' + k + ' for ' + a.action);
@@ -154,10 +156,10 @@ test('stage 1 generation saves only allow-listed inert proposals; no business ro
 
 test('stage 1 rules ignore forbidden fields and past/null dates; explicit task marker is distinct from next-step line', async () => {
   const base = { id: 'deal-1', version: 3, next_step: '現在の次の一手', next_step_due_date: null };
-  const past = generateRuleCandidates({ deal: base, text: '受注しました。金額は2,000万円。完了予定日: 2027-03-15\n次回: 再訪する\n次の一手期限: 2020-01-01\nタスク: メールで資料を送る 2020-01-02', today: '2026-12-24', canUpdateDeal: true, canCreateTask: true });
+  const past = generateRuleCandidates({ deal: base, text: '受注しました。金額は2,000万円。完了予定日: 2027-03-15\n次回: 再訪する\n次の一手期限: 2020-01-01\nタスク[メール]: 資料を送る 2020-01-02', today: '2026-12-24', canUpdateDeal: true, canCreateTask: true });
   assert.equal(past.length, 2);
   assert.deepEqual(past[0].proposedValues, { next_step: '再訪する' });
-  assert.equal(past[1].proposedValues.title, 'メールで資料を送る 2020-01-02');
+  assert.equal(past[1].proposedValues.title, '資料を送る 2020-01-02');
   assert.equal(past[1].proposedValues.kind, 'email'); assert.equal('due_date' in past[1].proposedValues, false);
   const taskOnly = generateRuleCandidates({ deal: base, text: 'タスク: 見積書を準備する', today: '2026-12-24', canUpdateDeal: true, canCreateTask: true });
   assert.equal(taskOnly.length, 1); assert.equal(taskOnly[0].effectKind, 'task.create'); assert.deepEqual(taskOnly[0].proposedValues, { title: '見積書を準備する', kind: 'todo', priority: 'normal' });
@@ -170,6 +172,31 @@ test('stage 1 rules ignore forbidden fields and past/null dates; explicit task m
   assert.throws(() => validateProposalValues('deal.update', { next_step: 'x', next_step_due_date: '2020-01-01' }, '2026-12-24'), /今日以降/);
   assert.throws(() => validateProposalValues('deal.update', { next_step: 'x', next_step_due_date: null }, '2026-12-24'), /YYYY-MM-DD/);
   assert.throws(() => validateProposalValues('task.create', { title: '' }, '2026-12-24'), /タスク名/);
+  // F1: a year-qualified past date must not be re-read as a yearless month/day and rolled into next year.
+  const yearPast = generateRuleCandidates({ deal: base, text: '次回: 約束する\n次の一手期限: 2026年3月1日', today: '2026-12-24', canUpdateDeal: true, canCreateTask: true });
+  assert.equal(yearPast.length, 1); assert.deepEqual(yearPast[0].proposedValues, { next_step: '約束する' });
+  const yearFuture = generateRuleCandidates({ deal: base, text: '次回: 約束する\n次の一手期限: 2027年1月15日', today: '2026-12-24', canUpdateDeal: true, canCreateTask: true });
+  assert.deepEqual(yearFuture[0].proposedValues, { next_step: '約束する', next_step_due_date: '2027-01-15' });
+  // D4: only the next-step line and explicit due lines supply the due date.
+  const unrelated = generateRuleCandidates({ deal: base, text: '次回: 連絡する\n見積有効期限: 2027-01-10\n本日はありがとう', today: '2026-12-24', canUpdateDeal: true, canCreateTask: true });
+  assert.deepEqual(unrelated[0].proposedValues, { next_step: '連絡する' });
+  const dueLine = generateRuleCandidates({ deal: base, text: '次回: 連絡する\n次回期限: 2027-01-10', today: '2026-12-24', canUpdateDeal: true, canCreateTask: true });
+  assert.deepEqual(dueLine[0].proposedValues, { next_step: '連絡する', next_step_due_date: '2027-01-10' });
+  // D3: explicit task syntax v2; no heuristic kind/priority inference, no truncation, no duplicate of the next step.
+  const v2task = generateRuleCandidates({ deal: base, text: 'タスク[電話]: 見積条件を確認する 2027-01-15 【至急】', today: '2026-12-24', canUpdateDeal: false, canCreateTask: true });
+  assert.deepEqual(v2task[0].proposedValues, { title: '見積条件を確認する', kind: 'call', priority: 'high', due_date: '2027-01-15' });
+  assert.deepEqual(v2task[0].ruleIds, ['task_line_v2']);
+  const meetingTask = generateRuleCandidates({ deal: base, text: 'タスク[会議]: 打合せ資料を作成する 優先度:高', today: '2026-12-24', canUpdateDeal: false, canCreateTask: true });
+  assert.deepEqual(meetingTask[0].proposedValues, { title: '打合せ資料を作成する', kind: 'meeting', priority: 'high' });
+  const heuristicOld = generateRuleCandidates({ deal: base, text: 'タスク: 打合せ資料を作成する 重要', today: '2026-12-24', canUpdateDeal: false, canCreateTask: true });
+  assert.deepEqual(heuristicOld[0].proposedValues, { title: '打合せ資料を作成する 重要', kind: 'todo', priority: 'normal' });
+  const tooLong = generateRuleCandidates({ deal: base, text: 'タスク[電話]: ' + 'あ'.repeat(151), today: '2026-12-24', canUpdateDeal: false, canCreateTask: true });
+  assert.equal(tooLong.length, 0);
+  const overlapNext = generateRuleCandidates({ deal: base, text: '次回: 見積書を送付する\nタスク[電話]: 見積書を送付する', today: '2026-12-24', canUpdateDeal: true, canCreateTask: true });
+  assert.equal(overlapNext.length, 1); assert.equal(overlapNext[0].effectKind, 'deal.update');
+  const overlapCurrent = generateRuleCandidates({ deal: base, text: 'タスク[電話]: 現在の次の一手', today: '2026-12-24', canUpdateDeal: true, canCreateTask: true });
+  assert.equal(overlapCurrent.length, 0);
+  assert.equal(buildGenerator(['next_step_line_v1', 'next_step_due_date_v2']).ruleVersion, 2);
 });
 
 test('stage 1 regeneration reuses identical open proposals, replaces changed ones as rejected(REGENERATED), and human revisions supersede with inherited evidence/expiry', async () => {
@@ -306,4 +333,95 @@ test('stage 1 purge transitions expired opens, purges due payloads including sup
   // Idempotent second run does not purge or transition anything again.
   const second = await call(USER.director, 'POST', '/proposals/purge', { confirm: true }); assert.equal(second.status, 200, second.text);
   assert.deepEqual(second.body, { expired: 0, purged: 0 });
+});
+
+test('rule v2 and fixes: F2 current values, F3 cumulative edited fields, F4 base-value rejection, F5 denial audit and D5 duplicate guard', async () => {
+  const t = await today(); const due1 = addDays(t, 9); const due2 = addDays(t, 13); const due3 = addDays(t, 15);
+  // F2: list exposes current deal values separately from the generation-time baseValues snapshot.
+  const d2 = await createDeal(USER.aoki, 'F2現在値検証', { nextStep: '生成時の次の一手', nextStepDueDate: null });
+  const g2 = await call(USER.aoki, 'POST', '/deals/' + d2.id + '/proposals', { text: `次回: 提案する次の一手\n次の一手期限: ${due1}` }); assert.equal(g2.status, 201, g2.text);
+  const p2 = g2.body.result.created[0]; assert.equal(p2.effectKind, 'deal.update');
+  const l2a = await get(USER.aoki, '/deals/' + d2.id + '/proposals');
+  assert.deepEqual(l2a.currentValues, { next_step: '生成時の次の一手', next_step_due_date: null }); assert.equal(l2a.version, 1);
+  assert.equal(l2a.proposals.find((x: any) => x.id === p2.id).baseValues.next_step, '生成時の次の一手');
+  await db.write((q) => q("update rock.deal set next_step = '現在の次の一手', next_step_due_date = $2::date, version = version + 1 where id = $1", [d2.id, due2]));
+  const l2b = await get(USER.aoki, '/deals/' + d2.id + '/proposals');
+  assert.deepEqual(l2b.currentValues, { next_step: '現在の次の一手', next_step_due_date: due2 }); assert.equal(l2b.version, 2);
+  const p2b = l2b.proposals.find((x: any) => x.id === p2.id);
+  assert.equal(p2b.baseValues.next_step, '生成時の次の一手'); assert.equal(p2b.baseValues.next_step_due_date, null); assert.equal(p2b.proposedValues.next_step, '提案する次の一手');
+
+  // F3: humanEditedFields accumulates across chained human revisions.
+  const d3 = await createDeal(USER.aoki, 'F3累積検証', { nextStep: '初期値' });
+  const g3 = await call(USER.aoki, 'POST', '/deals/' + d3.id + '/proposals', { text: `次回: 案A\n次の一手期限: ${due1}` }); assert.equal(g3.status, 201, g3.text);
+  const p3 = g3.body.result.created[0];
+  const r31 = await call(USER.aoki, 'POST', '/proposals/' + p3.id + '/revision', { proposedValues: { next_step: '案B', next_step_due_date: due1 } }); assert.equal(r31.status, 201, r31.text);
+  const c31 = r31.body.proposal; assert.deepEqual(c31.humanEditedFields, ['next_step']);
+  const r32 = await call(USER.aoki, 'POST', '/proposals/' + c31.id + '/revision', { proposedValues: { next_step: '案B', next_step_due_date: due2 } }); assert.equal(r32.status, 201, r32.text);
+  const c32 = r32.body.proposal; assert.equal(c32.derivedFromId, c31.id); assert.deepEqual([...c32.humanEditedFields].sort(), ['next_step', 'next_step_due_date']);
+  const revAudit = await one("select detail from rock.audit_event where action='ai_proposal.revised' and object_id=$1", [c32.id]);
+  assert.deepEqual([...revAudit.detail.humanEditedFields].sort(), ['next_step', 'next_step_due_date']);
+  assert.equal((await get(USER.aoki, '/proposals/' + c31.id)).status, 'superseded');
+
+  // F4: a human revision may not set a field equal to the generation-time base value.
+  const d4 = await createDeal(USER.aoki, 'F4基準値検証', { nextStep: '基準の値' });
+  const g4 = await call(USER.aoki, 'POST', '/deals/' + d4.id + '/proposals', { text: `次回: 提案A\n次の一手期限: ${due1}` }); assert.equal(g4.status, 201, g4.text);
+  const p4 = g4.body.result.created[0];
+  const bad4 = await call(USER.aoki, 'POST', '/proposals/' + p4.id + '/revision', { proposedValues: { next_step: '基準の値', next_step_due_date: due2 } });
+  assert.equal(bad4.status, 422); assert.equal(bad4.body.code, 'INVALID_VALUE');
+  const after4 = await get(USER.aoki, '/proposals/' + p4.id); assert.equal(after4.status, 'open'); assert.equal(after4.derivedFromId, null);
+  const d4b = await createDeal(USER.aoki, 'F4期限基準値検証', { nextStep: '基準の値', nextStepDueDate: due1 });
+  const g4b = await call(USER.aoki, 'POST', '/deals/' + d4b.id + '/proposals', { text: `次回: 提案A\n次の一手期限: ${due2}` }); assert.equal(g4b.status, 201, g4b.text);
+  const p4b = g4b.body.result.created[0];
+  const bad4b = await call(USER.aoki, 'POST', '/proposals/' + p4b.id + '/revision', { proposedValues: { next_step: '提案B', next_step_due_date: due1 } });
+  assert.equal(bad4b.status, 422); assert.equal(bad4b.body.code, 'INVALID_VALUE');
+  assert.equal((await one("select count(*)::int as n from rock.ai_change_proposal where derived_from_id = any($1::uuid[])", [[p4.id, p4b.id]])).n, 0);
+
+  // D5: an unfinished task for the same deal/user/title suppresses task.create; a done one does not.
+  const d5 = await createDeal(USER.aoki, 'F5重複タスク検証');
+  const taskRow = (await db.write((q) => q("insert into rock.task (tenant_id, title, assignee_id, created_by, deal_id) values ($1,$2,$3,$3,$4) returning id", [TENANT, '既存の未完了タスク', USER.aoki, d5.id]))).rows[0];
+  const g5 = await call(USER.aoki, 'POST', '/deals/' + d5.id + '/proposals', { text: '次回: D5の次の一手\nタスク[電話]: 既存の未完了タスク' }); assert.equal(g5.status, 201, g5.text);
+  assert.equal(g5.body.result.created.length, 1); assert.equal(g5.body.result.created[0].effectKind, 'deal.update');
+  assert.equal((await one("select count(*)::int as n from rock.ai_change_proposal where target_id=$1 and effect_kind='task.create'", [d5.id])).n, 0);
+  await db.write((q) => q("update rock.task set status = 'done', completed_at = now() where id = $1", [taskRow.id]));
+  const g5b = await call(USER.aoki, 'POST', '/deals/' + d5.id + '/proposals', { text: '次回: D5の次の一手\nタスク[電話]: 既存の未完了タスク' }); assert.equal(g5b.status, 201, g5b.text);
+  assert.equal(g5b.body.result.created.length, 1); assert.equal(g5b.body.result.created[0].effectKind, 'task.create'); assert.equal(g5b.body.result.created[0].proposedValues.title, '既存の未完了タスク');
+
+  // F5: permission denials for generation and revision are audited in a separate tx with fixed-code detail only.
+  const d6 = await createDeal(USER.aoki, 'F5拒否監査検証');
+  const g6 = await call(USER.aoki, 'POST', '/deals/' + d6.id + '/proposals', { text: '次回: F5の提案' }); assert.equal(g6.status, 201, g6.text);
+  const p6 = g6.body.result.created[0];
+  const noGrantCtx = { tenantId: TENANT, userId: USER.aoki, isAdmin: false, roles: [] } as any;
+  await assert.rejects(() => generateProposals(db, noGrantCtx, d6.id, { text: '次回: 権限なし生成' }), (e: any) => e?.status === 403 && e?.code === 'NO_GRANT');
+  const genDenied = await one("select actor_id, outcome, detail from rock.audit_event where action='ai_proposal.generate' and object_type='deal' and object_id=$1 and outcome='denied' order by id desc limit 1", [d6.id]);
+  assert.ok(genDenied); assert.equal(genDenied.actor_id, USER.aoki); assert.equal(genDenied.outcome, 'denied'); assert.deepEqual(genDenied.detail, { reason: 'NO_GRANT' });
+  await assert.rejects(() => reviseProposal(db, noGrantCtx, p6.id, { proposedValues: { next_step: '権限なし修正' } }), (e: any) => e?.status === 403 && e?.code === 'NO_GRANT');
+  const revDenied = await one("select actor_id, outcome, detail from rock.audit_event where action='ai_proposal.revise' and object_id=$1 and outcome='denied' order by id desc limit 1", [p6.id]);
+  assert.ok(revDenied); assert.equal(revDenied.actor_id, USER.aoki); assert.equal(revDenied.outcome, 'denied'); assert.deepEqual(revDenied.detail, { reason: 'NO_GRANT' });
+  assert.equal((await get(USER.aoki, '/proposals/' + p6.id)).status, 'open');
+  const stoppedGen = await rows("select detail from rock.audit_event where action='ai_proposal.generate' and outcome='denied' and detail->>'reason'='PROPOSALS_TENANT_DISABLED'");
+  assert.ok(stoppedGen.length >= 1, 'stopped generation denial is audited');
+  const stoppedRev = await rows("select detail from rock.audit_event where action='ai_proposal.revise' and outcome='denied' and detail->>'reason'='PROPOSALS_TENANT_DISABLED'");
+  assert.ok(stoppedRev.length >= 1, 'stopped revision denial is audited');
+  for (const a of [...stoppedGen, ...stoppedRev]) assert.deepEqual(Object.keys(a.detail), ['reason']);
+});
+
+test('F6: host-local purge CLI needs no admin session, refuses non-admin actors and is idempotent', async () => {
+  const d = await createDeal(USER.aoki, 'F6ローカルCLIパージ検証');
+  const dueId = await insertProposalRow({ target_id: d.id, status: 'rejected', decision_reason_code: 'HUMAN_REJECTED', expires_at: isoPlus(-10 * 86400000), retention_until: isoPlus(-86400000) });
+  // The local CLI must work while the tenant proposal control is off (a daily retention job cannot depend on an admin HTTP session).
+  const off = await call(USER.director, 'PUT', '/proposal-control', { enabled: false, reasonCode: 'F6_CLI_TEST' }); assert.equal(off.status, 200);
+  await assert.rejects(() => runProposalPurgeCli(['--tenant-id', TENANT, '--actor-id', USER.aoki], { ROCK_DB: DB }), /管理者/);
+  assert.equal((await one('select payload_purged_at from rock.ai_change_proposal where id=$1', [dueId])).payload_purged_at, null);
+  const result = await runProposalPurgeCli(['--tenant-id', TENANT, '--actor-id', USER.director], { ROCK_DB: DB });
+  assert.equal(result.tenantId, TENANT); assert.equal(result.actorId, USER.director); assert.ok(result.purged >= 1);
+  const purged = await one('select status, base_values, proposed_values, evidence, payload_purged_at from rock.ai_change_proposal where id=$1', [dueId]);
+  assert.equal(purged.status, 'rejected'); assert.ok(purged.payload_purged_at); assert.deepEqual([purged.base_values, purged.proposed_values, purged.evidence], [null, null, null]);
+  const audit = await one("select actor_id, outcome, detail from rock.audit_event where action='ai_proposal.purged' and object_id=$1 order by id desc limit 1", [dueId]);
+  assert.equal(audit.actor_id, USER.director); assert.equal(audit.detail.result, 'purged');
+  const again = await runProposalPurgeCli(['--tenant-id', TENANT, '--actor-id', USER.director], { ROCK_DB: DB });
+  assert.deepEqual(again, { tenantId: TENANT, actorId: USER.director, expired: 0, purged: 0 });
+  // pnpm forwards the separator itself when invoked as `pnpm --filter @rock/server proposals:purge -- --tenant-id ...`.
+  const withSeparator = await runProposalPurgeCli(['--', '--tenant-id', TENANT, '--actor-id', USER.director], { ROCK_DB: DB });
+  assert.deepEqual(withSeparator, { tenantId: TENANT, actorId: USER.director, expired: 0, purged: 0 });
+  const on = await call(USER.director, 'PUT', '/proposal-control', { enabled: true, reasonCode: 'F6_CLI_RESTORED' }); assert.equal(on.status, 200);
 });

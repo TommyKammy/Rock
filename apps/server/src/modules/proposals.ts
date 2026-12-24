@@ -156,7 +156,7 @@ export async function listDealProposals(db: Db, ctx: Ctx, dealId: string) {
   if (!isUuid(dealId)) throw new HttpError(404, '商談が見つかりません。');
   return db.read(async (q) => {
     const deal = (await q(
-      `select d.id, d.version from rock.deal d
+      `select d.id, d.version, d.next_step, d.next_step_due_date::text as next_step_due_date from rock.deal d
         where d.id = $3 and d.tenant_id = $1 and d.archived_at is null
           and d.owner_id in (select user_id from rock.visible_users($1, $2))`,
       [ctx.tenantId, ctx.userId, dealId],
@@ -169,7 +169,12 @@ export async function listDealProposals(db: Db, ctx: Ctx, dealId: string) {
         order by p.created_at desc, p.id desc limit 50`,
       [ctx.tenantId, ctx.userId, dealId],
     )).rows;
-    return { dealId, version: Number(deal.version), proposals: rows.map((r) => dto(r, nowMs)) };
+    return {
+      dealId, version: Number(deal.version),
+      // F2: current business values at read time. baseValues in each proposal is only the generation-time snapshot.
+      currentValues: { next_step: deal.next_step ?? '', next_step_due_date: deal.next_step_due_date ?? null },
+      proposals: rows.map((r) => dto(r, nowMs)),
+    };
   });
 }
 
@@ -209,10 +214,23 @@ async function openProposalsFor(q: Q, ctx: Ctx, dealId: string, nowMs: number): 
   return rows.map((r) => dto(r, nowMs));
 }
 
+const PROPOSAL_DENIAL_CODES = new Set(['NO_GRANT', 'PROPOSALS_TENANT_DISABLED']);
+
+/** F5: permission/stopped denials roll the business tx back, so record the fixed-code denial audit in its own tx. */
+async function auditProposalDenial<T>(db: Db, ctx: Ctx, meta: { action: string; objectType: string; objectId: string }, fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (e) {
+    const code = e instanceof HttpError ? e.code : undefined;
+    if (code && PROPOSAL_DENIAL_CODES.has(code)) await recordDenied(db, ctx, meta.action, meta.objectType, meta.objectId, { reason: code });
+    throw e;
+  }
+}
+
 export async function generateProposals(db: Db, ctx: Ctx, dealId: string, body: unknown) {
   if (!isUuid(dealId)) throw new HttpError(404, '商談が見つかりません。');
   const text = parseProposalText(body);
-  return db.write(async (q) => {
+  return auditProposalDenial(db, ctx, { action: 'ai_proposal.generate', objectType: 'deal', objectId: dealId }, () => db.write(async (q) => {
     const deal = await visibleDeal(q, ctx, dealId, { requireOpen: true });
     const dealDecision = check(ctx, 'Deal', 'update', { id: deal.id, version: Number(deal.version), tenant_id: ctx.tenantId });
     const canUpdateDeal = dealDecision.allow && dealDecision.fields.includes('next_step');
@@ -235,10 +253,25 @@ export async function generateProposals(db: Db, ctx: Ctx, dealId: string, body: 
 
     // Normalized text is used only in memory for rule extraction and its hash; it is never persisted.
     const normalizedText = normalizeText(text);
-    const candidates = generateRuleCandidates({
+    const generatedCandidates = generateRuleCandidates({
       deal: { id: deal.id, version: Number(deal.version), next_step: deal.next_step ?? '', next_step_due_date: deal.next_step_due_date ?? null },
       text: normalizedText, today, canUpdateDeal, canCreateTask,
     }).slice(0, PROPOSAL_MAX_PER_GENERATION);
+    // D5: do not propose a new task when the same user already has an unfinished task with the same title on this deal.
+    const candidates: typeof generatedCandidates = [];
+    for (const candidate of generatedCandidates) {
+      if (candidate.effectKind === 'task.create') {
+        const title = String(candidate.proposedValues.title ?? '');
+        const duplicate = await q(
+          `select 1 from rock.task t
+            where t.tenant_id = $1 and t.deal_id = $2 and t.assignee_id = $3 and t.title = $4
+              and t.status = 'open' and t.archived_at is null limit 1`,
+          [ctx.tenantId, dealId, ctx.userId, title],
+        );
+        if (duplicate.rowCount) continue;
+      }
+      candidates.push(candidate);
+    }
     const evidence = buildEvidence(text, Number(deal.version));
     const created: ProposalDto[] = []; const replaced: ProposalDto[] = []; const unchanged: ProposalDto[] = [];
 
@@ -286,7 +319,7 @@ export async function generateProposals(db: Db, ctx: Ctx, dealId: string, body: 
     }
     await recordAudit(q, ctx, { action: 'ai_proposal.generated', objectType: 'ai_proposal', objectId: dealId, detail: { fields: Array.from(new Set(candidates.flatMap((c) => c.fieldNames))), originKind: 'rule' } });
     return { result: { created, replaced, unchanged }, openProposals: await openProposalsFor(q, ctx, dealId, nowMs) };
-  });
+  }));
 }
 
 type Rejection = { ok: true; proposal: ProposalDto } | { ok: false; status: number; error: string; code: string };
@@ -317,7 +350,7 @@ export async function reviseProposal(db: Db, ctx: Ctx, id: string, body: unknown
   if (!isUuid(id)) throw new HttpError(404, '提案が見つかりません。');
   const b = only(body, ['proposedValues']);
   if (!b.proposedValues || typeof b.proposedValues !== 'object' || Array.isArray(b.proposedValues)) throw new HttpError(422, '修正する提案値を指定してください。', 'INVALID_VALUE');
-  return db.write(async (q) => {
+  return auditProposalDenial(db, ctx, { action: 'ai_proposal.revise', objectType: 'ai_proposal', objectId: id }, () => db.write(async (q) => {
     const parent = await lockOwnedProposal(q, ctx, id);
     const ctl = (await q('select enabled from rock.ai_proposal_control where tenant_id = $1', [ctx.tenantId])).rows[0];
     if (!ctl?.enabled) throw new HttpError(409, '提案機能はこのテナントでは停止中です。', 'PROPOSALS_TENANT_DISABLED');
@@ -343,8 +376,16 @@ export async function reviseProposal(db: Db, ctx: Ctx, id: string, body: unknown
     const normalized = validateProposalValues(parent.effect_kind, submitted, today);
     const normalizedKeys = Object.keys(normalized).sort();
     if (normalizedKeys.length !== parentKeys.length || normalizedKeys.some((k, i) => k !== parentKeys[i])) throw new HttpError(422, '修正できない提案項目が含まれています。', 'INVALID_VALUE');
-    const humanEditedFields = parentKeys.filter((f) => canonicalJson(normalized[f]) !== canonicalJson((parent.proposed_values ?? {})[f]));
-    if (humanEditedFields.length === 0) throw new HttpError(422, '変更された項目がありません。', 'NO_CHANGES');
+    // F4: no human revision field may equal the base value; otherwise applying it would write a no-op change.
+    const parentBase = parent.base_values && typeof parent.base_values === 'object' && !Array.isArray(parent.base_values) ? parent.base_values as Record<string, unknown> : {};
+    const equalToBase = parentKeys.filter((f) => Object.hasOwn(parentBase, f) && canonicalJson(normalized[f]) === canonicalJson(parentBase[f]));
+    if (equalToBase.length > 0) throw new HttpError(422, '基準値と同じ値は提案できません。変更しない項目は元の提案値のままにしてください。', 'INVALID_VALUE');
+    const parentProposed = parent.proposed_values && typeof parent.proposed_values === 'object' && !Array.isArray(parent.proposed_values) ? parent.proposed_values as Record<string, unknown> : {};
+    const changedNow = parentKeys.filter((f) => canonicalJson(normalized[f]) !== canonicalJson(parentProposed[f]));
+    if (changedNow.length === 0) throw new HttpError(422, '変更された項目がありません。', 'NO_CHANGES');
+    // F3: humanEditedFields is cumulative across the human-revision lineage, never only the immediate parent diff.
+    const previouslyEdited = new Set([...(parent.human_edited_fields ?? [])].map(String));
+    const humanEditedFields = [...(parent.field_names ?? [])].map(String).filter((f) => previouslyEdited.has(f) || changedNow.includes(f));
     const inheritedEvidence = { ...(parent.evidence ?? {}), inheritedFromProposalId: String(parent.id), originalEvidenceDigest: sha256Hex(canonicalJson(parent.evidence ?? {})), basis: 'original_proposal_evidence' };
     const superseded = (await q(
       `update rock.ai_change_proposal set status = 'superseded', decided_by = $3, decided_at = clock_timestamp(), updated_at = clock_timestamp()
@@ -364,7 +405,7 @@ export async function reviseProposal(db: Db, ctx: Ctx, id: string, body: unknown
       detail: { effectKind: parent.effect_kind, fields: parent.field_names, originKind: 'rule', result: 'revised', derivedFromId: String(parent.id), humanEditedFields },
     });
     return { ok: true, proposal: dto(inserted, nowMs), supersededProposalId: String(parent.id) };
-  });
+  }));
 }
 
 export async function purgeProposals(db: Db, ctx: Ctx): Promise<{ expired: number; purged: number }> {

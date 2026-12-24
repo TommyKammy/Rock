@@ -21,7 +21,8 @@ type ProposalAvailability = {
   available: boolean; tenantEnabled: boolean; stage: 'preview-only';
   maxProposalsPerGeneration: number; dailyGenerationLimit: number;
 };
-type ProposalListResponse = { dealId: string; version: number; proposals: ProposalDto[] };
+type CurrentDealValues = { next_step: string; next_step_due_date: string | null };
+type ProposalListResponse = { dealId: string; version: number; currentValues: CurrentDealValues; proposals: ProposalDto[] };
 type ProposalGenerationResponse = { result: { created: ProposalDto[]; replaced: ProposalDto[]; unchanged: ProposalDto[] }; openProposals: ProposalDto[] };
 type ProposalRejectResponse = { proposal: ProposalDto };
 type ProposalRevisionResponse = { proposal: ProposalDto; supersededProposalId: string };
@@ -109,7 +110,7 @@ function generationNotice(result: ProposalGenerationResponse['result'] | undefin
  * Loads availability once and renders nothing at all unless the server reports available=true.
  * Keeping the workspace in a child means an unavailable feature never fetches or renders proposals.
  */
-export function ProposalPanel({ dealId }: { dealId: string }) {
+export function ProposalPanel({ dealId, dealVersion }: { dealId: string; dealVersion: number }) {
   const [availability, setAvailability] = useState<ProposalAvailability | null>(null);
   useEffect(() => {
     const ac = new AbortController();
@@ -120,10 +121,10 @@ export function ProposalPanel({ dealId }: { dealId: string }) {
     return () => ac.abort();
   }, [dealId]);
   if (availability?.available !== true) return null;
-  return <ProposalWorkspace dealId={dealId} availability={availability} />;
+  return <ProposalWorkspace dealId={dealId} dealVersion={dealVersion} availability={availability} />;
 }
 
-function ProposalWorkspace({ dealId, availability }: { dealId: string; availability: ProposalAvailability }) {
+function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: string; dealVersion: number; availability: ProposalAvailability }) {
   const titleId = useId();
   const tenantEnabled = availability.tenantEnabled;
   const [text, setText] = useState('');
@@ -137,6 +138,7 @@ function ProposalWorkspace({ dealId, availability }: { dealId: string; availabil
   const [proposalErrors, setProposalErrors] = useState<Record<string, string>>({});
   const seq = useRef(0);
   const alive = useRef(true);
+  const seenDealVersion = useRef(dealVersion);
 
   useEffect(() => {
     alive.current = true;
@@ -161,6 +163,13 @@ function ProposalWorkspace({ dealId, availability }: { dealId: string; availabil
     setList(null); setListError(''); setEditingId(null); setProposalErrors({}); setNotice(''); setInputError(''); setText('');
     void loadProposals();
   }, [loadProposals]);
+
+  useEffect(() => {
+    // F2: when the deal is updated (for example by the old assistant during stage 1), refresh currentValues without clearing the draft.
+    if (seenDealVersion.current === dealVersion) return;
+    seenDealVersion.current = dealVersion;
+    void loadProposals(true);
+  }, [dealVersion, loadProposals]);
 
   const busy = pending !== null;
   const overLimit = text.length > MAX_INPUT_LENGTH;
@@ -283,11 +292,12 @@ function ProposalWorkspace({ dealId, availability }: { dealId: string; availabil
           value={text}
           onChange={handleTextChange}
           maxLength={MAX_INPUT_LENGTH}
-          placeholder={'例：次回: 来週火曜に見積書を送付する\nタスク: 来週火曜に電話で見積の前提を確認する'}
+          placeholder={'例：次回: 見積書を送付する\n次の一手期限: 2027-01-15\nタスク[電話]: 見積の前提を確認する 【至急】'}
           minHeight="88px"
           className="mt-2"
           disabled={!tenantEnabled || busy}
         />
+        <p className="mt-1 text-[11px] leading-4 text-fu-muted">タスクは「タスク[電話]: …」のように種別を明示します（電話・会議・メール・ToDo）。優先度は「【至急】」または「優先度:高」と書いたときだけ高になります。日付は年付きの日付か「今日・明日」等の明示だけで解釈します。</p>
         {overLimit && <p className="mt-1 text-xs leading-5 text-fu-negative-text">5,000文字を超えているため作成できません。テキストを減らしてください（現在 {text.length.toLocaleString('ja-JP')} 文字）。</p>}
         <div className="mt-2 flex flex-wrap items-center gap-2">
           <Button type="button" size="sm" variant="primary" disabled={!canSubmitText} onClick={() => void submitText('create')}>
@@ -328,6 +338,7 @@ function ProposalWorkspace({ dealId, availability }: { dealId: string; availabil
               <ProposalCard
                 key={p.id}
                 proposal={p}
+                currentValues={list.currentValues}
                 tenantEnabled={tenantEnabled}
                 pending={pending}
                 editing={editingId === p.id}
@@ -347,6 +358,7 @@ function ProposalWorkspace({ dealId, availability }: { dealId: string; availabil
 
 type ProposalCardProps = {
   proposal: ProposalDto;
+  currentValues: CurrentDealValues;
   tenantEnabled: boolean;
   pending: Pending | null;
   editing: boolean;
@@ -357,7 +369,7 @@ type ProposalCardProps = {
   onRevise: (id: string, proposedValues: Record<string, unknown>) => void;
 };
 
-function ProposalCard({ proposal: p, tenantEnabled, pending, editing, error, onReject, onStartEdit, onCancelEdit, onRevise }: ProposalCardProps) {
+function ProposalCard({ proposal: p, currentValues, tenantEnabled, pending, editing, error, onReject, onStartEdit, onCancelEdit, onRevise }: ProposalCardProps) {
   const busy = pending !== null;
   const rejecting = pending?.kind === 'reject' && pending.id === p.id;
   const revising = pending?.kind === 'revise' && pending.id === p.id;
@@ -398,7 +410,7 @@ function ProposalCard({ proposal: p, tenantEnabled, pending, editing, error, onR
       )}
 
       {purged && (
-        <p className="mt-2 rounded-fu-md bg-fu-sunken px-3 py-2 text-xs leading-5 text-fu-muted">パージ済み：保持期限により、この提案の現在値・提案値・理由は表示できません。</p>
+        <p className="mt-2 rounded-fu-md bg-fu-sunken px-3 py-2 text-xs leading-5 text-fu-muted">パージ済み：保持期限により、この提案の生成時の値・提案値・理由は表示できません。</p>
       )}
 
       {isRevision && (
@@ -421,29 +433,34 @@ function ProposalCard({ proposal: p, tenantEnabled, pending, editing, error, onR
 
       {!purged && (
         hasValues ? (
-          <div className="mt-2 overflow-x-auto rounded-fu-md border border-fu-line">
-            <table className="w-full table-fixed border-collapse text-left text-xs">
-              <caption className="sr-only">{effect.label}の現在値と提案値</caption>
-              <thead className="bg-fu-sunken text-fu-muted">
-                <tr>
-                  <th scope="col" className="w-[26%] px-3 py-2 font-medium">項目</th>
-                  <th scope="col" className="px-3 py-2 font-medium">現在値</th>
-                  <th scope="col" className="px-3 py-2 font-medium">{isRevision ? '提案値（修正後保存値）' : '提案値'}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {p.fieldNames.map((field) => (
-                  <tr key={field} className="border-t border-fu-line align-top">
-                    <th scope="row" className="break-words px-3 py-2 font-medium text-fu-body">{fieldLabel(field)}</th>
-                    <td className={cn('break-words whitespace-pre-wrap px-3 py-2', p.baseValues?.[field] === undefined || p.baseValues?.[field] === null || p.baseValues?.[field] === '' ? 'text-fu-muted' : 'text-fu-body')}>{displayValue(field, p.baseValues?.[field])}</td>
-                    <td className="break-words whitespace-pre-wrap px-3 py-2 font-medium text-fu-ink">{displayValue(field, p.proposedValues?.[field])}</td>
+          <>
+            <div className="mt-2 overflow-x-auto rounded-fu-md border border-fu-line">
+              <table className="w-full min-w-[430px] table-fixed border-collapse text-left text-xs">
+                <caption className="sr-only">{effect.label}の現在値・生成時の値・提案値</caption>
+                <thead className="bg-fu-sunken text-fu-muted">
+                  <tr>
+                    <th scope="col" className="w-[22%] px-2.5 py-2 font-medium">項目</th>
+                    <th scope="col" className="px-2.5 py-2 font-medium">現在値</th>
+                    <th scope="col" className="px-2.5 py-2 font-medium">生成時の値</th>
+                    <th scope="col" className="px-2.5 py-2 font-medium">{isRevision ? '提案値（修正後保存値）' : '提案値'}</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody>
+                  {p.fieldNames.map((field) => (
+                    <tr key={field} className="border-t border-fu-line align-top">
+                      <th scope="row" className="break-words px-2.5 py-2 font-medium text-fu-body">{fieldLabel(field)}</th>
+                      <td className="break-words whitespace-pre-wrap px-2.5 py-2 text-fu-body">{p.effectKind === 'task.create' ? '（新規タスク）' : displayValue(field, field === 'next_step' ? currentValues.next_step : currentValues.next_step_due_date)}</td>
+                      <td className={cn('break-words whitespace-pre-wrap px-2.5 py-2', p.baseValues?.[field] === undefined || p.baseValues?.[field] === null || p.baseValues?.[field] === '' ? 'text-fu-muted' : 'text-fu-body')}>{p.effectKind === 'task.create' ? '（新規タスク）' : displayValue(field, p.baseValues?.[field])}</td>
+                      <td className="break-words whitespace-pre-wrap px-2.5 py-2 font-medium text-fu-ink">{displayValue(field, p.proposedValues?.[field])}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <p className="mt-1 text-[11px] leading-4 text-fu-muted">現在値はこの一覧を読み込んだ時点の商談の値、生成時の値は提案を作成した時点の基準値です。</p>
+          </>
         ) : (
-          <p className="mt-2 rounded-fu-md bg-fu-sunken px-3 py-2 text-xs leading-5 text-fu-muted">現在値と提案値は表示できません。</p>
+          <p className="mt-2 rounded-fu-md bg-fu-sunken px-3 py-2 text-xs leading-5 text-fu-muted">生成時の値と提案値は表示できません。</p>
         )
       )}
 

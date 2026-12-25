@@ -68,10 +68,10 @@ test('stage 1 flag, availability and admin tenant-control API are default-off an
   assert.equal((await call(null, 'GET', '/proposals/availability')).status, 401);
   assert.equal((await call(USER.aoki, 'GET', '/deals/' + dummy + '/proposals')).status, 404);
   assert.equal((await call(USER.aoki, 'GET', '/proposal-control')).status, 404);
-  assert.deepEqual(await get(USER.aoki, '/proposals/availability'), { available: false, tenantEnabled: false, stage: 'preview-only', maxProposalsPerGeneration: 2, dailyGenerationLimit: 50 });
+  assert.deepEqual(await get(USER.aoki, '/proposals/availability'), { available: false, tenantEnabled: false, syntheticDeclarationValid: true, stage: 'preview-only', maxProposalsPerGeneration: 2, dailyGenerationLimit: 50 });
   process.env[FLAG] = 'true';
   const avail = await get(USER.aoki, '/proposals/availability');
-  assert.deepEqual(avail, { available: true, tenantEnabled: false, stage: 'preview-only', maxProposalsPerGeneration: 2, dailyGenerationLimit: 50 });
+  assert.deepEqual(avail, { available: true, tenantEnabled: false, syntheticDeclarationValid: true, stage: 'preview-only', maxProposalsPerGeneration: 2, dailyGenerationLimit: 50 });
   const deal = await createDeal(USER.aoki, '制御既定OFF検証');
   const denied = await call(USER.aoki, 'POST', '/deals/' + deal.id + '/proposals', { text: '次回: 電話する' });
   assert.equal(denied.status, 409); assert.equal(denied.body.code, 'PROPOSALS_TENANT_DISABLED');
@@ -486,6 +486,51 @@ test('rule v3 (D31/D25/N13): first date candidate stops the search, explicit due
   assert.equal(pendingSpacing.length, 0, 'NFKC and whitespace collapse apply to pending next steps');
 });
 
+test('rule v3 supplement (D39/R1-R5/R11-R12): separated years, relative-day names, unconverted forms, specific due precedence and hyphen boundaries', () => {
+  const base = { id: 'deal-v3-supplement', version: 1, next_step: '現在の次の一手', next_step_due_date: null };
+  const gen = (text: string, extra: Record<string, unknown> = {}) => generateRuleCandidates({ deal: base, text, today: '2026-12-25', canUpdateDeal: true, canCreateTask: true, ...extra });
+  // R1/D39: a year expression separated from month/day stops as unconverted instead of becoming next year's date.
+  for (const text of [
+    '期限: 2026年(令和8年)3月1日', '期限: 令和8年(2026年)3月1日', '期限: 2026年の1月20日',
+    '期限: 来年の12月28日', '期限: 昨年の12月28日', '期限: 来年度の12月28日', '期限: 本年の1月20日',
+  ]) assert.equal(gen(text).length, 0, text + ' must not produce a due date');
+  // D39: specific labels win over generic 期限:. Generic 期限: is considered only without a specific label line and without a task line.
+  assert.deepEqual(gen('期限: 2027-03-31（契約）\n次の一手期限: 2027-01-15')[0].proposedValues, { next_step_due_date: '2027-01-15' });
+  assert.deepEqual(gen('期限: 未定\n次の一手期限: 2027-01-15')[0].proposedValues, { next_step_due_date: '2027-01-15' });
+  assert.equal(gen('次の一手期限: 未定\n期限: 2027-01-15').length, 0, 'a specific line with no adoptable date stops');
+  assert.deepEqual(gen('次の一手期限: 2027-01-15\n期限: 2027-03-31（契約）')[0].proposedValues, { next_step_due_date: '2027-01-15' });
+  assert.deepEqual(gen('見積書を送付する\n期限: 2027-01-20')[0].proposedValues, { next_step_due_date: '2027-01-20' });
+  const taskWithGeneric = gen('タスク[電話]: 見積の確認\n期限: 2027-01-20');
+  assert.equal(taskWithGeneric.length, 1); assert.equal(taskWithGeneric[0].effectKind, 'task.create'); assert.equal('due_date' in taskWithGeneric[0].proposedValues, false);
+  const bothLabels = gen('タスク[電話]: 見積の確認\n次の一手期限: 2027-01-15\n期限: 2027-03-31（契約）');
+  assert.equal(bothLabels.length, 2); assert.deepEqual(bothLabels[0].proposedValues, { next_step_due_date: '2027-01-15' });
+  // R3: relative day words inside personal names are not dates.
+  const nameTask = gen('タスク: 明日香さんに連絡', { canUpdateDeal: false })[0];
+  assert.deepEqual(nameTask.proposedValues, { title: '明日香さんに連絡', kind: 'todo', priority: 'normal' });
+  assert.equal('due_date' in nameTask.proposedValues, false);
+  assert.equal('due_date' in gen('タスク: 今日子さんに連絡', { canUpdateDeal: false })[0].proposedValues, false);
+  const todayTask = gen('タスク: 今日中に連絡', { canUpdateDeal: false })[0];
+  assert.equal(todayTask.proposedValues.due_date, '2026-12-25'); assert.equal(todayTask.proposedValues.title, '今日中に連絡');
+  // R4: unconverted month/day forms still stop later date candidates.
+  assert.equal(gen('期限: 1/20、延長時は2027-02-28').length, 0);
+  assert.equal(gen('期限: 1月20、延長時は2027-02-28').length, 0);
+  // R5: a next-step line over 500 characters is not a due-date source either.
+  assert.equal(gen('次回: 2027-01-20' + 'あ'.repeat(500)).length, 0);
+  // R11: hyphen delimiters require whitespace on both sides.
+  assert.equal(gen('TODO-リスト').length, 0); assert.equal(gen('task-force: 何か').length, 0);
+  assert.deepEqual(gen('TODO - 電話する')[0].proposedValues, { next_step: '電話する' });
+  assert.deepEqual(gen('タスク - 確認する', { canUpdateDeal: false })[0].proposedValues, { title: '確認する', kind: 'todo', priority: 'normal' });
+  // R12: weekday variants are part of the date token; compound labels are not task due dates; next-step equality is normalized.
+  const weekdayRemoved = gen('タスク: 確認 2027-01-20(水・祝)', { canUpdateDeal: false })[0];
+  assert.deepEqual(weekdayRemoved.proposedValues, { title: '確認', kind: 'todo', priority: 'normal', due_date: '2027-01-20' });
+  const weekdayKept = gen('タスク: 2027-01-20(水曜日)の会議', { canUpdateDeal: false })[0];
+  assert.deepEqual(weekdayKept.proposedValues, { title: '2027-01-20(水曜日)の会議', kind: 'todo', priority: 'normal' });
+  const compoundTask = gen('タスク: 見積有効期限:2027-01-20', { canUpdateDeal: false })[0];
+  assert.deepEqual(compoundTask.proposedValues, { title: '見積有効期限:2027-01-20', kind: 'todo', priority: 'normal' });
+  const normalizedNext = generateRuleCandidates({ deal: { ...base, next_step: '既存　案' }, text: '次回: 既存 案', today: '2026-12-25', canUpdateDeal: true, canCreateTask: false });
+  assert.equal(normalizedNext.length, 0, 'NFKC and whitespace collapse make the same next step a no-op');
+});
+
 test('F7/D5/N10: human revisions need explicit confirmation, replacement audits fields, saved-open/NFKC tasks dedupe, and generated audit targets the deal', async () => {
   process.env[FLAG] = 'true';
   const on = await call(USER.director, 'PUT', '/proposal-control', { enabled: true, reasonCode: 'WP2_F7_TEST' }); assert.equal(on.status, 200);
@@ -504,6 +549,7 @@ test('F7/D5/N10: human revisions need explicit confirmation, replacement audits 
   const proposalCountBefore = await countProposals(); const generatedBefore = await generatedCount();
   const blocked = await call(USER.aoki, 'POST', '/deals/' + deal.id + '/proposals', { text: textA });
   assert.equal(blocked.status, 409, blocked.text); assert.equal(blocked.body.code, 'HUMAN_REVISION_EXISTS');
+  assert.deepEqual(blocked.body.details, { conflictingRevisionIds: [child1.id] }, 'R7: the conflict response names only the revision that must be confirmed');
   assert.equal(await countProposals(), proposalCountBefore, 'conflict changes no proposal row');
   assert.equal(await generatedCount(), generatedBefore, 'conflict consumes no daily generation count');
   assert.equal((await get(USER.aoki, '/proposals/' + child1.id)).status, 'open');
@@ -516,6 +562,7 @@ test('F7/D5/N10: human revisions need explicit confirmation, replacement audits 
   assert.equal(r2.status, 201, r2.text); const child2 = r2.body.proposal;
   const stale = await call(USER.aoki, 'POST', '/deals/' + deal.id + '/proposals', { text: textA, replaceRevisionIds: [child1.id] });
   assert.equal(stale.status, 409, stale.text); assert.equal(stale.body.code, 'HUMAN_REVISION_EXISTS');
+  assert.deepEqual(stale.body.details, { conflictingRevisionIds: [child2.id] });
   assert.equal((await get(USER.aoki, '/proposals/' + child2.id)).status, 'open');
 
   const confirmed = await call(USER.aoki, 'POST', '/deals/' + deal.id + '/proposals', { text: textA, replaceRevisionIds: [child2.id] });
@@ -540,6 +587,24 @@ test('F7/D5/N10: human revisions need explicit confirmation, replacement audits 
   await db.write((q) => q('insert into rock.task (tenant_id, title, assignee_id, created_by, deal_id) values ($1,$2,$3,$3,$4)', [TENANT, '見積書（案）送付', USER.aoki, dn.id]));
   const normalizedDup = await call(USER.aoki, 'POST', '/deals/' + dn.id + '/proposals', { text: 'タスク[電話]: 見積書(案)送付' });
   assert.equal(normalizedDup.status, 201, normalizedDup.text); assert.equal(normalizedDup.body.result.created.length, 0);
+
+  // R7/R14: both effect kinds conflict independently; the 409 details list only missing IDs; uppercase UUIDs are normalized.
+  const dm = await createDeal(USER.aoki, 'F7複数種別・UUID正規化検証');
+  const textM = '次回: F7両種別の次の一手\nタスク[電話]: F7両種別のタスク';
+  const gm = await call(USER.aoki, 'POST', '/deals/' + dm.id + '/proposals', { text: textM }); assert.equal(gm.status, 201, gm.text);
+  const pmDeal = gm.body.result.created.find((p: any) => p.effectKind === 'deal.update'); const pmTask = gm.body.result.created.find((p: any) => p.effectKind === 'task.create');
+  assert.ok(pmDeal && pmTask);
+  const rmDeal = await call(USER.aoki, 'POST', '/proposals/' + pmDeal.id + '/revision', { proposedValues: { next_step: '人間修正した両種別の次の一手' } }); assert.equal(rmDeal.status, 201, rmDeal.text); const childDeal = rmDeal.body.proposal;
+  const rmTask = await call(USER.aoki, 'POST', '/proposals/' + pmTask.id + '/revision', { proposedValues: { title: '人間修正した両種別のタスク', kind: pmTask.proposedValues.kind, priority: pmTask.proposedValues.priority } }); assert.equal(rmTask.status, 201, rmTask.text); const childTask = rmTask.body.proposal;
+  const conflictBoth = await call(USER.aoki, 'POST', '/deals/' + dm.id + '/proposals', { text: textM }); assert.equal(conflictBoth.status, 409, conflictBoth.text);
+  assert.deepEqual([...conflictBoth.body.details.conflictingRevisionIds].sort(), [childDeal.id, childTask.id].sort());
+  const partial = await call(USER.aoki, 'POST', '/deals/' + dm.id + '/proposals', { text: textM, replaceRevisionIds: [childDeal.id] });
+  assert.equal(partial.status, 409, partial.text); assert.deepEqual(partial.body.details, { conflictingRevisionIds: [childTask.id] }, 'only the still-unconfirmed revision is reported');
+  assert.equal((await get(USER.aoki, '/proposals/' + childDeal.id)).status, 'open');
+  const both = await call(USER.aoki, 'POST', '/deals/' + dm.id + '/proposals', { text: textM, replaceRevisionIds: [childDeal.id.toUpperCase(), childTask.id] });
+  assert.equal(both.status, 201, both.text); assert.equal(both.body.result.created.length, 2); assert.equal(both.body.result.replaced.length, 2);
+  const taskReplAudit = await one("select detail from rock.audit_event where action='ai_proposal.rejected' and object_id=$1 order by id desc limit 1", [childTask.id]);
+  assert.deepEqual(taskReplAudit.detail.humanEditedFields, ['title']);
 });
 
 test('N11: generation and revision require a valid synthetic-only declaration on every request; reads, reject and purge continue', async () => {
@@ -563,6 +628,7 @@ test('N11: generation and revision require a valid synthetic-only declaration on
       const deniedRev = await call(USER.aoki, 'POST', '/proposals/' + open.id + '/revision', { proposedValues: { next_step: '宣言なし修正 SECRET-BODY-MARKER' } });
       assert.equal(deniedRev.status, 403, label + ' ' + deniedRev.text); assert.equal(deniedRev.body.code, 'SYNTHETIC_ONLY_REQUIRED');
       const list = await call(USER.aoki, 'GET', '/deals/' + deal.id + '/proposals'); assert.equal(list.status, 200, label + ' reads continue');
+      const av = await call(USER.aoki, 'GET', '/proposals/availability'); assert.equal(av.status, 200); assert.equal(av.body.syntheticDeclarationValid, false, label + ' is reflected in availability (R8)');
     }
     const deniedAudits = await rows("select detail from rock.audit_event where action='ai_proposal.generate' and outcome='denied' and detail->>'reason'='SYNTHETIC_ONLY_REQUIRED'");
     assert.ok(deniedAudits.length >= patches.length);
@@ -574,6 +640,7 @@ test('N11: generation and revision require a valid synthetic-only declaration on
     const purge = await call(USER.director, 'POST', '/proposals/purge', { confirm: true }); assert.equal(purge.status, 200, purge.text);
 
     enableSyntheticTestPolicy();
+    const avRestored = await call(USER.aoki, 'GET', '/proposals/availability'); assert.equal(avRestored.status, 200); assert.equal(avRestored.body.syntheticDeclarationValid, true);
     const after = await call(USER.aoki, 'POST', '/deals/' + deal.id + '/proposals', { text: '次回: 宣言回復後の提案' }); assert.equal(after.status, 201, after.text);
     assert.equal(after.body.result.created.length, 1);
   } finally {

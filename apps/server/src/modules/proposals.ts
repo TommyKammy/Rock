@@ -109,7 +109,9 @@ async function expireProposal(q: Q, ctx: Ctx, row: Record<string, any>): Promise
 
 export async function availability(db: Db, ctx: Ctx) {
   const available = p03ProposalsEnabled();
-  const base = { available, tenantEnabled: false, stage: 'preview-only' as const, maxProposalsPerGeneration: PROPOSAL_MAX_PER_GENERATION, dailyGenerationLimit: PROPOSAL_DAILY_GENERATION_LIMIT };
+  // R8/N11: let the UI know whether the synthetic-only declaration is currently valid, without exposing its contents.
+  const syntheticDeclarationValid = resolveDataPolicy(process.env, new Date()).effectiveMode === 'synthetic-only';
+  const base = { available, tenantEnabled: false, syntheticDeclarationValid, stage: 'preview-only' as const, maxProposalsPerGeneration: PROPOSAL_MAX_PER_GENERATION, dailyGenerationLimit: PROPOSAL_DAILY_GENERATION_LIMIT };
   if (!available) return base;
   const row = await db.read((q) => q('select enabled from rock.ai_proposal_control where tenant_id = $1', [ctx.tenantId]));
   return { ...base, tenantEnabled: row.rows[0]?.enabled === true };
@@ -199,8 +201,10 @@ export function parseProposalText(body: unknown): { text: string; replaceRevisio
     if (!Array.isArray(b.replaceRevisionIds) || b.replaceRevisionIds.length > 2) throw new HttpError(422, '置き換える人間修正版の指定が正しくありません。', 'INVALID_VALUE');
     for (const id of b.replaceRevisionIds) {
       if (typeof id !== 'string' || !isUuid(id)) throw new HttpError(422, '置き換える人間修正版の指定が正しくありません。', 'INVALID_VALUE');
-      if (replaceRevisionIds.includes(id)) throw new HttpError(422, '置き換える人間修正版の指定が重複しています。', 'INVALID_VALUE');
-      replaceRevisionIds.push(id);
+      // R14: UUIDs are stored lowercase; normalize before duplicate checks and comparisons so uppercase input still matches.
+      const normalizedId = id.toLowerCase();
+      if (replaceRevisionIds.includes(normalizedId)) throw new HttpError(422, '置き換える人間修正版の指定が重複しています。', 'INVALID_VALUE');
+      replaceRevisionIds.push(normalizedId);
     }
   }
   return { text, replaceRevisionIds };
@@ -336,7 +340,7 @@ export async function generateProposals(db: Db, ctx: Ctx, dealId: string, body: 
         prepared.push({ candidate, proposedValues, fieldNames, baseValues, draft, existingRow, previous });
       }
       if (revisionConflicts.length > 0) {
-        throw new HttpError(409, '人間修正版があります。内容を確認してから、置き換える修正版を指定して再生成してください。', 'HUMAN_REVISION_EXISTS');
+        throw new HttpError(409, '人間修正版があります。内容を確認してから、置き換える修正版を指定して再生成してください。', 'HUMAN_REVISION_EXISTS', { conflictingRevisionIds: revisionConflicts });
       }
 
       for (const item of prepared) {
@@ -541,7 +545,7 @@ function proposalRoute(fn: (c: Context<AppEnv>) => Promise<Response>) {
   return async (c: Context<AppEnv>) => {
     try { return await fn(c); } catch (e) {
       if (e instanceof HttpError) {
-        const body: Record<string, unknown> = { error: e.message }; if (e.code) body.code = e.code;
+        const body: Record<string, unknown> = { error: e.message }; if (e.code) body.code = e.code; if (e.details) body.details = e.details;
         return c.json(body, e.status as any);
       }
       throw e;

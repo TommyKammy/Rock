@@ -6,7 +6,9 @@ export type Ctx = { tenantId: string; userId: string; name?: string; roleId?: st
 export class HttpError extends Error {
   status: number;
   code?: string;
-  constructor(status: number, message: string, code?: string) { super(message); this.status = status; this.code = code; }
+  /** Optional machine-readable details for structured error responses (e.g. conflicting human revision IDs). Never put proposal values or pasted text here. */
+  details?: Record<string, unknown>;
+  constructor(status: number, message: string, code?: string, details?: Record<string, unknown>) { super(message); this.status = status; this.code = code; this.details = details; }
 }
 export const STALL_DAYS = 14;
 export const OPEN = `('contact', 'discovery', 'proposal', 'negotiation')`;

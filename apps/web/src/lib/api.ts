@@ -32,8 +32,8 @@ export const currentUser = () => sessionStorage.getItem(KEY);
 export const switchUser = (id: string | null) => { if (id) sessionStorage.setItem(KEY, id); else sessionStorage.removeItem(KEY); };
 
 export class ApiError extends Error {
-  status: number; code?: string;
-  constructor(status: number, message: string, code?: string) { super(message); this.status = status; this.code = code; }
+  status: number; code?: string; details?: Record<string, unknown>;
+  constructor(status: number, message: string, code?: string, details?: Record<string, unknown>) { super(message); this.status = status; this.code = code; this.details = details; }
 }
 
 export async function api<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
@@ -50,7 +50,7 @@ export async function api<T>(method: string, path: string, body?: unknown, signa
     if ((e as Error).name === 'AbortError' || signal?.aborted) throw e;
     throw new ApiError(r.status, 'サーバーの応答を読み取れません。');
   }
-  if (!r.ok) throw new ApiError(r.status, typeof data?.error === 'string' ? data.error : 'サーバーの応答を読み取れません。', typeof data?.code === 'string' ? data.code : undefined);
+  if (!r.ok) throw new ApiError(r.status, typeof data?.error === 'string' ? data.error : 'サーバーの応答を読み取れません。', typeof data?.code === 'string' ? data.code : undefined, data?.details && typeof data.details === 'object' && !Array.isArray(data.details) ? data.details : undefined);
   return data as T;
 }
 

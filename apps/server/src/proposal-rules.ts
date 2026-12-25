@@ -34,7 +34,7 @@ export const PROPOSAL_RULE_REASONS: Record<string, string> = {
   next_step_due_date_v2: '「次の一手」の行、または「次の一手期限:」「次回期限:」の行から定型ルールで日付を抽出しました。',
   task_line_v2: '「タスク[種別]:」行から、明示された種別・優先度と期限の日付だけを使って定型ルールでタスク案を抽出しました。',
   next_step_line_v3: '「次の一手」の行から定型ルールで抽出しました（500文字を超える場合は提案しません）。',
-  next_step_due_date_v3: '明示期限行（「次の一手期限:」「次回期限:」「期限:」）を優先し、なければ「次の一手」の行だけから、最初の日付候補を定型ルールで日付として採用しました。',
+  next_step_due_date_v3: '明示期限行を優先し（「次の一手期限:」「次回期限:」、固有ラベルもタスク行もない場合だけ「期限:」）、なければ「次の一手」の行だけから、最初の日付候補を定型ルールで日付として採用しました。',
   task_line_v3: '「タスク[種別]:」行から、明示された種別・優先度と、独立した日付・明示期限の表記だけを使って定型ルールでタスク案を抽出しました。',
 };
 
@@ -71,7 +71,11 @@ function validDate(y: number, m: number, d: number): string | null {
 
 type DateCandidate = { date: string | null; index: number; end: number; raw: string; followedByNo: boolean };
 
-/** Rule v3: extract every date-like token on one line in textual order. Invalid/unconvertible tokens stay as candidates with date=null. */
+/** D39: a year expression separated from a month/day token (e.g. "来年の12月28日", "2026年(令和8年)3月1日") must not be reinterpreted as a yearless date. */
+const YEAR_PREFIX_RE = /(?:\d{1,4}|元|[〇零一二三四五六七八九十]{1,3}|再来|一昨|昨|去|今|来|翌|前|本|当|明)年度?\s*(?:[（(][^（）()]{0,20}[）)])?\s*の?\s*$/u;
+const WEEKDAY_RE_SRC = '(?:\\s*[（(][月火水木金土日](?:曜日?)?(?:[・,，、](?:[月火水木金土日](?:曜日?)?|祝日?))*[）)])?';
+
+/** Rule v3 (D31/D39): extract every date-like token on one line in textual order. Invalid/unconvertible tokens stay as candidates with date=null. */
 function extractLineDateCandidates(line: string, today: string): DateCandidate[] {
   const todayDate = new Date(today + 'T00:00:00Z');
   const found: Array<{ index: number; end: number; raw: string; date: string | null }> = [];
@@ -83,25 +87,35 @@ function extractLineDateCandidates(line: string, today: string): DateCandidate[]
       found.push({ index, end, raw: m[0], date: resolve(m) });
     }
   };
+  const weekday = WEEKDAY_RE_SRC;
   // 1. Western year with exactly four digits (valid or invalid calendar date). Optional weekday belongs to the token.
-  add(/(?<!\d)(\d{4})\s*[\/\-年.]\s*(\d{1,2})\s*[\/\-月.]\s*(\d{1,2})日?(?:\s*[（(][月火水木金土日][）)])?/gu, (m) => validDate(Number(m[1]), Number(m[2]), Number(m[3])));
+  add(new RegExp('(?<!\\d)(\\d{4})\\s*[\\/\\-年.]\\s*(\\d{1,2})\\s*[\\/\\-月.]\\s*(\\d{1,2})日?' + weekday, 'gu'), (m) => validDate(Number(m[1]), Number(m[2]), Number(m[3])));
   // 2. Japanese era years are recognized as date-like tokens but never converted.
-  add(/(?:令和|平成|昭和|大正|明治)\s*(?:元|\d{1,2}|[〇零一二三四五六七八九十百]{1,3})\s*[年./\-]\s*\d{1,2}\s*[月./\-]\s*\d{1,2}日?(?:\s*[（(][月火水木金土日][）)])?/gu, () => null);
-  add(/(?<![A-Za-z])(?:R|H|S|T|M)\s*(?:元|\d{1,2})\s*[年./\-]\s*\d{1,2}\s*[月./\-]\s*\d{1,2}日?(?:\s*[（(][月火水木金土日][）)])?/gu, () => null);
-  // 3. Relative-year month/day expressions are not converted.
-  add(/(?:昨年|去年|今年|来年|翌年|前年)\s*\d{1,2}\s*月\s*\d{1,2}\s*日(?:\s*[（(][月火水木金土日][）)])?/gu, () => null);
+  add(new RegExp('(?:令和|平成|昭和|大正|明治)\\s*(?:元|\\d{1,2}|[〇零一二三四五六七八九十百]{1,3})\\s*[年./\\-]\\s*\\d{1,2}\\s*[月./\\-]\\s*\\d{1,2}日?' + weekday, 'gu'), () => null);
+  add(new RegExp('(?<![A-Za-z])(?:R|H|S|T|M)\\s*(?:元|\\d{1,2})\\s*[年./\\-]\\s*\\d{1,2}\\s*[月./\\-]\\s*\\d{1,2}日?' + weekday, 'gu'), () => null);
+  // 3. Relative-year month/day expressions (with or without の, and with a parenthesized Western year) are not converted.
+  add(new RegExp('(?:再来|一昨|昨|去|今|来|翌|前|本|当|明)年度?\\s*(?:[（(][^（）()]{0,20}[）)])?\\s*の?\\s*\\d{1,2}\\s*月\\s*\\d{1,2}\\s*日' + weekday, 'gu'), () => null);
   // 4. One-to-three-digit year-like values are not converted (e.g. 26年3月1日, 27/1/20). They still stop later candidates.
-  add(/(?<!\d)(\d{1,3})\s*[\/\-年.]\s*(\d{1,2})\s*[\/\-月.]\s*(\d{1,2})日?(?:\s*[（(][月火水木金土日][）)])?/gu, () => null);
-  // 5. Yearless Japanese month/day (with the established >31-day rollover convention).
-  add(/(?<!\d)(\d{1,2})\s*月\s*(\d{1,2})\s*日(?:\s*[（(][月火水木金土日][）)])?/gu, (m) => {
+  add(new RegExp('(?<!\\d)(\\d{1,3})\\s*[\\/\\-年.]\\s*(\\d{1,2})\\s*[\\/\\-月.]\\s*(\\d{1,2})日?' + weekday, 'gu'), () => null);
+  // 4b. Month/day forms without a year that are not converted by rule v3 (D39) still stop later candidates.
+  add(/(?<![\d\/.\-])(\d{1,2})\s*\/\s*(\d{1,2})(?![\d\/])/gu, () => null);
+  add(/(?<!\d)(\d{1,2})\s*月\s*(\d{1,2})(?!\d)(?!\s*日)/gu, () => null);
+  // 5. Yearless Japanese month/day (with the established >31-day rollover convention), unless immediately preceded by a year expression.
+  add(new RegExp('(?<!\\d)(\\d{1,2})\\s*月\\s*(\\d{1,2})日' + weekday, 'gu'), (m) => {
+    if (YEAR_PREFIX_RE.test(line.slice(0, m.index ?? 0))) return null;
     const mo = Number(m[1]); const d = Number(m[2]); const y = todayDate.getUTCFullYear();
     let date = validDate(y, mo, d); if (!date) return null;
     if (new Date(date + 'T00:00:00Z').getTime() < todayDate.getTime() - 31 * 86400000) date = validDate(y + 1, mo, d);
     return date;
   });
-  // 6. The relative day words already supported by rule v1/v2 remain supported.
-  for (const [word, offset] of [['今日', 0], ['本日', 0], ['明日', 1], ['あした', 1], ['明後日', 2]] as const) {
-    for (const m of line.matchAll(new RegExp(word, 'g'))) {
+  // 6. Relative day words only when they are not the first part of a name such as 明日香 or 今日子 (R3).
+  const relativeDays: Array<[RegExp, number]> = [
+    [/(?:今日|本日)(?=$|[\s、。，,．.！!？?）)\]】」』ぁ-ん0-9中朝午夕夜・〜])/g, 0],
+    [/(?:明日|あした)(?=$|[\s、。，,．.！!？?）)\]】」』ぁ-ん0-9中朝午夕夜・〜])/g, 1],
+    [/(?:明後日)(?=$|[\s、。，,．.！!？?）)\]】」』ぁ-ん0-9中朝午夕夜・〜])/g, 2],
+  ];
+  for (const [pattern, offset] of relativeDays) {
+    for (const m of line.matchAll(pattern)) {
       const index = m.index ?? 0; const end = index + m[0].length;
       if (overlaps(index, end)) continue;
       found.push({ index, end, raw: m[0], date: new Date(todayDate.getTime() + offset * 86400000).toISOString().slice(0, 10) });
@@ -121,10 +135,11 @@ export type RuleCandidate = {
 };
 
 // N13: bare "next" is accepted only with a colon, so "Next-generation..." is not a next-step line.
-const NEXT_STEP_LINE_RE = /^(?:(?:次回|次の一手|next\s*step|next|アクション|宿題|todo)\s*[:：]|(?:次回|次の一手|next\s*step|アクション|宿題|todo)\s*-\s*)\s*(.+)$/i;
-// D4/D31: explicit due lines. Standalone "期限:" is an explicit due line, but compound labels such as "見積有効期限:" are not.
-const NEXT_STEP_DUE_LINE_RE = /^(?:次の一手期限|次回期限|期限)\s*[:：\-]\s*(.*)$/i;
-const TASK_LINE_RE = /^(?:タスク|task)\s*(?:\[([^\]]*)\])?\s*[:：\-]\s*(.+)$/i;
+const NEXT_STEP_LINE_RE = /^(?:(?:次回|次の一手|next\s*step|next|アクション|宿題|todo)\s*[:：]|(?:次回|次の一手|next\s*step|アクション|宿題|todo)\s+-\s+)\s*(.+)$/i;
+// D4/D31/D39: specific due labels win. Standalone "期限:" is only used when there is no specific label line and no task line; compound labels such as "見積有効期限:" are not due lines.
+const SPECIFIC_DUE_LINE_RE = /^(?:次の一手期限|次回期限)\s*[:：\-]\s*(.*)$/i;
+const GENERIC_DUE_LINE_RE = /^期限\s*[:：\-]\s*(.*)$/i;
+const TASK_LINE_RE = /^(?:タスク|task)(?:\s*\[([^\]]*)\])?\s*(?:(?::|：)\s*|\s+-\s+)(.+)$/i;
 
 const TASK_KIND_MARKERS: Record<string, TaskKind> = {
   '電話': 'call', 'コール': 'call', 'call': 'call',
@@ -155,23 +170,29 @@ export function generateRuleCandidates(input: { deal: RuleDealSnapshot; text: st
   const lines = t.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   let proposedNextStep: string | null = null;
   const nextLineText = lines.find((l) => NEXT_STEP_LINE_RE.test(l));
+  const taskLine = lines.map((l) => TASK_LINE_RE.exec(l)).find(Boolean);
+  const nextLine = nextLineText ? NEXT_STEP_LINE_RE.exec(nextLineText) : null;
+  const rawNext = nextLine ? nextLine[1].trim() : null;
+  const nextLineTooLong = rawNext !== null && rawNext.length > 500;
 
   if (input.canUpdateDeal) {
     const proposed: Record<string, unknown> = {};
     const base: Record<string, unknown> = {};
     const rules: string[] = [];
-    const nextLine = nextLineText ? NEXT_STEP_LINE_RE.exec(nextLineText) : null;
-    if (nextLine) {
-      const rawNext = nextLine[1].trim();
-      // N13/D31: never truncate a next step over 500 characters; skipping it is not a proposal.
-      if (rawNext && rawNext.length <= 500 && rawNext !== String(input.deal.next_step ?? '')) {
+    if (rawNext) {
+      // N13/D31/D39: never truncate a next step over 500 characters; skipping it is not a proposal.
+      if (!nextLineTooLong && normalizeComparableText(rawNext) !== normalizeComparableText(String(input.deal.next_step ?? ''))) {
         proposed.next_step = rawNext; base.next_step = input.deal.next_step ?? ''; rules.push('next_step_line_v3');
         proposedNextStep = rawNext;
       }
     }
-    // D4/D25/D31: the first explicit due line wins, even when it has no adoptable date; only then fall back to the selected next-step line.
-    const explicitDueLine = lines.find((l) => NEXT_STEP_DUE_LINE_RE.test(l));
-    const dueSourceLine = explicitDueLine ?? nextLineText;
+    // D4/D25/D31/D39: specific labels win. Generic 期限: is used only when there is no specific label and no task line.
+    // The first applicable line decides even when it has no adoptable date; only then fall back to the selected next-step line.
+    // A next-step line over 500 characters is not used as the due-date source (R5).
+    const specificDueLine = lines.find((l) => SPECIFIC_DUE_LINE_RE.test(l));
+    const genericDueLine = lines.find((l) => GENERIC_DUE_LINE_RE.test(l));
+    const explicitDueLine = specificDueLine ?? (taskLine ? undefined : genericDueLine);
+    const dueSourceLine = explicitDueLine ?? (nextLineTooLong ? undefined : nextLineText);
     let dueDate: string | null = null;
     if (dueSourceLine) {
       const candidates = extractLineDateCandidates(dueSourceLine, today);
@@ -186,7 +207,6 @@ export function generateRuleCandidates(input: { deal: RuleDealSnapshot; text: st
   }
 
   if (input.canCreateTask) {
-    const taskLine = lines.map((l) => TASK_LINE_RE.exec(l)).find(Boolean);
     if (taskLine) {
       const marker = (taskLine[1] ?? '').trim();
       // N13: own-property lookup prevents prototype names (e.g. "constructor") from becoming a task kind.
@@ -202,14 +222,22 @@ export function generateRuleCandidates(input: { deal: RuleDealSnapshot; text: st
       }
       const candidates = extractLineDateCandidates(rawTitle, today);
       const first = candidates[0];
-      const dueDate = adoptDueDate(first, today);
+      let dueDate = adoptDueDate(first, today);
+      let labelStart: number | null = null;
+      if (first && dueDate) {
+        const label = /(?:期限|締切|期日|due)\s*[:：]\s*$/i.exec(rawTitle.slice(0, first.index));
+        if (label) {
+          labelStart = first.index - label[0].length;
+          const prev = labelStart > 0 ? rawTitle[labelStart - 1] : undefined;
+          // R12/D39: only a standalone label such as "期限:" marks a task due date; a compound label such as "見積有効期限:" does not.
+          if (prev !== undefined && !/[\s（(\[【「『、，,。]/.test(prev)) dueDate = null;
+        }
+      }
       const proposed: Record<string, unknown> = { title: '', kind, priority };
       if (first && dueDate) {
         proposed.due_date = dueDate;
         // D31: remove only an independent date token. An optional label directly before it (e.g. "期限:") is part of the removable span.
-        let start = first.index; const end = first.end;
-        const label = /(?:期限|締切|期日|due)\s*[:：]\s*$/i.exec(rawTitle.slice(0, start));
-        if (label) start -= label[0].length;
+        const start = labelStart ?? first.index; const end = first.end;
         if (hasIndependentBoundary(rawTitle, start, end)) removalSpans.push([start, end]);
       }
       removalSpans.sort((a, b) => a[0] - b[0]);

@@ -18,7 +18,7 @@ export type ProposalDto = {
 };
 
 type ProposalAvailability = {
-  available: boolean; tenantEnabled: boolean; stage: 'preview-only';
+  available: boolean; tenantEnabled: boolean; syntheticDeclarationValid?: boolean; stage: 'preview-only';
   maxProposalsPerGeneration: number; dailyGenerationLimit: number;
 };
 type CurrentDealValues = { next_step: string; next_step_due_date: string | null };
@@ -138,6 +138,7 @@ export function ProposalPanel({ dealId, dealVersion }: { dealId: string; dealVer
 function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: string; dealVersion: number; availability: ProposalAvailability }) {
   const titleId = useId();
   const [tenantEnabled, setTenantEnabled] = useState(availability.tenantEnabled);
+  const [syntheticValid, setSyntheticValid] = useState(availability.syntheticDeclarationValid !== false);
   const [text, setText] = useState('');
   const [list, setList] = useState<ProposalListResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -161,22 +162,27 @@ function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: stri
   const refreshAvailability = useCallback(async () => {
     try {
       const a = await api<ProposalAvailability>('GET', '/proposals/availability');
-      if (alive.current) setTenantEnabled(a.available === true && a.tenantEnabled === true);
+      if (alive.current) {
+        setTenantEnabled(a.available === true && a.tenantEnabled === true);
+        setSyntheticValid(a.syntheticDeclarationValid !== false);
+      }
     } catch {
       if (alive.current) setTenantEnabled(false);
     }
   }, []);
 
-  const loadProposals = useCallback(async (silent = false) => {
+  const loadProposals = useCallback(async (silent = false): Promise<boolean> => {
     const ticket = ++seq.current;
     if (!silent) { setLoading(true); setListError(''); }
     try {
       const r = await api<ProposalListResponse>('GET', `/deals/${encodeURIComponent(dealId)}/proposals`);
-      if (!alive.current || ticket !== seq.current) return;
+      if (!alive.current || ticket !== seq.current) return false;
       setList(r); setListError(''); setLoading(false);
+      return true;
     } catch (e) {
-      if (!alive.current || ticket !== seq.current) return;
+      if (!alive.current || ticket !== seq.current) return false;
       setListError(errorText(e, '読み込めませんでした。')); setLoading(false);
+      return false;
     }
   }, [dealId]);
 
@@ -191,13 +197,13 @@ function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: stri
     // F2: when the deal is updated (for example by the old assistant during stage 1), refresh currentValues without clearing the draft.
     if (seenDealVersion.current === dealVersion) return;
     seenDealVersion.current = dealVersion;
-    setDealUpdatedNotice(true);
-    void loadProposals(true);
+    void loadProposals(true).then((ok) => { if (ok && alive.current) setDealUpdatedNotice(true); });
   }, [dealVersion, loadProposals]);
 
   const busy = pending !== null;
   const overLimit = text.length > MAX_INPUT_LENGTH;
-  const canSubmitText = tenantEnabled && !busy && text.trim().length > 0 && !overLimit;
+  const canMutate = tenantEnabled && syntheticValid;
+  const canSubmitText = canMutate && !busy && text.trim().length > 0 && !overLimit;
 
   const clearProposalError = (id: string) => {
     setProposalErrors((prev) => { if (!(id in prev)) return prev; const next = { ...prev }; delete next[id]; return next; });
@@ -214,7 +220,7 @@ function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: stri
 
   const submitText = async (mode: 'create' | 'regenerate', options: { text?: string; replaceRevisionIds?: string[] } = {}) => {
     const submitted = options.text ?? text;
-    if (!tenantEnabled || busy || submitted.trim().length === 0 || submitted.length > MAX_INPUT_LENGTH) return;
+    if (!canMutate || busy || submitted.trim().length === 0 || submitted.length > MAX_INPUT_LENGTH) return;
     const replacing = options.replaceRevisionIds !== undefined;
     setPending({ kind: mode }); setInputError(''); setNotice('');
     if (!replacing) setRevisionConfirm(null);
@@ -233,7 +239,10 @@ function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: stri
         const latest = await api<ProposalListResponse>('GET', `/deals/${encodeURIComponent(dealId)}/proposals`).catch(() => null);
         if (!alive.current) return;
         if (latest) setList(latest);
-        const revisions = (latest?.proposals ?? []).filter(isOpenHumanRevision);
+        const openHumanRevisions = (latest?.proposals ?? []).filter(isOpenHumanRevision);
+        // R7: show only the revisions the server says must be confirmed/replaced, not every open human revision of another effect kind.
+        const conflictIds = Array.isArray(e.details?.conflictingRevisionIds) ? new Set(e.details.conflictingRevisionIds.map(String)) : null;
+        const revisions = conflictIds ? openHumanRevisions.filter((r) => conflictIds.has(r.id)) : openHumanRevisions;
         if (revisions.length > 0) {
           setRevisionConfirm({ mode, text: submitted, revisions, changed: replacing });
           setInputError('');
@@ -245,6 +254,11 @@ function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: stri
         // N6: a stop response makes the local tenant state stale; re-read availability and disable the UI.
         setRevisionConfirm(null);
         setInputError(errorText(e, '提案機能はこのテナントでは停止中です。'));
+        await refreshAvailability();
+      } else if (e instanceof ApiError && e.code === 'SYNTHETIC_ONLY_REQUIRED') {
+        // R8/N11: the declaration may have expired while the panel was open; re-read availability and show the state.
+        setRevisionConfirm(null);
+        setInputError(errorText(e, '合成データ専用宣言が有効でないため、提案を作成できません。'));
         await refreshAvailability();
       } else {
         setInputError(errorText(e, '提案を作成できませんでした。'));
@@ -299,14 +313,14 @@ function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: stri
       setProposalErrors((prev) => ({ ...prev, [id]: errorText(e, '修正版を作成できませんでした。') }));
       // A closed, expired or disabled proposal cannot be revised: show the error on the refreshed card instead of a dead editor.
       if (isStaleProposalError(e)) { setEditingId(null); await loadProposals(true); }
-      else if (e instanceof ApiError && e.code === 'PROPOSALS_TENANT_DISABLED') { setEditingId(null); await refreshAvailability(); }
+      else if (e instanceof ApiError && (e.code === 'PROPOSALS_TENANT_DISABLED' || e.code === 'SYNTHETIC_ONLY_REQUIRED')) { await refreshAvailability(); }
     } finally {
       if (alive.current) setPending(null);
     }
   };
 
   const startEdit = (id: string) => {
-    if (busy || !tenantEnabled) return;
+    if (busy || !canMutate) return;
     setNotice(''); clearProposalError(id); setEditingId(id);
   };
 
@@ -339,6 +353,12 @@ function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: stri
           <p className="mt-0.5 text-xs leading-5 text-fu-warning-text">新しい提案の作成と修正版の作成はできません。保存済みの提案の閲覧と却下は引き続き行えます。</p>
         </div>
       )}
+      {tenantEnabled && !syntheticValid && (
+        <div role="status" className="mt-2 rounded-fu-md border border-fu-warning/25 bg-fu-warning-soft px-3 py-2.5">
+          <p className="text-xs font-medium text-fu-warning-text">合成データ専用宣言が有効ではありません</p>
+          <p className="mt-0.5 text-xs leading-5 text-fu-warning-text">新しい提案の作成と修正版の作成はできません。保存済みの提案の閲覧と却下は引き続き行えます。</p>
+        </div>
+      )}
 
       {dealUpdatedNotice && (
         <div role="status" className="mt-2 flex flex-wrap items-center gap-2 rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-2 text-xs leading-5 text-fu-body">
@@ -364,9 +384,9 @@ function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: stri
           placeholder={'例：次回: 見積書を送付する\n次の一手期限: 2027-01-15\nタスク[電話]: 見積の前提を確認する 【至急】'}
           minHeight="88px"
           className="mt-2"
-          disabled={!tenantEnabled || busy}
+          disabled={!canMutate || busy}
         />
-        <p className="mt-1 text-[11px] leading-4 text-fu-muted">タスクは「タスク[電話]: …」のように種別を明示します（電話・会議・メール・ToDo）。優先度は「【至急】」または「優先度:高」と書いたときだけ高になります。日付は年付きの日付・「M月D日」・「今日・明日」等を解釈します（和暦や2桁年は解釈しません）。最初の日付候補が過去日・無効日などの場合は期限を提案しません。</p>
+        <p className="mt-1 text-[11px] leading-4 text-fu-muted">タスクは「タスク[電話]: …」のように種別を明示します（電話・会議・メール・ToDo）。優先度は「【至急】」または「優先度:高」と書いたときだけ高になります。日付は年付きの日付・「M月D日」・「今日・明日」等を解釈します（和暦や2桁年、「1/20」や年の離れた月日は解釈しません）。最初の日付候補が過去日・無効日などの場合は期限を提案しません。</p>
         {overLimit && <p className="mt-1 text-xs leading-5 text-fu-negative-text">5,000文字を超えているため作成できません。テキストを減らしてください（現在 {text.length.toLocaleString('ja-JP')} 文字）。</p>}
         <div className="mt-2 flex flex-wrap items-center gap-2">
           <Button type="button" size="sm" variant="primary" disabled={!canSubmitText} onClick={() => void submitText('create')}>
@@ -377,15 +397,15 @@ function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: stri
           </Button>
           {text !== '' && <Button type="button" size="sm" disabled={busy} onClick={clearText}>クリア</Button>}
         </div>
-        {tenantEnabled && text.trim() === '' && !busy && (
+        {canMutate && text.trim() === '' && !busy && (
           <p className="mt-1.5 text-xs leading-5 text-fu-muted">貼付テキストが空のため、提案の作成と再生成はできません。再生成するには入力欄にテキストを入力してください。</p>
         )}
-        {tenantEnabled && pending?.kind === 'regenerate' && <p role="status" className="mt-2 text-xs leading-5 text-fu-muted">入力欄のテキストで提案を再生成しています…</p>}
+        {canMutate && pending?.kind === 'regenerate' && <p role="status" className="mt-2 text-xs leading-5 text-fu-muted">入力欄のテキストで提案を再生成しています…</p>}
         {pending?.kind === 'create' && <p role="status" className="mt-2 text-xs leading-5 text-fu-muted">提案を作成しています…</p>}
         {inputError && <p role="alert" className="mt-2 rounded-fu-md bg-fu-negative-soft px-3 py-2 text-xs leading-5 text-fu-negative-text">{inputError}</p>}
         {notice && !inputError && <p role="status" className="mt-2 rounded-fu-md bg-fu-positive-soft px-3 py-2 text-xs leading-5 text-fu-positive-text">{notice}</p>}
         {revisionConfirm && (
-          <div role="alertdialog" aria-label="人間修正版の置き換え確認" className="mt-2 rounded-fu-md border border-fu-warning/30 bg-fu-warning-soft px-3 py-2.5 text-xs leading-5 text-fu-warning-text">
+          <div key={revisionConfirm.revisions.map((r) => r.id).join(':') + (revisionConfirm.changed ? ':changed' : '')} role="alertdialog" aria-label="人間修正版の置き換え確認" className="mt-2 rounded-fu-md border border-fu-warning/30 bg-fu-warning-soft px-3 py-2.5 text-xs leading-5 text-fu-warning-text">
             <p className="font-medium">人間修正版があります。再生成すると、表示中の修正版は「再生成による却下」として置き換わります。</p>
             <ul className="mt-1 list-disc space-y-0.5 pl-4">
               {revisionConfirm.revisions.map((r) => (
@@ -414,7 +434,7 @@ function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: stri
         )}
         {loading && list === null && !listError && <p role="status" className="mt-2 rounded-fu-md bg-fu-sunken px-3 py-4 text-center text-xs text-fu-muted">保存済みの提案を読み込んでいます…</p>}
         {list && list.proposals.length === 0 && (
-          <div className="mt-2"><Empty>{tenantEnabled ? '保存済みの提案はまだありません。貼付テキストを入力して「提案を作成」すると、ここに表示されます。' : '保存済みの提案はまだありません。'}</Empty></div>
+          <div className="mt-2"><Empty>{canMutate ? '保存済みの提案はまだありません。貼付テキストを入力して「提案を作成」すると、ここに表示されます。' : '保存済みの提案はまだありません。'}</Empty></div>
         )}
         {list && list.proposals.length > 0 && (
           <div className="mt-2 space-y-3" aria-busy={loading}>
@@ -424,7 +444,7 @@ function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: stri
                 proposal={p}
                 currentValues={list.currentValues}
                 currentVersion={list.version}
-                tenantEnabled={tenantEnabled}
+                tenantEnabled={canMutate}
                 pending={pending}
                 editing={editingId === p.id}
                 error={proposalErrors[p.id]}

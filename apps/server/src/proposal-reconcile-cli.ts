@@ -44,7 +44,8 @@ export async function runProposalReconcileCli(args = process.argv.slice(2), env:
         if (!audit) add(id, 'SUCCESS_AUDIT_MISSING');
         if (p.effect_kind === 'deal.update') {
           if (!Number.isInteger(Number(a.result_version))) add(id, 'RESULT_VERSION_MISSING');
-          const ev = (await dbx.read((q) => q("select 1 from rock.deal_event where tenant_id=$1 and deal_id=$2 and actor_id=$3 and created_at=$4 and kind='next_step' limit 1", [tenantId, p.target_id, a.applied_by, a.applied_at]))).rows[0];
+          // Compare inside PostgreSQL: pg converts timestamptz to JS Date (millisecond precision), which would lose microseconds and falsely report a missing event.
+          const ev = (await dbx.read((q) => q("select 1 from rock.deal_event e where e.tenant_id=$1 and e.deal_id=$2 and e.actor_id=(select applied_by from rock.ai_proposal_apply where tenant_id=$1 and proposal_id=$3) and e.created_at=(select applied_at from rock.ai_proposal_apply where tenant_id=$1 and proposal_id=$3) and e.kind='next_step' limit 1", [tenantId, p.target_id, id]))).rows[0];
           if (!ev) add(id, 'DEAL_EVENT_MISSING');
         } else if (p.effect_kind === 'task.create') {
           const task = a.result_ref ? (await dbx.read((q) => q('select id, tenant_id, deal_id, created_by, title, archived_at from rock.task where tenant_id=$1 and id=$2', [tenantId, a.result_ref]))).rows[0] : null;

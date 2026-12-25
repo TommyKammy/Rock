@@ -1,13 +1,14 @@
 # G2（合成データでの限定パイロット）準備手順・訓練計画・証跡台帳
 
-> **状態：G2 NOT_READY（未承認・未開始）。本書はG2前の準備手順と記録テンプレートであり、指名・訓練・宣言・承認が完了したことを意味しません。**
-> 実装側（G1）はWP1〜WP7まで完了し、最終実装コミット`7306ad0`の全279件合格・CI成功を確認済みです（下表#1のみ完了）。適用専用フラグは既定OFFです。G2を開始する前に、POが別紙 `ADR-0007_PO判断事項.md` と本手順に沿って下表の残り（#2〜#14）を埋め、証拠を確認してG2開始を承認・記録する必要があります。
+> **状態（2026-12-25更新）：PO指示D44・D45により、ローカル・合成データ専用のG2-local検証を開始済み（formalな自然人指名・模擬誤適用訓練・A7確認はPO判断でスキップ・未実施）。本番・実データ・2bには適用しません。**
+> 実装側（G1）はWP1〜WP7まで完了し、最終実装`7306ad0`は全279件合格・CI成功済みです（下表#1完了）。D44に基づき、下表#2〜#7・#12の指名・訓練・A7は**未実施のままスキップ**し、実施記録を装いません。D45に基づき、専用DB・mock-idp OIDC・合成データ宣言を推奨値で作成し、ローカルサーバーで実測検証しました（詳細は7章）。記録テンプレートは将来の正式運用・2b用に残します。
 
 ## 1. G2開始チェックリスト（PO記録用）
 
 | # | 条件 | 根拠 | 記録すべき証拠 | 完了日・記録者 |
 |---|---|---|---|---|
-| 1 | WP1〜WP7の実装と自動テスト合格、G1コミットのCI成功 | D1・ADR 2.12 | `main`のコミットID、全279件のテスト結果、CIのrun URL | **完了（2026-12-25）**：最終実装`7306ad0`、`pnpm typecheck`・`pnpm test`（server 253・web 15・DB 11＝279件）・`pnpm build`成功、CI成功 [run 51693771656](https://github.com/TommyKammy/Rock/actions/runs/51693771656)。準備手順書は`141a16c` |
+| 1 | WP1〜WP7の実装と自動テスト合格、G1コミットのCI成功 | D1・ADR 2.12 | `main`のコミットID、テスト結果、CIのrun URL | **完了（2026-12-25）**：最終実装`7306ad0`、全279件合格・typecheck・build・CI成功（run 51693771656）。後の突合CLI修正でserverテストは254件になる（コミット・CIは履歴参照） |
+| 8〜11・14 | 専用DB・mock-idp OIDC・合成データ宣言・ローカル起動、G2-local開始 | D7・D9・D10・D37・D44・D45 | 7章の実測記録（秘密情報は`.local/g2-local.env`のみ） | **ローカル合成検証に限り完了（2026-12-25）**：専用DB`rock_mvp_test_g2_20261225`、mock-idpテナント`rock-g2-20261225`、宣言有効期限`2027-03-31T23:59:59+09:00`、ローカルサーバーでOIDCログイン・生成・適用・冪等再送・停止/再開・突合・調査CLIを実測。**本番・実データ・2bには適用しない** |
 | 2 | 利用者5アカウント（担当者2・上長1・管理者2）の指名。操作は作成者本人のみ | D8 | 2章の指名記録（アカウントID・氏名・ロール） | 未完了（PO指名待ち） |
 | 3 | 管理者2名・調査の申請者と承認者が**それぞれ別の自然人**。1人の複数アカウントを別人と数えない。誤適用した本人はその件の承認者になれない。事故再開は停止者と別の指名管理者 | D27・D36・D42 | 2章の自然人別確認・兼務なしの確認 | 未完了（PO指名待ち） |
 | 4 | セキュリティ確認者・受入確認者をPOが指名 | D19 | 指名記録 | 未完了（PO指名待ち） |
@@ -160,3 +161,61 @@ ROCK_DB=<専用DB名> pnpm --filter @rock/server proposals:reconcile -- --tenant
 - 承認後の適用専用フラグONの実施者・日時・起動確認：（未記入）
 
 （本書は準備手順と記録様式のみを定めます。記入がない項目は未実施・未承認として扱い、G2を開始しないでください。）
+
+## 7. G2-local実測記録（2026-12-25・PO指示D44・D45）
+
+### 7.1 PO判断（未実施の記録を装わない）
+
+- 本プロジェクトはPOとAIエージェントのみで開発する実験プロジェクトである。POは自然人による役割指名（D8・D19・D27・D36）、模擬誤適用訓練1回（D15）、A7法務・セキュリティ確認依頼と記録（D20）を、**ローカル合成データ検証に限りスキップ**した（D44）。2章の指名記録、3章の事故・調査台帳、4章の訓練記録、6章の承認記録は**未記入・未実施のまま**であり、実施済みとして扱わない。
+- D44の代替統制：専用DB・合成データのみ／外部AI・MCP・外部Webhook OFF／旧議事録アシスタントOFF／mock-idp OIDC（SSOモード）／操作監査・適用記録・冪等性・停止制御は本番と同じコード／適用専用フラグはローカル専用プロセスのみON。**本番・実データ・2bには適用しない。**
+
+### 7.2 作成したローカル環境（推奨値）
+
+| 項目 | 値 |
+|---|---|
+| 専用DB | `rock_mvp_test_g2_20261225`（ホストの`rock-mvp-pg`上。新規作成・seed・最新移行適用済み） |
+| mock-idpテナント／OIDC issuer | `rock-g2-20261225`／`http://127.0.0.1:7070/t/rock-g2-20261225`（Okta型、OIDCアプリ登録済み） |
+| Rockの公開URL | `http://127.0.0.1:8790` |
+| ローカル設定ファイル | `.local/g2-local.env`（chmod 600・gitignore済み。OIDCクライアントシークレットを含むため値を本書・コミット・チャットに記載しない） |
+| 起動ヘルパー | `.local/g2-start.sh`（同じくgitignore済み。envを読み込み`node apps/server/src/main.ts`をexec） |
+| 認証・環境 | `ROCK_ENV=development`、`ROCK_AUTH_MODE=sso`、`ROCK_PUBLIC_URL=http://127.0.0.1:8790`、`ROCK_TENANT_ID=00000000-0000-4000-8000-000100000001`、`ROCK_SESSION_COOKIE_SECURE=false`（ループバックHTTP） |
+| 提案・適用 | `ROCK_P0_3_PROPOSALS_ENABLED=true`、`ROCK_P0_3_APPLY_ENABLED=true`（ローカル専用プロセスのみ。リポジトリ既定はOFFのまま） |
+| 旧アシスタント・外部送信 | `ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED=false`、`ROCK_EXTERNAL_AI_ENABLED=false`、`ROCK_MCP_ENABLED=false` |
+| 合成データ専用宣言 | `ROCK_DATA_MODE=synthetic-only`、承認者=`PO (Rock solo-development project owner instruction 2026-12-25)`、用途=`Rock G2 synthetic-only local engineering validation (no real data)`、有効期限=`2027-03-31T23:59:59+09:00`（21日と調査期間を十分に覆う） |
+
+### 7.3 合成アカウントの便宜対応（自然人の別人性は主張しない）
+
+| 役割（D44により便宜上） | Rockアカウント | mock-idp利用者 | 実測ログイン |
+|---|---|---|---|
+| 管理者A（seed 営業部長・森川 玲） | `00000000-0000-4000-8000-000300000001` | `zoe@rock-g2-20261225.example` | 200・isAdmin=true |
+| 管理者B（合成「G2 管理者B（合成）」） | `00000000-0000-4000-8000-000000000201` | `sam@partner.example` | 200・isAdmin=true |
+| 上長（seed 白石 悠） | `00000000-0000-4000-8000-000300000002` | `dave@rock-g2-20261225.example`（mock-idpのemailVerifiedをtrueへ調整） | 200・isAdmin=false |
+| 担当者A（seed 青木 陽） | `00000000-0000-4000-8000-000300000004` | `alice@rock-g2-20261225.example` | 200・isAdmin=false |
+| 担当者B（seed 藤野 澪） | `00000000-0000-4000-8000-000300000005` | `bob@rock-g2-20261225.example` | 200・isAdmin=false |
+
+### 7.4 実測結果（すべて専用DB・合成データ上）
+
+- **起動・公開設定**：ローカルサーバーが`http://127.0.0.1:8790`で起動。`GET /api/healthz`は`{ok:true, db:'ok'}`、`GET /api/auth/providers`は`{mode:'sso', oidc:true, saml:false}`。未認証の`GET /api/proposal-control`は401。認証済み`GET /api/assistant/status`は`{enabled:false}`。
+- **OIDCログイン**：mock-idp経由のAuthorization Code＋PKCEで上表5アカウントすべてが`GET /api/me` 200を確認。
+- **テナント制御**：管理者Aが`PUT /api/proposal-control` `{enabled:true, reasonCode:'G2_LOCAL_SYNTHETIC_SETUP'}`→200、`enabled:true, stopKind:null`。取得したavailabilityは`{available:true, tenantEnabled:true, syntheticDeclarationValid:true, applyEnabled:true, stage:'preview-only', maxProposalsPerGeneration:2, dailyGenerationLimit:50}`。
+- **生成〜原子的適用**：担当者Aが合成商談`00000000-0000-4000-8000-000500000004`（version 1、次の一手「現場ヒアリングの実施」）に対し提案生成→201、提案`4c47f561-7b9e-40ba-8bd7-061f257f71c3`（deal.update・open）を作成。担当者AがOrigin付きで`POST /api/proposals/:id/apply` `{idempotencyKey:'g2-local-smoke-1798159579854'}`→200、`applied:true, resultVersion:2, idempotentReplay:false, proposal.status:'applied'`。再取得した商談はversion 2・次の一手が提案値と一致。
+- **冪等再送**：同じキー・同じ提案で再送→200、`idempotentReplay:true, resultVersion:2`、商談versionは2のまま（追加書き込みなし）。
+- **突合CLI**：初回実行で`DEAL_EVENT_MISSING`を検出した。原因はCLIが`applied_at`をJS Date（ミリ秒精度）経由で`deal_event.created_at`（マイクロ秒精度）と比較していたこと。実DBでは適用記録の`applied_at`と履歴2件の`created_at`が完全一致していた。比較をPostgreSQL内のサブクエリに変更し、回帰テスト「WP6 reconcile matches deal_event by exact PostgreSQL timestamps (microseconds)」を追加。再実行は`{db:'rock_mvp_test_g2_20261225', appliedChecked:1, ok:true, discrepancies:[]}`。
+- **調査CLI**：調査申請者（担当者A）として`proposals:investigate --approval-ref PO-INV-20261225-01`を実行→終了コード0、対象の適用済み提案を取得。監査`ai_proposal.investigation_viewed`に申請者・承認番号・期限だけを記録し、提案値は監査に入れないことを確認。
+- **停止・事故・再開のエンジニアリング・スモーク（訓練記録ではない）**：管理者A（zoe）が管理APIで事故停止`{enabled:false, stopKind:'incident', reasonCode:'G2_LOCAL_INCIDENT_SMOKE'}`→200、`stoppedBy=管理者A`。停止中に担当者Aが同じ冪等キーで再送→409 `PROPOSALS_TENANT_DISABLED`。管理者A自身が承認番号`PO-INC-20261225-01`で再開しようとすると403 `INCIDENT_RESUME_DIFFERENT_ADMIN_REQUIRED`。別の管理者B（sam）が同じ番号・`ledgerAcknowledged:true`・理由コード付きで再開→200、`enabled:true, stopKind:null, incidentRef:'PO-INC-20261225-01'`。再開後、同じ冪等キーの再送は200 `idempotentReplay:true`。これはD44でスキップした模擬誤適用訓練の実施記録ではなく、コードのローカル実測証跡である。
+
+### 7.5 再起動・確認方法
+
+```bash
+# ローカル合成G2サーバーを起動（既に起動中の場合は不要）
+.local/g2-start.sh
+# ヘルス確認
+curl -sS http://127.0.0.1:8790/api/healthz
+# 突合（読み取り専用・合成DBを明示）
+ROCK_DB=rock_mvp_test_g2_20261225 pnpm --filter @rock/server proposals:reconcile -- \
+  --tenant-id 00000000-0000-4000-8000-000100000001
+```
+
+- ブラウザでは`http://127.0.0.1:8790`を開き、mock-idpのログイン画面から上表の利用者を選ぶ（パスワード等はローカルmock-idpの既定のまま。値は本書に記載しない）。
+- `.local/g2-local.env`はgitignore済み。秘密情報を含むためコミット・外部共有しないでください。
+- サーバーを通常の`./scripts/start.sh`で起動すると、リポジトリ既定どおり適用フラグOFF・認証dev・既定DB`rock_mvp`になる。G2-local検証時だけ`.local/g2-start.sh`を使い、終了後はフラグOFFへ戻してください。

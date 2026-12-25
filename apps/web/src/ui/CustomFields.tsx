@@ -17,7 +17,7 @@ const defaultValue = (def: CustomDef, current?: Record<string, unknown>): string
 };
 
 /** Renders active custom fields as normal form inputs named custom:<key>. */
-export function CustomFields({ defs, current }: { defs: CustomDef[] | null | undefined; current?: Record<string, unknown> }): ReactNode {
+export function CustomFields({ defs, current, disabled = false }: { defs: CustomDef[] | null | undefined; current?: Record<string, unknown>; disabled?: boolean }): ReactNode {
   const active = shown(defs ?? []);
   if (!active.length) return null;
   return (
@@ -27,16 +27,16 @@ export function CustomFields({ defs, current }: { defs: CustomDef[] | null | und
         const value = defaultValue(def, current);
         const label = `${def.label}${def.required ? '（必須）' : ''}`;
         if (def.type === 'boolean') {
-          return <Field key={def.key} label={label}>{(p) => <select {...p} name={`custom:${def.key}`} defaultValue={value} className={inputClass}><option value="">未設定</option><option value="true">はい</option><option value="false">いいえ</option></select>}</Field>;
+          return <Field key={def.key} label={label}>{(p) => <select {...p} name={`custom:${def.key}`} defaultValue={value} disabled={disabled} className={inputClass}><option value="">未設定</option><option value="true">はい</option><option value="false">いいえ</option></select>}</Field>;
         }
         if (def.type === 'select') {
-          return <Field key={def.key} label={label}>{(p) => <select {...p} name={`custom:${def.key}`} defaultValue={value} className={inputClass}><option value="">未設定</option>{def.options.map((o) => <option key={o} value={o}>{o}</option>)}</select>}</Field>;
+          return <Field key={def.key} label={label}>{(p) => <select {...p} name={`custom:${def.key}`} defaultValue={value} disabled={disabled} className={inputClass}><option value="">未設定</option>{value !== '' && !def.options.includes(value) && <option value={value}>{value}（現在の値・選択肢外）</option>}{def.options.map((o) => <option key={o} value={o}>{o}</option>)}</select>}</Field>;
         }
         if (def.type === 'textarea') {
-          return <div key={def.key} className="col-span-2"><Field label={label}>{(p) => <NobitaTextInput {...p} name={`custom:${def.key}`} maxLength={5000} defaultValue={value} placeholder={`${def.label}を入力`} minHeight="76px" />}</Field></div>;
+          return <div key={def.key} className="col-span-2"><Field label={label}>{(p) => <NobitaTextInput {...p} name={`custom:${def.key}`} maxLength={5000} defaultValue={value} disabled={disabled} placeholder={`${def.label}を入力`} minHeight="76px" />}</Field></div>;
         }
         const htmlType = def.type === 'date' ? 'date' : def.type === 'number' || def.type === 'integer' ? 'number' : 'text';
-        return <Field key={def.key} label={label}>{(p) => <input {...p} name={`custom:${def.key}`} type={htmlType} step={def.type === 'integer' ? 1 : def.type === 'number' ? 'any' : undefined} maxLength={def.type === 'text' ? 500 : undefined} defaultValue={value} className={inputClass} />}</Field>;
+        return <Field key={def.key} label={label}>{(p) => <input {...p} name={`custom:${def.key}`} type={htmlType} step={def.type === 'integer' ? 1 : def.type === 'number' ? 'any' : undefined} maxLength={def.type === 'text' ? 500 : undefined} defaultValue={value} disabled={disabled} className={inputClass} />}</Field>;
       })}
     </>
   );

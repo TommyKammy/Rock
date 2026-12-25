@@ -9,6 +9,7 @@ import { DocumentsDialog } from '@/ui/DocumentsDialog';
 import { CustomFields, type CustomDef, customFromForm } from '@/ui/CustomFields';
 import { NobitaTextInput } from '@/ui/NobitaField';
 import { ProposalPanel } from '@/ui/ProposalPanel';
+import { changedCustomValues } from '@/lib/proposalUi';
 
 const NOTE = { note: ['メモ', StickyNote], call: ['電話', Phone], meeting: ['面談', Users], email: ['メール', Mail] } as const;
 type ContactRow = { id: string; name: string; title: string; department: string; email: string; phone: string };
@@ -26,26 +27,37 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
   const [, bumpFormDirty] = useState(0); // H4: re-render so the apply button reflects unsaved form values on every input
   const [defs, setDefs] = useState<CustomDef[] | null>(null);
   const [auxReady, setAuxReady] = useState(false);
+  const [auxError, setAuxError] = useState('');
+  const [needsReload, setNeedsReload] = useState(false);
   const [parentDirty, setParentDirty] = useState(false);
   const [proposalApplying, setProposalApplying] = useState(false);
   const auxSeq = useRef(0);
   const form = useRef<HTMLFormElement>(null);
   // N1: contacts and custom-field definitions must be in state before the uncontrolled form mounts.
   // Otherwise defaultValue is frozen against a missing option/input and looks like an unsaved edit.
-  const loadAux = async (d: DealDetail) => {
-    const ticket = ++auxSeq.current; setAuxReady(false);
+  const fetchAux = async (d: DealDetail) => {
+    const ticket = ++auxSeq.current;
     const [contactsResult, defsResult] = await Promise.allSettled([
       api<ContactRow[]>('GET', `/contacts?accountId=${d.account_id}`),
       api<CustomDef[]>('GET', '/custom-fields?objectType=deal'),
     ]);
-    if (ticket !== auxSeq.current) return;
-    setContacts(contactsResult.status === 'fulfilled' ? contactsResult.value : []);
-    setDefs(defsResult.status === 'fulfilled' ? defsResult.value : []);
+    if (ticket !== auxSeq.current) return null;
+    const contactsFailed = contactsResult.status === 'rejected'; const defsFailed = defsResult.status === 'rejected';
+    return {
+      contacts: contactsResult.status === 'fulfilled' ? contactsResult.value : [],
+      defs: defsResult.status === 'fulfilled' ? defsResult.value : [],
+      warning: contactsFailed && defsFailed ? '連絡先とカスタム項目を読み込めませんでした。' : contactsFailed ? '連絡先を読み込めませんでした。' : defsFailed ? 'カスタム項目を読み込めませんでした。' : '',
+    };
+  };
+  const loadAux = async (d: DealDetail) => {
+    setAuxReady(false); setAuxError('');
+    const aux = await fetchAux(d); if (!aux) return;
+    setContacts(aux.contacts); setDefs(aux.defs); setAuxError(aux.warning);
     setAuxReady(true);
   };
   const load = () => api<DealDetail>('GET', `/deals/${id}`).then((d) => {
-    setDeal(d); setBase(d); setFresh((x) => x + 1); setAuxReady(false); void loadAux(d);
-  }, (e) => setError(e.message));
+    setError(''); setNeedsReload(false); setDeal(d); setBase(d); setFresh((x) => x + 1); void loadAux(d);
+  }, (e) => { setError(e.message); setNeedsReload(true); });
   useEffect(() => { void load(); return () => { auxSeq.current += 1; }; }, []);
 
   const edits = () => {
@@ -61,35 +73,44 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
     if (v.get('ownerId')) put('ownerId', v.get('ownerId'), base.owner_id);
     const custom = customFromForm(defs, v);
     if (custom !== undefined) {
-      const activeKeys = (defs ?? []).filter((x) => x.active).map((x) => x.key);
-      const canonical = (o: Record<string, unknown>) => JSON.stringify(Object.fromEntries(Object.entries(o).sort(([a], [b]) => a.localeCompare(b))));
-      const cleaned = Object.fromEntries(Object.entries(custom).filter(([, val]) => val !== null && val !== ''));
-      const baseline = Object.fromEntries(activeKeys.map((k) => [k, base.custom?.[k]]).filter(([, val]) => val !== undefined));
-      if (canonical(cleaned) !== canonical(baseline)) out.custom = custom;
+      // Q2: send only changed custom keys so a retired select value already stored on the deal survives a partial update.
+      const changed = changedCustomValues(defs, base.custom, custom);
+      if (changed !== undefined) out.custom = changed;
     }
     return out;
   };
   // H4: the parent's unsaved predicate is also evaluated at apply click time (the DOM can change between renders).
-  const parentFormDirty = () => Object.keys(edits()).length > 0 || note.trim() !== '' || commentDraft;
+  // Q3b: a disabled fieldset omits its controls from FormData, so do not treat an in-flight apply as unsaved edits.
+  const parentFormDirty = () => {
+    if (proposalApplying) return false;
+    return Object.keys(edits()).length > 0 || note.trim() !== '' || commentDraft;
+  };
   const unsaved = () => parentFormDirty() || proposalDirty;
   // N1: never read the DOM during render. Measure after commit (and after onInput-driven re-renders) instead.
   useLayoutEffect(() => {
-    const next = Object.keys(edits()).length > 0 || note.trim() !== '' || commentDraft;
+    const next = proposalApplying ? false : (Object.keys(edits()).length > 0 || note.trim() !== '' || commentDraft);
     setParentDirty((prev) => (prev === next ? prev : next));
   });
   // H3: after a successful proposal apply, refresh the deal, version, form baseline, history and board.
   const reloadAfterProposalApply = async (): Promise<boolean> => {
     try {
       const d = await api<DealDetail>('GET', `/deals/${id}`);
+      // Q1: keep the drawer body (and therefore the proposal panel with its success/conflict notice) mounted.
+      // Fetch contacts/defs first, then commit all new values together while auxReady stays true; the form remounts via key={fresh}.
+      const aux = await fetchAux(d); if (!aux) return false;
+      setContacts(aux.contacts); setDefs(aux.defs); setAuxError(aux.warning);
       setDeal(d); setBase(d); setFresh((x) => x + 1); setFeedRev((x) => x + 1); changed();
-      await loadAux(d);
+      setError(''); setNeedsReload(false);
       return true;
     } catch (e) {
-      setError((e as Error).message);
+      setError((e as Error).message); setNeedsReload(true);
       return false;
     }
   };
-  const canClose = () => { if (!unsaved()) return true; setError('保存していない内容があります。保存するか、「破棄して閉じる」を押してください。'); return false; };
+  const canClose = () => {
+    if (proposalApplying) { setError('提案を適用しています。完了するまでお待ちください。'); return false; }
+    if (!unsaved()) return true; setError('保存していない内容があります。保存するか、「破棄して閉じる」を押してください。'); return false;
+  };
   const run = async (fn: () => Promise<DealDetail>, done: string, syncBase = true) => {
     setBusy(true); setError('');
     try { const d = await fn(); setDeal(d); if (syncBase) setBase(d); changed(); setFeedRev((x) => x + 1); say(done); return true; }
@@ -127,16 +148,18 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
           <Button size="sm" onClick={() => setShowDocs(true)}><FileText className="size-3.5" />議事録</Button>
           <CloseButton onClick={() => { if (canClose()) onClose(); }} />
         </header>
-        {error && <div role="alert" className="flex items-center gap-2 bg-fu-negative-soft px-5 py-2.5 text-[13px] text-fu-negative-text"><span className="flex-1">{error}</span>{deal && (error.includes('読み直') || error.includes('再読み込み')) && <Button size="sm" onClick={() => { setError(''); void load(); }}>読み直す</Button>}{deal && error.includes('破棄') && <Button size="sm" onClick={onClose}>破棄して閉じる</Button>}</div>}
+        {error && <div role="alert" className="flex items-center gap-2 bg-fu-negative-soft px-5 py-2.5 text-[13px] text-fu-negative-text"><span className="flex-1">{error}</span>{deal && (needsReload || error.includes('読み直') || error.includes('再読み込み')) && <Button size="sm" onClick={() => { setError(''); setNeedsReload(false); void load(); }}>読み直す</Button>}{deal && error.includes('破棄') && <Button size="sm" onClick={onClose}>破棄して閉じる</Button>}</div>}
+        {deal && !auxReady && <div className="flex-1 px-5 py-4"><p role="status" className="rounded-fu-md bg-fu-sunken px-3 py-4 text-center text-xs text-fu-muted">商談の詳細を読み込んでいます…</p></div>}
         {deal && auxReady && (
           <div className="flex-1 overflow-y-auto px-5 py-4">
+            {auxError && <p role="alert" className="mb-2 rounded-fu-md bg-fu-warning-soft px-3 py-2 text-xs leading-5 text-fu-warning-text">{auxError}入力内容はそのまま保存できます。</p>}
             <div role="group" aria-label="ステージ" className="grid grid-cols-3 gap-1.5 sm:grid-cols-6">{STAGES.map((s) => (
               <button key={s.id} type="button" disabled={busy} aria-pressed={deal.stage === s.id} onClick={() => setStage(s.id)} className={cn('h-8 rounded-full border px-1 text-xs font-medium whitespace-nowrap', deal.stage === s.id ? 'border-fu-accent/50 bg-fu-accent-soft text-fu-accent-text' : 'border-fu-line-strong bg-fu-surface text-fu-body hover:bg-fu-hover')}>{s.label}</button>
             ))}</div>
 
             <form onSubmit={addNote} className="mt-5">
               <div className="mb-2 flex items-center justify-between"><h3 className="text-sm font-medium">活動を記録</h3><Segments label="種類" value={kind} onChange={setKind} options={(Object.keys(NOTE) as (keyof typeof NOTE)[]).map((k) => { const [label, Icon] = NOTE[k]; return { id: k, label: <><Icon className="size-3.5" />{label}</> }; })} /></div>
-              <NobitaTextInput ariaLabel="活動の内容" value={note} onChange={setNote} maxLength={2000} placeholder="話した内容や、分かったこと" minHeight="76px" />
+              <NobitaTextInput ariaLabel="活動の内容" value={note} onChange={setNote} maxLength={2000} disabled={proposalApplying} placeholder="話した内容や、分かったこと" minHeight="76px" />
               <div className="mt-2 flex justify-end"><Button type="submit" disabled={busy || !note.trim()}>記録する</Button></div>
             </form>
 
@@ -150,8 +173,8 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
               {me.isManager && <Field label="担当者">{(p) => <select {...p} name="ownerId" defaultValue={deal.owner_id} className={inputClass}>{me.team.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}</select>}</Field>}
               <div className={me.isManager ? '' : 'col-span-2'}><Field label="主な担当者（任意）">{(p) => <select {...p} name="primaryContactId" defaultValue={deal.primary_contact_id ?? ''} className={inputClass}><option value="">未設定</option>{deal.primary_contact_id && !contacts.some((c) => c.id === deal.primary_contact_id) && <option value={deal.primary_contact_id}>現在の主担当者（候補一覧に表示されない連絡先）</option>}{contacts.map((c) => <option key={c.id} value={c.id}>{c.name}{c.title ? `（${c.title}）` : ''}</option>)}</select>}</Field></div>
               <div className={me.isManager ? '' : 'col-span-2'}><Field label="失注理由（失注のときは必須）">{(p) => <input {...p} name="lostReason" maxLength={500} defaultValue={deal.lost_reason} placeholder="例：競合が価格面で優位だった" className={inputClass} />}</Field></div>
-              {deal.management_note !== undefined && <div className="col-span-2"><Field label="上長メモ（上長だけが読み書きできます）">{(p) => <NobitaTextInput {...p} name="managementNote" maxLength={1000} defaultValue={deal.management_note} placeholder="上長向けの内部メモ" minHeight="64px" />}</Field></div>}
-              <CustomFields defs={defs} current={deal.custom} />
+              {deal.management_note !== undefined && <div className="col-span-2"><Field label="上長メモ（上長だけが読み書きできます）">{(p) => <NobitaTextInput {...p} name="managementNote" maxLength={1000} defaultValue={deal.management_note} disabled={proposalApplying} placeholder="上長向けの内部メモ" minHeight="64px" />}</Field></div>}
+              <CustomFields defs={defs} current={deal.custom} disabled={proposalApplying} />
               <div className="col-span-2 flex justify-end"><Button type="submit" variant="primary" disabled={busy}>変更を保存</Button></div>
               </fieldset>
             </form>

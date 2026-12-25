@@ -159,6 +159,7 @@ export function NobitaTextInput({
       )}
       style={style}
       data-rock-nobita-field={name || labelText || 'text'}
+      aria-disabled={disabled || undefined}
       role={labelText ? 'group' : undefined}
       aria-label={labelText}
       aria-invalid={overLimit || undefined}

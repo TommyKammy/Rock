@@ -9,7 +9,7 @@ import react from '@vitejs/plugin-react';
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 let vite: ViteDevServer; let React: any; let act: any; let createRoot: any; let DealDrawer: any; let dom: JSDOM;
 let handler: (method: string, path: string, body: any) => any;
-type Scenario = { contacts?: any[]; defs?: any[]; contactsDelay?: Promise<void>; defsDelay?: Promise<void>; deal?: any; proposals?: any[]; currentNextStep?: string; applyResponse?: any; applyDeferred?: { promise: Promise<any>; resolve: (v: any) => void }; patchBodies: any[]; dealGetCount: number };
+type Scenario = { contacts?: any[]; defs?: any[]; contactsDelay?: Promise<void>; defsDelay?: Promise<void>; contactsFail?: boolean; defsFail?: boolean; failNextDealGet?: boolean; deal?: any; proposals?: any[]; currentNextStep?: string; applyResponse?: any; applyDeferred?: { promise: Promise<any>; resolve: (v: any) => void }; patchBodies: any[]; dealGetCount: number };
 let scenario: Scenario;
 
 const baseDeal = (over: Record<string, any> = {}) => ({
@@ -28,19 +28,20 @@ const deferred = () => { let resolve!: (v?: any) => void; const promise = new Pr
 const flush = async (ms = 0) => { await act(async () => { await new Promise((r) => setTimeout(r, ms)); }); };
 const setNativeValue = (el: any, value: string) => { const proto = el instanceof dom.window.HTMLTextAreaElement ? dom.window.HTMLTextAreaElement.prototype : el instanceof dom.window.HTMLSelectElement ? dom.window.HTMLSelectElement.prototype : dom.window.HTMLInputElement.prototype; Object.getOwnPropertyDescriptor(proto, 'value')!.set!.call(el, value); el.dispatchEvent(new dom.window.Event('input', { bubbles: true })); };
 const buttons = (text: string) => [...dom.window.document.querySelectorAll('button')].filter((b: any) => b.textContent?.includes(text));
+const waitUntil = async (fn: () => boolean, ms = 1600) => { const end = Date.now() + ms; while (Date.now() < end) { if (fn()) return true; await flush(15); } return fn(); };
 
 function freshScenario(over: Partial<Scenario> = {}) {
   const contacts = over.contacts ?? [{ id: 'contact-1', name: '佐藤 太郎', title: '部長', department: '購買', email: 'sato@example.test', phone: '' }];
   const defs = over.defs ?? [{ id: 'def-1', object_type: 'deal', key: 'industry', label: '業種', type: 'text', options: [], required: false, active: true, sort: 1, revision: 1 }];
-  scenario = { contacts, defs, contactsDelay: over.contactsDelay, defsDelay: over.defsDelay, deal: over.deal ?? baseDeal(), proposals: over.proposals ?? [openProposal()], currentNextStep: over.currentNextStep ?? '現在の次の一手', applyResponse: over.applyResponse, applyDeferred: over.applyDeferred, patchBodies: [], dealGetCount: 0 };
+  scenario = { contacts, defs, contactsDelay: over.contactsDelay, defsDelay: over.defsDelay, contactsFail: over.contactsFail, defsFail: over.defsFail, deal: over.deal ?? baseDeal(), proposals: over.proposals ?? [openProposal()], currentNextStep: over.currentNextStep ?? '現在の次の一手', applyResponse: over.applyResponse, applyDeferred: over.applyDeferred, patchBodies: [], dealGetCount: 0 };
   handler = (method, path, body) => {
-    if (path === '/api/deals/deal-1' && method === 'GET') { scenario.dealGetCount += 1; return jsonResponse(200, { ...scenario.deal!, events: [] }); }
-    if (path.startsWith('/api/contacts?')) return (scenario.contactsDelay ? scenario.contactsDelay.then(() => jsonResponse(200, scenario.contacts)) : jsonResponse(200, scenario.contacts));
-    if (path === '/api/custom-fields?objectType=deal') return (scenario.defsDelay ? scenario.defsDelay.then(() => jsonResponse(200, scenario.defs)) : jsonResponse(200, scenario.defs));
+    if (path === '/api/deals/deal-1' && method === 'GET') { scenario.dealGetCount += 1; if (scenario.failNextDealGet) { scenario.failNextDealGet = false; return jsonResponse(500, { error: 'サーバーに接続できません。' }); } return jsonResponse(200, { ...scenario.deal!, events: [] }); }
+    if (path.startsWith('/api/contacts?')) return (scenario.contactsDelay ? scenario.contactsDelay.then(() => scenario.contactsFail ? jsonResponse(500, { error: '連絡先を取得できませんでした。' }) : jsonResponse(200, scenario.contacts)) : scenario.contactsFail ? jsonResponse(500, { error: '連絡先を取得できませんでした。' }) : jsonResponse(200, scenario.contacts));
+    if (path === '/api/custom-fields?objectType=deal') return (scenario.defsDelay ? scenario.defsDelay.then(() => scenario.defsFail ? jsonResponse(500, { error: 'カスタム項目を取得できませんでした。' }) : jsonResponse(200, scenario.defs)) : scenario.defsFail ? jsonResponse(500, { error: 'カスタム項目を取得できませんでした。' }) : jsonResponse(200, scenario.defs));
     if (path === '/api/proposals/availability') return jsonResponse(200, { available: true, tenantEnabled: true, syntheticDeclarationValid: true, applyEnabled: true, stage: 'preview-only', maxProposalsPerGeneration: 2, dailyGenerationLimit: 50 });
     if (path === '/api/deals/deal-1/proposals' && method === 'GET') return jsonResponse(200, { dealId: 'deal-1', version: scenario.deal!.version, currentValues: { next_step: scenario.currentNextStep!, next_step_due_date: null }, proposals: scenario.proposals });
     if (path === '/api/assistant/status') return jsonResponse(200, { enabled: false });
-    if (path === '/api/deals/deal-1' && method === 'PATCH') { scenario.patchBodies.push(body); const next = { ...scenario.deal!, ...(body.nextStep !== undefined ? { next_step: body.nextStep } : {}), version: scenario.deal!.version + 1 }; scenario.deal = next; return jsonResponse(200, { ...next, events: [] }); }
+    if (path === '/api/deals/deal-1' && method === 'PATCH') { scenario.patchBodies.push(body); const next = { ...scenario.deal!, ...(body.nextStep !== undefined ? { next_step: body.nextStep } : {}), ...(body.custom !== undefined ? { custom: { ...(scenario.deal!.custom ?? {}), ...body.custom } } : {}), version: scenario.deal!.version + 1 }; scenario.deal = next; return jsonResponse(200, { ...next, events: [] }); }
     if (path === '/api/proposals/prop-1/apply' && method === 'POST') {
       if (scenario.applyDeferred) return scenario.applyDeferred.promise.then(() => scenario.applyResponse ?? jsonResponse(200, { applied: true }));
       return scenario.applyResponse ?? jsonResponse(200, { applied: true });
@@ -49,11 +50,11 @@ function freshScenario(over: Partial<Scenario> = {}) {
   };
 }
 
-async function mountDrawer() {
+async function mountDrawer(onClose: () => void = () => {}) {
   const container = dom.window.document.createElement('div'); dom.window.document.body.appendChild(container);
   const root = createRoot(container);
   const me = { user: { id: 'u-1', name: '青木 陽', role: '担当者' }, team: [], isManager: false, isAdmin: false, stallDays: 7, capabilities: {} };
-  await act(async () => { root.render(React.createElement(DealDrawer, { id: 'deal-1', me, onClose: () => {}, changed: () => {}, say: () => {} })); });
+  await act(async () => { root.render(React.createElement(DealDrawer, { id: 'deal-1', me, onClose, changed: () => {}, say: () => {} })); });
   await flush(20);
   return { root, container };
 }
@@ -73,7 +74,7 @@ before(async () => {
   (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
   (globalThis as any).fetch = async (input: any, init: any = {}) => { const method = String(init.method ?? 'GET').toUpperCase(); const url = new URL(String(input), 'http://127.0.0.1:8790'); let body: any; if (typeof init.body === 'string') { try { body = JSON.parse(init.body); } catch { body = init.body; } } const out = await handler(method, url.pathname + url.search, body); if (out && typeof out.then === 'function') return out; return out; };
   React = await import('react'); act = React.act; const rd = await import('react-dom/client'); createRoot = rd.createRoot;
-  vite = await createServer({ configFile: false, root: ROOT, plugins: [react()], resolve: { alias: { '@': resolve(ROOT, 'src') } }, server: { middlewareMode: true }, appType: 'custom', logLevel: 'silent' });
+  vite = await createServer({ configFile: false, root: ROOT, plugins: [react()], resolve: { alias: { '@': resolve(ROOT, 'src') } }, server: { middlewareMode: true, hmr: false, watch: null }, appType: 'custom', logLevel: 'silent' });
   const mod = await vite.ssrLoadModule('/src/views/DealDrawer.tsx'); DealDrawer = mod.DealDrawer;
 });
 after(async () => { await vite?.close(); dom?.window.close(); });
@@ -154,5 +155,112 @@ test('N5/N6 DOM: parent form is disabled while apply is in flight; PROPOSAL_ALRE
   assert.ok(scenario.dealGetCount > getsBefore, 'N6: PROPOSAL_ALREADY_APPLIED triggers a parent deal refresh');
   const refreshedInput = container.querySelector('input[name="nextStep"]') as any; assert.equal(refreshedInput.closest('fieldset')?.disabled, false);
   assert.equal(refreshedInput.value, '既に適用済みの値', 'parent form now reflects the applied deal (version 4)');
+  assert.ok(container.textContent.includes('すでに適用済みです。'), 'Q1: the already-applied error stays visible after the parent refresh');
   await act(async () => { root.unmount(); });
+});
+
+test('Q1 DOM: success notice stays visible after apply and the proposal panel is not unmounted during parent refresh', async () => {
+  freshScenario();
+  const { root, container } = await mountDrawer(); await flush(30);
+  const apply = buttons('適用').find((b: any) => b.textContent?.trim() === '適用'); await act(async () => { apply.click(); }); await flush();
+  const confirm = buttons('この内容で適用する')[0]; assert.ok(confirm);
+  scenario.deal = baseDeal({ version: 4, next_step: '適用後の次の一手' });
+  await act(async () => { confirm.click(); });
+  await waitUntil(() => !container.querySelector('[role="alertdialog"]') && container.textContent.includes('提案を適用しました。'));
+  assert.ok(container.textContent.includes('提案を適用しました。商談・タスクの内容を確認してください。'), 'success notice must remain after the parent deal/aux refresh');
+  const nextInput = container.querySelector('input[name="nextStep"]') as any; assert.equal(nextInput.value, '適用後の次の一手');
+  assert.ok(container.querySelector('select[name="primaryContactId"]'), 'proposal panel and drawer body stayed mounted');
+  await act(async () => { root.unmount(); });
+});
+
+test('Q1 DOM: conflict error stays visible after refreshing the parent deal', async () => {
+  freshScenario({ applyResponse: jsonResponse(409, { error: '商談が別の操作で更新されています。', code: 'conflict' }) });
+  const { root, container } = await mountDrawer(); await flush(30);
+  const apply = buttons('適用').find((b: any) => b.textContent?.trim() === '適用'); await act(async () => { apply.click(); }); await flush();
+  scenario.deal = baseDeal({ version: 4, next_step: '競合後の現在値' });
+  const confirm = buttons('この内容で適用する')[0];
+  await act(async () => { confirm.click(); });
+  await waitUntil(() => container.textContent.includes('商談が別の操作で更新されています。'));
+  assert.ok(container.textContent.includes('商談が別の操作で更新されています。'), 'conflict error persists after reloading proposals/parent');
+  const nextInput = container.querySelector('input[name="nextStep"]') as any; assert.equal(nextInput.value, '競合後の現在値');
+  await act(async () => { root.unmount(); });
+});
+
+test('Q2 DOM: retired select option stays selected and saving sends only changed custom keys', async () => {
+  const defs = [
+    { id: 'def-select', object_type: 'deal', key: 'decision_stage', label: '決裁状況', type: 'select', options: ['予算確保', '稟議中'], required: false, active: true, sort: 1, revision: 1 },
+    { id: 'def-text', object_type: 'deal', key: 'competitor', label: '競合', type: 'text', options: [], required: false, active: true, sort: 2, revision: 1 },
+  ];
+  freshScenario({ defs, deal: baseDeal({ custom: { decision_stage: '廃止値', competitor: '旧競合' } }) });
+  const { root, container } = await mountDrawer(); await flush(30);
+  const retired = container.querySelector('select[name="custom:decision_stage"]') as any;
+  assert.ok(retired); assert.equal(retired.value, '廃止値'); assert.ok([...retired.options].some((o: any) => o.value === '廃止値'));
+  const apply = buttons('適用').find((b: any) => b.textContent?.trim() === '適用'); assert.equal(apply.disabled, false, 'retired option alone must not be considered an unsaved edit');
+  const nextInput = container.querySelector('input[name="nextStep"]') as any;
+  await act(async () => { setNativeValue(nextInput, '次の一手だけ保存'); (container.querySelector('form[novalidate]') as any).requestSubmit(); });
+  await waitUntil(() => scenario.patchBodies.length === 1);
+  assert.deepEqual(scenario.patchBodies[0], { version: 3, nextStep: '次の一手だけ保存' }, 'nextStep-only save must not send retired or unchanged custom keys');
+  await flush(30);
+  const competitor = container.querySelector('input[name="custom:competitor"]') as any; assert.ok(competitor);
+  await act(async () => { setNativeValue(competitor, '新競合'); (container.querySelector('form[novalidate]') as any).requestSubmit(); });
+  await waitUntil(() => scenario.patchBodies.length === 2);
+  assert.deepEqual(scenario.patchBodies[1], { version: 4, custom: { competitor: '新競合' } }, 'only the changed custom key is sent; the retired select value is preserved server-side');
+  assert.equal(scenario.patchBodies[1].custom.decision_stage, undefined);
+  await act(async () => { root.unmount(); });
+});
+
+test('Q3/Q3b DOM: Nobita inputs are disabled while applying and closing reports in-flight apply instead of false unsaved warning', async () => {
+  const d = deferred();
+  freshScenario({
+    applyDeferred: d, applyResponse: jsonResponse(409, { error: '提案機能は停止中です。', code: 'PROPOSALS_TENANT_DISABLED' }),
+    defs: [{ id: 'def-summary', object_type: 'deal', key: 'summary', label: '要約', type: 'textarea', options: [], required: false, active: true, sort: 1, revision: 1 }],
+    deal: baseDeal({ custom: { summary: '複数行の現在値' }, management_note: '上長メモの現在値' }),
+  });
+  let closed = 0; const { root, container } = await mountDrawer(() => { closed += 1; }); await flush(30);
+  const apply = buttons('適用').find((b: any) => b.textContent?.trim() === '適用'); await act(async () => { apply.click(); }); await flush();
+  const confirm = buttons('この内容で適用する')[0]; await act(async () => { confirm.click(); }); await flush(20);
+  for (const selector of ['[data-rock-nobita-field="managementNote"]', '[data-rock-nobita-field="custom:summary"]', '[data-rock-nobita-field="活動の内容"]']) {
+    const wrapper = container.querySelector(selector) as any; assert.ok(wrapper, selector + ' is rendered'); assert.equal(wrapper.getAttribute('aria-disabled'), 'true', selector + ' is disabled while apply is in flight');
+  }
+  const close = container.querySelector('button[aria-label="閉じる"]') as any;
+  await act(async () => { close.click(); }); await flush();
+  assert.equal(closed, 0); assert.ok(container.textContent.includes('提案を適用しています。完了するまでお待ちください。'), 'Q3b: closing during apply explains the in-flight operation instead of a bogus unsaved warning');
+  assert.equal(container.textContent.includes('保存していない内容があります'), false);
+  d.resolve(); await flush(120);
+  for (const selector of ['[data-rock-nobita-field="managementNote"]', '[data-rock-nobita-field="custom:summary"]', '[data-rock-nobita-field="活動の内容"]']) {
+    assert.equal((container.querySelector(selector) as any).getAttribute('aria-disabled'), null, selector + ' re-enables after apply settles');
+  }
+  await act(async () => { root.unmount(); });
+});
+
+test('Q4 DOM: reload failure shows 読み直す from state, keeps the applied-but-refresh-failed notice, and reload recovers', async () => {
+  freshScenario();
+  const { root, container } = await mountDrawer(); await flush(30);
+  scenario.deal = baseDeal({ version: 4, next_step: '再読み込み後の値' }); scenario.failNextDealGet = true;
+  const apply = buttons('適用').find((b: any) => b.textContent?.trim() === '適用'); await act(async () => { apply.click(); }); await flush();
+  const confirm = buttons('この内容で適用する')[0]; await act(async () => { confirm.click(); });
+  await waitUntil(() => buttons('読み直す').length > 0 && container.textContent.includes('商談の再読み込みに失敗しました。'));
+  assert.ok(buttons('読み直す').length > 0, 'reload button appears from needsReload state even for a generic transport-style error');
+  assert.ok(container.textContent.includes('提案は適用しましたが、商談の再読み込みに失敗しました。'), 'ProposalPanel recovery notice stays mounted');
+  await act(async () => { buttons('読み直す')[0].click(); });
+  await waitUntil(() => buttons('読み直す').length === 0 && (container.querySelector('input[name="nextStep"]') as any)?.value === '再読み込み後の値');
+  assert.equal((container.querySelector('input[name="nextStep"]') as any).value, '再読み込み後の値');
+  assert.equal(buttons('読み直す').length, 0);
+  await act(async () => { root.unmount(); });
+});
+
+test('Q6 DOM: slow auxiliary fetches show a loading status and definition failure is surfaced without blocking the form', async () => {
+  const defsD = deferred(); freshScenario({ defsDelay: defsD.promise });
+  const first = await mountDrawer(); await flush(20);
+  assert.ok(first.container.textContent.includes('商談の詳細を読み込んでいます…'), 'loading status replaces blank drawer body while definitions are pending');
+  defsD.resolve(); await flush(40);
+  assert.ok(first.container.querySelector('input[name="nextStep"]'), 'form renders after aux settles');
+  await act(async () => { first.root.unmount(); });
+
+  freshScenario({ defsFail: true });
+  const second = await mountDrawer(); await flush(40);
+  assert.ok(second.container.textContent.includes('カスタム項目を読み込めませんでした。入力内容はそのまま保存できます。'), 'aux failure warning is displayed');
+  assert.ok(second.container.querySelector('input[name="nextStep"]'), 'nextStep-only editing remains possible when definitions fail');
+  const apply = buttons('適用').find((b: any) => b.textContent?.trim() === '適用'); assert.equal(apply.disabled, false);
+  await act(async () => { second.root.unmount(); });
 });

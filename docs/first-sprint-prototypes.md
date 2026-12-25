@@ -54,14 +54,14 @@ POの先行着手判断（Salesforce AI機能提案ノート 4.1の記録）に�
 
 ## 4. ADR-0007 と P0-3段階1（保存済み提案。後にWP1〜WP7で適用API/UI/CLIまで実装済み）
 
-[ADR-0007 保存済み提案と人間の確定](</Users/jp.infra/Library/Mobile Documents/com~apple~CloudDocs/ObsidianVault/Dev/Rock/adr/ADR-0007_Saved_Proposals_and_Human_Confirmation.md>) はClaude Opus 5.6のレビューとPO判断事項への追加判断を反映し、2026-12-24に **v3・accepted** となり、2026-12-25にD1〜D43と実装状況を反映して **v3.5** になりました。PO判断は [ADR-0007 PO判断事項（決定記録）](</Users/jp.infra/Library/Mobile Documents/com~apple~CloudDocs/ObsidianVault/Dev/Rock/adr/ADR-0007_PO判断事項.md>) に記録済みです。
+[ADR-0007 保存済み提案と人間の確定](</Users/jp.infra/Library/Mobile Documents/com~apple~CloudDocs/ObsidianVault/Dev/Rock/adr/ADR-0007_Saved_Proposals_and_Human_Confirmation.md>) はClaude Opus 5.6のレビューとPO判断事項への追加判断を反映し、2026-12-24に **v3・accepted** となり、2026-12-25にD1〜D45と実装状況を反映して **v3.10** になりました。PO判断は [ADR-0007 PO判断事項（決定記録）](</Users/jp.infra/Library/Mobile Documents/com~apple~CloudDocs/ObsidianVault/Dev/Rock/adr/ADR-0007_PO判断事項.md>) に記録済みです。
 
-同日、ADR-0007 v3の**段階1**（保存済み提案のDB・決定的ルール生成・プレビュー・却下・再生成・人間修正版・テナント制御・管理者パージ。**適用APIと適用UIはなし**）を実装しました。有効化は `ROCK_P0_3_PROPOSALS_ENABLED=true`（既定OFF）と管理者の `PUT /api/proposal-control` の両方が必要です。**2026-12-25にはPOがD1〜D43を決定してADRをv3.5へ更新し、生成ルールv2（`task_line_v2`・`next_step_due_date_v2`、F1日付修正）とF2〜F6修正（現在値/生成時値の分離、累積修正項目、基準値同一拒否、生成・修正の拒否監査、ローカルパージCLI）を実装しました。**G1（実装着手）とG2（合成データでのパイロット開始。別途PO承認）を区分し、**G1のWP1として旧議事録アシスタントを停止済み**です（専用フラグ`ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED`既定OFF、旧両APIはハンドラが本文を読む前に410 `LEGACY_ASSISTANT_DISABLED`、旧カード非表示、拒否監査）。**続いてWP1追補（1MiB超413 `PAYLOAD_TOO_LARGE`、本番+旧フラグ起動エラー、旧案内文削除、ロールバック限定）、WP2（D31ルール版v3、F7人間修正版の確認、N6警告・停止時再取得、N10生成監査の対象、N11生成・修正の合成データ宣言必須、N13）、WP2追補（D39・D40、Opus所見R1〜R5・R7・R8・R11・R12・R14）を実装済み**です。WP3〜WP7（D32〜D37・D41・D42の適用拒否・停止2区分・事故台帳・調査CLI・停止再開画面、適用API/UI、D14等）は未実装、G2は未開始です。合成データ限定で、LLM・外部送信・実データ投入のゲートは緩和していません（MVP 30分見極めは2026-12-24 PO追加決定により実施しない方針）。詳細は [docs/proposal-stage1.md](proposal-stage1.md) を参照してください。
+同日、ADR-0007 v3の**段階1**（保存済み提案のDB・決定的ルール生成・プレビュー・却下・再生成・人間修正版・テナント制御・管理者パージ）を実装し、2026-12-25までに**WP1〜WP7まで実装済み**です（既定OFF）。有効化は `ROCK_P0_3_PROPOSALS_ENABLED=true`（既定OFF）と管理者の `PUT /api/proposal-control`、適用にはさらに `ROCK_P0_3_APPLY_ENABLED=true`（既定OFF）・対話型SSO・厳密なOriginが必要です。D1〜D45をPOが記録し、生成ルールv2/v3、F1〜F7、WP1旧議事録アシスタント停止、WP2追補、WP3（020移行・停止2区分・事故台帳・最小管理画面・ロック順序）、WP4（適用入口）、WP5（原子的適用API・冪等性・CAS・D5・D32・D13）、WP6（D26/D34調査CLI・突合CLI・パージCLI N4/N8）、WP7（明示適用UI・R9/R10/N12）を実装しました。**Opus 5.6の3回のレビュー指摘（H1〜H4・M1〜M11・L1〜L6、N1〜N8・L2、Q1〜Q7）を修正し、回帰テストを追加済み**です。**2026-12-25、PO指示D44・D45によりローカル合成データ専用のG2-localのみ開始・実測**しました（自然人指名・模擬誤適用訓練・A7確認は未実施のままスキップ）。**正式なG2・実データ・本番・2bは未承認・未開始**で、合成データ限定・LLM/外部送信なしのゲートは緩和していません（MVP 30分見極めは2026-12-24 PO追加決定により実施しない方針）。詳細は [docs/proposal-stage1.md](proposal-stage1.md)・[docs/g2-readiness.md](g2-readiness.md) を参照してください。
 
 ## 5. 検証
 
 - `pnpm typecheck`
-- `pnpm test`（第1スプリント分としてP0-2ルール単体・統合4件、F2抽出・取得・射影3件、F1評価5件、F1 AI-03継続性1件。P0-3段階1分としてサーバー6件、DB 4件、段階2a準備（ルールv2・F1〜F6・D5）分としてサーバー2件、G1・WP1+追補（旧議事録アシスタント停止・本番ガード・1MiB超413）分としてサーバー1件を追加し、WP2（ルールv3・F7・D5正規化・N10・N11）分としてサーバー3件、WP2追補（D39・R1〜R5・R7・R8・R11・R12・R14）分としてサーバー1件を追加。**サーバー245件、Web 15件、DB 10件の計270件、全件合格**）
+- `pnpm test`（第1スプリント分としてP0-2ルール単体・統合4件、F2抽出・取得・射影3件、F1評価5件、F1 AI-03継続性1件。P0-3段階1分としてサーバー6件、DB 4件、段階2a準備（ルールv2・F1〜F6・D5）分としてサーバー2件、G1・WP1+追補（旧議事録アシスタント停止・本番ガード・1MiB超413）分としてサーバー1件を追加し、WP2（ルールv3・F7・D5正規化・N10・N11）分としてサーバー3件、WP2追補（D39・R1〜R5・R7・R8・R11・R12・R14）分としてサーバー1件を追加。**全308件合格（サーバー264件、Web 32件・実DOMテスト10件を含む、DB 12件）**。詳細な内訳は [docs/proposal-stage1.md](proposal-stage1.md) を参照）
 - `pnpm build`
 - `pnpm eval:f1`（参照ベースライン校正。モデル結果ではない）
 
@@ -72,5 +72,5 @@ POの先行着手判断（Salesforce AI機能提案ノート 4.1の記録）に�
 - F1の検索評価を実検索（P1-1）へ接続
 - F2をF1評価や検索・要約へ接続する際のデータ最小化・保持・ログ確認
 - P0-2のルール・重み・UIのMVP参加者による有用性確認
-- P0-3段階2a以降（WP3〜WP7：020移行・D33停止2区分・D42停止再開画面・F9・適用入口・適用API・D34調査CLI・適用UI、SSO通し確認、日次パージ自動化後の限定パイロット）
-- 段階2aのG1残り（WP3〜WP7、F9）とG2前の指名・訓練・環境・確認依頼。D22〜D43は2026-12-25にPO決定済み（D22の聞き取りは2b内、D23の数値・D24の後半は2b前、D33〜D37・D39〜D42の各実装・指名、D38の2b前の宣言ゲート変更手続、D43の拒否監査集約は2b前等）
+- P0-3段階2a以降（WP1〜WP7は実装・レビュー修正済み。G2-localはローカル合成検証のみ実測済み。正式G2の指名・訓練・A7確認・PO承認、SSO通し確認、日次パージ監視、実データ限定パイロットは未実施）
+- 正式G2前の指名・訓練・環境・確認依頼（D8・D19・D27・D36の指名、D28・D33台帳管理者、D15訓練、D20 A7依頼、D40専用DB初期化、D1 PO承認）。D22〜D45は2026-12-25にPO決定済み（D22の聞き取りは2b内、D23の数値・D24の後半は2b前、D38の2b前の宣言ゲート変更手続、D43の拒否監査集約は2b前、L4・L5・並行テスト拡充は2b前等）。**G1のWP3〜WP7/F9のコード上の残りはない。**

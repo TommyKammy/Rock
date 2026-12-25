@@ -29,3 +29,17 @@ export function appliedNotice(refreshed: boolean | void): string {
     ? '提案は適用しましたが、商談の再読み込みに失敗しました。画面を再読み込みして現在の内容を確認してください。'
     : '提案を適用しました。商談・タスクの内容を確認してください。';
 }
+
+/** Q2: send only custom keys the user actually changed relative to the generated baseline, so a retired select value is preserved by the server's partial update. */
+export function changedCustomValues(defs: { key: string; active: boolean }[] | null | undefined, baseCustom: Record<string, unknown> | undefined, rawCustom: Record<string, unknown>): Record<string, unknown> | undefined {
+  const activeKeys = (defs ?? []).filter((x) => x.active).map((x) => x.key);
+  const canonical = (o: Record<string, unknown>) => JSON.stringify(Object.fromEntries(Object.entries(o).sort(([a], [b]) => a.localeCompare(b))));
+  const cleaned = Object.fromEntries(Object.entries(rawCustom).filter(([, val]) => val !== null && val !== ''));
+  const baseline = Object.fromEntries(activeKeys.map((k) => [k, baseCustom?.[k]]).filter(([, val]) => val !== undefined));
+  if (canonical(cleaned) === canonical(baseline)) return undefined;
+  const changed: Record<string, unknown> = {};
+  for (const key of new Set([...Object.keys(cleaned), ...Object.keys(baseline)])) {
+    if (JSON.stringify(cleaned[key] ?? null) !== JSON.stringify(baseline[key] ?? null)) changed[key] = rawCustom[key] ?? null;
+  }
+  return Object.keys(changed).length > 0 ? changed : undefined;
+}

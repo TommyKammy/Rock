@@ -213,10 +213,10 @@ test('WP5 concurrency: simultaneous applies with the same idempotency key produc
   assert.equal(Number((await one("select count(*)::int as n from rock.outbox_event where event_type='deal.updated' and aggregate_id=$1", [deal.id])).n), 1);
 });
 
-async function withFailTrigger(table: 'ai_proposal_apply' | 'audit_event', condition: string, fn: () => Promise<void>): Promise<void> {
+async function withFailTrigger(table: 'ai_proposal_apply' | 'audit_event', condition: string, fn: () => Promise<void>, errcode = 'P0001'): Promise<void> {
   const tag = 'tf_' + randomUUID().replaceAll('-', '').slice(0, 20); const fnName = 'rock.' + tag;
   await db.write(async (q) => {
-    await q(`create function ${fnName}() returns trigger language plpgsql as $$ begin raise exception 'INJECTED_FAILURE'; end $$`);
+    await q(`create function ${fnName}() returns trigger language plpgsql as $$ begin raise exception 'INJECTED_FAILURE' using errcode = '${errcode}'; end $$`);
     await q(`create trigger ${tag} before insert on rock.${table} for each row when (${condition}) execute function ${fnName}()`);
   });
   try { await fn(); } finally {
@@ -374,4 +374,19 @@ test('WP5 M2: generation pre-locks open proposals in UUID order and completes co
   assert.equal(gen.status, 201, gen.text);
   assert.ok(purged && typeof purged.purged === 'number');
   assert.equal((await rows('select 1 from rock.ai_change_proposal where id=$1 or id=$2', [lowId, highId])).length, 2, 'generation must not delete prior proposals');
+});
+
+test('L2: deadlock and lock/statement timeout during apply return a fixed retryable 503 with a denial audit and no partial state', async () => {
+  for (const [errcode, key] of [['40P01', 'l2-deadlock-key'], ['57014', 'l2-timeout-key']] as const) {
+    const d = await createDeal('L2 ' + errcode); const p = await insertOpenProposal(d.id);
+    const before = await stateSnapshot(d.id, p); const deniedBefore = await auditCount('ai_proposal.apply', 'denied');
+    let res: any;
+    await withFailTrigger('ai_proposal_apply', `NEW.proposal_id = '${p}'::uuid`, async () => { res = await apply(p, key); }, errcode);
+    assert.equal(res.status, 503, res.text); assert.equal(res.body.code, 'APPLY_RETRY_REQUIRED');
+    const after = await stateSnapshot(d.id, p);
+    assert.deepEqual({ ...after, audits: before.audits }, before, errcode + ': deal/event/outbox/apply/proposal rolled back');
+    assert.equal(await auditCount('ai_proposal.apply', 'denied'), deniedBefore + 1, errcode + ': one denial audit committed separately');
+    const denial = await latestApplyDenial();
+    assert.equal(denial.actor_id, USER.aoki); assert.equal(denial.object_id, p); assert.equal(denial.outcome, 'denied'); assert.deepEqual(denial.detail, { reason: 'APPLY_RETRY_REQUIRED' });
+  }
 });

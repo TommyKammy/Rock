@@ -1,13 +1,13 @@
 # G2（合成データでの限定パイロット）準備手順・訓練計画・証跡台帳
 
 > **状態（2026-12-25更新）：PO指示D44・D45により、ローカル・合成データ専用のG2-local検証を開始済み（formalな自然人指名・模擬誤適用訓練・A7確認はPO判断でスキップ・未実施）。本番・実データ・2bには適用しません。**
-> 実装側（G1）はWP1〜WP7まで完了し、最終実装`7306ad0`は全279件合格・CI成功済みです。レビュー指摘修正後は全295件合格（server 261・web 22・DB 12）。D44に基づき、下表#2〜#7・#12の自然人指名・訓練・A7は**未実施のままスキップ**し、実施記録を装いません。D45に基づき、専用DB・mock-idp OIDC・合成データ宣言を推奨値で作成し、ローカルサーバーで実測検証しました（詳細は7章、G2-localの位置づけと制限は7.6）。記録テンプレートは将来の正式運用・2b用に残します。
+> 実装側（G1）はWP1〜WP7まで完了し、最終実装`7306ad0`は全279件合格・CI成功済みです。再レビュー指摘修正後は全302件合格（server 264・web 26・DB 12、実DOMテスト4件・L2回帰を含む）。コミット・CI番号は修正コミット後に追記。D44に基づき、下表#2〜#7・#12の自然人指名・訓練・A7は**未実施のままスキップ**し、実施記録を装いません。D45に基づき、専用DB・mock-idp OIDC・合成データ宣言を推奨値で作成し、ローカルサーバーで実測検証しました（詳細は7章、G2-localの位置づけと制限は7.6）。記録テンプレートは将来の正式運用・2b用に残します。
 
 ## 1. G2開始チェックリスト（PO記録用）
 
 | # | 条件 | 根拠 | 記録すべき証拠 | 完了日・記録者 |
 |---|---|---|---|---|
-| 1 | WP1〜WP7の実装と自動テスト合格、G1コミットのCI成功 | D1・ADR 2.12 | `main`のコミットID、テスト結果、CIのrun URL | **完了（2026-12-25）**：最終実装`7306ad0`、全279件合格・typecheck・build・CI成功（run 51693771656）。その後の突合CLI修正`dee80be`もCI成功（run 51697064578、全280件）。Opusレビュー指摘修正後は全295件（server 261・web 22・DB 12）合格（修正コミットはリポジトリ履歴参照） |
+| 1 | WP1〜WP7の実装と自動テスト合格、G1コミットのCI成功 | D1・ADR 2.12 | `main`のコミットID、テスト結果、CIのrun URL | **完了（2026-12-25）**：最終実装`7306ad0`、全279件合格・typecheck・build・CI成功（run 51693771656）。その後の突合CLI修正`dee80be`もCI成功（run 51697064578、全280件）。1回目Opusレビュー指摘修正`0a68b6c`は全295件（server 261・web 22・DB 12）合格・CI成功（run 51705773369）。再レビュー（N1〜N8・L2）後の修正は全302件（server 264・web 26・DB 12）合格（修正コミット・CI番号はリポジトリ履歴参照） |
 | 8〜11・14 | 専用DB・mock-idp OIDC・合成データ宣言・ローカル起動、G2-local開始 | D7・D9・D10・D37・D44・D45 | 7章の実測記録（秘密情報は`.local/g2-local.env`のみ） | **ローカル合成検証に限り完了（2026-12-25）**：専用DB`rock_mvp_test_g2_20261225`、mock-idpテナント`rock-g2-20261225`、宣言有効期限`2027-03-31T23:59:59+09:00`、ローカルサーバーでOIDCログイン・生成・適用・冪等再送・停止/再開・突合・調査CLIを実測。**本番・実データ・2bには適用しない** |
 | 2 | 利用者5アカウント（担当者2・上長1・管理者2）の指名。操作は作成者本人のみ | D8 | 2章の指名記録（アカウントID・氏名・ロール） | **スキップ（未実施）**：D44によりローカル合成検証では自然人指名を免除。7.3の合成アカウントを便宜使用 |
 | 3 | 管理者2名・調査の申請者と承認者が**それぞれ別の自然人**。1人の複数アカウントを別人と数えない。誤適用した本人はその件の承認者になれない。事故再開は停止者と別の指名管理者 | D27・D36・D42 | 2章の自然人別確認・兼務なしの確認 | **スキップ（未実施）**：D44。ローカルでは同一操作者が複数アカウントを使うため、確認できたのはアカウント分離のみ（7.6） |
@@ -69,6 +69,7 @@
 | `PO-INC-20261225-01` | 2026-12-25 | 専用DB `rock_mvp_test_g2_20261225` での事故停止・別管理者再開の動作確認（`ledgerAcknowledged:true`は画面/APIの動作確認用） | **動作確認用・訓練ではない・正式な事故承認ではない**。台帳未記入のまま使用したことを記録として残す |
 | `PO-INV-20261225-01` | 2026-12-25 | 同DBで適用済み提案`4c47f561-7b9e-40ba-8bd7-061f257f71c3`の調査CLI動作確認 | **動作確認用・訓練ではない・正式な調査承認ではない**。台帳未記入のまま使用したことを記録として残す |
 | `PO-INV-20261225-02` | 2026-12-25 | 同DB・同提案でレビュー修正後の調査CLI（初回監査期限固定・文脈出力）の動作確認 | **動作確認用・訓練ではない・正式な調査承認ではない**。台帳未記入のまま使用したことを事後記録する |
+| `PO-INV-20261225-03` | 2026-12-25 | 同DBで画面適用した提案`50fde951-97cf-4edc-9bbc-3ef41625b91a`に対するN2修正後の調査CLI出力制限の動作確認 | **動作確認用・訓練ではない・正式な調査承認ではない**。台帳未記入のまま使用したことを事後記録する |
 
 - これらは専用DBの監査上「台帳確認済み」を前提とする記録として残るが、3.1・3.2の正式台帳は空欄である。上記の事後記録をもって正式な承認を遡及したとは扱わない。
 
@@ -120,7 +121,7 @@ ROCK_DB=<専用DB名> pnpm --filter @rock/server proposals:investigate -- \
 ROCK_DB=<専用DB名> pnpm --filter @rock/server proposals:reconcile -- --tenant-id <テナントUUID>
 ```
 
-- 終了コード0で`appliedChecked >= 1`・`ok: true`であること、または検出された差分コード（例：後続の手動修正による`TASK_TITLE_DIFFERS_FROM_APPLIED_VALUE`）を記録する。
+- 終了コード0で`appliedChecked >= 1`・`ok: true`であること、または検出された差分コード（例：後続の手動修正による`TASK_TITLE_CHANGED_AFTER_APPLY`）は`infos`に入り、`ok:true`・終了コード0のまま記録する。`discrepancies`（error）がある場合だけ終了コード2となる。
 - 対象提案IDについて、`ai_change_proposal`の`status='applied'`・`applied_by`・`applied_at`・`result_version`／`result_ref`、`ai_proposal_apply`の内容、`ai_proposal.applied`監査、`deal_event`（`next_step`等）または`task`、`outbox_event`を申請者・承認者・POの閲覧順で確認する。**監査detailに提案値・本文が混入していないこと**を確認する。
 - 影響範囲（誤適用された商談1件、作成されたタスクがあればそのID、通知・Webhookは送信済みなら取り消せない旨）を調査記録に列挙する。
 
@@ -213,7 +214,8 @@ ROCK_DB=<専用DB名> pnpm --filter @rock/server proposals:reconcile -- --tenant
 - **生成〜原子的適用**：担当者Aが合成商談`00000000-0000-4000-8000-000500000004`（version 1、次の一手「現場ヒアリングの実施」）に対し提案生成→201、提案`4c47f561-7b9e-40ba-8bd7-061f257f71c3`（deal.update・open）を作成。担当者AがOrigin付きで`POST /api/proposals/:id/apply` `{idempotencyKey:'g2-local-smoke-1798159579854'}`→200、`applied:true, resultVersion:2, idempotentReplay:false, proposal.status:'applied'`。再取得した商談はversion 2・次の一手が提案値と一致。
 - **冪等再送**：同じキー・同じ提案で再送→200、`idempotentReplay:true, resultVersion:2`、商談versionは2のまま（追加書き込みなし）。
 - **突合CLI**：初回実行で`DEAL_EVENT_MISSING`を検出した。原因はCLIが`applied_at`をJS Date（ミリ秒精度）経由で`deal_event.created_at`（マイクロ秒精度）と比較していたこと。実DBでは適用記録の`applied_at`と履歴2件の`created_at`が完全一致していた。比較をPostgreSQL内のサブクエリに変更し、回帰テスト「WP6 reconcile matches deal_event by exact PostgreSQL timestamps (microseconds)」を追加。再実行は`{db:'rock_mvp_test_g2_20261225', appliedChecked:1, ok:true, discrepancies:[]}`。
-- **調査CLI**：調査申請者（担当者A）として`proposals:investigate --approval-ref PO-INV-20261225-01`を実行→終了コード0、対象の適用済み提案を取得。監査`ai_proposal.investigation_viewed`に申請者・承認番号・期限だけを記録し、提案値は監査に入れないことを確認。
+- **調査CLI**：調査申請者（担当者A）として`proposals:investigate --approval-ref PO-INV-20261225-01`を実行→終了コード0、対象の適用済み提案を取得。監査`ai_proposal.investigation_viewed`に申請者・承認番号・期限だけを記録し、提案値は監査に入れないことを確認。**N2修正後**は専用DBで`PO-INV-20261225-03`を実行し、返却キーが`proposal`・`applyRecord`・`currentValues`（`next_step`と`next_step_due_date`のみ）・`historyEvents`（`next_step`のID/種別のみ1件）・`auditEventIds`・`createdTaskId`に限定され、金額・上長メモ・カスタム項目・履歴旧新値・evidence/generator生列を含まないことを確認した（`PO-INV-20261225-03`は3.3に動作確認用として事後記録）。
+- **画面からの適用実測（N1修正後・2026-12-25、エンジニアリング・スモーク）**：専用DBの合成商談`00000000-0000-4000-8000-000500000001`（倉庫ハンディ端末）に、動作確認用として主担当者（合成連絡先`00000000-0000-4000-8000-000600000013`）を設定した。既存のカスタム値（`competitor='大手ベンダーA'`、`decision_stage='予算確保'`）はseedのまま。担当者AのOIDCセッションで開いたヘッドレスChrome 159（CDP）上で、①提案`50fde951-97cf-4edc-9bbc-3ef41625b91a`生成後、ボードから当該商談のドロワーを開き、主担当者selectが既存連絡先を選択しカスタム入力が既存値のままであること、②「適用」ボタンが無効化されていないこと、③確認ダイアログが「項目・現在値・生成時の値・提案値」の4列で、現在値と生成時が「（未設定）」、提案値が提案内容であること、④「この内容で適用する」クリック→`POST /api/proposals/:id/apply`が200、を実測した。適用後のUIは次の一手が提案値へ更新され主担当者も選択されたまま。DBでも商談versionが1→2、`next_step='G2-local N1画面検証の次の一手'`、`primary_contact_id`が元の連絡先のまま、`custom`の2値が保持されていることを確認した（synthetic DBのみ）。画面の実測ログ・スクリーンショットは`.local/`にのみ保存し、リポジトリには秘密情報を含めていない。主担当者を設定したのは本画面検証用のfixtureであり、正式な利用者指名・訓練記録ではない。
 - **停止・事故・再開のエンジニアリング・スモーク（訓練記録ではない）**：管理者A（zoe）が管理APIで事故停止`{enabled:false, stopKind:'incident', reasonCode:'G2_LOCAL_INCIDENT_SMOKE'}`→200、`stoppedBy=管理者A`。停止中に担当者Aが同じ冪等キーで再送→409 `PROPOSALS_TENANT_DISABLED`。管理者A自身が承認番号`PO-INC-20261225-01`で再開しようとすると403 `INCIDENT_RESUME_DIFFERENT_ADMIN_REQUIRED`。別の管理者B（sam）が同じ番号・`ledgerAcknowledged:true`・理由コード付きで再開→200、`enabled:true, stopKind:null, incidentRef:'PO-INC-20261225-01'`。再開後、同じ冪等キーの再送は200 `idempotentReplay:true`。これはD44でスキップした模擬誤適用訓練の実施記録ではなく、コードのローカル実測証跡である。
 
 ### 7.5 再起動・確認方法

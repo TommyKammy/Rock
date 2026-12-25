@@ -129,9 +129,10 @@ type ProposalPanelProps = {
   onApplied?: () => Promise<boolean | void> | boolean | void;
   parentUnsaved?: boolean;
   checkParentUnsaved?: () => boolean;
+  onApplyingChange?: (applying: boolean) => void;
 };
 
-export function ProposalPanel({ dealId, dealVersion, dealName, onDirtyChange, onApplied, parentUnsaved, checkParentUnsaved }: ProposalPanelProps) {
+export function ProposalPanel({ dealId, dealVersion, dealName, onDirtyChange, onApplied, parentUnsaved, checkParentUnsaved, onApplyingChange }: ProposalPanelProps) {
   const [availability, setAvailability] = useState<ProposalAvailability | null>(null);
   useEffect(() => {
     const ac = new AbortController();
@@ -142,10 +143,10 @@ export function ProposalPanel({ dealId, dealVersion, dealName, onDirtyChange, on
     return () => ac.abort();
   }, [dealId]);
   if (availability?.available !== true) return null;
-  return <ProposalWorkspace dealId={dealId} dealVersion={dealVersion} dealName={dealName} availability={availability} onDirtyChange={onDirtyChange} onApplied={onApplied} parentUnsaved={parentUnsaved} checkParentUnsaved={checkParentUnsaved} />;
+  return <ProposalWorkspace dealId={dealId} dealVersion={dealVersion} dealName={dealName} availability={availability} onDirtyChange={onDirtyChange} onApplied={onApplied} parentUnsaved={parentUnsaved} checkParentUnsaved={checkParentUnsaved} onApplyingChange={onApplyingChange} />;
 }
 
-function ProposalWorkspace({ dealId, dealVersion, dealName, availability, onDirtyChange, onApplied, parentUnsaved, checkParentUnsaved }: { dealId: string; dealVersion: number; dealName?: string; availability: ProposalAvailability; onDirtyChange?: (dirty: boolean) => void; onApplied?: () => Promise<boolean | void> | boolean | void; parentUnsaved?: boolean; checkParentUnsaved?: () => boolean }) {
+function ProposalWorkspace({ dealId, dealVersion, dealName, availability, onDirtyChange, onApplied, parentUnsaved, checkParentUnsaved, onApplyingChange }: { dealId: string; dealVersion: number; dealName?: string; availability: ProposalAvailability; onDirtyChange?: (dirty: boolean) => void; onApplied?: () => Promise<boolean | void> | boolean | void; parentUnsaved?: boolean; checkParentUnsaved?: () => boolean; onApplyingChange?: (applying: boolean) => void }) {
   const titleId = useId();
   const [tenantEnabled, setTenantEnabled] = useState(availability.tenantEnabled);
   const [syntheticValid, setSyntheticValid] = useState(availability.syntheticDeclarationValid !== false);
@@ -226,6 +227,7 @@ function ProposalWorkspace({ dealId, dealVersion, dealName, availability, onDirt
     onDirtyChange?.(proposalPanelDirty({ editingId, text, applyConfirm: confirming }));
   }, [editingId, text, confirming, onDirtyChange]);
   useEffect(() => () => { onDirtyChange?.(false); }, [onDirtyChange]);
+  useEffect(() => () => { onApplyingChange?.(false); }, [onApplyingChange]);
 
   const clearProposalError = (id: string) => {
     setProposalErrors((prev) => { if (!(id in prev)) return prev; const next = { ...prev }; delete next[id]; return next; });
@@ -367,6 +369,7 @@ function ProposalWorkspace({ dealId, dealVersion, dealName, availability, onDirt
     // H4: recheck at the confirming click as well; an edit made while the dialog was open must block the API call.
     if (checkParentUnsaved?.() === true) { setProposalErrors((prev) => ({ ...prev, [id]: PARENT_UNSAVED_REASON })); setApplyConfirm(null); return; }
     setPending({ kind: 'apply', id }); setNotice(''); clearProposalError(id);
+    onApplyingChange?.(true);
     try {
       await api('POST', `/proposals/${encodeURIComponent(id)}/apply`, { idempotencyKey: key });
       if (!alive.current) return;
@@ -383,12 +386,17 @@ function ProposalWorkspace({ dealId, dealVersion, dealName, availability, onDirt
       if (code && ['APPLY_DISABLED', 'PROPOSALS_ENV_DISABLED', 'PROPOSALS_TENANT_DISABLED', 'SYNTHETIC_ONLY_REQUIRED', 'LEGACY_ASSISTANT_ENABLED', 'SSO_SESSION_REQUIRED', 'API_TOKEN_NOT_ALLOWED', 'ORIGIN_REQUIRED', 'ORIGIN_MISMATCH'].includes(code)) {
         await refreshAvailability();
       }
+      // N6: a replay already applied or a conflict means the parent deal changed on the server; refresh it before showing the refreshed proposals.
+      if (code === 'PROPOSAL_ALREADY_APPLIED' || code === 'conflict') {
+        await onApplied?.();
+        if (!alive.current) return;
+      }
       if (isStaleProposalError(e) || (code && ['PROPOSAL_ALREADY_APPLIED', 'conflict', 'UNSUPPORTED_RULE_VERSION', 'APPLY_NOT_IMPLEMENTED'].includes(code))) {
         setApplyConfirm(null);
         await loadProposals(true);
       }
     } finally {
-      if (alive.current) setPending(null);
+      if (alive.current) { setPending(null); onApplyingChange?.(false); }
     }
   };
 
@@ -505,6 +513,7 @@ function ProposalWorkspace({ dealId, dealVersion, dealName, availability, onDirt
         const target = list?.proposals.find((p) => p.id === applyConfirm.id);
         if (!target) return null;
         const applying = pending?.kind === 'apply' && pending.id === target.id;
+        const currentValues = list?.currentValues;
         return (
           <div role="alertdialog" aria-label="提案の適用確認" className="mt-3 rounded-fu-md border border-fu-warning/30 bg-fu-warning-soft px-3 py-2.5 text-xs leading-5">
             <p className="font-medium text-fu-warning-text">この提案を商談・タスクへ適用しますか？</p>
@@ -512,9 +521,9 @@ function ProposalWorkspace({ dealId, dealVersion, dealName, availability, onDirt
             <p className="mt-1 font-medium text-fu-warning-text">{APPLY_CONFIRMATION_WORDING}</p>
             {target.baseValues && target.proposedValues && (
               <div className="mt-2 overflow-x-auto rounded-fu-md border border-fu-warning/20 bg-fu-surface">
-                <table className="w-full text-left text-xs leading-5"><thead><tr className="border-b border-fu-line text-[11px] text-fu-muted"><th className="px-2 py-1.5 font-medium">項目</th><th className="px-2 py-1.5 font-medium">現在の値（生成時）</th><th className="px-2 py-1.5 font-medium">提案値</th></tr></thead><tbody>
+                <table className="w-full min-w-[430px] table-fixed border-collapse text-left text-xs leading-5"><caption className="sr-only">適用前の現在値・生成時の値・提案値</caption><thead><tr className="border-b border-fu-line bg-fu-sunken text-[11px] text-fu-muted"><th scope="col" className="w-[22%] px-2 py-1.5 font-medium">項目</th><th scope="col" className="px-2 py-1.5 font-medium">現在値</th><th scope="col" className="px-2 py-1.5 font-medium">生成時の値</th><th scope="col" className="px-2 py-1.5 font-medium">提案値</th></tr></thead><tbody>
                   {target.fieldNames.map((field) => (
-                    <tr key={field} className="border-b border-fu-line last:border-b-0"><th scope="row" className="px-2 py-1.5 align-top font-medium text-fu-body">{fieldLabel(field)}</th><td className="break-words px-2 py-1.5 align-top text-fu-muted">{displayValue(field, target.baseValues?.[field])}</td><td className="break-words px-2 py-1.5 align-top font-medium text-fu-body">{displayValue(field, target.proposedValues?.[field])}</td></tr>
+                    <tr key={field} className="border-b border-fu-line last:border-b-0 align-top"><th scope="row" className="px-2 py-1.5 align-top font-medium text-fu-body">{fieldLabel(field)}</th><td className="break-words whitespace-pre-wrap px-2 py-1.5 align-top text-fu-body">{target.effectKind === 'task.create' ? '（新規タスク）' : displayValue(field, field === 'next_step' ? currentValues?.next_step : currentValues?.next_step_due_date)}</td><td className="break-words whitespace-pre-wrap px-2 py-1.5 align-top text-fu-body">{target.effectKind === 'task.create' ? '（新規タスク）' : displayValue(field, target.baseValues?.[field])}</td><td className="break-words whitespace-pre-wrap px-2 py-1.5 align-top font-medium text-fu-ink">{displayValue(field, target.proposedValues?.[field])}</td></tr>
                   ))}
                 </tbody></table>
               </div>

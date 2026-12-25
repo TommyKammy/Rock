@@ -58,7 +58,7 @@ test('WP6 M6: approval date cannot be future, approval number is pinned to its f
   const before = await auditCount();
   const firstExpiry = new Date(Date.now() + 1800000).toISOString();
   const first = await runProposalInvestigationCli(['--tenant-id', TENANT, '--requested-by', USER.aoki, '--approval-ref', 'PO-INV-20261225-02', '--target-id', targetId, '--expires-at', firstExpiry], { ROCK_DB: DB });
-  assert.ok(typeof first.viewingAuditId === 'number'); assert.ok(first.auditEvents.some((a: any) => a.id === first.viewingAuditId)); assert.ok(first.currentDeal && typeof first.currentDeal === 'object'); assert.equal(first.applyRecord, null); assert.ok(Array.isArray(first.historyEvents));
+  assert.ok(typeof first.viewingAuditId === 'number'); assert.ok(first.auditEventIds.includes(first.viewingAuditId)); assert.ok(first.currentValues && typeof first.currentValues === 'object'); assert.deepEqual(Object.keys(first.currentValues).sort(), ['next_step', 'next_step_due_date']); assert.equal(first.applyRecord, null); assert.deepEqual(first.historyEvents, []); assert.equal(first.createdTaskId, null);
   assert.equal(await auditCount(), before + 1);
   // Repeating the same approval cannot extend the expiry; the rejection happens before any audit or payload read.
   await assert.rejects(() => runProposalInvestigationCli(['--tenant-id', TENANT, '--requested-by', USER.aoki, '--approval-ref', 'PO-INV-20261225-02', '--target-id', targetId, '--expires-at', new Date(Date.parse(firstExpiry) + 60000).toISOString()], { ROCK_DB: DB }), /最初の閲覧監査で指定された期限/);
@@ -106,4 +106,50 @@ test('WP6 M5: reconcile separates legitimate post-apply task edits as infos and 
   const codes = new Set(bad.discrepancies.filter((f: any) => f.proposalId === badProp).map((f: any) => f.code));
   for (const expected of ['APPLIED_BY_NOT_CREATOR', 'SUCCESS_AUDIT_MISSING', 'RESULT_VERSION_NOT_INCREMENTED', 'DEAL_EVENT_VALUE_MISMATCH']) assert.ok(codes.has(expected), 'missing error ' + expected + ': ' + JSON.stringify([...codes]));
   assert.ok(bad.discrepancies.some((f: any) => f.proposalId === badId && f.code === 'SUCCESS_AUDIT_FOR_NON_APPLIED'));
+});
+
+test('WP6 N2/N4: investigation output is limited to proposal/base values, apply ledger, two target current fields, history IDs/kinds and audit IDs; uppercase UUIDs normalize', async () => {
+  const invPropId = randomUUID();
+  await db.write(async (q) => {
+    await q("update rock.deal set amount=987654321, management_note='SENSITIVE_MANAGEMENT_NOTE_XYZ', next_step='調査用の適用値' where tenant_id=$1 and id=$2", [TENANT, dealId]);
+    await q("insert into rock.ai_change_proposal (id, tenant_id, target_id, effect_kind, base_version, base_values, proposed_values, evidence, field_names, generator, created_by, expires_at, status, decided_by, decided_at, applied_at, applied_by, retention_until) values ($1,$2,$3,'deal.update',1,$4::jsonb,$5::jsonb,$6::jsonb,ARRAY['next_step'],$7::jsonb,$8,now()+interval '7 days','applied',$8,now(),now(),$8,now()+interval '90 days')", [invPropId, TENANT, dealId, JSON.stringify({ next_step: 'SENSITIVE_BASE_VALUE' }), JSON.stringify({ next_step: '調査用の適用値' }), JSON.stringify({ inputSha256: 'f'.repeat(64), inputChars: 12, sourceDealVersion: 1 }), JSON.stringify({ ruleSet: 'proposal-rules', ruleVersion: 3, inputKinds: ['deal_fields', 'pasted_text'], ruleIds: ['next_step_line_v3'] }), USER.aoki]);
+    await q("insert into rock.ai_proposal_apply (tenant_id, proposal_id, applied_by, applied_at, base_version, result_version, result, idempotency_key) select tenant_id, id, applied_by, applied_at, 1, 2, $2::jsonb, $3 from rock.ai_change_proposal where tenant_id=$1 and id=$4", [TENANT, JSON.stringify({ effectKind: 'deal.update', status: 'applied', resultVersion: 2, resultRef: null }), 'investigate-sensitive-' + invPropId.slice(0, 8), invPropId]);
+    await q("insert into rock.deal_event (tenant_id, deal_id, actor_id, kind, old_value, new_value, created_at) select a.tenant_id, p.target_id, a.applied_by, 'next_step', 'SENSITIVE_HISTORY_OLD', '調査用の適用値', a.applied_at from rock.ai_proposal_apply a join rock.ai_change_proposal p on p.tenant_id=a.tenant_id and p.id=a.proposal_id where a.tenant_id=$1 and a.proposal_id=$2", [TENANT, invPropId]);
+    await q("insert into rock.deal_event (tenant_id, deal_id, actor_id, kind, old_value, new_value) values ($1,$2,$3,'amount','1','SENSITIVE_AMOUNT_HISTORY_987654321')", [TENANT, dealId, USER.aoki]);
+    await q("insert into rock.audit_event (tenant_id, actor_id, action, object_type, object_id, outcome, detail) values ($1,$2,'ai_proposal.applied','ai_proposal',$3,'success','{}'::jsonb)", [TENANT, USER.aoki, invPropId]);
+  });
+  const exp = new Date(Date.now() + 1800000).toISOString();
+  const upperArgs = ['--tenant-id', TENANT.toUpperCase(), '--requested-by', USER.aoki.toUpperCase(), '--approval-ref', 'PO-INV-20261225-04', '--target-id', invPropId.toUpperCase(), '--expires-at', exp];
+  const res = await runProposalInvestigationCli(upperArgs, { ROCK_DB: DB });
+  assert.equal(res.tenantId, TENANT); assert.equal(res.requestedBy, USER.aoki); assert.equal(res.targetId, invPropId, 'N4: uppercase UUIDs normalize to lowercase');
+  assert.ok(res.auditEventIds.includes(Number(res.viewingAuditId)));
+  assert.ok(res.applyRecord && typeof res.applyRecord === 'object');
+  assert.equal(res.createdTaskId, null);
+  assert.equal(res.currentValues?.next_step, '調査用の適用値');
+  assert.ok(res.historyEvents.length >= 1);
+  assert.ok(res.historyEvents.every((e: any) => Object.keys(e).sort().join(',') === 'id,kind' && e.kind === 'next_step'), 'history output is only related next_step IDs/kinds');
+  const serialized = JSON.stringify(res);
+  for (const forbidden of ['SENSITIVE_MANAGEMENT_NOTE_XYZ', 'SENSITIVE_AMOUNT_HISTORY_987654321', '987654321', 'SENSITIVE_HISTORY_OLD']) assert.equal(serialized.includes(forbidden), false, 'forbidden value leaked: ' + forbidden);
+  assert.equal(res.proposal.base_values && (res.proposal.base_values as any).next_step, 'SENSITIVE_BASE_VALUE', 'base values are explicitly allowed for investigation');
+  assert.equal(Object.keys(res.proposal).includes('evidence'), false, 'raw evidence/generator columns are outside the allowed investigation output');
+  assert.equal(Object.keys(res.proposal).includes('generator'), false);
+  // The same approval with lowercase UUIDs and the same pinned expiry is the same investigation, not a different target.
+  const lowerArgs = ['--tenant-id', TENANT, '--requested-by', USER.aoki, '--approval-ref', 'PO-INV-20261225-04', '--target-id', invPropId, '--expires-at', exp];
+  const second = await runProposalInvestigationCli(lowerArgs, { ROCK_DB: DB });
+  assert.equal(second.targetId, invPropId); assert.ok(second.viewingAuditId !== res.viewingAuditId);
+});
+
+test('WP6 N3: reconcile reads applied proposals, apply ledger, events, tasks and success audits from one repeatable-read snapshot even when an apply commits mid-run', async () => {
+  const orphanId = randomUUID(); let hooked = false;
+  const first = await runProposalReconcileCli(['--tenant-id', TENANT], { ROCK_DB: DB }, {
+    afterAppliedRead: async () => {
+      hooked = true;
+      await db.write((q) => q("insert into rock.audit_event (tenant_id, actor_id, action, object_type, object_id, outcome, detail) values ($1,$2,'ai_proposal.applied','ai_proposal',$3,'success','{}'::jsonb)", [TENANT, USER.aoki, orphanId]));
+    },
+  });
+  assert.equal(hooked, true);
+  assert.equal(first.discrepancies.some((f: any) => f.proposalId === orphanId && f.code === 'SUCCESS_AUDIT_FOR_NON_APPLIED'), false, 'the concurrent commit is invisible inside the snapshot');
+  // A later run gets a new snapshot and does see the orphan audit, proving the concurrent write really committed.
+  const second = await runProposalReconcileCli(['--tenant-id', TENANT], { ROCK_DB: DB });
+  assert.ok(second.discrepancies.some((f: any) => f.proposalId === orphanId && f.code === 'SUCCESS_AUDIT_FOR_NON_APPLIED'));
 });

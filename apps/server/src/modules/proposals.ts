@@ -1,5 +1,5 @@
-// ADR-0007 stage 1: saved proposals — generation, preview, reject, human revision, tenant control and purge.
-// Stage 1 never writes business records (deal/task/deal_event/outbox); no apply API is mounted here.
+// ADR-0007 WP1〜WP7: saved proposals — generation, preview, reject, human revision, tenant control, purge and the atomic apply pipeline.
+// Generation/preview/reject/revision/purge never write business records directly; only applyProposal writes them, atomically inside one transaction via updateDealInTx/createTaskInTx.
 import { type Context, Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
 import type { AppEnv } from '../env.ts';
@@ -716,7 +716,8 @@ function applyResponse(row: Record<string, any>, applyRow: Record<string, any>, 
 /**
  * WP5 apply pipeline. The caller has already passed enterProposalApply (flags, SSO session, exact Origin,
  * legacy OFF, synthetic declaration). Within one DB transaction: control row FOR SHARE -> proposal FOR UPDATE ->
- * idempotency record -> expiry -> D32 rule version -> evidence/payload revalidation -> deal FOR UPDATE -> permissions/CAS/D5 ->
+ * idempotency record -> expiry -> stage/permission check (before D32/value/conflict so unauthorized users cannot terminalize a proposal) ->
+ * D32 rule version -> evidence/payload revalidation -> deal FOR UPDATE -> version/value CAS + D5 ->
  * updateDealInTx/createTaskInTx -> apply ledger -> applied proposal -> success audit. Business rows, apply record and
  * success audit commit or roll back together. Conflicts/expiry commit only the proposal terminal state + audit.
  */
@@ -860,6 +861,12 @@ export async function applyProposal(db: Db, ctx: Ctx, id: string, rawBody: unkno
     }
     const dbCode = e && typeof e === 'object' ? (e as { code?: string }).code : undefined;
     const constraint = e && typeof e === 'object' ? String((e as { constraint?: string }).constraint ?? '') : '';
+    // L2: surface lock/serialization timeouts as a stable retryable error with a denial audit, never a bare 500.
+    if (dbCode && ['40001', '40P01', '55P03', '57014'].includes(dbCode)) {
+      const code = 'APPLY_RETRY_REQUIRED';
+      try { await denial(code); } catch { /* best effort: the fixed 503 response must not be masked by audit trouble */ }
+      throw new HttpError(503, '他の操作と競合したため適用を完了できませんでした。提案は変更されていません。少し待ってから再試行してください。', code);
+    }
     if (dbCode === '23505') {
       const code = constraint.includes('idempotency_key') ? 'IDEMPOTENCY_KEY_CONFLICT' : constraint.includes('pkey') ? 'PROPOSAL_ALREADY_APPLIED' : 'APPLY_CONFLICT';
       await denial(code);

@@ -52,7 +52,7 @@ POの先行着手判断（Salesforce AI機能提案ノート 4.1の記録）に�
 
 [docs/f1-evaluation.md](f1-evaluation.md) を参照。`pnpm eval:f1` は合成24商談の評価器を参照ベースラインで校正する。**参照ベースラインはモデル評価結果ではない。** 2026-12-24時点で実モデルの評価結果は未取得。
 
-## 4. ADR-0007 と P0-3段階1（保存済み提案・プレビュー専用）
+## 4. ADR-0007 と P0-3段階1（保存済み提案。後にWP1〜WP7で適用API/UI/CLIまで実装済み）
 
 [ADR-0007 保存済み提案と人間の確定](</Users/jp.infra/Library/Mobile Documents/com~apple~CloudDocs/ObsidianVault/Dev/Rock/adr/ADR-0007_Saved_Proposals_and_Human_Confirmation.md>) はClaude Opus 5.6のレビューとPO判断事項への追加判断を反映し、2026-12-24に **v3・accepted** となり、2026-12-25にD1〜D43と実装状況を反映して **v3.5** になりました。PO判断は [ADR-0007 PO判断事項（決定記録）](</Users/jp.infra/Library/Mobile Documents/com~apple~CloudDocs/ObsidianVault/Dev/Rock/adr/ADR-0007_PO判断事項.md>) に記録済みです。
 

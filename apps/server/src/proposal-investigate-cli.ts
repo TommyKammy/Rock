@@ -7,15 +7,17 @@ import { recordAudit } from './audit.ts';
 import { isRealDay } from './proposal-rules.ts';
 import { isUuid } from './validation.ts';
 
+// ADR 2.10: output is limited to proposal/base values, the apply record, the two target deal fields' current values,
+// related history IDs/kinds and audit IDs. Amounts, management notes, contacts, full history values and other deal columns are never selected.
 export type InvestigationResult = {
   db: string; tenantId: string; requestedBy: string; approvalRef: string; targetId: string;
   expiresAt: string; viewedAt: string; viewingAuditId: number | null; auditAction: 'ai_proposal.investigation_viewed';
   proposal: Record<string, unknown>;
   applyRecord: Record<string, unknown> | null;
-  currentDeal: Record<string, unknown> | null;
-  createdTask: Record<string, unknown> | null;
-  historyEvents: Record<string, unknown>[];
-  auditEvents: Record<string, unknown>[];
+  currentValues: { next_step: string; next_step_due_date: string | null } | null;
+  createdTaskId: string | null;
+  historyEvents: { id: number; kind: string }[];
+  auditEventIds: number[];
 };
 
 const ISO_ZONE_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
@@ -43,7 +45,8 @@ function parseArgs(args: string[]): { tenantId: string; requestedBy: string; app
   const approvalDay = m[1] + '-' + m[2] + '-' + m[3]; const seq = Number(m[4]);
   if (!isRealDay(approvalDay) || seq < 1 || seq > 99) throw new Error('--approval-ref は実在する日付と01〜99の連番で指定してください。');
   if (!ISO_ZONE_RE.test(expiresAtRaw) || !Number.isFinite(Date.parse(expiresAtRaw))) throw new Error('--expires-at はタイムゾーン付きISO-8601で指定してください。');
-  return { tenantId, requestedBy, approvalRef, targetId, expiresAtRaw, approvalDay };
+  // N4: normalize UUIDs at the boundary so uppercase CLI input maps to the same lowercase DB/audit identifiers.
+  return { tenantId: tenantId.toLowerCase(), requestedBy: requestedBy.toLowerCase(), approvalRef, targetId: targetId.toLowerCase(), expiresAtRaw, approvalDay };
 }
 
 function jstDay(now: Date): string {
@@ -92,21 +95,25 @@ export async function runProposalInvestigationCli(args = process.argv.slice(2), 
         [a.tenantId, a.targetId, a.requestedBy],
       ))).rows[0];
       const row = (await dbx.read((q) => q(
-        `select id, target_id, target_type, effect_kind, status, decision_reason_code, base_version, base_values, proposed_values, evidence, field_names, generator, origin_kind, derived_from_id, human_edited_fields, expires_at, payload_purged_at, retention_until, created_by, created_at, updated_at, decided_by, decided_at, applied_at, applied_by from rock.ai_change_proposal where tenant_id=$1 and id=$2`,
+        `select id, target_id, target_type, effect_kind, status, base_version, base_values, proposed_values, field_names, origin_kind, derived_from_id, human_edited_fields, expires_at, payload_purged_at, retention_until, created_by, created_at, updated_at, decided_by, decided_at, applied_at, applied_by from rock.ai_change_proposal where tenant_id=$1 and id=$2`,
         [a.tenantId, a.targetId],
       ))).rows[0];
       if (!row) throw new Error('調査対象の提案が見つかりません。');
-      // Read-only supporting evidence for the investigation order in ADR 2.10: apply ledger, current deal, created task, history IDs/values and audit IDs/details.
-      const applyRecord = (await dbx.read((q) => q('select tenant_id, proposal_id, applied_by, applied_at, base_version, result_version, result_ref, result, idempotency_key, human_edited_fields, stale_evidence_applied from rock.ai_proposal_apply where tenant_id=$1 and proposal_id=$2', [a.tenantId, a.targetId]))).rows[0] ?? null;
-      const currentDeal = row.target_type === 'deal' ? ((await dbx.read((q) => q('select id, version, stage, next_step, next_step_due_date, archived_at, updated_at from rock.deal where tenant_id=$1 and id=$2', [a.tenantId, row.target_id]))).rows[0] ?? null) : null;
-      const createdTask = applyRecord?.result_ref ? ((await dbx.read((q) => q('select id, title, kind, priority, due_date, status, assignee_id, deal_id, archived_at, created_at, updated_at from rock.task where tenant_id=$1 and id=$2', [a.tenantId, applyRecord.result_ref]))).rows[0] ?? null) : null;
-      const historyEvents = currentDeal ? (await dbx.read((q) => q('select id, kind, actor_id, created_at, old_value, new_value from rock.deal_event where tenant_id=$1 and deal_id=$2 order by id asc', [a.tenantId, row.target_id]))).rows : [];
-      const auditEvents = (await dbx.read((q) => q("select id, occurred_at, actor_id, action, outcome, detail from rock.audit_event where tenant_id=$1 and object_type='ai_proposal' and object_id=$2 order by id asc", [a.tenantId, a.targetId]))).rows;
+      const applyRecord = (await dbx.read((q) => q('select proposal_id, applied_by, applied_at, base_version, result_version, result_ref, result, idempotency_key, human_edited_fields, stale_evidence_applied from rock.ai_proposal_apply where tenant_id=$1 and proposal_id=$2', [a.tenantId, a.targetId]))).rows[0] ?? null;
+      // Only the two allowed target fields are selected from the deal; never amount, management_note, contacts, lost_reason or custom columns.
+      const dealValues = (await dbx.read((q) => q('select next_step, next_step_due_date from rock.deal where tenant_id=$1 and id=$2', [a.tenantId, row.target_id]))).rows[0] ?? null;
+      const currentValues = dealValues ? { next_step: String(dealValues.next_step ?? ''), next_step_due_date: dealValues.next_step_due_date === null || dealValues.next_step_due_date === undefined ? null : String(dealValues.next_step_due_date) } : null;
+      const createdTaskId = applyRecord?.result_ref ? String(applyRecord.result_ref) : null;
+      // Related history: only IDs and kinds of the next_step events produced by this apply (actor/time match the apply ledger).
+      const historyEvents = applyRecord ? (await dbx.read((q) => q(
+        "select id, kind from rock.deal_event e where e.tenant_id=$1 and e.deal_id=$2 and e.actor_id=(select applied_by from rock.ai_proposal_apply where tenant_id=$1 and proposal_id=$3) and e.created_at=(select applied_at from rock.ai_proposal_apply where tenant_id=$1 and proposal_id=$3) and e.kind='next_step' order by e.id asc",
+        [a.tenantId, row.target_id, a.targetId],
+      ))).rows.map((e: any) => ({ id: Number(e.id), kind: String(e.kind) })) : [];
+      const auditEventIds = (await dbx.read((q) => q("select id from rock.audit_event where tenant_id=$1 and object_type='ai_proposal' and object_id=$2 order by id asc", [a.tenantId, a.targetId]))).rows.map((e: any) => Number(e.id));
       return {
         db: dbName, tenantId: a.tenantId, requestedBy: a.requestedBy, approvalRef: a.approvalRef, targetId: a.targetId, expiresAt, viewedAt,
         viewingAuditId: viewingAudit ? Number(viewingAudit.id) : null, auditAction: 'ai_proposal.investigation_viewed' as const,
-        proposal: row as Record<string, unknown>, applyRecord: applyRecord as Record<string, unknown> | null, currentDeal: currentDeal as Record<string, unknown> | null,
-        createdTask: createdTask as Record<string, unknown> | null, historyEvents: historyEvents as Record<string, unknown>[], auditEvents: auditEvents as Record<string, unknown>[],
+        proposal: row as Record<string, unknown>, applyRecord: applyRecord as Record<string, unknown> | null, currentValues, createdTaskId, historyEvents, auditEventIds,
       };
     });
   } finally { await db.close(); }

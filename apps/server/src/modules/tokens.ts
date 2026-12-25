@@ -43,7 +43,7 @@ async function resolveToken(db: Db, raw: string | undefined): Promise<TokenCtx |
     const scopes = Array.isArray(row.scopes) ? row.scopes.map(String) : [];
     if (!scopes.includes('mcp:read')) return null;
     const roles = ['rep', ...(row.manages ? ['manager'] : []), ...(row.is_admin ? ['admin'] : [])];
-    return { tenantId, userId: row.id, name: row.name, roleId: row.role_id, roleName: row.role_name, isAdmin: row.is_admin, roles, tokenId: row.token_id, tokenName: row.token_name, scopes };
+    return { tenantId, userId: row.id, name: row.name, roleId: row.role_id, roleName: row.role_name, isAdmin: row.is_admin, roles, authMethod: 'api_token' as const, tokenId: row.token_id, tokenName: row.token_name, scopes };
   }));
 }
 

@@ -42,7 +42,7 @@ export const resolveUser = (db: Db, id: string): Promise<Ctx | undefined> => db.
       where u.id = $1 and u.active`, [id])).rows[0];
   if (!row) return undefined;
   const roles = ['rep', ...(row.manages ? ['manager'] : []), ...(row.is_admin ? ['admin'] : [])];
-  return { tenantId: row.tenant_id, userId: row.id, name: row.name, roleId: row.role_id, roleName: row.role_name, isAdmin: row.is_admin, roles };
+  return { tenantId: row.tenant_id, userId: row.id, name: row.name, roleId: row.role_id, roleName: row.role_name, isAdmin: row.is_admin, roles, authMethod: 'dev' as const };
 });
 
 export const me = (db: Db, ctx: Ctx) => db.read(async (q) => {

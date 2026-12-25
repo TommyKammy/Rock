@@ -55,6 +55,33 @@ test('runtime config: development accepts defaults; production rejects dev auth 
   assert.deepEqual(validateRuntimeConfig({ ROCK_ENV: 'development', ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED: 'true' }), []);
 });
 
+test('WP4/D10/D35/D41: apply flag requires SSO, proposal flag, legacy OFF and a valid synthetic declaration in every environment', () => {
+  const synthetic = {
+    ROCK_DATA_MODE: 'synthetic-only', ROCK_SYNTHETIC_ONLY_APPROVER: 'Automated Test Owner', ROCK_SYNTHETIC_ONLY_PURPOSE: 'proposal apply entry test',
+    ROCK_SYNTHETIC_ONLY_EXPIRES_AT: '2099-12-31T23:59:59Z', ROCK_EXTERNAL_AI_ENABLED: 'false', ROCK_MCP_ENABLED: 'false',
+  };
+  const validApply = { ROCK_ENV: 'development', ROCK_AUTH_MODE: 'sso', ROCK_P0_3_PROPOSALS_ENABLED: 'true', ROCK_P0_3_APPLY_ENABLED: 'true', ...synthetic };
+  assert.deepEqual(validateRuntimeConfig(validApply), []);
+  // Apply prerequisites are checked before the production-only early return (the G2 environment may not be production).
+  assert.match(validateRuntimeConfig({ ...validApply, ROCK_AUTH_MODE: 'dev' }).join('\n'), /ROCK_P0_3_APPLY_ENABLED.*ROCK_AUTH_MODE=sso|ROCK_AUTH_MODE=sso/);
+  assert.match(validateRuntimeConfig({ ...validApply, ROCK_P0_3_PROPOSALS_ENABLED: undefined }).join('\n'), /ROCK_P0_3_PROPOSALS_ENABLED/);
+  assert.match(validateRuntimeConfig({ ...validApply, ROCK_P0_3_PROPOSALS_ENABLED: 'TRUE' }).join('\n'), /ROCK_P0_3_PROPOSALS_ENABLED/);
+  assert.match(validateRuntimeConfig({ ...validApply, ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED: 'true' }).join('\n'), /ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED/);
+  assert.match(validateRuntimeConfig({ ...validApply, ...validProduction(), ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED: 'true' }).join('\n'), /ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED/);
+  for (const patch of [
+    { ROCK_DATA_MODE: undefined }, { ROCK_DATA_MODE: 'real' }, { ROCK_SYNTHETIC_ONLY_APPROVER: undefined }, { ROCK_SYNTHETIC_ONLY_PURPOSE: '' }, { ROCK_SYNTHETIC_ONLY_EXPIRES_AT: '2000-01-01T00:00:00Z' },
+  ]) {
+    const errors = validateRuntimeConfig({ ...validApply, ...patch }).join('\n');
+    assert.ok(errors.length > 0, JSON.stringify(patch) + ' must block apply startup');
+  }
+  // Only the exact string true enables the apply flag; any other value leaves it off and requires nothing extra.
+  for (const value of ['TRUE', '1', 'true ', undefined]) {
+    assert.deepEqual(validateRuntimeConfig({ ROCK_ENV: 'development', ROCK_P0_3_APPLY_ENABLED: value }), [], String(value));
+  }
+  // Production + legacy remains forbidden even without the apply flag.
+  assert.match(validateRuntimeConfig({ ...validProduction(), ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED: 'true' }).join('\n'), /ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED/);
+});
+
 test('the real entrypoint refuses to start in production with dev auth (exit 1, no listener)', () => {
   const serverDir = fileURLToPath(new URL('../', import.meta.url));
   const r = spawnSync(process.execPath, ['src/main.ts'], {

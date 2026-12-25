@@ -1,6 +1,6 @@
 // Pure startup configuration checks. Production refuses the synthetic dev sign-in and insecure defaults.
 import { resolveDataPolicy } from './data-policy.ts';
-import { legacyMinutesAssistantEnabled } from './features.ts';
+import { legacyMinutesAssistantEnabled, p03ApplyEnabled, p03ProposalsEnabled } from './features.ts';
 export type RuntimeEnv = Record<string, string | undefined>;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -18,7 +18,16 @@ export function validateRuntimeConfig(env: RuntimeEnv = process.env): string[] {
   const mode = (env.ROCK_AUTH_MODE ?? '').trim().toLowerCase() || 'dev';
   if (!['dev', 'sso'].includes(mode)) errors.push('ROCK_AUTH_MODE は dev または sso にしてください。');
   // ADR-0006: invalid/expired synthetic-only declarations and unsafe switch combinations are startup errors in every environment.
-  errors.push(...resolveDataPolicy(env).errors);
+  const policy = resolveDataPolicy(env);
+  errors.push(...policy.errors);
+  // ADR-0007 WP4/D10/D35/D41/D6: the apply flag is a high-risk pilot switch, so its prerequisites are enforced in every environment
+  // (including a non-production G2 environment), not only when ROCK_ENV/NODE_ENV marks production.
+  if (p03ApplyEnabled(env)) {
+    if (mode !== 'sso') errors.push('ROCK_P0_3_APPLY_ENABLED=true では全環境で ROCK_AUTH_MODE=sso が必要です（dev認証では適用できません）。');
+    if (!p03ProposalsEnabled(env)) errors.push('ROCK_P0_3_APPLY_ENABLED=true には ROCK_P0_3_PROPOSALS_ENABLED=true が必要です。');
+    if (legacyMinutesAssistantEnabled(env)) errors.push('ROCK_P0_3_APPLY_ENABLED=true と ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED=true は同時に使用できません（旧アシスタント経路をOFFにしてください）。');
+    if (policy.effectiveMode !== 'synthetic-only') errors.push('ROCK_P0_3_APPLY_ENABLED=true には有効な合成データ専用宣言（ROCK_DATA_MODE=synthetic-only と承認者・用途・有効期限内の期限）が必要です。');
+  }
   if (!isProduction(env)) return errors;
 
   if (mode !== 'sso') errors.push('本番構成（ROCK_ENV=production）では ROCK_AUTH_MODE=sso が必須です。dev の仮ログインでは起動しません。');

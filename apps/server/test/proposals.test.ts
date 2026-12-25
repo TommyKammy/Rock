@@ -135,7 +135,7 @@ test('stage 1 generation saves only allow-listed inert proposals; no business ro
   // Only proposal audit events were added; details contain whitelisted keys only and no proposal values or pasted text.
   const audits = await rows("select action, detail from rock.audit_event where action like 'ai_proposal.%' order by id");
   const allowedKeys = new Set(['effectKind', 'fields', 'originKind', 'result', 'decisionReasonCode', 'derivedFromId', 'humanEditedFields', 'reasonCode', 'reason', 'stopKind', 'incidentRef']);
-  const allowedActions = new Set(['ai_proposal.generated', 'ai_proposal.created', 'ai_proposal.rejected', 'ai_proposal.expired', 'ai_proposal.revised', 'ai_proposal.superseded', 'ai_proposal.purged', 'ai_proposal.control_enabled', 'ai_proposal.control_disabled', 'ai_proposal.control_view', 'ai_proposal.control_update', 'ai_proposal.purge', 'ai_proposal.generate', 'ai_proposal.revise']);
+  const allowedActions = new Set(['ai_proposal.generated', 'ai_proposal.created', 'ai_proposal.rejected', 'ai_proposal.expired', 'ai_proposal.revised', 'ai_proposal.superseded', 'ai_proposal.purged', 'ai_proposal.control_enabled', 'ai_proposal.control_disabled', 'ai_proposal.control_view', 'ai_proposal.control_update', 'ai_proposal.purge', 'ai_proposal.generate', 'ai_proposal.revise', 'ai_proposal.apply']);
   for (const a of audits) {
     assert.ok(allowedActions.has(a.action), a.action);
     for (const k of Object.keys(a.detail)) assert.ok(allowedKeys.has(k), 'unexpected audit detail key ' + k + ' for ' + a.action);
@@ -143,7 +143,7 @@ test('stage 1 generation saves only allow-listed inert proposals; no business ro
   const auditText = JSON.stringify(audits);
   for (const forbidden of ['1,500万円', '見積書を送付する', '電話で見積条件を確認する', '初回ヒアリング', '次回:', 'ユーザー入力']) assert.equal(auditText.includes(forbidden), false, 'audit has no values/pasted text: ' + forbidden);
   assert.ok(audits.some((a: any) => a.action === 'ai_proposal.created' && a.detail.fields.includes('next_step')));
-  // Listing and detail are creator-only; no apply route exists in stage 1.
+  // Listing and detail are creator-only. D35/WP4: apply is mounted outside the proposal-flag gate; the proposal flag is ON here, so the dedicated apply flag OFF returns 409 APPLY_DISABLED.
   const listed = await get(USER.aoki, '/deals/' + deal.id + '/proposals');
   assert.equal(listed.proposals.length, 2); assert.deepEqual(listed.proposals.map((p: any) => p.id).sort(), res.body.openProposals.map((p: any) => p.id).sort());
   const got = await get(USER.aoki, '/proposals/' + dealProp.id); assert.equal(got.id, dealProp.id); assert.equal(got.proposedValues.next_step, '見積書を送付する');
@@ -151,7 +151,10 @@ test('stage 1 generation saves only allow-listed inert proposals; no business ro
   assert.deepEqual((await get(USER.east, '/deals/' + deal.id + '/proposals')).proposals, [], 'creator-only list');
   assert.equal((await call(USER.koyanagi, 'GET', '/deals/' + deal.id + '/proposals')).status, 404, 'invisible deal is 404');
   assert.equal((await call(USER.director, 'GET', '/proposals/' + dealProp.id)).status, 404, 'admin does not bypass creator-only access');
-  assert.equal((await call(USER.aoki, 'POST', '/proposals/' + dealProp.id + '/apply', {})).status, 404, 'stage 1 has no apply endpoint');
+  const applyOff = await call(USER.aoki, 'POST', '/proposals/' + dealProp.id + '/apply', {});
+  assert.equal(applyOff.status, 409, applyOff.text); assert.equal(applyOff.body.code, 'APPLY_DISABLED');
+  const applyOffAudit = await one("select actor_id, outcome, detail from rock.audit_event where action='ai_proposal.apply' and object_id=$1 order by id desc limit 1", [dealProp.id]);
+  assert.equal(applyOffAudit.actor_id, USER.aoki); assert.equal(applyOffAudit.outcome, 'denied'); assert.deepEqual(applyOffAudit.detail, { reason: 'APPLY_DISABLED' });
   for (const [body, expected] of [[{ text: '' }, 422], [{ text: 'x'.repeat(5001) }, 422], [{ text: 123 }, 422], [{ text: '次回: x', extra: 1 }, 422]] as const) {
     assert.equal((await call(USER.aoki, 'POST', '/deals/' + deal.id + '/proposals', body)).status, expected);
   }

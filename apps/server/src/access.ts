@@ -2,7 +2,12 @@
 // Before real customer data is used, locks and permission re-checks must be added behind these same functions.
 import type { Q } from '@rock/db';
 
-export type Ctx = { tenantId: string; userId: string; name?: string; roleId?: string; roleName?: string; isAdmin?: boolean; roles?: string[] };
+export type Ctx = {
+  tenantId: string; userId: string; name?: string; roleId?: string; roleName?: string; isAdmin?: boolean; roles?: string[];
+  /** WP4/M4: how this request was authenticated. Only interactive SSO sessions ('oidc'/'saml') may call the apply API. */
+  authMethod?: 'oidc' | 'saml' | 'dev' | 'api_token';
+  sessionId?: string; authProvider?: string; tokenId?: string;
+};
 export class HttpError extends Error {
   status: number;
   code?: string;

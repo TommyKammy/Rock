@@ -130,7 +130,7 @@ export async function resolveSession(db: Db, rawToken: string | undefined): Prom
   const tokenHash = hashSessionToken(rawToken);
   return db.read(async (q) => {
     const row = (await q(
-      `select u.id, u.tenant_id, u.name, u.email, u.role_id, r.name as role_name, r.is_admin,
+      `select s.id as session_id, s.auth_method, s.provider, u.id, u.tenant_id, u.name, u.email, u.role_id, r.name as role_name, r.is_admin,
          exists (select 1 from rock.sales_role c where c.parent_id = u.role_id and c.tenant_id = u.tenant_id) as manages
          from rock.user_session s
          join rock.app_user u on u.id = s.user_id and u.tenant_id = s.tenant_id
@@ -140,7 +140,10 @@ export async function resolveSession(db: Db, rawToken: string | undefined): Prom
     )).rows[0];
     if (!row) return undefined;
     const roles = ['rep', ...(row.manages ? ['manager'] : []), ...(row.is_admin ? ['admin'] : [])];
-    return { tenantId: row.tenant_id, userId: row.id, name: row.name, roleId: row.role_id, roleName: row.role_name, isAdmin: row.is_admin, roles };
+    return {
+      tenantId: row.tenant_id, userId: row.id, name: row.name, roleId: row.role_id, roleName: row.role_name, isAdmin: row.is_admin, roles,
+      authMethod: row.auth_method === 'saml' ? 'saml' : 'oidc', sessionId: row.session_id, authProvider: row.provider,
+    };
   });
 }
 

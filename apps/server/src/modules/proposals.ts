@@ -9,6 +9,7 @@ import { recordAudit, recordDenied } from '../audit.ts';
 import { resolveDataPolicy } from '../data-policy.ts';
 import { p03ProposalsEnabled } from '../features.ts';
 import { readJson, requireId } from '../http.ts';
+import { enterProposalApply } from '../proposal-apply-entry.ts';
 import { bool, isUuid, only } from '../validation.ts';
 import {
   PROPOSAL_APPLIED_RETENTION_DAYS, PROPOSAL_DAILY_GENERATION_LIMIT, PROPOSAL_EXPIRY_DAYS, PROPOSAL_MAX_PER_GENERATION,
@@ -682,6 +683,13 @@ export function mountProposals(app: Hono<AppEnv>, db: Db): void {
 
   app.get('/proposal-control', gated(async (c) => c.json(await readControl(db, c.var.ctx))));
   app.put('/proposal-control', gated(async (c) => c.json(await updateControl(db, c.var.ctx, await readJson(c)))));
+  // ADR-0007 WP4/D35/D41: apply is mounted OUTSIDE gated so flag-OFF returns the fixed 409 (with denial audit), not 404.
+  // WP4 installs all entry guards; the actual atomic apply pipeline is WP5. Until then a request passing every guard gets 409.
+  app.post('/proposals/:id/apply', proposalRoute(async (c) => {
+    await enterProposalApply(db, c);
+    throw new HttpError(409, '提案の適用機能は未実装です。', 'APPLY_NOT_IMPLEMENTED');
+  }));
+
   app.post('/proposals/purge', gated(async (c) => {
     await requireAdmin(db, c.var.ctx, 'ai_proposal.purge');
     const b = only(await readJson(c), ['confirm']);

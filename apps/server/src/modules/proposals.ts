@@ -13,7 +13,7 @@ import { bool, isUuid, only } from '../validation.ts';
 import {
   PROPOSAL_APPLIED_RETENTION_DAYS, PROPOSAL_DAILY_GENERATION_LIMIT, PROPOSAL_EXPIRY_DAYS, PROPOSAL_MAX_PER_GENERATION,
   PROPOSAL_RULE_SET, PROPOSAL_UNJUDGED_RETENTION_DAYS, TASK_KINDS, TASK_PRIORITIES, buildEvidence, buildGenerator,
-  canonicalJson, generateRuleCandidates, normalizeComparableText, normalizeText, reasonLabels, sha256Hex, validateProposalValues,
+  canonicalJson, generateRuleCandidates, isRealDay, normalizeComparableText, normalizeText, reasonLabels, sha256Hex, validateProposalValues,
 } from '../proposal-rules.ts';
 
 const OPEN_STAGES = ['contact', 'discovery', 'proposal', 'negotiation'];
@@ -125,33 +125,143 @@ async function requireAdmin(db: Db, ctx: Ctx, action: string): Promise<void> {
 
 export async function readControl(db: Db, ctx: Ctx) {
   await requireAdmin(db, ctx, 'ai_proposal.control_view');
-  const row = await db.read((q) => q('select enabled, updated_at, reason_code from rock.ai_proposal_control where tenant_id = $1', [ctx.tenantId]));
+  const row = await db.read((q) => q(
+    `select enabled, updated_at, reason_code, stop_kind, stopped_at, stopped_by, incident_ref
+       from rock.ai_proposal_control where tenant_id = $1`,
+    [ctx.tenantId],
+  ));
   const r = row.rows[0];
-  return { enabled: r?.enabled === true, updatedAt: r ? iso(r.updated_at) : null, reasonCode: r?.reason_code ?? null };
+  return {
+    enabled: r?.enabled === true,
+    updatedAt: r ? iso(r.updated_at) : null,
+    reasonCode: r?.reason_code ?? null,
+    stopKind: r?.stop_kind ?? null,
+    stoppedAt: r?.stopped_at ? iso(r.stopped_at) : null,
+    stoppedBy: r?.stopped_by ?? null,
+    incidentRef: r?.incident_ref ?? null,
+  };
+}
+
+const INCIDENT_REF_RE = /^PO-INC-(\d{4})(\d{2})(\d{2})-(\d{2})$/;
+
+/** D33/D42: format, real JST calendar day (not in the future), and sequence 01..99. Ledger truth is checked separately by uniqueness. */
+export function isValidIncidentRef(value: unknown, todayJst: string): value is string {
+  if (typeof value !== 'string') return false;
+  const m = INCIDENT_REF_RE.exec(value);
+  if (!m) return false;
+  const date = m[1] + '-' + m[2] + '-' + m[3];
+  const seq = Number(m[4]);
+  if (!isRealDay(date) || date > todayJst) return false;
+  return Number.isInteger(seq) && seq >= 1 && seq <= 99;
 }
 
 export async function updateControl(db: Db, ctx: Ctx, body: unknown) {
   await requireAdmin(db, ctx, 'ai_proposal.control_update');
-  const b = only(body, ['enabled', 'reasonCode']);
+  const b = only(body, ['enabled', 'reasonCode', 'stopKind', 'incidentRef', 'ledgerAcknowledged']);
   const enabled = bool(b.enabled, 'enabled');
   let reasonCode: string | null = null;
   if (b.reasonCode !== undefined && b.reasonCode !== null) {
     if (typeof b.reasonCode !== 'string' || !REASON_CODE_RE.test(b.reasonCode)) throw new HttpError(422, '理由コードは英大文字で始まる英大文字・数字・アンダースコア64文字以内で入力してください。', 'INVALID_VALUE');
     reasonCode = b.reasonCode;
   }
+  let requestedStopKind: 'normal' | 'incident' = 'normal';
+  if (b.stopKind !== undefined && b.stopKind !== null) {
+    if (b.stopKind !== 'normal' && b.stopKind !== 'incident') throw new HttpError(422, '停止区分はnormalまたはincidentを指定してください。', 'INVALID_VALUE');
+    requestedStopKind = b.stopKind;
+  }
+  if (enabled && b.stopKind !== undefined && b.stopKind !== null) throw new HttpError(422, '再開時は停止区分を指定できません。', 'INVALID_VALUE');
+  if (b.incidentRef !== undefined && b.incidentRef !== null && typeof b.incidentRef !== 'string') throw new HttpError(422, 'PO承認番号は文字列で指定してください。', 'INVALID_VALUE');
+  if (b.ledgerAcknowledged !== undefined && typeof b.ledgerAcknowledged !== 'boolean') throw new HttpError(422, '台帳確認の指定が正しくありません。', 'INVALID_VALUE');
+
   return db.write(async (q) => {
-    const r = (await q(
-      `insert into rock.ai_proposal_control (tenant_id, enabled, updated_by, updated_at, reason_code)
-       values ($1, $2, $3, clock_timestamp(), $4)
-       on conflict (tenant_id) do update set enabled = excluded.enabled, updated_by = excluded.updated_by, updated_at = clock_timestamp(), reason_code = excluded.reason_code
-       returning enabled, updated_at, reason_code`,
-      [ctx.tenantId, enabled, ctx.userId, reasonCode],
+    const existing = (await q(
+      `select enabled, stop_kind, stopped_by, incident_ref, reason_code, stopped_at
+         from rock.ai_proposal_control where tenant_id = $1 for update`,
+      [ctx.tenantId],
     )).rows[0];
+    const currentEnabled = existing?.enabled === true;
+    const currentStopKind: 'normal' | 'incident' | null = existing?.stop_kind ?? null;
+    let nextEnabled = enabled;
+    let nextStopKind: 'normal' | 'incident' | null = currentStopKind;
+    let nextIncidentRef: string | null = existing?.incident_ref ?? null;
+    let nextStoppedBy: string | null = existing?.stopped_by ?? null;
+    let nextStoppedAt: string | null = existing?.stopped_at ?? null;
+
+    if (!enabled) {
+      if (!reasonCode) throw new HttpError(422, '停止・再開には理由コードが必要です。', 'INVALID_VALUE');
+      // D33: an incident stop can never be downgraded to a normal stop; repeating the incident stop is idempotent.
+      if (currentStopKind === 'incident' && currentEnabled === false) {
+        if (requestedStopKind !== 'incident') throw new HttpError(409, '事故停止を通常停止へ変更することはできません。', 'INCIDENT_DOWNGRADE_NOT_ALLOWED');
+        nextStopKind = 'incident';
+      } else {
+        nextStopKind = requestedStopKind;
+        nextStoppedBy = ctx.userId;
+        nextStoppedAt = null; // set by clock_timestamp() in SQL below
+        nextIncidentRef = null;
+      }
+    } else {
+      if (!currentEnabled) {
+        // D14/D42: state changes (resume/enable) require a reason code; already-enabled idempotent requests may omit it.
+        if (!reasonCode) throw new HttpError(422, '停止・再開には理由コードが必要です。', 'INVALID_VALUE');
+      }
+      if (currentEnabled === false && currentStopKind === 'incident') {
+        // D28/D33/D36/D42: incident resume needs another admin, an explicit ledger acknowledgement and a fresh valid PO approval reference.
+        if (existing?.stopped_by && existing.stopped_by === ctx.userId) {
+          throw new HttpError(403, '事故停止後の再開は、停止した管理者とは別の指名管理者が行ってください。', 'INCIDENT_RESUME_DIFFERENT_ADMIN_REQUIRED');
+        }
+        if (b.ledgerAcknowledged !== true) throw new HttpError(422, 'PO事故台帳での承認者・承認日時の確認を入力してください。', 'LEDGER_ACKNOWLEDGEMENT_REQUIRED');
+        // D33: the PO approval reference is matched strictly (no trimming or case folding).
+        const rawRef = typeof b.incidentRef === 'string' ? b.incidentRef : '';
+        if (!rawRef) throw new HttpError(422, '事故停止後の再開にはPO承認番号が必要です。', 'INCIDENT_APPROVAL_REQUIRED');
+        const todayJst = String((await q(`select (clock_timestamp() at time zone 'Asia/Tokyo')::date::text as d`)).rows[0].d);
+        if (!isValidIncidentRef(rawRef, todayJst)) throw new HttpError(422, 'PO承認番号はPO-INC-YYYYMMDD-NN形式の実在する過去または当日のJST日付（NNは01〜99）で指定してください。', 'INVALID_APPROVAL_REF');
+        const insertedRef = await q(
+          `insert into rock.ai_proposal_incident_ref (tenant_id, incident_ref, used_by)
+           values ($1, $2, $3)
+           on conflict (tenant_id, incident_ref) do nothing
+           returning incident_ref`,
+          [ctx.tenantId, rawRef, ctx.userId],
+        );
+        if (insertedRef.rowCount === 0) throw new HttpError(409, 'このPO承認番号はすでに使用されています。', 'INCIDENT_REF_ALREADY_USED');
+        nextEnabled = true;
+        nextStopKind = null;
+        nextIncidentRef = rawRef;
+      } else {
+        // Normal resume/initial enable: clear stop metadata only; any prior incident_ref stays as historical metadata.
+        nextEnabled = true;
+        nextStopKind = null;
+      }
+    }
+
+    const r = (await q(
+      `insert into rock.ai_proposal_control as c
+         (tenant_id, enabled, updated_by, updated_at, reason_code, stop_kind, stopped_at, stopped_by, incident_ref)
+       values ($1, $2, $3, clock_timestamp(), $4, $5, case when $2 = false then clock_timestamp() else $6::timestamptz end, $7, $8)
+       on conflict (tenant_id) do update set
+         enabled = excluded.enabled, updated_by = excluded.updated_by, updated_at = clock_timestamp(), reason_code = excluded.reason_code,
+         stop_kind = excluded.stop_kind,
+         stopped_at = case when excluded.enabled = false then (case when c.enabled = false and c.stop_kind = 'incident' and excluded.stop_kind = 'incident' then c.stopped_at else clock_timestamp() end) else c.stopped_at end,
+         stopped_by = excluded.stopped_by,
+         incident_ref = excluded.incident_ref
+       returning enabled, updated_at, reason_code, stop_kind, stopped_at, stopped_by, incident_ref`,
+      [ctx.tenantId, nextEnabled, ctx.userId, reasonCode, nextStopKind, nextStoppedAt, nextStoppedBy, nextIncidentRef],
+    )).rows[0];
+    const detail: Record<string, unknown> = { reasonCode };
+    if (r.stop_kind) detail.stopKind = r.stop_kind;
+    if (r.stop_kind === 'incident' || (nextEnabled && nextIncidentRef && existing?.stop_kind === 'incident')) detail.incidentRef = r.incident_ref;
     await recordAudit(q, ctx, {
-      action: enabled ? 'ai_proposal.control_enabled' : 'ai_proposal.control_disabled',
-      objectType: 'ai_proposal_control', objectId: ctx.tenantId, detail: { reasonCode },
+      action: r.enabled ? 'ai_proposal.control_enabled' : 'ai_proposal.control_disabled',
+      objectType: 'ai_proposal_control', objectId: ctx.tenantId, detail,
     });
-    return { enabled: r.enabled === true, updatedAt: iso(r.updated_at), reasonCode: r.reason_code ?? null };
+    return {
+      enabled: r.enabled === true,
+      updatedAt: iso(r.updated_at),
+      reasonCode: r.reason_code ?? null,
+      stopKind: r.stop_kind ?? null,
+      stoppedAt: r.stopped_at ? iso(r.stopped_at) : null,
+      stoppedBy: r.stopped_by ?? null,
+      incidentRef: r.incident_ref ?? null,
+    };
   });
 }
 
@@ -414,9 +524,13 @@ export async function reviseProposal(db: Db, ctx: Ctx, id: string, body: unknown
     // N11: revision also requires a valid synthetic-only declaration on every request.
     assertSyntheticProposalEnvironment();
     return db.write(async (q) => {
-    const parent = await lockOwnedProposal(q, ctx, id);
-    const ctl = (await q('select enabled from rock.ai_proposal_control where tenant_id = $1', [ctx.tenantId])).rows[0];
+    // WP3 lock order: control row FOR SHARE -> proposal row FOR UPDATE (same order as generation/apply).
+    // A missing/invisible proposal stays 404 even while the tenant control is stopped.
+    const visibleParent = await readOwnedProposal(q, ctx, id);
+    if (!visibleParent) throw new HttpError(404, '提案が見つかりません。');
+    const ctl = (await q('select enabled from rock.ai_proposal_control where tenant_id = $1 for share', [ctx.tenantId])).rows[0];
     if (!ctl?.enabled) throw new HttpError(409, '提案機能はこのテナントでは停止中です。', 'PROPOSALS_TENANT_DISABLED');
+    const parent = await lockOwnedProposal(q, ctx, id);
     if (parent.status !== 'open') throw new HttpError(409, 'この提案はすでに判断済みのため修正できません。', 'PROPOSAL_NOT_OPEN');
     const nowMs = await dbNowMs(q);
     if (new Date(parent.expires_at).getTime() <= nowMs) {
@@ -474,7 +588,8 @@ export async function reviseProposal(db: Db, ctx: Ctx, id: string, body: unknown
 
 export async function purgeProposals(db: Db, ctx: Ctx): Promise<{ expired: number; purged: number }> {
   return db.write(async (q) => {
-    const rows = (await q('select id, status, effect_kind, field_names, derived_from_id, expires_at, retention_until, payload_purged_at from rock.ai_change_proposal where tenant_id = $1 for update', [ctx.tenantId])).rows;
+    // F9/WP3: lock every candidate row in a deterministic id order so concurrent purges cannot deadlock.
+    const rows = (await q('select id, status, effect_kind, field_names, derived_from_id, expires_at, retention_until, payload_purged_at from rock.ai_change_proposal where tenant_id = $1 order by id for update', [ctx.tenantId])).rows;
     const nowMs = await dbNowMs(q);
     let expired = 0; let purged = 0;
     for (const row of rows) {

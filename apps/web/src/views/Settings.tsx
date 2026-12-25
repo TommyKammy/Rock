@@ -8,6 +8,7 @@ import { cn } from '@/lib/utils';
 import type { CustomDef } from '@/ui/CustomFields';
 import { SettingsBody, SettingsHeader } from '@/ui/SettingsChrome';
 import { AiGatewayPanel } from './AiGatewayPanel';
+import { ProposalControlPanel } from './ProposalControlPanel';
 
 const OBJECT_LABEL: Record<string, string> = { deal: '商談', account: '取引先', contact: '担当者', lead: 'リード' };
 const TYPE_LABEL: Record<string, string> = { text: 'テキスト', textarea: '長文', number: '数値', integer: '整数', date: '日付', boolean: 'はい/いいえ', select: '選択肢' };
@@ -28,6 +29,7 @@ const SETTINGS_GROUPS: SettingsGroup[] = [
   ] },
   { label: 'AI・モデル', items: [
     { id: 'ai-gateway', label: 'AIゲートウェイ', icon: Bot },
+    { id: 'proposal-control', label: '提案機能の停止・再開', icon: ShieldCheck },
   ] },
   { label: 'データ・連携', items: [
     { id: 'data', label: 'データの入出力', icon: FileSpreadsheet },
@@ -49,7 +51,7 @@ export function Settings({ me, rev, changed, say }: ViewProps) {
   const canImport = Boolean(me.capabilities.Lead?.import) || Boolean(me.isManager);
   const allowed = new Set<string>();
   if (me.isManager || me.isAdmin) allowed.add('sales-process');
-  if (me.isAdmin) { allowed.add('ai-gateway'); allowed.add('custom-fields'); allowed.add('retention'); allowed.add('webhooks'); allowed.add('tokens'); allowed.add('scim'); allowed.add('users'); allowed.add('handover'); allowed.add('audit'); }
+  if (me.isAdmin) { allowed.add('ai-gateway'); allowed.add('proposal-control'); allowed.add('custom-fields'); allowed.add('retention'); allowed.add('webhooks'); allowed.add('tokens'); allowed.add('scim'); allowed.add('users'); allowed.add('handover'); allowed.add('audit'); }
   if (canExport || canImport) allowed.add('data');
   if (canImport) allowed.add('duplicates');
   const groups = SETTINGS_GROUPS.map((g) => ({ ...g, items: g.items.filter((i) => allowed.has(i.id)) })).filter((g) => g.items.length > 0);
@@ -80,6 +82,7 @@ export function Settings({ me, rev, changed, say }: ViewProps) {
       case 'sales-process': return <SalesProcessPanel changed={changed} say={say} />;
       case 'custom-fields': return <CustomFieldsPanel rev={rev} changed={changed} say={say} />;
       case 'ai-gateway': return <AiGatewayPanel />;
+      case 'proposal-control': return <ProposalControlPanel />;
       case 'retention': return <RetentionPanel say={say} />;
       case 'data': return <DataPanel canExport={canExport} canImport={canImport} changed={changed} say={say} />;
       case 'duplicates': return <DuplicatePanel changed={changed} say={say} />;

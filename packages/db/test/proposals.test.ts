@@ -115,7 +115,7 @@ test('019 triggers: proposals are immutable except state/purge transitions; appl
   await assert.rejects(() => db.write((q) => q("update rock.ai_change_proposal set proposed_values='{\"next_step\":\"復活\"}'::jsonb where id=$1", [id])), /immutable/);
   // Append-only apply ledger, even for the owner.
   const proposal2 = await insertProposal(); const applyProposal = randomUUID();
-  await db.write((q) => q("update rock.ai_change_proposal set status='applied', retention_until=now()+interval '90 days', applied_at=now(), updated_at=now() where id=$1", [proposal2]));
+  await db.write((q) => q("update rock.ai_change_proposal set status='applied', retention_until=now()+interval '90 days', applied_at=now(), applied_by=$2, updated_at=now() where id=$1", [proposal2, USER.aoki]));
   await db.write((q) => q("insert into rock.ai_proposal_apply (tenant_id, proposal_id, applied_by, base_version, result, idempotency_key) values ($1,$2,$3,$4,'{}'::jsonb,$5)", [TENANT, proposal2, USER.aoki, dealVersion, 'idem-apply-1']));
   await assert.rejects(() => db.write((q) => q("update rock.ai_proposal_apply set result='{}'::jsonb where proposal_id=$1", [proposal2])), /append-only/);
   await assert.rejects(() => db.write((q) => q('delete from rock.ai_proposal_apply where proposal_id=$1', [proposal2])), /append-only/);
@@ -148,4 +148,57 @@ test('019 RLS isolates proposals, applies and controls by tenant and fails close
   await assert.rejects(() => runWithTenant(T2, () => db.app!.write((q) => q("insert into rock.ai_proposal_control (tenant_id, enabled, updated_by) values ($1,true,$2)", [TENANT, t2UserId]))), (e: any) => e.code === '42501');
   // App-role privilege enforcement on append-only apply ledger is tested at DB grant level; triggers also protect owner.
   await assert.rejects(() => runWithTenant(TENANT, () => db.app!.write((q) => q('delete from rock.ai_change_proposal where id=$1', [p1]))), (e: any) => e.code === '42501');
+});
+
+test('020 guards: terminal columns immutable, applied requires actor/time, incident ledger append-only and control cannot downgrade', async () => {
+  const privileges = async (table: string) => (await db.read((q) => q(
+    "select has_table_privilege('rock_app', $1, 'SELECT') as sel, has_table_privilege('rock_app', $1, 'INSERT') as ins, has_table_privilege('rock_app', $1, 'UPDATE') as upd, has_table_privilege('rock_app', $1, 'DELETE') as del, has_table_privilege('rock_app', $1, 'TRUNCATE') as trunc",
+    ['rock.' + table],
+  ))).rows[0];
+  assert.deepEqual(await privileges('ai_proposal_incident_ref'), { sel: true, ins: true, upd: false, del: false, trunc: false });
+  const rls = (await db.read((q) => q("select relrowsecurity from pg_class c join pg_namespace n on n.oid=c.relnamespace where n.nspname='rock' and c.relname='ai_proposal_incident_ref'"))).rows[0];
+  assert.equal(rls.relrowsecurity, true);
+  const pol = (await db.read((q) => q("select count(*)::int as n from pg_policies where schemaname='rock' and tablename='ai_proposal_incident_ref' and policyname='tenant_isolation'"))).rows[0];
+  assert.equal(pol.n, 1);
+
+  await clearOpen();
+  const id = await insertProposal();
+  await db.write((q) => q("update rock.ai_change_proposal set status='rejected', decision_reason_code='HUMAN_REJECTED', decided_by=$2, decided_at=now(), retention_until=now()+interval '30 days', updated_at=now() where id=$1", [id, USER.aoki]));
+  for (const [sql, params] of [
+    ["update rock.ai_change_proposal set decision_reason_code='REGENERATED' where id=$1", [id]],
+    ["update rock.ai_change_proposal set retention_until=now()+interval '99 days' where id=$1", [id]],
+    ["update rock.ai_change_proposal set decided_by=$2 where id=$1", [id, USER.director ?? USER.aoki]],
+    ["update rock.ai_change_proposal set decided_at=now()-interval '1 day' where id=$1", [id]],
+    ["update rock.ai_change_proposal set updated_at=now()+interval '1 day' where id=$1", [id]],
+  ] as const) {
+    await assert.rejects(() => db.write((q) => q(sql, [...params])), /terminal decision|updated_at cannot/, sql);
+  }
+  const openForApply = await insertProposal();
+  await assert.rejects(() => db.write((q) => q("update rock.ai_change_proposal set status='applied', retention_until=now()+interval '90 days', applied_at=now() where id=$1", [openForApply])), /requires applied_at and applied_by/);
+  await assert.rejects(() => db.write((q) => q("update rock.ai_change_proposal set status='applied', retention_until=now()+interval '90 days', applied_by=$2 where id=$1", [openForApply, USER.aoki])), /requires applied_at and applied_by/);
+  await assert.rejects(() => db.write((q) => q("update rock.ai_change_proposal set applied_by=$2 where id=$1", [openForApply, USER.aoki])), /only allowed when applied/);
+  await db.write((q) => q("update rock.ai_change_proposal set status='applied', retention_until=now()+interval '90 days', applied_at=now(), applied_by=$2, updated_at=now() where id=$1", [openForApply, USER.aoki]));
+  await assert.rejects(() => db.write((q) => q("update rock.ai_change_proposal set applied_by=$2 where id=$1", [openForApply, USER.director ?? USER.aoki])), /terminal decision/);
+
+  // Control fixture: reset to enabled then move to incident stop.
+  await db.write((q) => q("insert into rock.ai_proposal_control (tenant_id, enabled, updated_by) values ($1,true,$2) on conflict (tenant_id) do update set enabled=true, updated_by=excluded.updated_by, stop_kind=null, stopped_at=null, stopped_by=null, incident_ref=null", [TENANT, USER.aoki]));
+  await db.write((q) => q("update rock.ai_proposal_control set enabled=false, stop_kind='incident', stopped_by=$2, stopped_at=now(), reason_code='DB_INCIDENT_TEST' where tenant_id=$1", [TENANT, USER.director]));
+  await assert.rejects(() => db.write((q) => q("update rock.ai_proposal_control set stop_kind='normal' where tenant_id=$1", [TENANT])), /downgraded/);
+  await assert.rejects(() => db.write((q) => q("update rock.ai_proposal_control set stop_kind=null, enabled=true, incident_ref=null where tenant_id=$1", [TENANT])), /recorded PO approval reference/);
+  await assert.rejects(() => db.write((q) => q("update rock.ai_proposal_control set stop_kind=null, enabled=true, incident_ref='PO-INC-20261225-99' where tenant_id=$1", [TENANT])), /foreign key|approval reference/);
+  await assert.rejects(() => db.write((q) => q("insert into rock.ai_proposal_incident_ref (tenant_id, incident_ref, used_by) values ($1,'PO-INC-20261225-00',$2)", [TENANT, USER.director])), (e: any) => e.code === '23514');
+  const ref = 'PO-INC-20261225-01';
+  await db.write((q) => q("insert into rock.ai_proposal_incident_ref (tenant_id, incident_ref, used_by) values ($1,$2,$3)", [TENANT, ref, USER.director]));
+  await assert.rejects(() => db.write((q) => q("insert into rock.ai_proposal_incident_ref (tenant_id, incident_ref, used_by) values ($1,$2,$3)", [TENANT, ref, USER.aoki])), (e: any) => e.code === '23505');
+  await assert.rejects(() => db.write((q) => q("update rock.ai_proposal_incident_ref set used_by=$3 where tenant_id=$1 and incident_ref=$2", [TENANT, ref, USER.aoki])), /append-only/);
+  await assert.rejects(() => db.write((q) => q("delete from rock.ai_proposal_incident_ref where tenant_id=$1 and incident_ref=$2", [TENANT, ref])), /append-only/);
+  await assert.rejects(() => db.write((q) => q("truncate rock.ai_proposal_incident_ref")), /append-only|cannot truncate/);
+  await db.write((q) => q("update rock.ai_proposal_control set enabled=true, stop_kind=null, incident_ref=$2, reason_code='DB_INCIDENT_RESUMED' where tenant_id=$1", [TENANT, ref]));
+  const c = (await db.read((q) => q('select enabled, stop_kind, incident_ref from rock.ai_proposal_control where tenant_id=$1', [TENANT]))).rows[0];
+  assert.deepEqual(c, { enabled: true, stop_kind: null, incident_ref: ref });
+  // RLS on the new ledger: no context returns 0; other tenant cannot see or insert this tenant's reference.
+  assert.equal((await db.app!.read(async (q) => (await q('select count(*)::int as n from rock.ai_proposal_incident_ref')).rows[0].n)), 0);
+  assert.equal(await runWithTenant(TENANT, async () => (await db.app!.read(async (q) => (await q('select count(*)::int as n from rock.ai_proposal_incident_ref')).rows[0].n))), 1);
+  assert.equal(await runWithTenant(T2, async () => (await db.app!.read(async (q) => (await q('select count(*)::int as n from rock.ai_proposal_incident_ref')).rows[0].n))), 0);
+  await assert.rejects(() => runWithTenant(T2, () => db.app!.write((q) => q("insert into rock.ai_proposal_incident_ref (tenant_id, incident_ref, used_by) values ($1,'PO-INC-20261225-02',$2)", [TENANT, t2UserId]))), (e: any) => e.code === '42501');
 });

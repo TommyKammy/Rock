@@ -49,12 +49,14 @@ async function insertProposalRow(over: Record<string, any> = {}): Promise<string
     expires_at: over.expires_at ?? isoPlus(7 * 86400000), payload_purged_at: over.payload_purged_at ?? null,
     retention_until: over.retention_until !== undefined ? over.retention_until : (['applied', 'rejected', 'expired', 'conflict'].includes(over.status ?? 'open') ? isoPlus(30 * 86400000) : null),
     created_by: over.created_by ?? USER.aoki, created_at: over.created_at ?? isoPlus(-1000), updated_at: over.updated_at ?? isoPlus(-1000),
+    applied_at: over.applied_at ?? (over.status === 'applied' ? isoPlus(-1000) : null),
+    applied_by: over.applied_by ?? (over.status === 'applied' ? USER.aoki : null),
   };
   await db.write((q) => q(
     `insert into rock.ai_change_proposal
-      (id, tenant_id, target_type, target_id, effect_kind, base_version, base_values, proposed_values, evidence, field_names, generator, origin_kind, derived_from_id, human_edited_fields, status, decision_reason_code, expires_at, payload_purged_at, retention_until, created_by, created_at, updated_at)
-     values ($1,$2,'deal',$3,$4,$5,$6::jsonb,$7::jsonb,$8::jsonb,$9::text[],$10::jsonb,'rule',$11,$12::text[],$13,$14,$15,$16,$17,$18,$19,$20)`,
-    [id, v.tenant_id, v.target_id, v.effect_kind, v.base_version, v.base_values === null ? null : JSON.stringify(v.base_values), v.proposed_values === null ? null : JSON.stringify(v.proposed_values), v.evidence === null ? null : JSON.stringify(v.evidence), v.field_names, JSON.stringify(v.generator), v.derived_from_id, v.human_edited_fields, v.status, v.decision_reason_code, v.expires_at, v.payload_purged_at, v.retention_until, v.created_by, v.created_at, v.updated_at],
+      (id, tenant_id, target_type, target_id, effect_kind, base_version, base_values, proposed_values, evidence, field_names, generator, origin_kind, derived_from_id, human_edited_fields, status, decision_reason_code, expires_at, payload_purged_at, retention_until, created_by, created_at, updated_at, applied_at, applied_by)
+     values ($1,$2,'deal',$3,$4,$5,$6::jsonb,$7::jsonb,$8::jsonb,$9::text[],$10::jsonb,'rule',$11,$12::text[],$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)`,
+    [id, v.tenant_id, v.target_id, v.effect_kind, v.base_version, v.base_values === null ? null : JSON.stringify(v.base_values), v.proposed_values === null ? null : JSON.stringify(v.proposed_values), v.evidence === null ? null : JSON.stringify(v.evidence), v.field_names, JSON.stringify(v.generator), v.derived_from_id, v.human_edited_fields, v.status, v.decision_reason_code, v.expires_at, v.payload_purged_at, v.retention_until, v.created_by, v.created_at, v.updated_at, v.applied_at, v.applied_by],
   ));
   return id;
 }
@@ -132,7 +134,7 @@ test('stage 1 generation saves only allow-listed inert proposals; no business ro
   assert.deepEqual(after, before);
   // Only proposal audit events were added; details contain whitelisted keys only and no proposal values or pasted text.
   const audits = await rows("select action, detail from rock.audit_event where action like 'ai_proposal.%' order by id");
-  const allowedKeys = new Set(['effectKind', 'fields', 'originKind', 'result', 'decisionReasonCode', 'derivedFromId', 'humanEditedFields', 'reasonCode', 'reason']);
+  const allowedKeys = new Set(['effectKind', 'fields', 'originKind', 'result', 'decisionReasonCode', 'derivedFromId', 'humanEditedFields', 'reasonCode', 'reason', 'stopKind', 'incidentRef']);
   const allowedActions = new Set(['ai_proposal.generated', 'ai_proposal.created', 'ai_proposal.rejected', 'ai_proposal.expired', 'ai_proposal.revised', 'ai_proposal.superseded', 'ai_proposal.purged', 'ai_proposal.control_enabled', 'ai_proposal.control_disabled', 'ai_proposal.control_view', 'ai_proposal.control_update', 'ai_proposal.purge', 'ai_proposal.generate', 'ai_proposal.revise']);
   for (const a of audits) {
     assert.ok(allowedActions.has(a.action), a.action);
@@ -646,4 +648,78 @@ test('N11: generation and revision require a valid synthetic-only declaration on
   } finally {
     enableSyntheticTestPolicy();
   }
+});
+test('WP3 D33/D36/D42/D28: normal vs incident stops, no downgrade, separate-admin incident resume with validated one-time PO reference and 404-before-409 revision lock order', async () => {
+  process.env[FLAG] = 'true';
+  const adminRole = (await one('select role_id from rock.app_user where id=$1', [USER.director])).role_id;
+  const admin2 = randomUUID();
+  await db.write((q) => q("insert into rock.app_user (id, tenant_id, role_id, name, sort, email) values ($1,$2,$3,'第二管理者',99,'second-admin-wp3@rock.example')", [admin2, TENANT, adminRole]));
+  const setup = await call(USER.director, 'PUT', '/proposal-control', { enabled: true, reasonCode: 'WP3_SETUP' }); assert.equal(setup.status, 200, setup.text);
+  assert.equal(setup.body.enabled, true);
+
+  // Normal stop requires a reason code.
+  const noReason = await call(USER.director, 'PUT', '/proposal-control', { enabled: false }); assert.equal(noReason.status, 422, noReason.text); assert.equal(noReason.body.code, 'INVALID_VALUE');
+  assert.equal((await get(USER.director, '/proposal-control')).enabled, true);
+  const normalStop = await call(USER.director, 'PUT', '/proposal-control', { enabled: false, reasonCode: 'WP3_NORMAL_STOP' }); assert.equal(normalStop.status, 200, normalStop.text);
+  assert.equal(normalStop.body.enabled, false); assert.equal(normalStop.body.stopKind, 'normal'); assert.equal(normalStop.body.stoppedBy, USER.director); assert.ok(normalStop.body.stoppedAt);
+  const stopAudit = await one("select detail from rock.audit_event where action='ai_proposal.control_disabled' order by id desc limit 1");
+  assert.deepEqual(stopAudit.detail, { reasonCode: 'WP3_NORMAL_STOP', stopKind: 'normal' });
+
+  // Normal -> incident is allowed; incident -> normal is forbidden (explicit and via omitted stopKind), and state is unchanged.
+  const incidentStop = await call(USER.director, 'PUT', '/proposal-control', { enabled: false, stopKind: 'incident', reasonCode: 'WP3_INCIDENT_STOP' }); assert.equal(incidentStop.status, 200, incidentStop.text);
+  assert.equal(incidentStop.body.stopKind, 'incident'); assert.equal(incidentStop.body.stoppedBy, USER.director);
+  const incidentAudit = await one("select detail from rock.audit_event where action='ai_proposal.control_disabled' order by id desc limit 1");
+  assert.equal(incidentAudit.detail.stopKind, 'incident'); assert.equal(incidentAudit.detail.reasonCode, 'WP3_INCIDENT_STOP');
+  for (const body of [
+    { enabled: false, stopKind: 'normal', reasonCode: 'WP3_DOWNGRADE' },
+    { enabled: false, reasonCode: 'WP3_DOWNGRADE' },
+  ]) {
+    const d = await call(USER.director, 'PUT', '/proposal-control', body); assert.equal(d.status, 409, d.text); assert.equal(d.body.code, 'INCIDENT_DOWNGRADE_NOT_ALLOWED');
+  }
+  const stillIncident = await get(USER.director, '/proposal-control');
+  assert.equal(stillIncident.enabled, false); assert.equal(stillIncident.stopKind, 'incident'); assert.equal(stillIncident.stoppedBy, USER.director);
+  // Repeating an incident stop by the same admin is idempotent and keeps the original stopper.
+  const repeatIncident = await call(USER.director, 'PUT', '/proposal-control', { enabled: false, stopKind: 'incident', reasonCode: 'WP3_INCIDENT_STOP_AGAIN' }); assert.equal(repeatIncident.status, 200, repeatIncident.text);
+  assert.equal(repeatIncident.body.stopKind, 'incident'); assert.equal(repeatIncident.body.stoppedBy, USER.director);
+
+  const jst = (await one("select (clock_timestamp() at time zone 'Asia/Tokyo')::date::text as d")).d as string;
+  const ref1 = 'PO-INC-' + jst.replaceAll('-', '') + '-01';
+  // The admin who stopped the proposal cannot resume it (separate designated admin, D36/D42).
+  const sameAdmin = await call(USER.director, 'PUT', '/proposal-control', { enabled: true, reasonCode: 'WP3_RESUME_SAME', incidentRef: ref1, ledgerAcknowledged: true });
+  assert.equal(sameAdmin.status, 403, sameAdmin.text); assert.equal(sameAdmin.body.code, 'INCIDENT_RESUME_DIFFERENT_ADMIN_REQUIRED');
+  // Another admin still needs the ledger acknowledgement, a reference, and a valid non-future real JST date with NN 01..99.
+  const noAck = await call(admin2, 'PUT', '/proposal-control', { enabled: true, reasonCode: 'WP3_RESUME', incidentRef: ref1 }); assert.equal(noAck.status, 422, noAck.text); assert.equal(noAck.body.code, 'LEDGER_ACKNOWLEDGEMENT_REQUIRED');
+  const noRef = await call(admin2, 'PUT', '/proposal-control', { enabled: true, reasonCode: 'WP3_RESUME', ledgerAcknowledged: true }); assert.equal(noRef.status, 422, noRef.text); assert.equal(noRef.body.code, 'INCIDENT_APPROVAL_REQUIRED');
+  for (const badRef of ['PO-INC-20261301-01', 'PO-INC-20261225-00', 'PO-INC-20991231-01', 'PO-INC-20261225-1', 'INC-20261225-01', 'PO-INC-' + jst.replaceAll('-', '') + '-01 ']) {
+    const bad = await call(admin2, 'PUT', '/proposal-control', { enabled: true, reasonCode: 'WP3_RESUME', incidentRef: badRef, ledgerAcknowledged: true });
+    assert.equal(bad.status, 422, badRef + ' ' + bad.text); assert.equal(bad.body.code, 'INVALID_APPROVAL_REF');
+  }
+  assert.equal((await get(USER.director, '/proposal-control')).stopKind, 'incident');
+  assert.equal((await rows('select incident_ref from rock.ai_proposal_incident_ref where tenant_id=$1', [TENANT])).length, 0);
+
+  const resumed = await call(admin2, 'PUT', '/proposal-control', { enabled: true, reasonCode: 'WP3_INCIDENT_RESUMED', incidentRef: ref1, ledgerAcknowledged: true });
+  assert.equal(resumed.status, 200, resumed.text);
+  assert.equal(resumed.body.enabled, true); assert.equal(resumed.body.stopKind, null); assert.equal(resumed.body.incidentRef, ref1); assert.equal(resumed.body.stoppedBy, USER.director);
+  const resumeAudit = await one("select actor_id, detail from rock.audit_event where action='ai_proposal.control_enabled' order by id desc limit 1");
+  assert.equal(resumeAudit.actor_id, admin2); assert.deepEqual(resumeAudit.detail, { reasonCode: 'WP3_INCIDENT_RESUMED', incidentRef: ref1 });
+  const ledger = await one('select used_by, used_at from rock.ai_proposal_incident_ref where tenant_id=$1 and incident_ref=$2', [TENANT, ref1]);
+  assert.ok(ledger); assert.equal(ledger.used_by, admin2); assert.ok(ledger.used_at);
+
+  // A new incident needs a fresh reference; reusing ref1 is rejected atomically and leaves the incident stop in place.
+  const incident2 = await call(USER.director, 'PUT', '/proposal-control', { enabled: false, stopKind: 'incident', reasonCode: 'WP3_INCIDENT_TWO' }); assert.equal(incident2.status, 200, incident2.text);
+  assert.equal(incident2.body.incidentRef, null);
+  const reuse = await call(admin2, 'PUT', '/proposal-control', { enabled: true, reasonCode: 'WP3_REUSE', incidentRef: ref1, ledgerAcknowledged: true });
+  assert.equal(reuse.status, 409, reuse.text); assert.equal(reuse.body.code, 'INCIDENT_REF_ALREADY_USED');
+  const stillStopped = await get(USER.director, '/proposal-control'); assert.equal(stillStopped.enabled, false); assert.equal(stillStopped.stopKind, 'incident');
+  const ref2 = 'PO-INC-' + jst.replaceAll('-', '') + '-02';
+  const resumed2 = await call(admin2, 'PUT', '/proposal-control', { enabled: true, reasonCode: 'WP3_INCIDENT_TWO_RESUMED', incidentRef: ref2, ledgerAcknowledged: true }); assert.equal(resumed2.status, 200, resumed2.text);
+  assert.equal(resumed2.body.incidentRef, ref2); assert.equal(resumed2.body.enabled, true);
+
+  // Normal stop/resume remains available without an approval reference after an incident has been closed.
+  const normal2 = await call(USER.director, 'PUT', '/proposal-control', { enabled: false, reasonCode: 'WP3_NORMAL_AFTER_INCIDENT' }); assert.equal(normal2.status, 200, normal2.text);
+  assert.equal(normal2.body.stopKind, 'normal');
+  // WP3 lock/404 order: an invisible proposal is 404 even while the tenant is stopped; only a visible proposal gets the stop 409.
+  const invisibleRevision = await call(USER.aoki, 'POST', '/proposals/' + randomUUID() + '/revision', { proposedValues: { next_step: '停止中見えない修正' } });
+  assert.equal(invisibleRevision.status, 404, invisibleRevision.text); assert.equal(invisibleRevision.body.code, undefined);
+  const visibleResume = await call(USER.director, 'PUT', '/proposal-control', { enabled: true, reasonCode: 'WP3_FINAL_RESUME' }); assert.equal(visibleResume.status, 200, visibleResume.text);
 });

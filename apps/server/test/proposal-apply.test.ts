@@ -390,3 +390,89 @@ test('L2: deadlock and lock/statement timeout during apply return a fixed retrya
     assert.equal(denial.actor_id, USER.aoki); assert.equal(denial.object_id, p); assert.equal(denial.outcome, 'denied'); assert.deepEqual(denial.detail, { reason: 'APPLY_RETRY_REQUIRED' });
   }
 });
+
+test('L5: malformed proposal payload/base/date shapes return 422 INVALID_VALUE and stay open instead of conflict-terminalizing', async () => {
+  const y = addDays(await today(), -1);
+  const cases: { name: string; over: Record<string, any>; expectedCode: string }[] = [
+    { name: 'extra field with past due', expectedCode: 'FIELD_NOT_ALLOWED', over: { effect_kind: 'deal.update', base_version: 1, base_values: { next_step: '初回ヒアリング', next_step_due_date: null }, proposed_values: { next_step: '不正な項目付き提案', next_step_due_date: y, amount: 100 }, field_names: ['next_step', 'next_step_due_date', 'amount'] } },
+    { name: 'missing base field with past due', expectedCode: 'INVALID_VALUE', over: { effect_kind: 'deal.update', base_version: 1, base_values: { next_step: '初回ヒアリング' }, proposed_values: { next_step: '基準値欠落提案', next_step_due_date: y }, field_names: ['next_step', 'next_step_due_date'] } },
+    { name: 'wrong base type', expectedCode: 'INVALID_VALUE', over: { effect_kind: 'deal.update', base_version: 1, base_values: { next_step: 42 }, proposed_values: { next_step: '基準型不正提案' }, field_names: ['next_step'] } },
+    { name: 'oversized task title with past due', expectedCode: 'INVALID_VALUE', over: { proposed_values: { title: 'x'.repeat(151), kind: 'todo', priority: 'normal', due_date: y }, field_names: ['title', 'kind', 'priority', 'due_date'] } },
+  ];
+  for (const [i, c] of cases.entries()) {
+    const d = await createDeal('L5 ' + c.name); const p = await insertOpenProposal(d.id, c.over);
+    const before = await stateSnapshot(d.id, p);
+    const r = await apply(p, 'l5-invalid-' + i);
+    assert.equal(r.status, 422, c.name + ': ' + r.text); assert.equal(r.body.code, c.expectedCode, c.name);
+    const after = await stateSnapshot(d.id, p);
+    assert.deepEqual({ ...after, audits: before.audits }, before, c.name + ': business rows, events, outbox, apply ledger and proposal stay unchanged');
+    assert.equal(after.proposal.status, 'open', c.name + ': not terminalized'); assert.equal(after.audits, before.audits + 1, c.name + ': only the denied audit is added');
+    assert.equal((await rows("select 1 from rock.audit_event where action='ai_proposal.conflict' and object_id=$1", [p])).length, 0);
+    assert.equal((await latestApplyDenial()).detail.reason, c.expectedCode);
+  }
+});
+
+test('WP5 residual: reassignment after generation blocks apply (404), and idempotent replay after reassignment is denied without writes', async () => {
+  // Reassigned before first apply: creator loses visibility, proposal stays open and deal is untouched.
+  const d1 = await createDeal('WP5 担当替え後初回適用'); const p1 = (await generate(d1.id, '次回: 担当替え後は適用不可'))[0];
+  await db.write((q) => q('update rock.deal set owner_id=$2 where id=$1', [d1.id, USER.fujino]));
+  const before1 = await stateSnapshot(d1.id, p1.id);
+  const r1 = await apply(p1.id, 'wp5-reassigned-first');
+  assert.equal(r1.status, 404, r1.text);
+  const after1 = await stateSnapshot(d1.id, p1.id);
+  assert.deepEqual(after1, before1, 'reassigned-before-apply: no business/apply/proposal/audit writes');
+  assert.equal(after1.proposal.status, 'open');
+
+  // Applied, then reassigned, then replay with the same key: visibility is rechecked even for a replay.
+  const d2 = await createDeal('WP5 担当替え後再送'); const p2 = (await generate(d2.id, '次回: 担当替え後は再送不可'))[0];
+  const ok = await apply(p2.id, 'wp5-reassigned-replay'); assert.equal(ok.status, 200, ok.text);
+  const applied = await stateSnapshot(d2.id, p2.id);
+  await db.write((q) => q('update rock.deal set owner_id=$2 where id=$1', [d2.id, USER.fujino]));
+  const replay = await apply(p2.id, 'wp5-reassigned-replay');
+  assert.equal(replay.status, 404, replay.text);
+  assert.deepEqual(await stateSnapshot(d2.id, p2.id), applied, 'replay after reassignment changes no row and adds no audit');
+});
+
+test('WP5 residual concurrency: apply vs reject, apply vs human revision, and apply vs purge never double-write or deadlock', async () => {
+  // apply vs reject: exactly one terminal decision wins; the loser leaves business rows/ledger consistent.
+  const dr = await createDeal('WP5 並行 却下と適用'); const pr = (await generate(dr.id, '次回: 却下との並行'))[0];
+  const [ar, jr] = await Promise.all([apply(pr.id, 'wp5-race-reject-key'), req('POST', '/proposals/' + pr.id + '/reject', {})]);
+  assert.equal([ar.status, jr.status].filter((s) => s === 200).length, 1, ar.text + ' / ' + jr.text);
+  assert.equal([ar.status, jr.status].filter((s) => s === 409).length, 1, ar.text + ' / ' + jr.text);
+  const prRow = await one('select status from rock.ai_change_proposal where id=$1', [pr.id]); const drAfter = await one('select version, next_step from rock.deal where id=$1', [dr.id]);
+  if (ar.status === 200) {
+    assert.equal(prRow.status, 'applied'); assert.equal(drAfter.version, 2); assert.equal(drAfter.next_step, '却下との並行'); assert.equal(Number((await one('select count(*)::int as n from rock.ai_proposal_apply where proposal_id=$1', [pr.id])).n), 1);
+  } else {
+    assert.equal(prRow.status, 'rejected'); assert.equal(drAfter.version, 1); assert.equal(drAfter.next_step, '初回ヒアリング'); assert.equal((await rows('select 1 from rock.ai_proposal_apply where proposal_id=$1', [pr.id])).length, 0);
+  }
+
+  // apply vs human revision: either parent applies (revision loses, no child), or revision supersedes parent (apply loses, child remains open, no deal write).
+  const dv = await createDeal('WP5 並行 修正版と適用'); const pv = (await generate(dv.id, '次回: 修正版との並行'))[0];
+  const [av, rv] = await Promise.all([
+    apply(pv.id, 'wp5-race-revise-key'),
+    req('POST', '/proposals/' + pv.id + '/revision', { proposedValues: { next_step: '並行して作られた人間修正版' } }),
+  ]);
+  const pvRow = await one('select status from rock.ai_change_proposal where id=$1', [pv.id]); const dvAfter = await one('select version, next_step from rock.deal where id=$1', [dv.id]);
+  const children = await rows('select id, status from rock.ai_change_proposal where derived_from_id=$1', [pv.id]);
+  assert.ok([200, 201, 409].includes(av.status), 'unexpected apply status: ' + av.text);
+  assert.ok([201, 409].includes(rv.status), 'unexpected revision status: ' + rv.text);
+  const appliedWon = av.status === 200;
+  const revisedWon = rv.status === 201;
+  assert.equal(appliedWon !== revisedWon, true, 'exactly one of apply/revision wins: ' + av.text + ' / ' + rv.text);
+  if (appliedWon) {
+    assert.equal(pvRow.status, 'applied'); assert.equal(rv.status, 409); assert.equal(dvAfter.version, 2); assert.equal(dvAfter.next_step, '修正版との並行'); assert.equal(children.length, 0);
+    assert.equal(Number((await one('select count(*)::int as n from rock.ai_proposal_apply where proposal_id=$1', [pv.id])).n), 1);
+  } else {
+    assert.equal(revisedWon, true); assert.equal(pvRow.status, 'superseded'); assert.equal(av.status, 409); assert.equal(av.body.code, 'PROPOSAL_NOT_OPEN'); assert.equal(dvAfter.version, 1); assert.equal(dvAfter.next_step, '初回ヒアリング');
+    assert.equal(children.length, 1); assert.equal(children[0].status, 'open'); assert.equal((await rows('select 1 from rock.ai_proposal_apply where proposal_id=$1', [pv.id])).length, 0);
+  }
+
+  // apply vs purge: purge locks rows in id order and does not alter an unexpired open proposal; apply still commits cleanly (no deadlock).
+  const dp = await createDeal('WP5 並行 パージと適用'); const pp = (await generate(dp.id, '次回: パージとの並行'))[0];
+  const [ap, purged] = await Promise.all([apply(pp.id, 'wp5-race-purge-key'), purgeProposals(db, { tenantId: TENANT, userId: USER.director } as any)]);
+  assert.equal(ap.status, 200, ap.text); assert.ok(typeof purged.expired === 'number' && typeof purged.purged === 'number');
+  assert.equal((await one('select status from rock.ai_change_proposal where id=$1', [pp.id])).status, 'applied');
+  assert.equal((await one('select next_step, version from rock.deal where id=$1', [dp.id])).next_step, 'パージとの並行');
+  assert.equal((await one('select version from rock.deal where id=$1', [dp.id])).version, 2);
+  assert.equal(Number((await one('select count(*)::int as n from rock.ai_proposal_apply where proposal_id=$1', [pp.id])).n), 1);
+});

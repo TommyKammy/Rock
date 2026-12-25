@@ -285,7 +285,7 @@ function ensureKeys(obj: Record<string, unknown>, allowed: readonly string[]): v
 }
 
 /** Validates and normalizes values for an allow-listed proposal effect. Used for generation and human revisions. */
-export function validateProposalValues(effectKind: ProposalEffectKind, rawValues: unknown, today: string): Record<string, unknown> {
+export function validateProposalValues(effectKind: ProposalEffectKind, rawValues: unknown, today: string, opts: { allowPastDates?: boolean } = {}): Record<string, unknown> {
   if (!isRealDay(today)) throw new Error('invalid today');
   const obj = plainObject(rawValues);
   if (effectKind === 'deal.update') {
@@ -299,7 +299,7 @@ export function validateProposalValues(effectKind: ProposalEffectKind, rawValues
     }
     if (obj.next_step_due_date !== undefined) {
       if (typeof obj.next_step_due_date !== 'string' || !isRealDay(obj.next_step_due_date)) throw new HttpError(422, '次の一手の期限は YYYY-MM-DD 形式で入力してください。', 'INVALID_VALUE');
-      if (obj.next_step_due_date < today) throw new HttpError(422, '次の一手の期限は今日以降の日付にしてください。', 'INVALID_VALUE');
+      if (!opts.allowPastDates && obj.next_step_due_date < today) throw new HttpError(422, '次の一手の期限は今日以降の日付にしてください。', 'INVALID_VALUE');
       out.next_step_due_date = obj.next_step_due_date;
     }
     if (Object.keys(out).length === 0) throw new HttpError(422, '提案する項目がありません。', 'INVALID_VALUE');
@@ -321,7 +321,7 @@ export function validateProposalValues(effectKind: ProposalEffectKind, rawValues
   }
   if (obj.due_date !== undefined) {
     if (typeof obj.due_date !== 'string' || !isRealDay(obj.due_date)) throw new HttpError(422, '期限は YYYY-MM-DD 形式で入力してください。', 'INVALID_VALUE');
-    if (obj.due_date < today) throw new HttpError(422, '期限は今日以降の日付にしてください。', 'INVALID_VALUE');
+    if (!opts.allowPastDates && obj.due_date < today) throw new HttpError(422, '期限は今日以降の日付にしてください。', 'INVALID_VALUE');
     out.due_date = obj.due_date;
   }
   return out;

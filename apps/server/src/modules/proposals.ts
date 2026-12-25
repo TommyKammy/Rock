@@ -114,7 +114,7 @@ export async function availability(db: Db, ctx: Ctx) {
   const available = p03ProposalsEnabled();
   // R8/N11: let the UI know whether the synthetic-only declaration is currently valid, without exposing its contents.
   const syntheticDeclarationValid = resolveDataPolicy(process.env, new Date()).effectiveMode === 'synthetic-only';
-  const base = { available, tenantEnabled: false, syntheticDeclarationValid, applyEnabled: p03ApplyEnabled(), stage: 'preview-only' as const, maxProposalsPerGeneration: PROPOSAL_MAX_PER_GENERATION, dailyGenerationLimit: PROPOSAL_DAILY_GENERATION_LIMIT };
+  const base = { available, tenantEnabled: false, syntheticDeclarationValid, applyEnabled: p03ApplyEnabled(), maxProposalsPerGeneration: PROPOSAL_MAX_PER_GENERATION, dailyGenerationLimit: PROPOSAL_DAILY_GENERATION_LIMIT };
   if (!available) return base;
   const row = await db.read((q) => q('select enabled from rock.ai_proposal_control where tenant_id = $1', [ctx.tenantId]));
   return { ...base, tenantEnabled: row.rows[0]?.enabled === true };
@@ -773,30 +773,36 @@ export async function applyProposal(db: Db, ctx: Ctx, id: string, rawBody: unkno
       //    while malformed/oversized/unknown fields remain 422 INVALID_VALUE without changing state.
       const today = String((await q('select current_date::text as d')).rows[0].d);
       const rawProposed = row.proposed_values;
-      if (rawProposed && typeof rawProposed === 'object' && !Array.isArray(rawProposed)) {
-        const pv = rawProposed as Record<string, unknown>;
-        const due = row.effect_kind === 'deal.update' ? pv.next_step_due_date : row.effect_kind === 'task.create' ? pv.due_date : undefined;
-        if (typeof due === 'string' && isRealDay(due) && due < today) return await markApplyConflict(q, ctx, row);
-      }
-      const normalized = validateProposalValues(row.effect_kind, rawProposed, today);
+      // L5: validate the complete static payload shape/types/allow-list before any conflict transition.
+      // A malformed proposal must return 422 INVALID_VALUE and stay open, even if one of its dates happens to be in the past or a base field is missing.
+      const normalized = validateProposalValues(row.effect_kind, rawProposed, today, { allowPastDates: true });
       const normalizedKeys = Object.keys(normalized).sort();
       const declaredKeys = [...(row.field_names ?? [])].map(String).sort();
       if (normalizedKeys.length !== declaredKeys.length || normalizedKeys.some((k, i) => k !== declaredKeys[i])) throw new HttpError(422, '提案の項目が保存時の内容と一致しません。', 'INVALID_VALUE');
       const base = row.base_values && typeof row.base_values === 'object' && !Array.isArray(row.base_values) ? row.base_values as Record<string, unknown> : null;
       if (!base) throw new HttpError(422, '提案の基準値を検証できませんでした。', 'INVALID_VALUE');
+      if (row.effect_kind === 'deal.update') {
+        for (const field of declaredKeys) {
+          if (!Object.hasOwn(base, field)) throw new HttpError(422, '提案の基準値に対象項目がありません。', 'INVALID_VALUE');
+          if (field === 'next_step' && typeof base.next_step !== 'string') throw new HttpError(422, '提案の基準値の型が正しくありません。', 'INVALID_VALUE');
+          if (field === 'next_step_due_date' && base.next_step_due_date !== null && base.next_step_due_date !== undefined && typeof base.next_step_due_date !== 'string') throw new HttpError(422, '提案の基準値の型が正しくありません。', 'INVALID_VALUE');
+        }
+      }
+      // Only after full static validation: a valid real date that is now past is a CAS-style conflict.
+      const due = row.effect_kind === 'deal.update' ? normalized.next_step_due_date : normalized.due_date;
+      if (typeof due === 'string' && due < today) return await markApplyConflict(q, ctx, row);
       // 6. Lock the target deal FOR UPDATE (after control/proposal), then check stage and CAS (permission was checked above).
       const deal = await dealForUpdate(q, ctx, String(row.target_id));
       if (!OPEN_STAGES.includes(String(deal.stage))) return await markApplyConflict(q, ctx, row);
       if (row.effect_kind === 'deal.update') {
         if (Number(deal.version) !== Number(row.base_version)) return await markApplyConflict(q, ctx, row);
         for (const field of declaredKeys) {
-          if (!Object.hasOwn(base, field)) return await markApplyConflict(q, ctx, row);
           if (field === 'next_step') {
             if (normalizeComparableText(String(deal.next_step ?? '')) !== normalizeComparableText(String(base.next_step ?? ''))) return await markApplyConflict(q, ctx, row);
           } else if (field === 'next_step_due_date') {
             if (applyDateText(deal.next_step_due_date) !== applyDateText(base.next_step_due_date)) return await markApplyConflict(q, ctx, row);
           } else {
-            return await markApplyConflict(q, ctx, row);
+            throw new HttpError(422, '提案の項目が保存時の内容と一致しません。', 'INVALID_VALUE');
           }
         }
       } else {

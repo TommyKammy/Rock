@@ -70,10 +70,10 @@ test('stage 1 flag, availability and admin tenant-control API are default-off an
   assert.equal((await call(null, 'GET', '/proposals/availability')).status, 401);
   assert.equal((await call(USER.aoki, 'GET', '/deals/' + dummy + '/proposals')).status, 404);
   assert.equal((await call(USER.aoki, 'GET', '/proposal-control')).status, 404);
-  assert.deepEqual(await get(USER.aoki, '/proposals/availability'), { available: false, tenantEnabled: false, syntheticDeclarationValid: true, applyEnabled: false, stage: 'preview-only', maxProposalsPerGeneration: 2, dailyGenerationLimit: 50 });
+  assert.deepEqual(await get(USER.aoki, '/proposals/availability'), { available: false, tenantEnabled: false, syntheticDeclarationValid: true, applyEnabled: false, maxProposalsPerGeneration: 2, dailyGenerationLimit: 50 });
   process.env[FLAG] = 'true';
   const avail = await get(USER.aoki, '/proposals/availability');
-  assert.deepEqual(avail, { available: true, tenantEnabled: false, syntheticDeclarationValid: true, applyEnabled: false, stage: 'preview-only', maxProposalsPerGeneration: 2, dailyGenerationLimit: 50 });
+  assert.deepEqual(avail, { available: true, tenantEnabled: false, syntheticDeclarationValid: true, applyEnabled: false, maxProposalsPerGeneration: 2, dailyGenerationLimit: 50 });
   const deal = await createDeal(USER.aoki, '制御既定OFF検証');
   const denied = await call(USER.aoki, 'POST', '/deals/' + deal.id + '/proposals', { text: '次回: 電話する' });
   assert.equal(denied.status, 409); assert.equal(denied.body.code, 'PROPOSALS_TENANT_DISABLED');

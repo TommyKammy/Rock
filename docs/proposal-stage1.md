@@ -49,7 +49,7 @@ ADR-0007 v3.10（accepted、2026-12-25）に対応する**P0-3段階1〜WP7**の
 
 | メソッド・パス | 内容 |
 |---|---|
-| `GET /api/proposals/availability` | `{ available, tenantEnabled, syntheticDeclarationValid, applyEnabled, stage: 'preview-only', maxProposalsPerGeneration: 2, dailyGenerationLimit: 50 }`。`syntheticDeclarationValid`は合成データ専用宣言が現在有効か（R8・N11）、`applyEnabled`は適用専用フラグがONか（WP7 UIが適用ボタンを事前無効化） |
+| `GET /api/proposals/availability` | `{ available, tenantEnabled, syntheticDeclarationValid, applyEnabled, maxProposalsPerGeneration: 2, dailyGenerationLimit: 50 }`（L4対応で旧`stage:'preview-only'`は撤去）。`syntheticDeclarationValid`は合成データ専用宣言が現在有効か（R8・N11）、`applyEnabled`は適用専用フラグがONか（WP7 UIが適用ボタンを事前無効化） |
 | `GET /api/deals/:id/proposals` | 自分が作成した提案一覧（最大50件、作成日時降順）。対象商談が見えない・アーカイブ済みは404。他作成者の提案は返さない。レスポンスは `{ dealId, version, currentValues: { next_step, next_step_due_date }, proposals }`。**`currentValues` はこの一覧を読み取った時点の商談の値**（F2） |
 | `POST /api/deals/:id/proposals` | body `{ text: string, replaceRevisionIds?: string[] }`（textはtrim後1〜5000文字、replaceRevisionIdsは重複なしUUID最大2件）。ルールv3で抽出し最大2件（`deal.update`・`task.create` 各1件）を保存。**人間修正版がopenで残る場合は、内容が同じでも409 `HUMAN_REVISION_EXISTS`**（全体不変・日次回数非消費。`details.conflictingRevisionIds`に対象IDを返す）。確認後、画面で見た修正版IDを `replaceRevisionIds` に付けて再要求する（UUIDは小文字正規化）。合成データ宣言が無効なら403 `SYNTHETIC_ONLY_REQUIRED`。201で `{ result: { created, replaced, unchanged }, openProposals }` |
 | `GET /api/proposals/:id` | 自分の提案のみ。対象商談が現在見えない・アーカイブ済みなら404 |
@@ -159,13 +159,14 @@ ADR-0007 v3.10（accepted、2026-12-25）に対応する**P0-3段階1〜WP7**の
 
 - `pnpm typecheck`（server / web / db）— 成功
 - `pnpm --filter @rock/db test` — DB 12件（019の権限・RLS・制約・トリガー、020の終端不変・applied必須・事故台帳追記専用/RLS・格下げ拒否、021のapplied CHECK・rock_app不正INSERT拒否を含む）全合格
-- `pnpm --filter @rock/server test` — 全264件合格（提案APIテスト13件・WP4適用入口テスト1件・WP5適用テスト10件（L2のデッドロック/タイムアウト503固定コード・拒否監査を含む）・WP6 CLIテスト6件（調査CLIの監査先行・値を返さない拒否・監査detail限定・無効申請者・初回監査期限固定/未来日拒否/監査失敗、N2出力制限・N4 UUID正規化、突合CLIの読み取り専用・N4・マイクロ秒精度回帰・エラー/info分離・N3単一スナップショット、ランタイム設定・本番適用禁止、その他既存テスト）。WP5はdeal.update/task.createの原子的適用、イベント・監査・outbox・適用記録、同一キー再送の無書き込み、別キー/別提案の409、停止・フラグOFF・旧経路ON・宣言無効の優越、版/値CAS・受注済み・アーカイブ404・D5・過去日・期限切れ410・D32・D13・不正キー、並行同一キー適用・M4権限順・M1失敗注入/並行/再送・M2生成前ロックを含む。
+- `pnpm --filter @rock/server test` — 全267件合格（提案APIテスト13件・WP4適用入口テスト1件・WP5適用テスト13件（L2のデッドロック/タイムアウト503固定コード・拒否監査、L5の不正データ422/非終端化、担当替え後の初回適用・再送拒否、適用vs却下/修正版/パージの並行を含む）・WP6 CLIテスト6件（調査CLIの監査先行・値を返さない拒否・監査detail限定・無効申請者・初回監査期限固定/未来日拒否/監査失敗、N2出力制限・N4 UUID正規化、突合CLIの読み取り専用・N4・マイクロ秒精度回帰・エラー/info分離・N3単一スナップショット、ランタイム設定・本番適用禁止、その他既存テスト）。WP5はdeal.update/task.createの原子的適用、イベント・監査・outbox・適用記録、同一キー再送の無書き込み、別キー/別提案の409、停止・フラグOFF・旧経路ON・宣言無効の優越、版/値CAS・受注済み・アーカイブ404・D5・過去日・期限切れ410・D32・D13・不正キー、並行同一キー適用・M4権限順・M1失敗注入/並行/再送・M2生成前ロックを含む。
 - `pnpm --filter @rock/web test` — Web 32件全合格（既存22件＋実DOMテスト10件：jsdom上でReactコンポーネントを描画し、主担当者・カスタム値の遅延取得、未編集時の適用可否、次の一手だけの保存本文、確認表の現在値/生成時/提案値、適用中のフォーム無効化、`PROPOSAL_ALREADY_APPLIED`時の親商談再読込、Q1の成功通知・競合/適用済みエラー保持、Q2の廃止選択肢保持と変更キーだけのcustom送信、Q3/Q3bのNobita無効化・適用中クローズ案内、Q4の読み直しstate、Q6の読込/失敗表示を検証）、`pnpm build` 成功
-- `pnpm test` 合計 **308件** 全合格（server 264・web 32・DB 12）
+- `pnpm test` 合計 **311件** 全合格（server 267・web 32・DB 12）
 
 - **Opus 5.6再レビュー指摘修正（2026-12-25、N1〜N8・L2）**：N1（主担当者・カスタム項目の遅延取得による未保存誤検知を、連絡先/定義取得後にフォームをマウント・候補外の主担当者を保持・未保存判定を`useLayoutEffect`で描画後計算して解消）、N2（調査CLI出力を許可された項目だけに制限）、N3（突合CLIを単一repeatable-readトランザクション化）、N4（調査CLIのUUID小文字正規化）、N5（適用中の親フォーム無効化）、N6（`PROPOSAL_ALREADY_APPLIED`・`conflict`時の親商談再読込と読み直しボタン表示）、N7（確認表を現在値/生成時の値/提案値のカード同様の列に）、N8（文書・Vault・コメント整合）、L2（DBのデッドロック・直列化失敗・ロック/ステートメントタイムアウトを503 `APPLY_RETRY_REQUIRED`と拒否監査へ）を修正し回帰テストを追加しました。**当時の実DOMテスト4件（jsdom＋Vite SSR）を含む全302件合格（server 264・web 26・DB 12）。** 未対応はL4（`stage:'preview-only'`互換表記）・L5（一部不正データのconflict終端化）と、2b前までの並行テスト範囲です。
 
 - **Opus 5.6再々レビュー指摘修正（2026-12-25、Q1〜Q7）**：Q1（適用後の親再読込で`auxReady`を落とさず、連絡先・定義・商談を取得後に一括反映して ProposalPanel をアンマウントしない。成功通知・`conflict`・`PROPOSAL_ALREADY_APPLIED`の文言を保持）、Q2（カスタム項目の廃止済み選択値をselectに残し、`changedCustomValues`で変更したキーだけ送信。次の一手だけの保存で`custom`を送らない）、Q3（適用中は上長メモ・カスタム複数行・活動メモのNobita入力を`disabled`。コメント欄はQ1で書きかけ保持）、Q3b（適用中は`parentFormDirty`をfalseにし、閉じる操作で「提案を適用しています」と案内）、Q4（再読込失敗を`needsReload` stateで保持し「読み直す」ボタンを表示）、Q5（文書・Vault整合）、Q6（補助取得中の読込表示と連絡先/カスタム定義取得失敗の警告。失敗してもフォームは利用可能）、Q7（DOMテストのViteを`hmr:false`・`watch:null`に）を修正しました。実DOMテストを4件から10件へ増やし、**全308件合格（server 264・web 32・DB 12）**。G2-localの実ブラウザでも成功通知が1.5秒後も残ること、競合エラーが再読込後も残ることを実測済みです。
+- **残実装（2026-12-25、L4・L5・並行回帰）**：**L4**として`GET /api/proposals/availability`から旧`stage:'preview-only'`を撤去し、API・テスト・DOMテストmock・文書を整合。**L5**として適用パイプラインの静的検証（allow-list・型・長さ・項目集合一致・基準値の項目存在/型）を競合遷移より前に完了するよう修正し、過去日期限付きでも不正な提案値・基準値は422（`FIELD_NOT_ALLOWED`／`INVALID_VALUE`等）で提案を`open`のまま残すようにしました（正当なデータの過去日期限は従来どおり409 `conflict`）。**並行回帰**として、適用vs却下（勝者1・敗者409）、適用vs人間修正版（適用勝ちは親applied・子なし、修正版勝ちは親superseded・子open・適用409 `PROPOSAL_NOT_OPEN`）、適用vsパージ（デッドロックなし・適用200）、生成後の担当替え（初回適用404・提案openのまま無書き込み）、適用後の担当替え再送（404・既存の適用記録/業務行/監査不変）を追加しました。**全311件合格（server 267・web 32・DB 12）。** 残るコード上の項目はなく、残アクションは正式G2の組織的前提・D43拒否監査集約のPO方式決定・日次パージ監視・実ブラウザE2E自動化等の2b前以降の運用整備です。
 
 ## 10. 実装状況・次のステップ（G1完了・G2前）
 

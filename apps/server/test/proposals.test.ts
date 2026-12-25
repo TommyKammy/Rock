@@ -70,10 +70,10 @@ test('stage 1 flag, availability and admin tenant-control API are default-off an
   assert.equal((await call(null, 'GET', '/proposals/availability')).status, 401);
   assert.equal((await call(USER.aoki, 'GET', '/deals/' + dummy + '/proposals')).status, 404);
   assert.equal((await call(USER.aoki, 'GET', '/proposal-control')).status, 404);
-  assert.deepEqual(await get(USER.aoki, '/proposals/availability'), { available: false, tenantEnabled: false, syntheticDeclarationValid: true, stage: 'preview-only', maxProposalsPerGeneration: 2, dailyGenerationLimit: 50 });
+  assert.deepEqual(await get(USER.aoki, '/proposals/availability'), { available: false, tenantEnabled: false, syntheticDeclarationValid: true, applyEnabled: false, stage: 'preview-only', maxProposalsPerGeneration: 2, dailyGenerationLimit: 50 });
   process.env[FLAG] = 'true';
   const avail = await get(USER.aoki, '/proposals/availability');
-  assert.deepEqual(avail, { available: true, tenantEnabled: false, syntheticDeclarationValid: true, stage: 'preview-only', maxProposalsPerGeneration: 2, dailyGenerationLimit: 50 });
+  assert.deepEqual(avail, { available: true, tenantEnabled: false, syntheticDeclarationValid: true, applyEnabled: false, stage: 'preview-only', maxProposalsPerGeneration: 2, dailyGenerationLimit: 50 });
   const deal = await createDeal(USER.aoki, '制御既定OFF検証');
   const denied = await call(USER.aoki, 'POST', '/deals/' + deal.id + '/proposals', { text: '次回: 電話する' });
   assert.equal(denied.status, 409); assert.equal(denied.body.code, 'PROPOSALS_TENANT_DISABLED');
@@ -424,11 +424,18 @@ test('F6: host-local purge CLI needs no admin session, refuses non-admin actors 
   assert.equal(purged.status, 'rejected'); assert.ok(purged.payload_purged_at); assert.deepEqual([purged.base_values, purged.proposed_values, purged.evidence], [null, null, null]);
   const audit = await one("select actor_id, outcome, detail from rock.audit_event where action='ai_proposal.purged' and object_id=$1 order by id desc limit 1", [dueId]);
   assert.equal(audit.actor_id, USER.director); assert.equal(audit.detail.result, 'purged');
+  assert.equal(result.db, DB); assert.equal(typeof result.executedAt, 'string'); assert.ok(!Number.isNaN(Date.parse(result.executedAt)));
   const again = await runProposalPurgeCli(['--tenant-id', TENANT, '--actor-id', USER.director], { ROCK_DB: DB });
-  assert.deepEqual(again, { tenantId: TENANT, actorId: USER.director, expired: 0, purged: 0 });
+  assert.deepEqual({ tenantId: again.tenantId, actorId: again.actorId, db: again.db, expired: again.expired, purged: again.purged }, { tenantId: TENANT, actorId: USER.director, db: DB, expired: 0, purged: 0 }); assert.equal(typeof again.executedAt, 'string');
   // pnpm forwards the separator itself when invoked as `pnpm --filter @rock/server proposals:purge -- --tenant-id ...`.
   const withSeparator = await runProposalPurgeCli(['--', '--tenant-id', TENANT, '--actor-id', USER.director], { ROCK_DB: DB });
-  assert.deepEqual(withSeparator, { tenantId: TENANT, actorId: USER.director, expired: 0, purged: 0 });
+  assert.deepEqual({ tenantId: withSeparator.tenantId, actorId: withSeparator.actorId, db: withSeparator.db, expired: withSeparator.expired, purged: withSeparator.purged }, { tenantId: TENANT, actorId: USER.director, db: DB, expired: 0, purged: 0 });
+  // N4: DB name is mandatory (no default to rock_mvp); N8: disabled admins cannot run the purge CLI.
+  await assert.rejects(() => runProposalPurgeCli(['--tenant-id', TENANT, '--actor-id', USER.director], {}), /ROCK_DB/);
+  await assert.rejects(() => runProposalPurgeCli(['--tenant-id', TENANT, '--actor-id', USER.director], { ROCK_DB: '' }), /ROCK_DB/);
+  await db.write((q) => q('update rock.app_user set active=false where id=$1', [USER.director]));
+  try { await assert.rejects(() => runProposalPurgeCli(['--tenant-id', TENANT, '--actor-id', USER.director], { ROCK_DB: DB }), /管理者/); }
+  finally { await db.write((q) => q('update rock.app_user set active=true where id=$1', [USER.director])); }
   const on = await call(USER.director, 'PUT', '/proposal-control', { enabled: true, reasonCode: 'F6_CLI_RESTORED' }); assert.equal(on.status, 200);
 });
 

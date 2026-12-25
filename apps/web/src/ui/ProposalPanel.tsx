@@ -18,7 +18,7 @@ export type ProposalDto = {
 };
 
 type ProposalAvailability = {
-  available: boolean; tenantEnabled: boolean; syntheticDeclarationValid?: boolean; stage: 'preview-only';
+  available: boolean; tenantEnabled: boolean; syntheticDeclarationValid?: boolean; applyEnabled?: boolean; stage: 'preview-only';
   maxProposalsPerGeneration: number; dailyGenerationLimit: number;
 };
 type CurrentDealValues = { next_step: string; next_step_due_date: string | null };
@@ -31,7 +31,8 @@ type Pending =
   | { kind: 'create' }
   | { kind: 'regenerate' }
   | { kind: 'reject'; id: string }
-  | { kind: 'revise'; id: string };
+  | { kind: 'revise'; id: string }
+  | { kind: 'apply'; id: string };
 
 const MAX_INPUT_LENGTH = 5000;
 const FIELD_LABEL: Record<string, string> = {
@@ -121,7 +122,7 @@ function generationNotice(result: ProposalGenerationResponse['result'] | undefin
  * Loads availability once and renders nothing at all unless the server reports available=true.
  * Keeping the workspace in a child means an unavailable feature never fetches or renders proposals.
  */
-export function ProposalPanel({ dealId, dealVersion }: { dealId: string; dealVersion: number }) {
+export function ProposalPanel({ dealId, dealVersion, onDirtyChange }: { dealId: string; dealVersion: number; onDirtyChange?: (dirty: boolean) => void }) {
   const [availability, setAvailability] = useState<ProposalAvailability | null>(null);
   useEffect(() => {
     const ac = new AbortController();
@@ -132,13 +133,15 @@ export function ProposalPanel({ dealId, dealVersion }: { dealId: string; dealVer
     return () => ac.abort();
   }, [dealId]);
   if (availability?.available !== true) return null;
-  return <ProposalWorkspace dealId={dealId} dealVersion={dealVersion} availability={availability} />;
+  return <ProposalWorkspace dealId={dealId} dealVersion={dealVersion} availability={availability} onDirtyChange={onDirtyChange} />;
 }
 
-function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: string; dealVersion: number; availability: ProposalAvailability }) {
+function ProposalWorkspace({ dealId, dealVersion, availability, onDirtyChange }: { dealId: string; dealVersion: number; availability: ProposalAvailability; onDirtyChange?: (dirty: boolean) => void }) {
   const titleId = useId();
   const [tenantEnabled, setTenantEnabled] = useState(availability.tenantEnabled);
   const [syntheticValid, setSyntheticValid] = useState(availability.syntheticDeclarationValid !== false);
+  const [applyEnabled, setApplyEnabled] = useState(availability.applyEnabled === true);
+  const [applyConfirm, setApplyConfirm] = useState<{ id: string; key: string } | null>(null);
   const [text, setText] = useState('');
   const [list, setList] = useState<ProposalListResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -165,9 +168,10 @@ function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: stri
       if (alive.current) {
         setTenantEnabled(a.available === true && a.tenantEnabled === true);
         setSyntheticValid(a.syntheticDeclarationValid !== false);
+        setApplyEnabled(a.applyEnabled === true);
       }
     } catch {
-      if (alive.current) setTenantEnabled(false);
+      if (alive.current) { setTenantEnabled(false); setApplyEnabled(false); }
     }
   }, []);
 
@@ -203,7 +207,15 @@ function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: stri
   const busy = pending !== null;
   const overLimit = text.length > MAX_INPUT_LENGTH;
   const canMutate = tenantEnabled && syntheticValid;
+  const canApply = canMutate && applyEnabled && !busy;
+  const hasUnsavedEdits = editingId !== null || text.trim().length > 0;
+  const canStartApply = canApply && !hasUnsavedEdits;
+  const applyDisabledReason = !tenantEnabled ? '提案機能がこのテナントでは停止中です。' : !syntheticValid ? '合成データ専用宣言が有効ではありません。' : !applyEnabled ? '適用専用フラグがOFFのため、この環境では適用できません。' : busy ? 'ほかの操作を処理中です。' : hasUnsavedEdits ? '未保存の編集・入力があるため適用できません。先に保存、作成、クリアするか編集をやめてください。' : undefined;
   const canSubmitText = canMutate && !busy && text.trim().length > 0 && !overLimit;
+  useEffect(() => {
+    onDirtyChange?.(hasUnsavedEdits || applyConfirm !== null);
+  }, [hasUnsavedEdits, applyConfirm, onDirtyChange]);
+  useEffect(() => () => { onDirtyChange?.(false); }, [onDirtyChange]);
 
   const clearProposalError = (id: string) => {
     setProposalErrors((prev) => { if (!(id in prev)) return prev; const next = { ...prev }; delete next[id]; return next; });
@@ -214,9 +226,10 @@ function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: stri
     if (inputError) setInputError('');
     if (notice) setNotice('');
     if (revisionConfirm) setRevisionConfirm(null);
+    if (applyConfirm) setApplyConfirm(null);
   };
 
-  const clearText = () => { setText(''); setInputError(''); setRevisionConfirm(null); };
+  const clearText = () => { setText(''); setInputError(''); setRevisionConfirm(null); setApplyConfirm(null); };
 
   const submitText = async (mode: 'create' | 'regenerate', options: { text?: string; replaceRevisionIds?: string[] } = {}) => {
     const submitted = options.text ?? text;
@@ -319,9 +332,49 @@ function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: stri
     }
   };
 
+  const startApply = (id: string) => {
+    if (busy || !canStartApply) return;
+    clearProposalError(id);
+    const key = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') ? crypto.randomUUID() : 'apply-' + Date.now() + '-' + Math.random().toString(36).slice(2);
+    // The idempotency key is retained with this confirmation so a network retry or double click reuses the same key.
+    setApplyConfirm({ id, key });
+  };
+
+  const cancelApply = () => {
+    if (busy) return;
+    if (applyConfirm) clearProposalError(applyConfirm.id);
+    setApplyConfirm(null);
+  };
+
+  const applyProposalToServer = async () => {
+    if (!applyConfirm || busy) return;
+    const id = applyConfirm.id; const key = applyConfirm.key;
+    setPending({ kind: 'apply', id }); setNotice(''); clearProposalError(id);
+    try {
+      await api('POST', `/proposals/${encodeURIComponent(id)}/apply`, { idempotencyKey: key });
+      if (!alive.current) return;
+      setApplyConfirm(null);
+      setNotice('提案を適用しました。商談・タスクの内容を確認してください。');
+      await loadProposals(true);
+    } catch (e) {
+      if (!alive.current) return;
+      setProposalErrors((prev) => ({ ...prev, [id]: errorText(e, '提案を適用できませんでした。') }));
+      const code = e instanceof ApiError ? e.code : undefined;
+      if (code && ['APPLY_DISABLED', 'PROPOSALS_ENV_DISABLED', 'PROPOSALS_TENANT_DISABLED', 'SYNTHETIC_ONLY_REQUIRED', 'LEGACY_ASSISTANT_ENABLED', 'SSO_SESSION_REQUIRED', 'API_TOKEN_NOT_ALLOWED', 'ORIGIN_REQUIRED', 'ORIGIN_MISMATCH'].includes(code)) {
+        await refreshAvailability();
+      }
+      if (isStaleProposalError(e) || (code && ['PROPOSAL_ALREADY_APPLIED', 'conflict', 'UNSUPPORTED_RULE_VERSION', 'APPLY_NOT_IMPLEMENTED'].includes(code))) {
+        setApplyConfirm(null);
+        await loadProposals(true);
+      }
+    } finally {
+      if (alive.current) setPending(null);
+    }
+  };
+
   const startEdit = (id: string) => {
     if (busy || !canMutate) return;
-    setNotice(''); clearProposalError(id); setEditingId(id);
+    setNotice(''); clearProposalError(id); setApplyConfirm(null); setEditingId(id);
   };
 
   const stopEdit = (id: string) => {
@@ -335,28 +388,35 @@ function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: stri
         <Tile icon={ClipboardList} tone="blue" />
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
-            <h3 id={titleId} className="text-sm leading-5 font-medium tracking-[-0.01em]">保存済み提案（プレビュー専用）</h3>
-            <Badge tone="blue">段階1・保存のみ</Badge>
+            <h3 id={titleId} className="text-sm leading-5 font-medium tracking-[-0.01em]">保存済み提案（確認・適用）</h3>
+            <Badge tone="blue">人間の明示操作のみ</Badge>
           </div>
-          <p className="mt-1 text-xs leading-5 text-fu-muted">サーバーに保存された変更案を確認する専用のカードです。ここでの操作が商談やタスクに反映されることはありません。</p>
+          <p className="mt-1 text-xs leading-5 text-fu-muted">サーバーに保存された変更案を確認する専用のカードです。提案は自動では適用されません。「適用」を押して確認した場合だけ、商談・タスクに反映されます。</p>
         </div>
       </div>
 
-      <div role="note" className="mt-3 rounded-fu-md border border-fu-warning/25 bg-fu-warning-soft px-3 py-2.5">
-        <p className="text-xs font-medium text-fu-warning-text">プレビュー専用（適用機能はまだありません）</p>
-        <p className="mt-0.5 text-xs leading-5 text-fu-warning-text">この段階では提案の保存・却下・修正のみ可能です。商談やタスクへ適用する機能はまだありません（段階2a以降）</p>
+      <div role="note" className="mt-3 rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-2.5">
+        <p className="text-xs font-medium text-fu-body">適用は人間が内容を確認して明示的に実行します</p>
+        <p className="mt-0.5 text-xs leading-5 text-fu-muted">適用は作成者本人の対話型SSOセッションに限られ、適用専用フラグ・合成データ宣言・有効なテナント制御が必要です。未保存の入力や修正版エディタを開いている間は適用できません。手動で先に商談が更新された場合などは適用されず、提案が「競合」になります。</p>
       </div>
 
       {!tenantEnabled && (
         <div role="status" className="mt-2 rounded-fu-md border border-fu-warning/25 bg-fu-warning-soft px-3 py-2.5">
           <p className="text-xs font-medium text-fu-warning-text">このテナントでは提案機能が停止中です</p>
-          <p className="mt-0.5 text-xs leading-5 text-fu-warning-text">新しい提案の作成と修正版の作成はできません。保存済みの提案の閲覧と却下は引き続き行えます。</p>
+          <p className="mt-0.5 text-xs leading-5 text-fu-warning-text">新しい提案の作成・修正版の作成・適用はできません。保存済みの提案の閲覧と却下は引き続き行えます。</p>
+          <div className="mt-2"><Button type="button" size="sm" disabled={busy} onClick={() => { void refreshAvailability(); void loadProposals(true); }}><RefreshCw className="size-3.5" aria-hidden="true" />停止・再開の状態を再確認</Button></div>
         </div>
       )}
       {tenantEnabled && !syntheticValid && (
         <div role="status" className="mt-2 rounded-fu-md border border-fu-warning/25 bg-fu-warning-soft px-3 py-2.5">
           <p className="text-xs font-medium text-fu-warning-text">合成データ専用宣言が有効ではありません</p>
-          <p className="mt-0.5 text-xs leading-5 text-fu-warning-text">新しい提案の作成と修正版の作成はできません。保存済みの提案の閲覧と却下は引き続き行えます。</p>
+          <p className="mt-0.5 text-xs leading-5 text-fu-warning-text">新しい提案の作成・修正版の作成・適用はできません。保存済みの提案の閲覧と却下は引き続き行えます。</p>
+          <div className="mt-2"><Button type="button" size="sm" disabled={busy} onClick={() => { void refreshAvailability(); void loadProposals(true); }}><RefreshCw className="size-3.5" aria-hidden="true" />状態を再確認</Button></div>
+        </div>
+      )}
+      {tenantEnabled && syntheticValid && !applyEnabled && (
+        <div role="status" className="mt-2 rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-2.5 text-xs leading-5 text-fu-body">
+          適用専用フラグ（ROCK_P0_3_APPLY_ENABLED）がOFFのため、この環境では提案を適用できません。閲覧・生成・却下・修正版の作成は引き続き利用できます。
         </div>
       )}
 
@@ -421,6 +481,24 @@ function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: stri
         )}
       </div>
 
+      {applyConfirm && (() => {
+        const target = list?.proposals.find((p) => p.id === applyConfirm.id);
+        if (!target) return null;
+        const applying = pending?.kind === 'apply' && pending.id === target.id;
+        return (
+          <div role="alertdialog" aria-label="提案の適用確認" className="mt-3 rounded-fu-md border border-fu-warning/30 bg-fu-warning-soft px-3 py-2.5 text-xs leading-5">
+            <p className="font-medium text-fu-warning-text">この提案を商談・タスクへ適用しますか？</p>
+            <p className="mt-1 text-fu-warning-text"><span className="font-medium">{EFFECT_META[target.effectKind]?.label ?? target.effectKind}</span>: {revisionSummary(target)}</p>
+            <p className="mt-1 text-fu-warning-text">適用すると提案の内容が商談・タスクに保存され、提案は「適用済み」になります。誤って適用した場合は通常の商談編集やタスクのアーカイブで訂正し、監査ログに残してください。</p>
+            {proposalErrors[target.id] && <p role="alert" className="mt-2 rounded-fu-md bg-fu-negative-soft px-3 py-2 text-fu-negative-text">{proposalErrors[target.id]}</p>}
+            <div className="mt-2 flex flex-wrap items-center justify-end gap-2">
+              <Button type="button" size="sm" disabled={applying} autoFocus onClick={cancelApply}>やめる</Button>
+              <Button type="button" size="sm" variant="primary" disabled={applying} onClick={() => void applyProposalToServer()}>{applying ? '適用中…' : 'この内容で適用する'}</Button>
+            </div>
+          </div>
+        );
+      })()}
+
       <div className="mt-4 border-t border-fu-line pt-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h4 className="text-[13px] font-medium">保存済みの提案</h4>
@@ -452,6 +530,10 @@ function ProposalWorkspace({ dealId, dealVersion, availability }: { dealId: stri
                 onStartEdit={startEdit}
                 onCancelEdit={stopEdit}
                 onRevise={(id, values) => void reviseProposal(id, values)}
+                canApply={canStartApply}
+                applyDisabledReason={applyDisabledReason}
+                applying={pending?.kind === 'apply' && pending.id === p.id}
+                onStartApply={startApply}
               />
             ))}
           </div>
@@ -473,9 +555,13 @@ type ProposalCardProps = {
   onStartEdit: (id: string) => void;
   onCancelEdit: (id: string) => void;
   onRevise: (id: string, proposedValues: Record<string, unknown>) => void;
+  canApply: boolean;
+  applyDisabledReason?: string;
+  applying: boolean;
+  onStartApply: (id: string) => void;
 };
 
-function ProposalCard({ proposal: p, currentValues, currentVersion, tenantEnabled, pending, editing, error, onReject, onStartEdit, onCancelEdit, onRevise }: ProposalCardProps) {
+function ProposalCard({ proposal: p, currentValues, currentVersion, tenantEnabled, pending, editing, error, onReject, onStartEdit, onCancelEdit, onRevise, canApply, applyDisabledReason, applying, onStartApply }: ProposalCardProps) {
   const busy = pending !== null;
   const rejecting = pending?.kind === 'reject' && pending.id === p.id;
   const revising = pending?.kind === 'revise' && pending.id === p.id;
@@ -575,9 +661,11 @@ function ProposalCard({ proposal: p, currentValues, currentVersion, tenantEnable
       )}
 
       {nextStepOnly && <p className="mt-2 text-xs leading-5 text-fu-muted">「次の一手」のみの提案です。次の一手の期限は変更されません。現在の次の一手期限: <span className="font-medium text-fu-body">{displayValue('next_step_due_date', currentValues.next_step_due_date)}</span></p>}
+      {actionable && (p.effectKind === 'deal.update' || p.effectKind === 'task.create') && <p className="mt-2 text-[11px] leading-4 text-fu-muted">適用すると「{EFFECT_META[p.effectKind]?.label ?? p.effectKind}」が実行されます。{p.effectKind === 'task.create' ? '同じ商談・本人に同名の未完了タスクがある場合は競合になります。' : '先に商談が更新されている場合は競合になります。'}旧ルール版で生成された提案は適用できません（再生成してください）。</p>}
 
       {actionable && (
         <div className="mt-3 flex flex-wrap items-center justify-end gap-2 border-t border-fu-line pt-3">
+          <Button type="button" size="sm" variant="primary" disabled={busy || !canApply} title={applyDisabledReason} onClick={() => onStartApply(p.id)}>{applying ? '適用中…' : '適用'}</Button>
           <Button type="button" size="sm" variant="outline" className="text-fu-negative-text" disabled={busy} onClick={() => onReject(p.id)}>{rejecting ? '却下中…' : '却下'}</Button>
           {!editorOpen && (
             <Button type="button" size="sm" disabled={busy || !tenantEnabled} title={!tenantEnabled ? '提案機能が停止中のため、修正版は作成できません。' : undefined} onClick={() => onStartEdit(p.id)}>

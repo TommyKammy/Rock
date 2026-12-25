@@ -1,14 +1,14 @@
 # ADR-0007 段階1: 保存済み提案（プレビュー専用・合成データ限定）
 
-ADR-0007 v3.8（accepted、2026-12-25）に対応する**段階1**の実装と、2026-12-25に反映した段階2a準備（生成ルールv2・F1〜F6修正）、G1のWP1（D6旧議事録アシスタント停止）・WP1追補、WP2（D31ルールv3・F7・N6・N10・N11・N13）・WP2追補（D39・D40、Opus所見R1〜R5・R7・R8・R11・R12・R14）・WP3・WP4（適用入口）をまとめます。段階1は保存済み提案のDB・決定的ルール生成・プレビュー・却下・再生成・人間修正版・テナント制御・パージを提供します。****適用API（WP5）まで実装済みで、適用UIはまだありません（WP7で実装）。**入口検査と原子適用パイプラインは `POST /api/proposals/:id/apply` で利用できます。LLM・外部AI・外部ネットワークは使用しません。
+ADR-0007 v3.9（accepted、2026-12-25）に対応する**段階1**の実装と、2026-12-25に反映した段階2a準備（生成ルールv2・F1〜F6修正）、G1のWP1（D6旧議事録アシスタント停止）・WP1追補、WP2（D31ルールv3・F7・N6・N10・N11・N13）・WP2追補（D39・D40、Opus所見R1〜R5・R7・R8・R11・R12・R14）・WP3・WP4（適用入口）をまとめます。段階1は保存済み提案のDB・決定的ルール生成・プレビュー・却下・再生成・人間修正版・テナント制御・パージを提供します。****適用API（WP5）まで実装済みで、適用UIはまだありません（WP7で実装）。**入口検査と原子適用パイプラインは `POST /api/proposals/:id/apply` で利用できます。LLM・外部AI・外部ネットワークは使用しません。
 
 ## 1. 位置づけとゲート
 
 - 実装日：2026-12-24（段階1本体）、2026-12-25（生成ルールv2、D5生成時ガード、F1〜F6修正、G1・WP1旧議事録アシスタント停止、WP1追補、WP2ルールv3・F7・N6・N10・N11・N13）。
 - **2026-12-25 PO判断D1〜D43**（[PO判断記録](</Users/jp.infra/Library/Mobile Documents/com~apple~CloudDocs/ObsidianVault/Dev/Rock/adr/ADR-0007_PO判断事項.md>) 5章・6章）により、段階2aを次の二段ゲートに分けています。
-  - **G1（実装着手）**：D1〜D7の記録済みで**G1開始条件は充足**。**適用専用フラグをOFFのまま**、WP1〜WP7を実装して `main` へ統合できる段階。パイロット開始ではない。**WP1・WP1追補・WP2・WP2追補・WP3・WP4・WP5は実装済み、WP6・WP7は未着手。**
+  - **G1（実装着手）**：D1〜D7の記録済みで**G1開始条件は充足**。**適用専用フラグをOFFのまま**、WP1〜WP7を実装して `main` へ統合できる段階。パイロット開始ではない。**WP1〜WP7はすべて実装済み（G1実装完了）。適用専用フラグは既定OFFのまま。G2は未承認・未開始。**
   - **G2（合成データでのパイロット開始）**：WP3〜WP7の実装と自動テスト、旧アシスタント全停止の検証、利用者5アカウント・管理者2名・調査の申請者と承認者・セキュリティ確認者・受入確認者の指名（D27・D36の自然人としての兼務ルール）、調査・訂正手順の文書化とD26・D34調査CLIを使った訓練、専用DB・合成データ1テナント・mock-idp OIDC・21日と訓練/調査期間を覆う合成データ宣言（D37）・外部AI/MCP OFF・外部Webhookなしの確認、A7確認依頼の記録を満たし、**POが証拠を確認してG2開始を承認・記録したときだけ**開始する。
-- **現状（2026-12-25）**：段階1本体、ルールv2、D5の生成時重複ガード、F1〜F6、WP1（D6旧議事録アシスタント停止）、**WP1追補（W1 1MiB超413・W2本番+旧フラグ起動エラー・W3案内文削除・W7ロールバック限定）、WP2（D31ルールv3・F7・N6・N10・N11・N13）、WP2追補（D39・D40、R1〜R5・R7・R8・R11・R12・R14）、WP3（020移行、D14/D28/D33/D36/D42の停止2区分・事故台帳・別の指名管理者による再開・最小管理画面、修正版とパージのロック順序）、WP4（適用専用フラグ`ROCK_P0_3_APPLY_ENABLED`、全環境の起動検査、対話型SSOセッション限定・APIトークン/dev認証拒否、Origin完全一致必須、旧経路OFF、有効な合成データ宣言、テナント制御、固定コードの409拒否監査）、WP5（原子適用API：制御行FOR SHARE→提案FOR UPDATE→商談FOR UPDATE、冪等再送、CAS・D5・D32・D13、`updateDealInTx`/`createTaskInTx`再利用、適用記録・監査・outboxの同一Tx確定）**は実装・テスト済み。**WP6・WP7（突合・D26/D34調査CLI・パージCLI改善、適用UI）は未実装**。G2は未承認・未開始。
+- **現状（2026-12-25）**：段階1本体、ルールv2、D5の生成時重複ガード、F1〜F6、WP1（D6旧議事録アシスタント停止）、**WP1追補（W1 1MiB超413・W2本番+旧フラグ起動エラー・W3案内文削除・W7ロールバック限定）、WP2（D31ルールv3・F7・N6・N10・N11・N13）、WP2追補（D39・D40、R1〜R5・R7・R8・R11・R12・R14）、WP3（020移行、D14/D28/D33/D36/D42の停止2区分・事故台帳・別の指名管理者による再開・最小管理画面、修正版とパージのロック順序）、WP4（適用専用フラグ`ROCK_P0_3_APPLY_ENABLED`、全環境の起動検査、対話型SSOセッション限定・APIトークン/dev認証拒否、Origin完全一致必須、旧経路OFF、有効な合成データ宣言、テナント制御、固定コードの409拒否監査）、WP5（原子適用API：制御行FOR SHARE→提案FOR UPDATE→商談FOR UPDATE、冪等再送、CAS・D5・D32・D13、`updateDealInTx`/`createTaskInTx`再利用、適用記録・監査・outboxの同一Tx確定）、WP6（D26/D34調査CLI・突合CLI・パージCLIのN4/N8改善）、WP7（明示的な適用ボタン・確認ダイアログ・冪等キー再利用・未保存編集時の無効化・R9状態再確認・R10通知/フォーカス・N12）**は実装・テスト済み。**G2は未承認・未開始**。
 - **MVP 30分見極めは実施しない方針（2026-12-24 PO追加決定）**。仮説は未検証であり、段階2a・2bの開始条件から除外されています（D21により代替検証も追加しない）。
 - 旧ルールベース議事録アシスタントは、段階1では候補の初期選択を「なし」に変更して維持していましたが、**G1のWP1（D6）で環境全体の専用フラグ既定OFFにより停止しました**。`ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED`が厳密に`true`のときだけ再有効化されますが、**本番構成（`ROCK_ENV=production`または`NODE_ENV=production`）では`true`のとき起動時エラー（W2）**になります。旧 `/assistant/suggestions` と `/assistant/apply` はハンドラが本文を読む前・ID検証前に410 `LEGACY_ASSISTANT_DISABLED`、旧カードは非表示、停止中の試行は`deal.assistant_blocked`（detailは理由固定コードのみ・本文なし）として監査されます。**1MiBを超えるリクエストは共通の本文サイズ制限がルートより先に働き、413 `PAYLOAD_TOO_LARGE`を返して監査しません（W1）。**詳細は7章末尾。
 - タスク案の生成ルールはD3で `task_line_v2` に改定・PO確認済み。**D25・D31（2026-12-25）でD3〜D5の仕様を補正し、WP2でルール版v3として実装済みです**（明示期限行優先・最初の候補が不採用なら後続へ進まない・独立した日付と直前ラベルだけ除去・NFKC＋空白正規化・提案中は保存済みopenを含む・500字超の次の一手は提案しない）。D3・D5が未達なら `task.create` を初期許可から外す条件（D2）は維持し、生成時D5は実装済み、適用時D5は適用API実装時に必須です。
@@ -49,7 +49,7 @@ ADR-0007 v3.8（accepted、2026-12-25）に対応する**段階1**の実装と�
 
 | メソッド・パス | 内容 |
 |---|---|
-| `GET /api/proposals/availability` | `{ available, tenantEnabled, syntheticDeclarationValid, stage: 'preview-only', maxProposalsPerGeneration: 2, dailyGenerationLimit: 50 }`。`syntheticDeclarationValid`は合成データ専用宣言が現在有効か（R8・N11） |
+| `GET /api/proposals/availability` | `{ available, tenantEnabled, syntheticDeclarationValid, applyEnabled, stage: 'preview-only', maxProposalsPerGeneration: 2, dailyGenerationLimit: 50 }`。`syntheticDeclarationValid`は合成データ専用宣言が現在有効か（R8・N11）、`applyEnabled`は適用専用フラグがONか（WP7 UIが適用ボタンを事前無効化） |
 | `GET /api/deals/:id/proposals` | 自分が作成した提案一覧（最大50件、作成日時降順）。対象商談が見えない・アーカイブ済みは404。他作成者の提案は返さない。レスポンスは `{ dealId, version, currentValues: { next_step, next_step_due_date }, proposals }`。**`currentValues` はこの一覧を読み取った時点の商談の値**（F2） |
 | `POST /api/deals/:id/proposals` | body `{ text: string, replaceRevisionIds?: string[] }`（textはtrim後1〜5000文字、replaceRevisionIdsは重複なしUUID最大2件）。ルールv3で抽出し最大2件（`deal.update`・`task.create` 各1件）を保存。**人間修正版がopenで残る場合は、内容が同じでも409 `HUMAN_REVISION_EXISTS`**（全体不変・日次回数非消費。`details.conflictingRevisionIds`に対象IDを返す）。確認後、画面で見た修正版IDを `replaceRevisionIds` に付けて再要求する（UUIDは小文字正規化）。合成データ宣言が無効なら403 `SYNTHETIC_ONLY_REQUIRED`。201で `{ result: { created, replaced, unchanged }, openProposals }` |
 | `GET /api/proposals/:id` | 自分の提案のみ。対象商談が現在見えない・アーカイブ済みなら404 |
@@ -118,9 +118,10 @@ ADR-0007 v3.8（accepted、2026-12-25）に対応する**段階1**の実装と�
 - 現行の管理系拒否は `control_view`／`control_update`／`purge` 等の固定コードです（`ai_proposal.apply`は適用API実装後のWP5で追加予定であり、現時点では存在しません）。
 - detailの許可キーは `effectKind`・`fields`（項目名のみ）・`originKind`・`result`・`decisionReasonCode`・`derivedFromId`・`humanEditedFields`・`reasonCode`・`reason` 等の固定値に限り、提案値・基準値・本文・引用・上書き前の値は入れません。成功・状態遷移の監査は状態更新と同一Txで、失敗時は全体ロールバックします。
 
-## 7. UI（段階1・プレビュー専用）
+## 7. UI（WP7適用UIを含む）
 
-- 商談詳細ドロワー内の専用カード「保存済み提案（プレビュー専用）」として、商談・タスク等と視覚的に区別して表示します（旧「議事録から更新案」カードはD6・WP1で非表示）。
+- 商談詳細ドロワー内の専用カード「保存済み提案（確認・適用）」として、商談・タスク等と視覚的に区別して表示します（旧「議事録から更新案」カードはD6・WP1で非表示）。
+- **WP7（2026-12-25実装済み）**：カードに明示的な「適用」ボタンを追加。①未保存の貼付テキスト・修正版エディタ・適用確認がある間は適用不可（N12としてDealDrawerの未保存終了確認にも反映）、②テナント停止中・合成データ宣言無効・適用専用フラグOFF・処理中は適用不可（理由を表示）、③「適用」押下後は確認ダイアログを表示し、「やめる」を初期フォーカス、「この内容で適用する」を明示的に押した場合だけ `POST /api/proposals/:id/apply` を呼ぶ。④冪等キーは確認開始時に生成して確認中保持し、再試行・二重送信でも同じキーを使う。⑤成功後は「提案を適用しました。」と一覧を再読込し、既存の版変更検知で現在値を更新。⑥`PROPOSAL_ALREADY_APPLIED`・`conflict`・期限切れ・旧ルール版などはエラーを表示して一覧を再読込し、適用不可の確定した提案はボタンが消える。⑦停止・宣言エラー時はavailabilityを再取得し、停止バナーに「停止・再開の状態を再確認」ボタンを追加（R9）。再生成確認は`key`更新で再409時に「やめる」へ再フォーカス（R10の一部）。⑧カード下に旧ルール版・D5同名タスク・版競合の注意を表示。
 - 環境変数OFFではUIは何も描画しません。環境変数ONでテナント制御OFFのときは、停止中メッセージを表示し、生成・修正を無効化します（閲覧・却下は可能）。
 - 入力欄には保存しない範囲・提案値に貼付文が入り得る旨・実顧客情報を貼らない注意・合成データ専用・1回最大2件／1日50回を表示します。
 - **入力ガイド（D3・D4・F8）**：タスクは `タスク[電話]: …` のように種別を明示すること、優先度は `【至急】` または `優先度:高` のときだけ高くなること、日付は年付きの日付・`M月D日`・「今日・明日」等を解釈し、和暦・2桁年・「1/20」や年の離れた月日等は解釈しないこと、最初の日付候補が過去日・無効日等なら期限を提案しないことを表示します（画面文言と一致）。入力例も解釈可能な形式へ更新済みです（D31・D39・WP2追補）。
@@ -139,7 +140,10 @@ ADR-0007 v3.8（accepted、2026-12-25）に対応する**段階1**の実装と�
 - `packages/db/migrations/020_ai_proposal_stop_and_apply_guards.sql` — WP3：`ai_change_proposal.applied_by`追加、適用済みの`applied_at`/`applied_by`必須・非適用時はNULL、終端後の`decided_by`/`decided_at`/`applied_at`/`applied_by`/`retention_until`/`decision_reason_code`不変（ペイロードのNULL化と`updated_at`更新はパージ遷移のみ許可）、`ai_proposal_control`へ`stop_kind`/`stopped_at`/`stopped_by`/`incident_ref`追加、追記専用の`ai_proposal_incident_ref`（RLS・`rock_app`はSELECT/INSERTのみ・更新/削除/TRUNCATE拒否）、事故停止の格下げと台帳未記録の再開を拒否する制御トリガー
 - `apps/server/src/proposal-rules.ts` — ルールv3（`task_line_v3`・`next_step_due_date_v3`・`next_step_line_v3`、位置付き日付候補、年の離れた月日・未変換候補・相対語境界、独立日付のみのタイトル整形、`normalizeComparableText`）、v1/v2理由ラベル、静的理由、値検証、正規化JSON・ハッシュ
 - `apps/server/src/modules/proposals.ts` — 生成・一覧（`currentValues`）・詳細・却下・再生成（F7 `HUMAN_REVISION_EXISTS`・`replaceRevisionIds`）・修正版（累積修正項目・基準値同一拒否）・テナント制御・パージ・拒否監査・合成データ宣言ゲート（N11）
-- `apps/server/src/proposal-purge-cli.ts` — F6ローカル専用パージCLI（`proposals:purge`スクリプト）
+- `apps/server/src/proposal-purge-cli.ts` — F6ローカル専用パージCLI（`proposals:purge`スクリプト）。WP6/N4・N8：`ROCK_DB`必須（既定DBへ接続しない）、出力に`db`・`executedAt`を含め、`u.active`の管理者だけを許す。
+- `apps/server/src/proposal-investigate-cli.ts` — WP6/D26・D34 読み取り専用調査CLI（`proposals:investigate`。`--tenant-id --requested-by --approval-ref PO-INV-YYYYMMDD-NN --target-id --expires-at`、期限は未来かつ最長72h、有効な申請者のみ、閲覧監査`ai_proposal.investigation_viewed`を別Txで先にコミットしてから値を返す。値はstdoutのみ、監査detailは承認番号・期限のみ）
+- `apps/server/src/proposal-reconcile-cli.ts` — WP6 突合CLI（`proposals:reconcile --tenant-id ...`、読み取り専用。適用済み提案と適用記録・結果・イベント・タスク・成功監査の不一致を固定コードで列挙し、あれば終了コード2）
+- `apps/web/src/ui/ProposalPanel.tsx`、`apps/web/src/views/DealDrawer.tsx` — WP7適用UI（明示ボタン・確認ダイアログ・冪等キー保持・未保存時無効化・N12・R9状態再確認・R10フォーカス）
 - `apps/server/src/modules/proposals.ts` — WP5：`applyProposal`（原子的適用・冪等性・CAS・D5・D32・D13・競合/期限の状態遷移）、`updateDealInTx`/`createTaskInTx`を既存業務コマンドから切り出して同一Txで再利用（通常の`updateDeal`/`createTask`も同じ内部入口を呼ぶ）。
 - `apps/server/src/modules/tasks.ts`、`apps/server/src/usecases.ts` — `createTaskInTx`・`updateDealInTx`の内部入口抽出（`STALE_DEAL_VERSION`固定コード付与を含む）。
 - `apps/server/src/proposal-apply-entry.ts`、`apps/server/src/features.ts`、`apps/server/src/runtime-config.ts`、`apps/server/src/request-auth.ts`、`apps/server/src/access.ts` — WP4/D10・D35・D41：`ROCK_P0_3_APPLY_ENABLED`、全環境の適用フラグ起動検査、適用入口の固定コード拒否と拒否監査、`resolveSession`の認証方式・セッションID受け渡し、dev/APIトークン拒否、厳密なOrigin確認
@@ -154,22 +158,24 @@ ADR-0007 v3.8（accepted、2026-12-25）に対応する**段階1**の実装と�
 
 - `pnpm typecheck`（server / web / db）— 成功
 - `pnpm --filter @rock/db test` — DB 11件（019の権限・RLS・制約・トリガー、020の終端不変・applied必須・事故台帳追記専用/RLS・格下げ拒否を含む）全合格
-- `pnpm --filter @rock/server test` — 全252件合格（提案APIテスト13件・WP4適用入口テスト1件・WP5適用テスト4件。WP5はdeal.update/task.createの原子的適用、イベント・監査・outbox・適用記録、同一キー再送の無書き込み、別キー/別提案の409、停止・フラグOFF・旧経路ON・宣言無効の優越、版/値CAS・受注済み・アーカイブ404・D5・過去日・期限切れ410・D32・D13・不正キー、並行同一キー適用を含む。ルールv2・F1〜F6・D5生成時ガード・F6 CLI、ルールv3・F7・N10・N11、D39・R1〜R5・R7・R8・R11・R12・R14、WP3の通常/事故停止・格下げ拒否・別管理者/台帳確認/番号検証・一回性・404優先ロック順序を含む。WP4適用入口テスト1件（フラグ409・認証済み拒否監査のみ・dev/APIトークン拒否・Origin必須・旧経路OFF・合成データ宣言・テナント停止・未実装時409で無変更）。`assistant.test.ts`は3件：既存2件をフラグONで維持し、WP1停止テスト1件に1MiB超413の確認を追加。`ops.test.ts`に本番+旧フラグの起動エラーとWP4全環境起動検査を追加）
+- `pnpm --filter @rock/server test` — 全253件合格（提案APIテスト13件・WP4適用入口テスト1件・WP5適用テスト4件・WP6 CLIテスト1件（調査CLIの監査先行・値を返さない拒否・監査detail限定・無効申請者、突合CLIの読み取り専用、N4のDB名必須）。WP5はdeal.update/task.createの原子的適用、イベント・監査・outbox・適用記録、同一キー再送の無書き込み、別キー/別提案の409、停止・フラグOFF・旧経路ON・宣言無効の優越、版/値CAS・受注済み・アーカイブ404・D5・過去日・期限切れ410・D32・D13・不正キー、並行同一キー適用を含む。ルールv2・F1〜F6・D5生成時ガード・F6 CLI、ルールv3・F7・N10・N11、D39・R1〜R5・R7・R8・R11・R12・R14、WP3の通常/事故停止・格下げ拒否・別管理者/台帳確認/番号検証・一回性・404優先ロック順序を含む。WP4適用入口テスト1件（フラグ409・認証済み拒否監査のみ・dev/APIトークン拒否・Origin必須・旧経路OFF・合成データ宣言・テナント停止・未実装時409で無変更）。`assistant.test.ts`は3件：既存2件をフラグONで維持し、WP1停止テスト1件に1MiB超413の確認を追加。`ops.test.ts`に本番+旧フラグの起動エラーとWP4全環境起動検査を追加）
 - `pnpm --filter @rock/web test` — 15件全合格、`pnpm build` 成功
-- `pnpm test` 合計 **278件** 全合格
+- `pnpm test` 合計 **279件** 全合格
 
-## 10. 未実装・次のステップ（G1/G2）
+## 10. 実装状況・次のステップ（G1完了・G2前）
 
+- **WP6（2026-12-25実装済み、D26・D34・N4・N8）**：調査CLI `proposals:investigate`（読み取り専用・`ROCK_DB`必須・申請者本人の有効ユーザー・`PO-INV-YYYYMMDD-NN`形式と実在日・閲覧期限は未来かつ最長72h・監査`ai_proposal.investigation_viewed`を別Txで先にコミットしてから値を返す。値はstdoutのみで監査は承認番号・期限だけ）。突合CLI `proposals:reconcile`（適用記録・結果・イベント・タスク・成功監査の不一致を固定コードで列挙、読み取り専用）。パージCLIは`ROCK_DB`必須・出力に`db`/`executedAt`・有効な管理者のみ（N4・N8）。
+- **WP7（2026-12-25実装済み）**：提案カードの明示「適用」ボタン、確認ダイアログ（「やめる」初期フォーカス）、冪等キー保持、未保存テキスト/修正版エディタ/確認中の無効化、N12としてDealDrawerの未保存終了確認に提案入力を反映、停止・宣言・適用フラグOFFの事前無効化と理由表示、availabilityの`applyEnabled`、停止バナーの「停止・再開の状態を再確認」、成功後の一覧再読込、競合・期限切れ・旧ルール版のエラー表示と再読込、旧ルール版/D5/版競合の注意表示。
 - **WP5（2026-12-25実装済み、D5・D13・D30・D32・H1・H2・M1・M8）**：`POST /api/proposals/:id/apply` の原子適用パイプラインを実装。ロック順序は制御行`FOR SHARE`→提案`FOR UPDATE`→商談`FOR UPDATE`。同一提案・同一キー再送は可視性・権限再検証後に保存済み結果を無書き込みで返し、別キーは`PROPOSAL_ALREADY_APPLIED`、別提案へのキー再利用は`IDEMPOTENCY_KEY_CONFLICT`、停止中は再送も`PROPOSALS_TENANT_DISABLED`。D32は`ruleVersion===3`かつ全`ruleIds`が`_v3`、D13根拠キーallow-list、値・型・長さ・日付の再検証、AccessKit権限再検証、版・値CAS、D5（商談ロック後・NFKC＋空白正規化）、競合/期限日の過去日/受注済みは`conflict`状態・保持期限・監査を同一Txで確定して409 `conflict`、期限切れは`expired`を確定して410 `PROPOSAL_EXPIRED`、アーカイブ/不可視は404で状態不変。`updateDealInTx`/`createTaskInTx`で既存ロジックを再利用し、適用記録・提案`applied`・成功監査を同一Txで確定。`applied`は`applied_at=now()`・`applied_by`を設定。
 - **WP4（2026-12-25実装済み、D10・D35・D41・D6・M4）**：`ROCK_P0_3_APPLY_ENABLED`（厳密true・既定OFF）を追加。提案フラグON・適用フラグOFFは409 `APPLY_DISABLED`、提案フラグOFFは409 `PROPOSALS_ENV_DISABLED`（認証済み試行のみ固定コードで拒否監査）。起動検査は本番早期returnより前に置き、適用フラグONでは全環境でSSO認証モード・提案フラグON・旧フラグOFF・有効な合成データ専用宣言を要求。適用ルートは提案フラグの404ゲート外に置き、`resolveSession`の`authMethod`が`oidc`/`saml`の対話型SSOセッションだけを許し、APIトークン（Bearer）とdevヘッダーを拒否。`Origin`の存在と`ROCK_PUBLIC_URL`originとの完全一致を必須とし、`X-Rock-CSRF: 1`だけでは通さない。旧経路ONは409 `LEGACY_ASSISTANT_ENABLED`、宣言無効は403 `SYNTHETIC_ONLY_REQUIRED`、テナント停止は409 `PROPOSALS_TENANT_DISABLED`。全入口通過後はWP4仮実装として409 `APPLY_NOT_IMPLEMENTED` を返し、本文を読まずDBを変更しない。
 - **WP3（2026-12-25実装済み、D14・D28・D33・D36・D42・R6・F9）**：020移行で終端後の判断・保持期限・適用日時/実行者を不変化し、`applied`は`applied_at`と`applied_by`を必須化。`ai_proposal_control`に停止区分・停止者・停止日時・使用番号を追加し、追記専用の`ai_proposal_incident_ref`でPO承認番号の再利用を防止。通常/事故の2区分、事故→通常不可、事故停止は番号なし即時、再開は停止者と別の管理者アカウント・`ledgerAcknowledged: true`・形式/実在日/未来日でないJST日/01〜99を検証した未使用の`PO-INC-YYYYMMDD-NN`が必要。管理画面「設定・管理 > AI・モデル > 提案機能の停止・再開」を追加。修正版は制御行`FOR SHARE`→提案`FOR UPDATE`の順にロックし、存在しない・見えない提案は停止中も404。生成と適用の同時実行は制御行の`FOR UPDATE`/`FOR SHARE`で直列化される設計（適用APIはWP5）。パージは全件を`order by id`でロック（F9）。
 - **実装済み（WP1・WP2・WP2追補）**：WP1 D6旧議事録アシスタント停止・WP1追補（W1 413 `PAYLOAD_TOO_LARGE`、W2本番+旧フラグ起動エラー、W3案内文削除、W7ロールバック限定）。WP2 D31ルール版v3、F7（409 `HUMAN_REVISION_EXISTS`・`replaceRevisionIds`・監査`humanEditedFields`）、N6（停止時再取得・版変更通知・版不一致警告・現在期限表示）、N10（生成監査`object_type='deal'`）、N11（生成・修正の合成データ宣言必須、403 `SYNTHETIC_ONLY_REQUIRED`、閲覧/却下/パージ継続）、N13。**WP2追補（D39・D40、2026-12-25）**：R1年の離れた月日を停止、R2固有ラベル優先・汎用`期限:`条件化、R3固有名詞内の相対語を除外、R4 `M/D`・日のない月日を未変換候補化、R5 500字超の次の一手行を期限参照元から除外、R7 409の`details.conflictingRevisionIds`とUI対象限定表示、R8 availabilityの`syntheticDeclarationValid`とUI事前無効化、R11ハイフン空白境界、R12曜日拡張・複合ラベル不採用・同値正規化、R14大文字UUID正規化。旧経路ON環境で新適用を拒否する処理はWP4の判定・起動時エラー、WP5の適用APIで追加します。
-- **G1でこれから実装するもの（WP6・WP7）**：
+- **G1の実装タスク（WP1〜WP7）はすべて完了しました。以下は実装済み内容の参照用です（次の未完了はG2前の指名・訓練・環境準備とPO承認）。**
   - **WP5（2026-12-25実装済み、D5・D13・D30・D32・H1・H2・M1・M8）**：上記6.の原子適用API。通常の`updateDeal`/`createTask`から内部入口`updateDealInTx`/`createTaskInTx`を切り出し、検証・`deal_event`・既存監査・outboxを複製せずに同一Txで実行します。WP5テスト4件を含む全252件のserverテストが合格しています。
   - **WP5**：適用API（提案ID＋冪等キー、内部関数切り出し、版・値CAS、D5は商談ロック後・`normalizeComparableText`、冪等性、適用記録、停止中は再送も409（D30）、根拠記録参照・未知キー・旧v1/v2提案の拒否（D32）、エラーcode保持）。**期限判定・状態遷移の時刻はDBの`clock_timestamp()`、適用日時はTx内の`now()`（適用開始時刻）として区別する（ADR 2.5）。**
-  - **WP6**：突合CLI、D26・D34ローカル読み取り専用調査CLI（調査番号`PO-INV-YYYYMMDD-NN`・承認番号・対象ID・閲覧期限最長72時間・閲覧者本人・閲覧監査を先に記録できなければ非表示）、パージCLIのN4（DB名必須・出力にDB名と実行時刻）・N8（有効な管理者のみ）。
-  - **WP7**：適用UI（明示ボタン、確認文言、3列表示、未保存編集時・競合時の無効化/警告、適用後の再読込、N12の未保存確認に提案入力を含める）。
-- **G1/G2前に未実装の関連項目**：WP3・WP4・WP5まで実装済み。残りはWP6・WP7。
+  - **WP6（実装済み）**：突合CLI、D26・D34ローカル読み取り専用調査CLI（調査番号`PO-INV-YYYYMMDD-NN`・承認番号・対象ID・閲覧期限最長72時間・閲覧者本人・閲覧監査を先に記録できなければ非表示）、パージCLIのN4（DB名必須・出力にDB名と実行時刻）・N8（有効な管理者のみ）。
+  - **WP7（実装済み）**：適用UI（明示ボタン、確認文言、3列表示、未保存編集時・競合時の無効化/警告、適用後の再読込、N12の未保存確認に提案入力を含める、R9状態再確認ボタン、R10確認ダイアログの再フォーカス・入力保持）。
+- **G1/G2前の残作業**：コード実装（WP1〜WP7）は完了。残りはG2前の運用準備（管理者2名・調査申請者/承認者の指名、訓練、21日と訓練/調査期間を覆う合成データ宣言、D38の2b用宣言ゲート変更手続、A7確認依頼、POのG2承認記録）。
 - **G2前に必要な運用・指名**：POによる利用者5アカウント・管理者2名・調査の申請者と承認者・セキュリティ確認者・受入確認者の指名（D27・D36：調査の申請者と承認者、管理者2名はそれぞれ別の自然人、1人の複数アカウントは別人と数えない、誤適用者本人はその件の承認者不可）、事故停止後のPO承認番号・台帳・承認者/承認日時・2人目管理者による再開（D14・D28・D33）、調査・訂正・停止・復旧手順の文書化とD26・D34調査CLIを使った模擬誤適用訓練1回（D15・D34）、専用DB・mock-idp OIDC、**21日と訓練・調査期間を覆う合成データ宣言（D37）**の設定（D7・D9）、A7確認依頼の記録（D20）、証拠確認とG2開始承認（D1）。
 - **D22〜D24の決定（2026-12-25）**：D22＝協力チーム3組の30分検証を限定的な2bの開始条件から外し、POが残余リスクを受け入れて2b内で上長・担当者への聞き取り（2組以上）を行い、本格展開はその結果または同等の検証をPOが確認するまで行わない（実IdP等は維持）。D23＝2bは1テナント・指名利用者・ルール版・2aと同じ項目に限定し、根拠記録・LLM・外部AI・MCPは追加せず、期間・人数・目標は2a Exit後にPOが決める。D24＝2bでは根拠記録を追加せず、将来追加する場合も根拠変更は適用拒否・再生成を既定とし、警告＋再確認は別途PO承認時のみ。**D38により、D23の合成データ宣言必須ゲートは2a中は変更せず、2b用の変更は2a Exit後・2b承認前にPO承認とセキュリティ確認を付けた独立の変更とする。**
 - **D31〜D43の主な決定（2026-12-25）**：D31 D25境界（明示期限行は最初の1行のみ、最初の候補が不採用なら後続へ進まない、独立日付のみ除去、和暦・1〜3桁年等は不採用、500字超の次の一手は提案しない）、D32適用対象はルールv3のみ（v1/v2は409・再生成）、D33停止2区分・事故→通常不可・事故台帳、D34調査番号・72時間・閲覧監査先行、D35・D41環境フラグOFFの適用APIは409（`PROPOSALS_ENV_DISABLED`／`APPLY_DISABLED`に分け認証済み試行のみ監査）、既存提案APIは404、D36自然人としての兼務、D37 JST暦日・延長記録・宣言期間、D38 D23宣言ゲート変更手続、**D39汎用`期限:`は固有ラベル行もタスク行もない場合だけ採用し`M/D`・日のない月日・年が離れた月日は未変換で停止、D40 G2前はルールv3のままG2開始日初期化・開始後の抽出変更は版更新、D42管理者用停止再開最小画面と別の指名管理者による事故再開、D43拒否監査集約は2b前に方式決定**。

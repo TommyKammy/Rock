@@ -5,6 +5,8 @@
   "scripts": {
     "start": "node src/main.ts",
     "proposals:purge": "node src/proposal-purge-cli.ts",
+    "proposals:investigate": "node src/proposal-investigate-cli.ts",
+    "proposals:reconcile": "node src/proposal-reconcile-cli.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --test --test-concurrency=1 --test-reporter=spec 'test/*.test.ts'"
   },

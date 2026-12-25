@@ -22,6 +22,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
   const [contacts, setContacts] = useState<ContactRow[]>([]);
   const [feedRev, setFeedRev] = useState(0);
   const [showDocs, setShowDocs] = useState(false);
+  const [proposalDirty, setProposalDirty] = useState(false); // N12: unsaved paste text / human-revision editor / apply confirmation
   const [defs, setDefs] = useState<CustomDef[] | null>(null);
   const form = useRef<HTMLFormElement>(null);
   const load = () => api<DealDetail>('GET', `/deals/${id}`).then((d) => {
@@ -52,7 +53,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
     }
     return out;
   };
-  const unsaved = () => Object.keys(edits()).length > 0 || note.trim() !== '' || commentDraft;
+  const unsaved = () => Object.keys(edits()).length > 0 || note.trim() !== '' || commentDraft || proposalDirty;
   const canClose = () => { if (!unsaved()) return true; setError('保存していない内容があります。保存するか、「破棄して閉じる」を押してください。'); return false; };
   const run = async (fn: () => Promise<DealDetail>, done: string, syncBase = true) => {
     setBusy(true); setError('');
@@ -119,7 +120,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
             </form>
 
             <MinutesAssistant deal={deal} onApplied={(d) => { setDeal(d); setBase(d); setFresh((x) => x + 1); setFeedRev((x) => x + 1); changed(); say('議事録から更新案を反映しました。'); }} />
-            <ProposalPanel dealId={deal.id} dealVersion={deal.version} />
+            <ProposalPanel dealId={deal.id} dealVersion={deal.version} onDirtyChange={setProposalDirty} />
 
             <h3 className="mt-3 border-t border-fu-line pt-4 text-sm font-medium">活動と経緯</h3>
             <div className="mt-1"><TimelineFeed dealId={id} refreshToken={feedRev} onDraftChange={setCommentDraft} onChanged={() => changed()} /></div>

@@ -7,7 +7,7 @@ import type { Ctx } from './access.ts';
 import { purgeProposals } from './modules/proposals.ts';
 import { isUuid } from './validation.ts';
 
-export type PurgeCliResult = { tenantId: string; actorId: string; expired: number; purged: number };
+export type PurgeCliResult = { tenantId: string; actorId: string; db: string; executedAt: string; expired: number; purged: number };
 
 function parseArgs(args: string[]): { tenantId: string; actorId: string } {
   let tenantId = ''; let actorId = '';
@@ -34,17 +34,20 @@ function parseArgs(args: string[]): { tenantId: string; actorId: string } {
 /** Runs one tenant's idempotent purge using the least-privilege app role and an explicit admin audit actor. */
 export async function runProposalPurgeCli(args = process.argv.slice(2), env: Record<string, string | undefined> = process.env): Promise<PurgeCliResult> {
   const { tenantId, actorId } = parseArgs(args);
-  const db = openAppDb(env.ROCK_DB ?? 'rock_mvp');
+  // N4: never silently fall back to the default database; operators must name the target DB explicitly.
+  const dbName = (env.ROCK_DB ?? '').trim();
+  if (!dbName) throw new Error('環境変数 ROCK_DB に対象データベース名を必須で指定してください（既定値へは接続しません）。');
+  const db = openAppDb(dbName);
   try {
     return await runWithTenant(tenantId, async () => {
       const actor = (await db.read((q) => q(
         `select u.id from rock.app_user u join rock.sales_role r on r.id = u.role_id
-          where u.tenant_id = $1 and u.id = $2 and r.is_admin`,
+          where u.tenant_id = $1 and u.id = $2 and r.is_admin and u.active`,
         [tenantId, actorId],
       ))).rows[0];
-      if (!actor) throw new Error('指定した操作者はこのテナントの管理者ではありません。');
+      if (!actor) throw new Error('指定した操作者はこのテナントの有効な管理者ではありません。');
       const result = await purgeProposals(db, { tenantId, userId: actorId } as Ctx);
-      return { tenantId, actorId, ...result };
+      return { tenantId, actorId, db: dbName, executedAt: new Date().toISOString(), ...result };
     });
   } finally { await db.close(); }
 }

@@ -9,7 +9,7 @@ import { createTaskInTx } from './tasks.ts';
 import { check } from '../authz.ts';
 import { recordAudit, recordDenied } from '../audit.ts';
 import { resolveDataPolicy } from '../data-policy.ts';
-import { p03ProposalsEnabled } from '../features.ts';
+import { p03ApplyEnabled, p03ProposalsEnabled } from '../features.ts';
 import { readJson, requireId } from '../http.ts';
 import { enterProposalApply } from '../proposal-apply-entry.ts';
 import { bool, isUuid, only } from '../validation.ts';
@@ -114,7 +114,7 @@ export async function availability(db: Db, ctx: Ctx) {
   const available = p03ProposalsEnabled();
   // R8/N11: let the UI know whether the synthetic-only declaration is currently valid, without exposing its contents.
   const syntheticDeclarationValid = resolveDataPolicy(process.env, new Date()).effectiveMode === 'synthetic-only';
-  const base = { available, tenantEnabled: false, syntheticDeclarationValid, stage: 'preview-only' as const, maxProposalsPerGeneration: PROPOSAL_MAX_PER_GENERATION, dailyGenerationLimit: PROPOSAL_DAILY_GENERATION_LIMIT };
+  const base = { available, tenantEnabled: false, syntheticDeclarationValid, applyEnabled: p03ApplyEnabled(), stage: 'preview-only' as const, maxProposalsPerGeneration: PROPOSAL_MAX_PER_GENERATION, dailyGenerationLimit: PROPOSAL_DAILY_GENERATION_LIMIT };
   if (!available) return base;
   const row = await db.read((q) => q('select enabled from rock.ai_proposal_control where tenant_id = $1', [ctx.tenantId]));
   return { ...base, tenantEnabled: row.rows[0]?.enabled === true };

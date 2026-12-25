@@ -155,7 +155,8 @@ const CREATE_API_TO_DB: Record<string, string> = {
 };
 const CREATE_KEYS = Object.keys(CREATE_API_TO_DB);
 
-export const createTask = (db: Db, ctx: Ctx, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'task.create', objectType: 'task' }, async (q) => {
+/** WP5 internal entry: runs inside the caller's transaction so proposal apply can share validation, audit and outbox atomically. */
+export async function createTaskInTx(q: Q, ctx: Ctx, body: unknown) {
   const b = only(body, CREATE_KEYS);
   const allowed = new Set(assertAllowed(ctx, 'Task', 'create'));
   for (const [apiKey, dbKey] of Object.entries(CREATE_API_TO_DB)) {
@@ -182,7 +183,9 @@ export const createTask = (db: Db, ctx: Ctx, body: unknown) => writeWithDeniedAu
   await recordAudit(q, ctx, { action: 'task.create', objectType: 'task', objectId: id, detail: { kind, priority, assigneeId, dealId: links.dealId } });
   await emitEvent(q, ctx, { type: 'task.created', aggregateType: 'task', aggregateId: id, payload: { kind, priority, assigneeId, dealId: links.dealId, dueDate } });
   return dto;
-});
+}
+
+export const createTask = (db: Db, ctx: Ctx, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'task.create', objectType: 'task' }, (q) => createTaskInTx(q, ctx, body));
 
 // ---- update
 const PATCH_API_TO_DB: Record<string, string> = {

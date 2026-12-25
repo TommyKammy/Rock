@@ -3,7 +3,9 @@
 import { type Context, Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
 import type { AppEnv } from '../env.ts';
-import { type Ctx, HttpError } from '../access.ts';
+import { type Ctx, HttpError, dealForUpdate } from '../access.ts';
+import { updateDealInTx } from '../usecases.ts';
+import { createTaskInTx } from './tasks.ts';
 import { check } from '../authz.ts';
 import { recordAudit, recordDenied } from '../audit.ts';
 import { resolveDataPolicy } from '../data-policy.ts';
@@ -651,6 +653,214 @@ export async function purgeProposals(db: Db, ctx: Ctx): Promise<{ expired: numbe
   });
 }
 
+// ---- WP5: atomic human apply (ADR-0007 2.6, D5, D13, D30, D32)
+type ApplyResult = { ok: true; body: Record<string, unknown> } | { ok: false; status: number; error: string; code: string };
+
+const APPLY_EVIDENCE_KEYS = new Set(['inputSha256', 'inputChars', 'sourceDealVersion', 'inheritedFromProposalId', 'originalEvidenceDigest', 'basis']);
+
+function applyDateText(v: unknown): string | null {
+  if (v === null || v === undefined) return null;
+  if (v instanceof Date) return v.toISOString().slice(0, 10);
+  return String(v).slice(0, 10);
+}
+
+function assertApplyPermissions(ctx: Ctx, row: Record<string, any>): void {
+  if (row.effect_kind === 'deal.update') {
+    const d = check(ctx, 'Deal', 'update', { id: row.target_id, version: Number(row.base_version), tenant_id: ctx.tenantId });
+    if (!d.allow || !d.fields.includes('next_step')) throw new HttpError(403, '提案を適用する権限がありません。', 'NO_GRANT');
+  } else if (row.effect_kind === 'task.create') {
+    const t = check(ctx, 'Task', 'create');
+    if (!t.allow || !['title', 'kind', 'priority', 'due_date', 'assignee_id', 'deal_id'].every((field) => t.fields.includes(field))) throw new HttpError(403, '提案を適用する権限がありません。', 'NO_GRANT');
+  } else {
+    throw new HttpError(422, '提案の効果種別が正しくありません。', 'INVALID_VALUE');
+  }
+}
+
+function normalizeApplyInternalError(e: unknown): unknown {
+  if (e instanceof HttpError && !e.code) {
+    const code = e.status === 403 ? 'NO_GRANT' : e.status === 422 ? 'INVALID_VALUE' : e.status === 409 ? 'conflict' : 'APPLY_FAILED';
+    return new HttpError(e.status, e.message, code);
+  }
+  return e;
+}
+
+async function markApplyConflict(q: Q, ctx: Ctx, row: Record<string, any>): Promise<ApplyResult> {
+  const updated = (await q(
+    `update rock.ai_change_proposal
+        set status = 'conflict', decided_by = $3, decided_at = clock_timestamp(), updated_at = clock_timestamp(),
+            retention_until = clock_timestamp() + make_interval(days => $4::int)
+      where tenant_id = $1 and id = $2 and status = 'open' returning *`,
+    [ctx.tenantId, row.id, ctx.userId, PROPOSAL_UNJUDGED_RETENTION_DAYS],
+  )).rows[0];
+  if (!updated) throw new Error('proposal conflict transition failed');
+  await auditProposalState(q, ctx, updated, 'ai_proposal.conflict', 'conflict');
+  return { ok: false, status: 409, error: '提案を適用できません。対象の版・値・状態が変わったか、期限日が過去になりました。再生成してください。', code: 'conflict' };
+}
+
+function applyResponse(row: Record<string, any>, applyRow: Record<string, any>, resultPayload: Record<string, unknown>, replay: boolean, nowMs: number): Record<string, unknown> {
+  return {
+    applied: true, status: 'applied', proposalId: String(row.id), effectKind: row.effect_kind,
+    appliedAt: iso(applyRow.applied_at), appliedBy: String(applyRow.applied_by),
+    resultVersion: applyRow.result_version === null || applyRow.result_version === undefined ? null : Number(applyRow.result_version),
+    resultRef: applyRow.result_ref ?? null, result: resultPayload, idempotentReplay: replay,
+    proposal: dto(row, nowMs),
+  };
+}
+
+/**
+ * WP5 apply pipeline. The caller has already passed enterProposalApply (flags, SSO session, exact Origin,
+ * legacy OFF, synthetic declaration). Within one DB transaction: control row FOR SHARE -> proposal FOR UPDATE ->
+ * idempotency record -> expiry -> D32 rule version -> evidence/payload revalidation -> deal FOR UPDATE -> permissions/CAS/D5 ->
+ * updateDealInTx/createTaskInTx -> apply ledger -> applied proposal -> success audit. Business rows, apply record and
+ * success audit commit or roll back together. Conflicts/expiry commit only the proposal terminal state + audit.
+ */
+export async function applyProposal(db: Db, ctx: Ctx, id: string, rawBody: unknown): Promise<ApplyResult> {
+  const safeId = isUuid(id) ? id.toLowerCase() : '';
+  const denial = async (code: string) => { await recordDenied(db, ctx, 'ai_proposal.apply', 'ai_proposal', safeId, { reason: code }); };
+  try {
+    if (!isUuid(id)) throw new HttpError(404, '提案が見つかりません。');
+    const idLower = id.toLowerCase();
+    if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) throw new HttpError(422, '適用には冪等キーを指定してください。', 'INVALID_VALUE');
+    const body = rawBody as Record<string, unknown>;
+    if (Object.keys(body).some((k) => k !== 'idempotencyKey')) throw new HttpError(422, '適用リクエストには冪等キーだけを指定できます（提案値の上書き等は受け付けません）。', 'INVALID_VALUE');
+    if (typeof body.idempotencyKey !== 'string') throw new HttpError(422, '冪等キーを指定してください。', 'INVALID_VALUE');
+    const idempotencyKey = body.idempotencyKey.trim();
+    if (!idempotencyKey || idempotencyKey.length > 200) throw new HttpError(422, '冪等キーは1〜200文字で指定してください。', 'INVALID_VALUE');
+
+    const outcome = await db.write(async (q) => {
+      // 1. Control row FOR SHARE (same order as generation FOR UPDATE and revision SHARE). D30 stop check precedes idempotent replay.
+      const ctl = (await q('select enabled from rock.ai_proposal_control where tenant_id = $1 for share', [ctx.tenantId])).rows[0];
+      if (!ctl?.enabled) throw new HttpError(409, '提案機能はこのテナントでは停止中です。', 'PROPOSALS_TENANT_DISABLED');
+      // 2. Proposal row FOR UPDATE, creator-only and target-deal visibility/archived check.
+      const row = await lockOwnedProposal(q, ctx, idLower);
+      const nowMs = await dbNowMs(q);
+      // 3. Idempotency: existing key on the same proposal is a replay; same key on another proposal is a conflict.
+      const existingApply = (await q('select * from rock.ai_proposal_apply where tenant_id = $1 and idempotency_key = $2', [ctx.tenantId, idempotencyKey])).rows[0];
+      if (existingApply) {
+        if (String(existingApply.proposal_id).toLowerCase() !== idLower) throw new HttpError(409, 'この冪等キーは別の提案の適用に使用されています。', 'IDEMPOTENCY_KEY_CONFLICT');
+        assertApplyPermissions(ctx, row);
+        const resultPayload = existingApply.result && typeof existingApply.result === 'object' && !Array.isArray(existingApply.result) ? existingApply.result as Record<string, unknown> : {};
+        return { ok: true as const, body: applyResponse(row, existingApply, resultPayload, true, nowMs) };
+      }
+      if (row.status === 'applied') throw new HttpError(409, 'この提案はすでに適用済みです。別の冪等キーでの再適用はできません。', 'PROPOSAL_ALREADY_APPLIED');
+      if (row.status !== 'open') throw new HttpError(409, 'この提案はすでに判断済みのため適用できません。', 'PROPOSAL_NOT_OPEN');
+      // 4. Expiry uses the DB clock after locks; commit expired + retention + audit, then return 410.
+      if (new Date(row.expires_at).getTime() <= nowMs) {
+        await expireProposal(q, ctx, row);
+        return { ok: false as const, status: 410, error: '提案の有効期限が切れています。', code: 'PROPOSAL_EXPIRED' };
+      }
+      // D32: ruleVersion must be 3 AND every ruleId must belong to v3 (buildGenerator always writes 3, so check IDs too).
+      const generator = row.generator && typeof row.generator === 'object' && !Array.isArray(row.generator) ? row.generator as Record<string, unknown> : {};
+      const ruleIds = Array.isArray(generator.ruleIds) ? generator.ruleIds : [];
+      if (generator.ruleVersion !== 3 || ruleIds.length === 0 || !ruleIds.every((rid) => typeof rid === 'string' && rid.endsWith('_v3'))) {
+        throw new HttpError(409, 'この提案は旧ルール版で生成されています。再生成した提案を適用してください。', 'UNSUPPORTED_RULE_VERSION');
+      }
+      // D13: stage 2a evidence allow-list; any unknown/extra key (or non-object) is rejected without changing the proposal.
+      const evidence = row.evidence;
+      if (!evidence || typeof evidence !== 'object' || Array.isArray(evidence)) throw new HttpError(422, '提案の根拠を検証できませんでした。', 'INVALID_EVIDENCE');
+      if (Object.keys(evidence as Record<string, unknown>).some((k) => !APPLY_EVIDENCE_KEYS.has(k))) throw new HttpError(422, '提案の根拠に未許可の項目が含まれています。', 'INVALID_EVIDENCE');
+      // 5. Payload allow-list/type/length and due-date revalidation. A real past due date is a CAS-style conflict (409 conflict),
+      //    while malformed/oversized/unknown fields remain 422 INVALID_VALUE without changing state.
+      const today = String((await q('select current_date::text as d')).rows[0].d);
+      const rawProposed = row.proposed_values;
+      if (rawProposed && typeof rawProposed === 'object' && !Array.isArray(rawProposed)) {
+        const pv = rawProposed as Record<string, unknown>;
+        const due = row.effect_kind === 'deal.update' ? pv.next_step_due_date : row.effect_kind === 'task.create' ? pv.due_date : undefined;
+        if (typeof due === 'string' && isRealDay(due) && due < today) return await markApplyConflict(q, ctx, row);
+      }
+      const normalized = validateProposalValues(row.effect_kind, rawProposed, today);
+      const normalizedKeys = Object.keys(normalized).sort();
+      const declaredKeys = [...(row.field_names ?? [])].map(String).sort();
+      if (normalizedKeys.length !== declaredKeys.length || normalizedKeys.some((k, i) => k !== declaredKeys[i])) throw new HttpError(422, '提案の項目が保存時の内容と一致しません。', 'INVALID_VALUE');
+      const base = row.base_values && typeof row.base_values === 'object' && !Array.isArray(row.base_values) ? row.base_values as Record<string, unknown> : null;
+      if (!base) throw new HttpError(422, '提案の基準値を検証できませんでした。', 'INVALID_VALUE');
+      // 6. Lock the target deal FOR UPDATE (after control/proposal), then check stage, permissions and CAS.
+      const deal = await dealForUpdate(q, ctx, String(row.target_id));
+      if (!OPEN_STAGES.includes(String(deal.stage))) return await markApplyConflict(q, ctx, row);
+      assertApplyPermissions(ctx, row);
+      if (row.effect_kind === 'deal.update') {
+        if (Number(deal.version) !== Number(row.base_version)) return await markApplyConflict(q, ctx, row);
+        for (const field of declaredKeys) {
+          if (!Object.hasOwn(base, field)) return await markApplyConflict(q, ctx, row);
+          if (field === 'next_step') {
+            if (normalizeComparableText(String(deal.next_step ?? '')) !== normalizeComparableText(String(base.next_step ?? ''))) return await markApplyConflict(q, ctx, row);
+          } else if (field === 'next_step_due_date') {
+            if (applyDateText(deal.next_step_due_date) !== applyDateText(base.next_step_due_date)) return await markApplyConflict(q, ctx, row);
+          } else {
+            return await markApplyConflict(q, ctx, row);
+          }
+        }
+      } else {
+        // D5: after locking the deal, compare this assignee's open unarchived tasks in this deal using the shared normalizer.
+        const existingTasks = (await q(
+          `select title from rock.task where tenant_id = $1 and deal_id = $2 and assignee_id = $3 and status = 'open' and archived_at is null`,
+          [ctx.tenantId, row.target_id, ctx.userId],
+        )).rows;
+        const wanted = normalizeComparableText(String(normalized.title));
+        if (existingTasks.some((t: any) => normalizeComparableText(String(t.title ?? '')) === wanted)) return await markApplyConflict(q, ctx, row);
+      }
+      // 7. Execute the existing business command in this transaction, sharing all validation/history/audit/outbox logic.
+      let resultVersion: number | null = null;
+      let resultRef: string | null = null;
+      if (row.effect_kind === 'deal.update') {
+        const patch: Record<string, unknown> = { version: Number(row.base_version) };
+        if (Object.hasOwn(normalized, 'next_step')) patch.nextStep = normalized.next_step;
+        if (Object.hasOwn(normalized, 'next_step_due_date')) patch.nextStepDueDate = normalized.next_step_due_date;
+        try {
+          const updatedDeal = await updateDealInTx(q, ctx, String(deal.id), patch) as Record<string, any>;
+          resultVersion = Number(updatedDeal.version);
+        } catch (e) {
+          if (e instanceof HttpError && e.code === 'STALE_DEAL_VERSION') return await markApplyConflict(q, ctx, row);
+          throw normalizeApplyInternalError(e);
+        }
+      } else {
+        const taskPayload: Record<string, unknown> = { title: normalized.title, kind: normalized.kind ?? 'todo', priority: normalized.priority ?? 'normal', assigneeId: ctx.userId, dealId: row.target_id };
+        if (Object.hasOwn(normalized, 'due_date')) taskPayload.dueDate = normalized.due_date;
+        try {
+          const createdTask = await createTaskInTx(q, ctx, taskPayload);
+          resultRef = String(createdTask.id);
+        } catch (e) {
+          throw normalizeApplyInternalError(e);
+        }
+      }
+      // 8. Apply ledger + terminal proposal state + success audit all in the same transaction. applied_at is transaction now().
+      const resultPayload: Record<string, unknown> = { effectKind: row.effect_kind, status: 'applied', resultVersion, resultRef };
+      const applyRow = (await q(
+        `insert into rock.ai_proposal_apply
+           (tenant_id, proposal_id, applied_by, applied_at, base_version, result_version, result_ref, result, idempotency_key, human_edited_fields, stale_evidence_applied)
+         values ($1, $2, $3, now(), $4, $5, $6, $7::jsonb, $8, $9::text[], false)
+         returning *`,
+        [ctx.tenantId, row.id, ctx.userId, Number(row.base_version), resultVersion, resultRef, JSON.stringify(resultPayload), idempotencyKey, [...(row.human_edited_fields ?? [])].map(String)],
+      )).rows[0];
+      const appliedRow = (await q(
+        `update rock.ai_change_proposal
+            set status = 'applied', decided_by = $3, decided_at = clock_timestamp(), applied_at = now(), applied_by = $3, updated_at = clock_timestamp(),
+                retention_until = now() + make_interval(days => $4::int)
+          where tenant_id = $1 and id = $2 and status = 'open' returning *`,
+        [ctx.tenantId, row.id, ctx.userId, PROPOSAL_APPLIED_RETENTION_DAYS],
+      )).rows[0];
+      if (!appliedRow) throw new Error('proposal applied transition failed');
+      await auditProposalState(q, ctx, appliedRow, 'ai_proposal.applied', 'applied', { resultVersion, resultRef });
+      return { ok: true as const, body: applyResponse(appliedRow, applyRow, resultPayload, false, nowMs) };
+    });
+    if (!outcome.ok) await denial(outcome.code);
+    return outcome;
+  } catch (e) {
+    if (e instanceof HttpError) {
+      if (e.code) await denial(e.code);
+      throw e;
+    }
+    const dbCode = e && typeof e === 'object' ? (e as { code?: string }).code : undefined;
+    const constraint = e && typeof e === 'object' ? String((e as { constraint?: string }).constraint ?? '') : '';
+    if (dbCode === '23505') {
+      const code = constraint.includes('idempotency_key') ? 'IDEMPOTENCY_KEY_CONFLICT' : constraint.includes('pkey') ? 'PROPOSAL_ALREADY_APPLIED' : 'APPLY_CONFLICT';
+      await denial(code);
+      throw new HttpError(409, code === 'IDEMPOTENCY_KEY_CONFLICT' ? 'この冪等キーは別の提案の適用に使用されています。' : 'この提案はすでに適用済みです。', code);
+    }
+    throw e;
+  }
+}
+
 async function readOptionalJson(c: Context<AppEnv>): Promise<unknown> {
   const raw = await c.req.text();
   if (!raw.trim()) return {};
@@ -683,11 +893,14 @@ export function mountProposals(app: Hono<AppEnv>, db: Db): void {
 
   app.get('/proposal-control', gated(async (c) => c.json(await readControl(db, c.var.ctx))));
   app.put('/proposal-control', gated(async (c) => c.json(await updateControl(db, c.var.ctx, await readJson(c)))));
-  // ADR-0007 WP4/D35/D41: apply is mounted OUTSIDE gated so flag-OFF returns the fixed 409 (with denial audit), not 404.
-  // WP4 installs all entry guards; the actual atomic apply pipeline is WP5. Until then a request passing every guard gets 409.
+  // ADR-0007 WP4/WP5/D35/D41: apply is mounted OUTSIDE gated so flag-OFF returns the fixed 409 (with denial audit), not 404.
+  // Entry guards run before reading the body/ID; passing them enters the atomic apply pipeline in the same module.
   app.post('/proposals/:id/apply', proposalRoute(async (c) => {
     await enterProposalApply(db, c);
-    throw new HttpError(409, '提案の適用機能は未実装です。', 'APPLY_NOT_IMPLEMENTED');
+    const body = await readJson(c);
+    const r = await applyProposal(db, c.var.ctx, c.req.param('id') ?? '', body);
+    if (!r.ok) return c.json({ error: r.error, code: r.code }, r.status as any);
+    return c.json(r.body);
   }));
 
   app.post('/proposals/purge', gated(async (c) => {

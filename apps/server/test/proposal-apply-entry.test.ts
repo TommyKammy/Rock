@@ -104,13 +104,13 @@ test('WP4/D35/D41/D6/M4: apply entry returns fixed codes, audits authenticated r
   a = await latestApplyAudit(); assert.equal(a.object_id, id); assert.deepEqual(a.detail, { reason: 'PROPOSALS_TENANT_DISABLED' });
   await enableControl();
 
-  // Passing every WP4 entry guard reaches the WP4 placeholder only: always 409 APPLY_NOT_IMPLEMENTED, no body parse, no writes, no apply denial audit.
+  // Passing every WP4 entry guard reaches the apply pipeline; a random (nonexistent) proposal id is 404 and writes nothing.
   const dealBefore = (await db.read((q) => q('select id, version, next_step, next_step_due_date from rock.deal where tenant_id=$1 and owner_id=$2 order by id limit 1', [TENANT, USER.aoki]))).rows[0];
   const countsBefore = (await db.read((q) => q("select (select count(*) from rock.task)::int as tasks, (select count(*) from rock.outbox_event)::int as outbox, (select count(*) from rock.ai_change_proposal)::int as proposals, (select count(*) from rock.ai_proposal_apply)::int as applies"))).rows[0];
   const auditsBefore = await applyAuditCount();
-  const placeholder = await request('POST', '/proposals/' + id + '/apply', { ...cookie, origin: ORIGIN }, '{not json');
-  assert.equal(placeholder.status, 409, placeholder.text); assert.equal(placeholder.body.code, 'APPLY_NOT_IMPLEMENTED');
-  assert.equal(await applyAuditCount(), auditsBefore, 'placeholder is not a policy denial');
+  const missingProposal = await request('POST', '/proposals/' + id + '/apply', { ...cookie, origin: ORIGIN }, JSON.stringify({ idempotencyKey: 'wp4-missing-proposal' }));
+  assert.equal(missingProposal.status, 404, missingProposal.text);
+  assert.equal(await applyAuditCount(), auditsBefore, '404 for a nonexistent proposal is not a policy denial');
   const dealAfter = (await db.read((q) => q('select id, version, next_step, next_step_due_date from rock.deal where tenant_id=$1 and owner_id=$2 order by id limit 1', [TENANT, USER.aoki]))).rows[0];
   assert.deepEqual(dealAfter, dealBefore);
   const countsAfter = (await db.read((q) => q("select (select count(*) from rock.task)::int as tasks, (select count(*) from rock.outbox_event)::int as outbox, (select count(*) from rock.ai_change_proposal)::int as proposals, (select count(*) from rock.ai_proposal_apply)::int as applies"))).rows[0];

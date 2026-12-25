@@ -161,10 +161,11 @@ export const createDeal = (db: Db, ctx: Ctx, body: unknown) => writeWithDeniedAu
 });
 
 /** Every change to a deal: stage moves on the board, edits in the drawer, handing over to someone else. */
-export const updateDeal = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'deal.update', objectType: 'deal', objectId: id }, async (q) => {
+/** WP5 internal entry: runs inside the caller's transaction so proposal apply can share validation, events, audit and outbox atomically. */
+export async function updateDealInTx(q: Q, ctx: Ctx, id: string, body: unknown) {
   const b = only(body, ['version', 'name', 'stage', 'amount', 'closeDate', 'nextStep', 'nextStepDueDate', 'ownerId', 'primaryContactId', 'lostReason', 'managementNote', 'custom']);
   const cur = await dealForUpdate(q, ctx, id);
-  if (b.version !== cur.version) throw new HttpError(409, 'ほかの人が先に更新しました。最新の内容を読み直してください。');
+  if (b.version !== cur.version) throw new HttpError(409, 'ほかの人が先に更新しました。最新の内容を読み直してください。', 'STALE_DEAL_VERSION');
   // Domain validation first: AccessKit's validateWrite checks allowed fields and scalar types, not enums/ranges.
   const raw: Record<string, unknown> = {};
   if (b.name !== undefined) raw.name = text(b.name, '商談名', 100);
@@ -222,7 +223,9 @@ export const updateDeal = (db: Db, ctx: Ctx, id: string, body: unknown) => write
     else await emitEvent(q, ctx, { type: 'deal.updated', aggregateType: 'deal', aggregateId: id, payload: { fields: allFields } });
   }
   return readDeal(q, ctx, id);
-});
+}
+
+export const updateDeal = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'deal.update', objectType: 'deal', objectId: id }, (q) => updateDealInTx(q, ctx, id, body));
 
 export const addNote = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'activity.logged', objectType: 'deal', objectId: id }, async (q) => {
   const b = only(body, ['kind', 'body']);

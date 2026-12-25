@@ -23,6 +23,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
   const [feedRev, setFeedRev] = useState(0);
   const [showDocs, setShowDocs] = useState(false);
   const [proposalDirty, setProposalDirty] = useState(false); // N12: unsaved paste text / human-revision editor / apply confirmation
+  const [, bumpFormDirty] = useState(0); // H4: re-render so the apply button reflects unsaved form values on every input
   const [defs, setDefs] = useState<CustomDef[] | null>(null);
   const form = useRef<HTMLFormElement>(null);
   const load = () => api<DealDetail>('GET', `/deals/${id}`).then((d) => {
@@ -53,7 +54,22 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
     }
     return out;
   };
-  const unsaved = () => Object.keys(edits()).length > 0 || note.trim() !== '' || commentDraft || proposalDirty;
+  // H4: the parent's unsaved predicate is also evaluated at apply click time (the DOM can change between renders).
+  const parentFormDirty = () => Object.keys(edits()).length > 0 || note.trim() !== '' || commentDraft;
+  const unsaved = () => parentFormDirty() || proposalDirty;
+  // H3: after a successful proposal apply, refresh the deal, version, form baseline, history and board.
+  const reloadAfterProposalApply = async (): Promise<boolean> => {
+    try {
+      const d = await api<DealDetail>('GET', `/deals/${id}`);
+      setDeal(d); setBase(d); setFresh((x) => x + 1); setFeedRev((x) => x + 1); changed();
+      api<ContactRow[]>('GET', `/contacts?accountId=${d.account_id}`).then(setContacts, () => setContacts([]));
+      api<CustomDef[]>('GET', '/custom-fields?objectType=deal').then(setDefs, () => setDefs([]));
+      return true;
+    } catch (e) {
+      setError((e as Error).message);
+      return false;
+    }
+  };
   const canClose = () => { if (!unsaved()) return true; setError('保存していない内容があります。保存するか、「破棄して閉じる」を押してください。'); return false; };
   const run = async (fn: () => Promise<DealDetail>, done: string, syncBase = true) => {
     setBusy(true); setError('');
@@ -105,7 +121,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
               <div className="mt-2 flex justify-end"><Button type="submit" disabled={busy || !note.trim()}>記録する</Button></div>
             </form>
 
-            <form key={fresh} ref={form} noValidate onSubmit={save} className="mt-3 grid grid-cols-2 gap-x-3 gap-y-4 border-t border-fu-line pt-4">
+            <form key={fresh} ref={form} noValidate onSubmit={save} onInput={() => bumpFormDirty((x) => x + 1)} className="mt-3 grid grid-cols-2 gap-x-3 gap-y-4 border-t border-fu-line pt-4">
               <div className="col-span-2"><Field label="次の一手">{(p) => <input {...p} name="nextStep" maxLength={500} defaultValue={deal.next_step} placeholder="例：木曜に見積の前提を電話で確認" className={inputClass} />}</Field></div>
               <div className="col-span-2"><Field label="次の一手の期限（任意・期限切れは要注意）">{(p) => <input {...p} name="nextStepDueDate" type="date" defaultValue={deal.next_step_due_date ?? ''} className={inputClass} />}</Field></div>
               <Field label="金額（万円）" error="0 以上の数字を入力してください。">{(p) => <input {...p} name="amount" type="number" required min={0} max={100_000_000} step="any" inputMode="decimal" defaultValue={deal.amount / 10_000} className={inputClass} />}</Field>
@@ -120,7 +136,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
             </form>
 
             <MinutesAssistant deal={deal} onApplied={(d) => { setDeal(d); setBase(d); setFresh((x) => x + 1); setFeedRev((x) => x + 1); changed(); say('議事録から更新案を反映しました。'); }} />
-            <ProposalPanel dealId={deal.id} dealVersion={deal.version} onDirtyChange={setProposalDirty} />
+            <ProposalPanel dealId={deal.id} dealVersion={deal.version} dealName={deal.name} onDirtyChange={setProposalDirty} parentUnsaved={parentFormDirty()} checkParentUnsaved={parentFormDirty} onApplied={reloadAfterProposalApply} />
 
             <h3 className="mt-3 border-t border-fu-line pt-4 text-sm font-medium">活動と経緯</h3>
             <div className="mt-1"><TimelineFeed dealId={id} refreshToken={feedRev} onDraftChange={setCommentDraft} onChanged={() => changed()} /></div>

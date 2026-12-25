@@ -378,6 +378,16 @@ export async function generateProposals(db: Db, ctx: Ctx, dealId: string, body: 
       // Locking the tenant control row serializes generation operations for this tenant (and enforces the default-off switch).
       const ctl = (await q('select enabled from rock.ai_proposal_control where tenant_id = $1 for update', [ctx.tenantId])).rows[0];
       if (!ctl?.enabled) throw new HttpError(409, '提案機能はこのテナントでは停止中です。', 'PROPOSALS_TENANT_DISABLED');
+      // M2/F9: pre-lock all existing open proposals for this creator/target in deterministic id order before inspecting or
+      // locking individual proposal rows. Purge locks all tenant proposals in id order; locking in candidate order here
+      // (deal.update then task.create) could deadlock when two open proposals have the opposite UUID order.
+      const lockedOpenRows = (await q(
+        `select * from rock.ai_change_proposal
+          where tenant_id = $1 and created_by = $2 and target_id = $3 and status = 'open'
+          order by id for update`,
+        [ctx.tenantId, ctx.userId, dealId],
+      )).rows;
+      const lockedOpenByEffect = new Map(lockedOpenRows.map((r: any) => [String(r.effect_kind), r]));
       const today = (await q('select current_date::text as d')).rows[0].d as string;
       const nowMs = await dbNowMs(q);
       const used = Number((await q(
@@ -441,12 +451,8 @@ export async function generateProposals(db: Db, ctx: Ctx, dealId: string, body: 
         const baseValues = candidate.baseValues;
         const generator = buildGenerator(candidate.ruleIds);
         const draft = { proposedValues, baseValues, baseVersion: Number(deal.version), evidence, generator };
-        const existingRow = (await q(
-          `select p.* from rock.ai_change_proposal p
-            where p.tenant_id = $1 and p.created_by = $2 and p.target_id = $3 and p.effect_kind = $4 and p.status = 'open'
-            for update`,
-          [ctx.tenantId, ctx.userId, dealId, candidate.effectKind],
-        )).rows[0];
+        // M2: these rows were already locked in id order above; never take a new per-effect lock here.
+        const existingRow = lockedOpenByEffect.get(candidate.effectKind);
         const previous = existingRow && new Date(existingRow.expires_at).getTime() > nowMs ? existingRow : undefined;
         const isHumanRevision = !!previous && (previous.derived_from_id !== null || [...(previous.human_edited_fields ?? [])].length > 0);
         if (previous && isHumanRevision && !sameDraft(previous, draft) && !replaceSet.has(String(previous.id))) revisionConflicts.push(String(previous.id));
@@ -749,6 +755,9 @@ export async function applyProposal(db: Db, ctx: Ctx, id: string, rawBody: unkno
         await expireProposal(q, ctx, row);
         return { ok: false as const, status: 410, error: '提案の有効期限が切れています。', code: 'PROPOSAL_EXPIRED' };
       }
+      // M4: permission is checked immediately after expiry and before any conflict transition or payload validation.
+      // A user without apply permission must receive 403 and leave the proposal open (even for a past due date or closed deal).
+      assertApplyPermissions(ctx, row);
       // D32: ruleVersion must be 3 AND every ruleId must belong to v3 (buildGenerator always writes 3, so check IDs too).
       const generator = row.generator && typeof row.generator === 'object' && !Array.isArray(row.generator) ? row.generator as Record<string, unknown> : {};
       const ruleIds = Array.isArray(generator.ruleIds) ? generator.ruleIds : [];
@@ -774,10 +783,9 @@ export async function applyProposal(db: Db, ctx: Ctx, id: string, rawBody: unkno
       if (normalizedKeys.length !== declaredKeys.length || normalizedKeys.some((k, i) => k !== declaredKeys[i])) throw new HttpError(422, '提案の項目が保存時の内容と一致しません。', 'INVALID_VALUE');
       const base = row.base_values && typeof row.base_values === 'object' && !Array.isArray(row.base_values) ? row.base_values as Record<string, unknown> : null;
       if (!base) throw new HttpError(422, '提案の基準値を検証できませんでした。', 'INVALID_VALUE');
-      // 6. Lock the target deal FOR UPDATE (after control/proposal), then check stage, permissions and CAS.
+      // 6. Lock the target deal FOR UPDATE (after control/proposal), then check stage and CAS (permission was checked above).
       const deal = await dealForUpdate(q, ctx, String(row.target_id));
       if (!OPEN_STAGES.includes(String(deal.stage))) return await markApplyConflict(q, ctx, row);
-      assertApplyPermissions(ctx, row);
       if (row.effect_kind === 'deal.update') {
         if (Number(deal.version) !== Number(row.base_version)) return await markApplyConflict(q, ctx, row);
         for (const field of declaredKeys) {

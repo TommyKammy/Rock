@@ -6,6 +6,7 @@ import { TENANT, USER } from '@rock/db/seed';
 import { setup } from '@rock/db/setup';
 import { createApp } from '../src/app.ts';
 import { createSession } from '../src/request-auth.ts';
+import { applyProposal, purgeProposals } from '../src/modules/proposals.ts';
 import { cookieHeader } from './helpers/http.ts';
 import { clearTestPolicyEnv, enableSyntheticTestPolicy } from './helpers/data-policy-env.ts';
 
@@ -52,7 +53,7 @@ async function generate(dealId: string, text: string): Promise<any[]> {
 }
 
 async function insertOpenProposal(dealId: string, over: Record<string, any> = {}): Promise<string> {
-  const id = randomUUID();
+  const id = over.id ?? randomUUID();
   const effectKind = over.effect_kind ?? 'task.create';
   const proposed = over.proposed_values ?? { title: '手動検証タスク', kind: 'todo', priority: 'normal' };
   const fieldNames = over.field_names ?? Object.keys(proposed);
@@ -210,4 +211,167 @@ test('WP5 concurrency: simultaneous applies with the same idempotency key produc
   assert.equal(Number((await one('select count(*)::int as n from rock.ai_proposal_apply where proposal_id=$1', [p.id])).n), 1);
   assert.equal(Number((await one("select count(*)::int as n from rock.audit_event where action='ai_proposal.applied' and object_id=$1", [p.id])).n), 1);
   assert.equal(Number((await one("select count(*)::int as n from rock.outbox_event where event_type='deal.updated' and aggregate_id=$1", [deal.id])).n), 1);
+});
+
+async function withFailTrigger(table: 'ai_proposal_apply' | 'audit_event', condition: string, fn: () => Promise<void>): Promise<void> {
+  const tag = 'tf_' + randomUUID().replaceAll('-', '').slice(0, 20); const fnName = 'rock.' + tag;
+  await db.write(async (q) => {
+    await q(`create function ${fnName}() returns trigger language plpgsql as $$ begin raise exception 'INJECTED_FAILURE'; end $$`);
+    await q(`create trigger ${tag} before insert on rock.${table} for each row when (${condition}) execute function ${fnName}()`);
+  });
+  try { await fn(); } finally {
+    await db.write(async (q) => { await q(`drop trigger if exists ${tag} on rock.${table}`); await q(`drop function if exists ${fnName}()`); });
+  }
+}
+const stateSnapshot = async (dealId: string, proposalId: string) => ({
+  deal: await one('select version, next_step, next_step_due_date::text as next_step_due_date, stage from rock.deal where id=$1', [dealId]),
+  events: Number((await one('select count(*)::int as n from rock.deal_event where deal_id=$1', [dealId])).n),
+  outbox: Number((await one('select count(*)::int as n from rock.outbox_event')).n),
+  audits: Number((await one('select count(*)::int as n from rock.audit_event')).n),
+  applies: Number((await one('select count(*)::int as n from rock.ai_proposal_apply where proposal_id=$1', [proposalId])).n),
+  proposal: await one('select status, decided_at, applied_at, applied_by, retention_until from rock.ai_change_proposal where id=$1', [proposalId]),
+});
+
+test('WP5 M4: no permission returns 403 before past-date/stage conflict and leaves the proposal open', async () => {
+  const noGrant = { tenantId: TENANT, userId: USER.aoki, isAdmin: false, roles: [] } as any;
+  const dPast = await createDeal('WP5 M4 過去日と権限なし');
+  const pPast = await insertOpenProposal(dPast.id, { proposed_values: { title: '権限なし過去日', kind: 'todo', priority: 'normal', due_date: addDays(await today(), -1) }, field_names: ['title', 'kind', 'priority', 'due_date'] });
+  await assert.rejects(() => applyProposal(db, noGrant, pPast, { idempotencyKey: 'wp5-m4-past' }), (e: any) => e?.status === 403 && e?.code === 'NO_GRANT');
+  assert.equal((await one('select status from rock.ai_change_proposal where id=$1', [pPast])).status, 'open');
+  assert.equal((await rows('select 1 from rock.ai_proposal_apply where proposal_id=$1', [pPast])).length, 0);
+  assert.equal((await rows("select 1 from rock.audit_event where action='ai_proposal.conflict' and object_id=$1", [pPast])).length, 0);
+  const dClosed = await createDeal('WP5 M4 受注済みと権限なし', { stage: 'won' });
+  const pClosed = await insertOpenProposal(dClosed.id);
+  await assert.rejects(() => applyProposal(db, noGrant, pClosed, { idempotencyKey: 'wp5-m4-closed' }), (e: any) => e?.status === 403 && e?.code === 'NO_GRANT');
+  assert.equal((await one('select status from rock.ai_change_proposal where id=$1', [pClosed])).status, 'open');
+  assert.equal((await rows('select 1 from rock.ai_proposal_apply where proposal_id=$1', [pClosed])).length, 0);
+  assert.equal((await latestApplyDenial()).detail.reason, 'NO_GRANT');
+});
+
+test('WP5 M1 rollback: ledger failure, success-audit failure, conflict-audit failure and expired-audit failure leave no partial state', async () => {
+  // 1) Failure while inserting the append-only apply ledger after the business update.
+  const d1 = await createDeal('WP5 失敗注入 台帳'); const p1 = (await generate(d1.id, '次回: 台帳失敗の次の一手'))[0];
+  const b1 = await stateSnapshot(d1.id, p1.id);
+  await withFailTrigger('ai_proposal_apply', `NEW.proposal_id = '${p1.id}'::uuid`, async () => {
+    const r = await apply(p1.id, 'wp5-fail-ledger'); assert.ok(r.status >= 500, 'ledger failure must not report success: ' + r.status);
+  });
+  assert.deepEqual(await stateSnapshot(d1.id, p1.id), b1, 'ledger failure rolls back deal, event, outbox, ledger, proposal and audit');
+  const ok1 = await apply(p1.id, 'wp5-fail-ledger-retry'); assert.equal(ok1.status, 200, ok1.text);
+  // 2) Failure while inserting the success audit after ledger/proposal update.
+  const d2 = await createDeal('WP5 失敗注入 成功監査'); const p2 = (await generate(d2.id, '次回: 成功監査失敗の次の一手'))[0];
+  const b2 = await stateSnapshot(d2.id, p2.id);
+  await withFailTrigger('audit_event', `NEW.action = 'ai_proposal.applied' AND NEW.object_id = '${p2.id}'`, async () => {
+    const r = await apply(p2.id, 'wp5-fail-success-audit'); assert.ok(r.status >= 500, 'success audit failure must not report success: ' + r.status);
+  });
+  assert.deepEqual(await stateSnapshot(d2.id, p2.id), b2, 'success-audit failure rolls back business, events, outbox, ledger and proposal');
+  // 3) Failure while inserting the conflict audit after the proposal conflict update.
+  const d3 = await createDeal('WP5 失敗注入 競合監査'); const p3 = (await generate(d3.id, '次回: 競合監査失敗の次の一手'))[0];
+  await db.write((q) => q("update rock.deal set next_step='手動で更新済み', version=version+1 where id=$1", [d3.id]));
+  const b3 = await stateSnapshot(d3.id, p3.id);
+  await withFailTrigger('audit_event', `NEW.action = 'ai_proposal.conflict' AND NEW.object_id = '${p3.id}'`, async () => {
+    const r = await apply(p3.id, 'wp5-fail-conflict-audit'); assert.ok(r.status >= 500, 'conflict audit failure must not report success: ' + r.status);
+  });
+  assert.deepEqual(await stateSnapshot(d3.id, p3.id), b3, 'conflict-audit failure rolls back the conflict state and proposal');
+  const conflict = await apply(p3.id, 'wp5-fail-conflict-audit-retry'); assert.equal(conflict.status, 409, conflict.text); assert.equal(conflict.body.code, 'conflict');
+  // 4) Failure while inserting the expired audit after the expiry transition.
+  const d4 = await createDeal('WP5 失敗注入 期限切れ監査'); const p4 = await insertOpenProposal(d4.id, { expires_at: isoPlus(-60000) });
+  const b4 = await stateSnapshot(d4.id, p4);
+  await withFailTrigger('audit_event', `NEW.action = 'ai_proposal.expired' AND NEW.object_id = '${p4}'`, async () => {
+    const r = await apply(p4, 'wp5-fail-expired-audit'); assert.ok(r.status >= 500, 'expired audit failure must not report success: ' + r.status);
+  });
+  assert.deepEqual(await stateSnapshot(d4.id, p4), b4, 'expired-audit failure rolls back the expired state and proposal');
+  const expired = await apply(p4, 'wp5-fail-expired-audit-retry'); assert.equal(expired.status, 410, expired.text); assert.equal(expired.body.code, 'PROPOSAL_EXPIRED');
+});
+
+test('WP5 M1 concurrency: manual update vs apply, same proposal with two keys, and stop vs apply allow exactly one winner', async () => {
+  // manual update vs apply: one wins, the other gets a version/conflict error; no partial overwrite.
+  const d1 = await createDeal('WP5 並行 手動と適用'); const p1 = (await generate(d1.id, '次回: 並行適用の次の一手'))[0];
+  const v1 = Number((await one('select version from rock.deal where id=$1', [d1.id])).version);
+  const [manual, applied] = await Promise.all([
+    req('PATCH', '/deals/' + d1.id, { version: v1, nextStep: '手動更新が勝った場合' }),
+    apply(p1.id, 'wp5-race-manual'),
+  ]);
+  const manualWon = manual.status === 200; const applyWon = applied.status === 200;
+  assert.equal(Number(manualWon) + Number(applyWon), 1, JSON.stringify({ manual: [manual.status, manual.body], apply: [applied.status, applied.body] }));
+  if (manualWon) { assert.equal(applied.status, 409); assert.equal(applied.body.code, 'conflict'); assert.equal((await one('select status from rock.ai_change_proposal where id=$1', [p1.id])).status, 'conflict'); assert.equal((await one('select next_step from rock.deal where id=$1', [d1.id])).next_step, '手動更新が勝った場合'); }
+  else { assert.equal(manual.status, 409); assert.equal(applied.body.applied, true); assert.equal((await one('select next_step from rock.deal where id=$1', [d1.id])).next_step, '並行適用の次の一手'); }
+
+  // same proposal with two different keys: exactly one applied; the loser is PROPOSAL_ALREADY_APPLIED.
+  const d2 = await createDeal('WP5 並行 同じ提案に別キー'); const p2 = (await generate(d2.id, '次回: 別キー競合の次の一手'))[0];
+  const v2 = Number((await one('select version from rock.deal where id=$1', [d2.id])).version);
+  const [k1, k2] = await Promise.all([apply(p2.id, 'wp5-race-key-1'), apply(p2.id, 'wp5-race-key-2')]);
+  const wins = [k1, k2].filter((r) => r.status === 200); const losses = [k1, k2].filter((r) => r.status !== 200);
+  assert.equal(wins.length, 1, k1.text + ' / ' + k2.text); assert.equal(losses.length, 1); assert.equal(losses[0].status, 409); assert.equal(losses[0].body.code, 'PROPOSAL_ALREADY_APPLIED');
+  assert.equal((await one('select version from rock.deal where id=$1', [d2.id])).version, v2 + 1);
+  assert.equal((await one('select next_step from rock.deal where id=$1', [d2.id])).next_step, '別キー競合の次の一手');
+  assert.equal(Number((await one('select count(*)::int as n from rock.ai_proposal_apply where proposal_id=$1', [p2.id])).n), 1);
+  assert.equal(Number((await one("select count(*)::int as n from rock.audit_event where action='ai_proposal.applied' and object_id=$1", [p2.id])).n), 1);
+
+  // different proposals using the same idempotency key concurrently: one succeeds, the other conflicts and rolls back.
+  const d3 = await createDeal('WP5 並行 同じキー別提案A'); const d4 = await createDeal('WP5 並行 同じキー別提案B');
+  const p3 = (await generate(d3.id, '次回: キー別提案Aの次の一手'))[0]; const p4 = (await generate(d4.id, '次回: キー別提案Bの次の一手'))[0];
+  const [a, b] = await Promise.all([apply(p3.id, 'wp5-race-shared-key'), apply(p4.id, 'wp5-race-shared-key')]);
+  const sharedWins = [a, b].filter((r) => r.status === 200); const sharedLoss = [a, b].find((r) => r.status !== 200);
+  assert.equal(sharedWins.length, 1, a.text + ' / ' + b.text); assert.ok(sharedLoss); assert.equal(sharedLoss.status, 409); assert.equal(sharedLoss.body.code, 'IDEMPOTENCY_KEY_CONFLICT');
+  const winnerId = a.status === 200 ? p3.id : p4.id; const loserId = a.status === 200 ? p4.id : p3.id;
+  const winnerIsA = a.status === 200;
+  assert.equal((await one('select status from rock.ai_change_proposal where id=$1', [winnerId])).status, 'applied');
+  assert.equal((await one('select status from rock.ai_change_proposal where id=$1', [loserId])).status, 'open');
+  assert.equal((await one('select next_step from rock.deal where id=$1', [winnerIsA ? d3.id : d4.id])).next_step, winnerIsA ? 'キー別提案Aの次の一手' : 'キー別提案Bの次の一手');
+  assert.equal((await one('select next_step from rock.deal where id=$1', [winnerIsA ? d4.id : d3.id])).next_step, '初回ヒアリング');
+  assert.equal((await rows("select 1 from rock.ai_proposal_apply where idempotency_key='wp5-race-shared-key'")).length, 1);
+
+  // stop vs apply: stop always wins eventually; either apply succeeded before the stop or was rejected; never a partial write.
+  const admin = await db.write((q) => createSession(q, { tenantId: TENANT, userId: USER.director, authMethod: 'oidc', provider: 'wp5-admin-test' }));
+  const d5 = await createDeal('WP5 並行 停止と適用'); const p5 = (await generate(d5.id, '次回: 停止並行の次の一手'))[0];
+  const [stopRes, raceApply] = await Promise.all([
+    req('PUT', '/proposal-control', { enabled: false, reasonCode: 'WP5_CONCURRENT_STOP' }, admin.token),
+    apply(p5.id, 'wp5-race-stop'),
+  ]);
+  assert.equal(stopRes.status, 200, stopRes.text);
+  const ctlAfter = await one('select enabled, stop_kind from rock.ai_proposal_control where tenant_id=$1', [TENANT]);
+  assert.equal(ctlAfter.enabled, false); assert.equal(ctlAfter.stop_kind, 'normal');
+  assert.ok([200, 409].includes(raceApply.status), raceApply.text);
+  if (raceApply.status === 200) {
+    assert.equal((await one('select status from rock.ai_change_proposal where id=$1', [p5.id])).status, 'applied');
+    assert.equal((await one('select next_step from rock.deal where id=$1', [d5.id])).next_step, '停止並行の次の一手');
+    assert.equal(Number((await one('select count(*)::int as n from rock.ai_proposal_apply where proposal_id=$1', [p5.id])).n), 1);
+  } else {
+    assert.equal(raceApply.body.code, 'PROPOSALS_TENANT_DISABLED');
+    assert.equal((await one('select status from rock.ai_change_proposal where id=$1', [p5.id])).status, 'open');
+    assert.equal((await one('select next_step from rock.deal where id=$1', [d5.id])).next_step, '初回ヒアリング');
+    assert.equal((await rows('select 1 from rock.ai_proposal_apply where proposal_id=$1', [p5.id])).length, 0);
+  }
+  await db.write((q) => q("update rock.ai_proposal_control set enabled=true, stop_kind=null, stopped_by=null, stopped_at=null, reason_code='WP5_RESTORED', updated_by=$2 where tenant_id=$1", [TENANT, USER.director]));
+});
+
+test('WP5 M1 replay guards: replay rechecks permissions and target visibility without writing', async () => {
+  const deal = await createDeal('WP5 再送権限喪失'); const p = (await generate(deal.id, '次回: 再送時権限確認の次の一手'))[0];
+  const ok = await apply(p.id, 'wp5-replay-guard-key'); assert.equal(ok.status, 200, ok.text);
+  const after = await stateSnapshot(deal.id, p.id);
+  const noGrant = { tenantId: TENANT, userId: USER.aoki, isAdmin: false, roles: [] } as any;
+  await assert.rejects(() => applyProposal(db, noGrant, p.id, { idempotencyKey: 'wp5-replay-guard-key' }), (e: any) => e?.status === 403 && e?.code === 'NO_GRANT');
+  const afterDenied = await stateSnapshot(deal.id, p.id);
+  assert.deepEqual({ ...afterDenied, audits: after.audits }, after, 'replay permission denial leaves business rows, apply ledger and proposal unchanged');
+  assert.equal(afterDenied.audits, after.audits + 1, 'only the separate denied-audit row is added for NO_GRANT');
+  assert.equal((await latestApplyDenial()).detail.reason, 'NO_GRANT');
+  await db.write((q) => q('update rock.deal set archived_at=now() where id=$1', [deal.id]));
+  const hidden = await apply(p.id, 'wp5-replay-guard-key'); assert.equal(hidden.status, 404, hidden.text);
+  assert.deepEqual(await stateSnapshot(deal.id, p.id), afterDenied, 'replay visibility loss adds no audit and changes no row');
+});
+
+test('WP5 M2: generation pre-locks open proposals in UUID order and completes concurrently with purge when two open effects have reversed IDs', async () => {
+  const deal = await createDeal('WP5 M2 ロック順序');
+  const ids = [randomUUID(), randomUUID()].sort(); const lowId = ids[0]!; const highId = ids[1]!;
+  // Candidate order is deal.update first, task.create second. Put the higher UUID on deal.update and lower on task.create,
+  // the reverse of purge's id order, to exercise the pre-lock path (old per-effect locking could deadlock).
+  await insertOpenProposal(deal.id, { id: lowId, proposed_values: { title: '既存の並行タスク', kind: 'todo', priority: 'normal' }, field_names: ['title', 'kind', 'priority'] });
+  await insertOpenProposal(deal.id, { id: highId, effect_kind: 'deal.update', base_version: 1, base_values: { next_step: '初回ヒアリング' }, proposed_values: { next_step: '既存の並行提案' }, field_names: ['next_step'], generator: { ruleSet: 'proposal-rules', ruleVersion: 3, inputKinds: ['deal_fields', 'pasted_text'], ruleIds: ['next_step_line_v3'] } });
+  const [gen, purged] = await Promise.all([
+    req('POST', '/deals/' + deal.id + '/proposals', { text: '次回: 並行ロック検証の次の一手\nタスク: 並行ロック検証タスク' }),
+    purgeProposals(db, { tenantId: TENANT, userId: USER.director } as any),
+  ]);
+  assert.equal(gen.status, 201, gen.text);
+  assert.ok(purged && typeof purged.purged === 'number');
+  assert.equal((await rows('select 1 from rock.ai_change_proposal where id=$1 or id=$2', [lowId, highId])).length, 2, 'generation must not delete prior proposals');
 });

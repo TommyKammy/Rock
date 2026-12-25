@@ -202,3 +202,21 @@ test('020 guards: terminal columns immutable, applied requires actor/time, incid
   assert.equal(await runWithTenant(T2, async () => (await db.app!.read(async (q) => (await q('select count(*)::int as n from rock.ai_proposal_incident_ref')).rows[0].n))), 0);
   await assert.rejects(() => runWithTenant(T2, () => db.app!.write((q) => q("insert into rock.ai_proposal_incident_ref (tenant_id, incident_ref, used_by) values ($1,'PO-INC-20261225-02',$2)", [TENANT, t2UserId]))), (e: any) => e.code === '42501');
 });
+
+test('021 M3: applied/applied_at/applied_by correspondence is enforced by CHECK on INSERT as well as UPDATE, including rock_app inserts', async () => {
+  await clearOpen();
+  const sql = "insert into rock.ai_change_proposal (id,tenant_id,target_type,target_id,effect_kind,base_version,base_values,proposed_values,evidence,field_names,generator,origin_kind,human_edited_fields,status,expires_at,created_by,retention_until,applied_at,applied_by) values ($1,$2,'deal',$3,'deal.update',$4,$5::jsonb,$6::jsonb,$7::jsonb,ARRAY['next_step'],$8::jsonb,'rule','{}'::text[],$9,now()+interval '7 days',$10,$11,$12,$13)";
+  const baseValues = JSON.stringify({ next_step: '旧' }); const proposedValues = JSON.stringify({ next_step: '新' });
+  const evidence = JSON.stringify({ inputSha256: 'a'.repeat(64), inputChars: 10 }); const generator = JSON.stringify({ ruleSet: 'proposal-rules', ruleVersion: 3, inputKinds: ['deal_fields', 'pasted_text'], ruleIds: ['next_step_line_v3'] });
+  const args = (id: string, status: string, retention: string | null, appliedAt: string | null, appliedBy: string | null, tenant = TENANT, target = dealId, base = dealVersion, creator = USER.aoki) =>
+    [id, tenant, target, base, baseValues, proposedValues, evidence, generator, status, creator, retention, appliedAt, appliedBy];
+  const retention = new Date(Date.now() + 90 * 86400000).toISOString();
+  await assert.rejects(() => db.write((q) => q(sql, args(randomUUID(), 'applied', retention, null, null))), (e: any) => e.code === '23514');
+  await assert.rejects(() => runWithTenant(TENANT, () => db.app!.write((q) => q(sql, args(randomUUID(), 'applied', retention, null, null)))), (e: any) => e.code === '23514', 'rock_app cannot insert an applied proposal without actor/time');
+  await assert.rejects(() => db.write((q) => q(sql, args(randomUUID(), 'applied', retention, new Date().toISOString(), null))), (e: any) => e.code === '23514');
+  await assert.rejects(() => db.write((q) => q(sql, args(randomUUID(), 'open', null, null, USER.aoki))), (e: any) => e.code === '23514', 'non-applied proposals cannot carry applied_by');
+  await assert.rejects(() => db.write((q) => q(sql, args(randomUUID(), 'open', null, new Date().toISOString(), null))), (e: any) => e.code === '23514', 'non-applied proposals cannot carry applied_at');
+  const okId = randomUUID();
+  await runWithTenant(TENANT, () => db.app!.write((q) => q(sql, args(okId, 'applied', retention, new Date().toISOString(), USER.aoki))));
+  assert.equal((await db.read((q) => q('select status, applied_by from rock.ai_change_proposal where id=$1', [okId]))).rows[0].status, 'applied');
+});

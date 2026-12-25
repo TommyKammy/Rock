@@ -30,6 +30,8 @@ export function validateRuntimeConfig(env: RuntimeEnv = process.env): string[] {
   }
   if (!isProduction(env)) return errors;
 
+  // L6: apply is a local synthetic-only pilot feature; production startup is blocked until a separately approved 2b change.
+  if (p03ApplyEnabled(env)) errors.push('本番構成（ROCK_ENV=production）では ROCK_P0_3_APPLY_ENABLED=true を使用できません。適用専用フラグはローカル合成検証限定で、2b開始前の別途PO承認・変更まで本番では起動エラーにします。');
   if (mode !== 'sso') errors.push('本番構成（ROCK_ENV=production）では ROCK_AUTH_MODE=sso が必須です。dev の仮ログインでは起動しません。');
   // ADR-0007 D6/WP1: the legacy minutes assistant may open deal amount/stage updates; never allow it in production.
   if (legacyMinutesAssistantEnabled(env)) errors.push('本番構成（ROCK_ENV=production）では ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED=true を使用できません。旧議事録アシスタントは隔離された開発・評価環境専用です。');

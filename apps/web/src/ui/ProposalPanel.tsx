@@ -1,13 +1,14 @@
 import { ClipboardList, Pencil, RefreshCw } from 'lucide-react';
 import { type FormEvent, useCallback, useEffect, useId, useRef, useState } from 'react';
 import { ApiError, api } from '@/lib/api';
+import { APPLY_CONFIRMATION_WORDING, PARENT_UNSAVED_REASON, appliedNotice, applyBlockReason, proposalPanelDirty } from '@/lib/proposalUi';
 import { when } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { Badge, Button, Empty, Field, Tile, type Tone, inputClass } from '@/ui/kit';
 import { NobitaTextInput } from '@/ui/NobitaField';
 
-// ADR-0007 v3 stage 1: a preview-only panel for server-saved proposals. It can save, reject and revise proposals,
-// but it never calls an apply API and never writes deal or task records.
+// ADR-0007: proposal preview/revision and explicit human-triggered apply UI (WP7). Generation never writes deal/task rows;
+// only an explicit confirmed POST /proposals/:id/apply does so through the server's atomic pipeline.
 export type ProposalDto = {
   id: string; dealId: string; effectKind: 'deal.update' | 'task.create'; originKind: 'rule';
   status: 'open' | 'applied' | 'rejected' | 'expired' | 'conflict' | 'superseded';
@@ -122,7 +123,15 @@ function generationNotice(result: ProposalGenerationResponse['result'] | undefin
  * Loads availability once and renders nothing at all unless the server reports available=true.
  * Keeping the workspace in a child means an unavailable feature never fetches or renders proposals.
  */
-export function ProposalPanel({ dealId, dealVersion, onDirtyChange }: { dealId: string; dealVersion: number; onDirtyChange?: (dirty: boolean) => void }) {
+type ProposalPanelProps = {
+  dealId: string; dealVersion: number; dealName?: string;
+  onDirtyChange?: (dirty: boolean) => void;
+  onApplied?: () => Promise<boolean | void> | boolean | void;
+  parentUnsaved?: boolean;
+  checkParentUnsaved?: () => boolean;
+};
+
+export function ProposalPanel({ dealId, dealVersion, dealName, onDirtyChange, onApplied, parentUnsaved, checkParentUnsaved }: ProposalPanelProps) {
   const [availability, setAvailability] = useState<ProposalAvailability | null>(null);
   useEffect(() => {
     const ac = new AbortController();
@@ -133,10 +142,10 @@ export function ProposalPanel({ dealId, dealVersion, onDirtyChange }: { dealId: 
     return () => ac.abort();
   }, [dealId]);
   if (availability?.available !== true) return null;
-  return <ProposalWorkspace dealId={dealId} dealVersion={dealVersion} availability={availability} onDirtyChange={onDirtyChange} />;
+  return <ProposalWorkspace dealId={dealId} dealVersion={dealVersion} dealName={dealName} availability={availability} onDirtyChange={onDirtyChange} onApplied={onApplied} parentUnsaved={parentUnsaved} checkParentUnsaved={checkParentUnsaved} />;
 }
 
-function ProposalWorkspace({ dealId, dealVersion, availability, onDirtyChange }: { dealId: string; dealVersion: number; availability: ProposalAvailability; onDirtyChange?: (dirty: boolean) => void }) {
+function ProposalWorkspace({ dealId, dealVersion, dealName, availability, onDirtyChange, onApplied, parentUnsaved, checkParentUnsaved }: { dealId: string; dealVersion: number; dealName?: string; availability: ProposalAvailability; onDirtyChange?: (dirty: boolean) => void; onApplied?: () => Promise<boolean | void> | boolean | void; parentUnsaved?: boolean; checkParentUnsaved?: () => boolean }) {
   const titleId = useId();
   const [tenantEnabled, setTenantEnabled] = useState(availability.tenantEnabled);
   const [syntheticValid, setSyntheticValid] = useState(availability.syntheticDeclarationValid !== false);
@@ -205,16 +214,17 @@ function ProposalWorkspace({ dealId, dealVersion, availability, onDirtyChange }:
   }, [dealVersion, loadProposals]);
 
   const busy = pending !== null;
+  const confirming = applyConfirm !== null;
   const overLimit = text.length > MAX_INPUT_LENGTH;
   const canMutate = tenantEnabled && syntheticValid;
-  const canApply = canMutate && applyEnabled && !busy;
   const hasUnsavedEdits = editingId !== null || text.trim().length > 0;
-  const canStartApply = canApply && !hasUnsavedEdits;
-  const applyDisabledReason = !tenantEnabled ? '提案機能がこのテナントでは停止中です。' : !syntheticValid ? '合成データ専用宣言が有効ではありません。' : !applyEnabled ? '適用専用フラグがOFFのため、この環境では適用できません。' : busy ? 'ほかの操作を処理中です。' : hasUnsavedEdits ? '未保存の編集・入力があるため適用できません。先に保存、作成、クリアするか編集をやめてください。' : undefined;
-  const canSubmitText = canMutate && !busy && text.trim().length > 0 && !overLimit;
+  const parentDirtyNow = parentUnsaved === true || checkParentUnsaved?.() === true;
+  const applyDisabledReason = applyBlockReason({ tenantEnabled, syntheticValid, applyEnabled, busy, confirming, hasUnsavedEdits, parentUnsaved: parentDirtyNow });
+  const canStartApply = applyDisabledReason === undefined;
+  const canSubmitText = canMutate && !busy && !confirming && text.trim().length > 0 && !overLimit;
   useEffect(() => {
-    onDirtyChange?.(hasUnsavedEdits || applyConfirm !== null);
-  }, [hasUnsavedEdits, applyConfirm, onDirtyChange]);
+    onDirtyChange?.(proposalPanelDirty({ editingId, text, applyConfirm: confirming }));
+  }, [editingId, text, confirming, onDirtyChange]);
   useEffect(() => () => { onDirtyChange?.(false); }, [onDirtyChange]);
 
   const clearProposalError = (id: string) => {
@@ -222,18 +232,18 @@ function ProposalWorkspace({ dealId, dealVersion, availability, onDirtyChange }:
   };
 
   const handleTextChange = (next: string) => {
+    if (confirming) return;
     setText(next);
     if (inputError) setInputError('');
     if (notice) setNotice('');
     if (revisionConfirm) setRevisionConfirm(null);
-    if (applyConfirm) setApplyConfirm(null);
   };
 
-  const clearText = () => { setText(''); setInputError(''); setRevisionConfirm(null); setApplyConfirm(null); };
+  const clearText = () => { if (confirming) return; setText(''); setInputError(''); setRevisionConfirm(null); };
 
   const submitText = async (mode: 'create' | 'regenerate', options: { text?: string; replaceRevisionIds?: string[] } = {}) => {
     const submitted = options.text ?? text;
-    if (!canMutate || busy || submitted.trim().length === 0 || submitted.length > MAX_INPUT_LENGTH) return;
+    if (!canMutate || busy || confirming || submitted.trim().length === 0 || submitted.length > MAX_INPUT_LENGTH) return;
     const replacing = options.replaceRevisionIds !== undefined;
     setPending({ kind: mode }); setInputError(''); setNotice('');
     if (!replacing) setRevisionConfirm(null);
@@ -292,7 +302,7 @@ function ProposalWorkspace({ dealId, dealVersion, availability, onDirtyChange }:
   };
 
   const rejectProposal = async (id: string) => {
-    if (busy) return;
+    if (busy || confirming) return;
     setPending({ kind: 'reject', id }); setNotice(''); clearProposalError(id);
     try {
       await api<ProposalRejectResponse>('POST', `/proposals/${encodeURIComponent(id)}/reject`, {});
@@ -313,7 +323,7 @@ function ProposalWorkspace({ dealId, dealVersion, availability, onDirtyChange }:
   };
 
   const reviseProposal = async (id: string, proposedValues: Record<string, unknown>) => {
-    if (busy) return;
+    if (busy || confirming || !canMutate) return;
     setPending({ kind: 'revise', id }); setNotice(''); clearProposalError(id);
     try {
       await api<ProposalRevisionResponse>('POST', `/proposals/${encodeURIComponent(id)}/revision`, { proposedValues });
@@ -333,10 +343,15 @@ function ProposalWorkspace({ dealId, dealVersion, availability, onDirtyChange }:
   };
 
   const startApply = (id: string) => {
-    if (busy || !canStartApply) return;
+    if (busy || confirming || !canMutate || !applyEnabled) return;
+    // H4: read the parent form's DOM-backed unsaved state at click time; it can change after the last render.
+    const runtimeParentDirty = checkParentUnsaved?.() === true;
+    const blocked = applyBlockReason({ tenantEnabled, syntheticValid, applyEnabled, busy, confirming, hasUnsavedEdits, parentUnsaved: runtimeParentDirty });
+    if (blocked) { setProposalErrors((prev) => ({ ...prev, [id]: blocked })); return; }
+    if (!canStartApply) return;
     clearProposalError(id);
     const key = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') ? crypto.randomUUID() : 'apply-' + Date.now() + '-' + Math.random().toString(36).slice(2);
-    // The idempotency key is retained with this confirmation so a network retry or double click reuses the same key.
+    // L3: the idempotency key is retained with this confirmation; all other actions are locked until it is resolved.
     setApplyConfirm({ id, key });
   };
 
@@ -349,12 +364,17 @@ function ProposalWorkspace({ dealId, dealVersion, availability, onDirtyChange }:
   const applyProposalToServer = async () => {
     if (!applyConfirm || busy) return;
     const id = applyConfirm.id; const key = applyConfirm.key;
+    // H4: recheck at the confirming click as well; an edit made while the dialog was open must block the API call.
+    if (checkParentUnsaved?.() === true) { setProposalErrors((prev) => ({ ...prev, [id]: PARENT_UNSAVED_REASON })); setApplyConfirm(null); return; }
     setPending({ kind: 'apply', id }); setNotice(''); clearProposalError(id);
     try {
       await api('POST', `/proposals/${encodeURIComponent(id)}/apply`, { idempotencyKey: key });
       if (!alive.current) return;
+      // H3: refresh the parent deal/board/history before reporting success; H4 guarantees no parent draft is present here.
+      const refreshed = await onApplied?.();
+      if (!alive.current) return;
       setApplyConfirm(null);
-      setNotice('提案を適用しました。商談・タスクの内容を確認してください。');
+      setNotice(appliedNotice(refreshed));
       await loadProposals(true);
     } catch (e) {
       if (!alive.current) return;
@@ -373,8 +393,8 @@ function ProposalWorkspace({ dealId, dealVersion, availability, onDirtyChange }:
   };
 
   const startEdit = (id: string) => {
-    if (busy || !canMutate) return;
-    setNotice(''); clearProposalError(id); setApplyConfirm(null); setEditingId(id);
+    if (busy || confirming || !canMutate) return;
+    setNotice(''); clearProposalError(id); setEditingId(id);
   };
 
   const stopEdit = (id: string) => {
@@ -444,7 +464,7 @@ function ProposalWorkspace({ dealId, dealVersion, availability, onDirtyChange }:
           placeholder={'例：次回: 見積書を送付する\n次の一手期限: 2027-01-15\nタスク[電話]: 見積の前提を確認する 【至急】'}
           minHeight="88px"
           className="mt-2"
-          disabled={!canMutate || busy}
+          disabled={!canMutate || busy || confirming}
         />
         <p className="mt-1 text-[11px] leading-4 text-fu-muted">タスクは「タスク[電話]: …」のように種別を明示します（電話・会議・メール・ToDo）。優先度は「【至急】」または「優先度:高」と書いたときだけ高になります。日付は年付きの日付・「M月D日」・「今日・明日」等を解釈します（和暦や2桁年、「1/20」や年の離れた月日は解釈しません）。最初の日付候補が過去日・無効日などの場合は期限を提案しません。</p>
         {overLimit && <p className="mt-1 text-xs leading-5 text-fu-negative-text">5,000文字を超えているため作成できません。テキストを減らしてください（現在 {text.length.toLocaleString('ja-JP')} 文字）。</p>}
@@ -455,7 +475,7 @@ function ProposalWorkspace({ dealId, dealVersion, availability, onDirtyChange }:
           <Button type="button" size="sm" disabled={!canSubmitText} onClick={() => void submitText('regenerate')}>
             {pending?.kind === 'regenerate' ? '再生成中…' : '再生成'}
           </Button>
-          {text !== '' && <Button type="button" size="sm" disabled={busy} onClick={clearText}>クリア</Button>}
+          {text !== '' && <Button type="button" size="sm" disabled={busy || confirming} onClick={clearText}>クリア</Button>}
         </div>
         {canMutate && text.trim() === '' && !busy && (
           <p className="mt-1.5 text-xs leading-5 text-fu-muted">貼付テキストが空のため、提案の作成と再生成はできません。再生成するには入力欄にテキストを入力してください。</p>
@@ -488,7 +508,17 @@ function ProposalWorkspace({ dealId, dealVersion, availability, onDirtyChange }:
         return (
           <div role="alertdialog" aria-label="提案の適用確認" className="mt-3 rounded-fu-md border border-fu-warning/30 bg-fu-warning-soft px-3 py-2.5 text-xs leading-5">
             <p className="font-medium text-fu-warning-text">この提案を商談・タスクへ適用しますか？</p>
-            <p className="mt-1 text-fu-warning-text"><span className="font-medium">{EFFECT_META[target.effectKind]?.label ?? target.effectKind}</span>: {revisionSummary(target)}</p>
+            <p className="mt-1 text-fu-warning-text">対象商談: <span className="font-medium">{dealName ?? '（この商談）'}</span>／効果: <span className="font-medium">{EFFECT_META[target.effectKind]?.label ?? target.effectKind}</span></p>
+            <p className="mt-1 font-medium text-fu-warning-text">{APPLY_CONFIRMATION_WORDING}</p>
+            {target.baseValues && target.proposedValues && (
+              <div className="mt-2 overflow-x-auto rounded-fu-md border border-fu-warning/20 bg-fu-surface">
+                <table className="w-full text-left text-xs leading-5"><thead><tr className="border-b border-fu-line text-[11px] text-fu-muted"><th className="px-2 py-1.5 font-medium">項目</th><th className="px-2 py-1.5 font-medium">現在の値（生成時）</th><th className="px-2 py-1.5 font-medium">提案値</th></tr></thead><tbody>
+                  {target.fieldNames.map((field) => (
+                    <tr key={field} className="border-b border-fu-line last:border-b-0"><th scope="row" className="px-2 py-1.5 align-top font-medium text-fu-body">{fieldLabel(field)}</th><td className="break-words px-2 py-1.5 align-top text-fu-muted">{displayValue(field, target.baseValues?.[field])}</td><td className="break-words px-2 py-1.5 align-top font-medium text-fu-body">{displayValue(field, target.proposedValues?.[field])}</td></tr>
+                  ))}
+                </tbody></table>
+              </div>
+            )}
             <p className="mt-1 text-fu-warning-text">適用すると提案の内容が商談・タスクに保存され、提案は「適用済み」になります。誤って適用した場合は通常の商談編集やタスクのアーカイブで訂正し、監査ログに残してください。</p>
             {proposalErrors[target.id] && <p role="alert" className="mt-2 rounded-fu-md bg-fu-negative-soft px-3 py-2 text-fu-negative-text">{proposalErrors[target.id]}</p>}
             <div className="mt-2 flex flex-wrap items-center justify-end gap-2">
@@ -533,6 +563,7 @@ function ProposalWorkspace({ dealId, dealVersion, availability, onDirtyChange }:
                 canApply={canStartApply}
                 applyDisabledReason={applyDisabledReason}
                 applying={pending?.kind === 'apply' && pending.id === p.id}
+                locked={confirming}
                 onStartApply={startApply}
               />
             ))}
@@ -558,11 +589,13 @@ type ProposalCardProps = {
   canApply: boolean;
   applyDisabledReason?: string;
   applying: boolean;
+  locked: boolean;
   onStartApply: (id: string) => void;
 };
 
-function ProposalCard({ proposal: p, currentValues, currentVersion, tenantEnabled, pending, editing, error, onReject, onStartEdit, onCancelEdit, onRevise, canApply, applyDisabledReason, applying, onStartApply }: ProposalCardProps) {
+function ProposalCard({ proposal: p, currentValues, currentVersion, tenantEnabled, pending, editing, error, onReject, onStartEdit, onCancelEdit, onRevise, canApply, applyDisabledReason, applying, locked, onStartApply }: ProposalCardProps) {
   const busy = pending !== null;
+  const controlsLocked = busy || locked;
   const rejecting = pending?.kind === 'reject' && pending.id === p.id;
   const revising = pending?.kind === 'revise' && pending.id === p.id;
   const actionable = p.status === 'open' && !p.isExpired;
@@ -572,7 +605,7 @@ function ProposalCard({ proposal: p, currentValues, currentVersion, tenantEnable
   const purged = p.payloadPurgedAt !== null;
   const isRevision = p.derivedFromId !== null || p.humanEditedFields.length > 0;
   const hasValues = !purged && p.baseValues !== null && p.proposedValues !== null;
-  const editorOpen = editing && actionable && tenantEnabled;
+  const editorOpen = editing && actionable;
   const nextStepOnly = hasValues && p.fieldNames.includes('next_step') && !p.fieldNames.includes('next_step_due_date');
 
   return (
@@ -665,10 +698,10 @@ function ProposalCard({ proposal: p, currentValues, currentVersion, tenantEnable
 
       {actionable && (
         <div className="mt-3 flex flex-wrap items-center justify-end gap-2 border-t border-fu-line pt-3">
-          <Button type="button" size="sm" variant="primary" disabled={busy || !canApply} title={applyDisabledReason} onClick={() => onStartApply(p.id)}>{applying ? '適用中…' : '適用'}</Button>
-          <Button type="button" size="sm" variant="outline" className="text-fu-negative-text" disabled={busy} onClick={() => onReject(p.id)}>{rejecting ? '却下中…' : '却下'}</Button>
+          <Button type="button" size="sm" variant="primary" disabled={controlsLocked || !canApply} title={applyDisabledReason} onClick={() => onStartApply(p.id)}>{applying ? '適用中…' : '適用'}</Button>
+          <Button type="button" size="sm" variant="outline" className="text-fu-negative-text" disabled={controlsLocked} onClick={() => onReject(p.id)}>{rejecting ? '却下中…' : '却下'}</Button>
           {!editorOpen && (
-            <Button type="button" size="sm" disabled={busy || !tenantEnabled} title={!tenantEnabled ? '提案機能が停止中のため、修正版は作成できません。' : undefined} onClick={() => onStartEdit(p.id)}>
+            <Button type="button" size="sm" disabled={controlsLocked || !tenantEnabled} title={!tenantEnabled ? '提案機能が停止中のため、修正版は作成できません。' : undefined} onClick={() => onStartEdit(p.id)}>
               <Pencil className="size-3.5" aria-hidden="true" />編集して修正版を作成
             </Button>
           )}
@@ -681,6 +714,7 @@ function ProposalCard({ proposal: p, currentValues, currentVersion, tenantEnable
           proposal={p}
           submitting={revising}
           disabled={busy}
+          submitDisabledReason={!tenantEnabled ? '提案機能が停止中か合成データ専用宣言が無効なため送信できません。入力内容は保持されます。再開・有効化後に送信できます。' : undefined}
           error={error}
           onSubmit={(values) => onRevise(p.id, values)}
           onCancel={() => onCancelEdit(p.id)}
@@ -696,13 +730,14 @@ type RevisionEditorProps = {
   proposal: ProposalDto;
   submitting: boolean;
   disabled: boolean;
+  submitDisabledReason?: string;
   error?: string;
   onSubmit: (proposedValues: Record<string, unknown>) => void;
   onCancel: () => void;
 };
 
 /** Edits exactly the fields the proposal already has. Every one of them is sent back; no key is added or dropped. */
-function RevisionEditor({ proposal, submitting, disabled, error, onSubmit, onCancel }: RevisionEditorProps) {
+function RevisionEditor({ proposal, submitting, disabled, submitDisabledReason, error, onSubmit, onCancel }: RevisionEditorProps) {
   const [values, setValues] = useState<Record<string, string>>(() => {
     const initial: Record<string, string> = {};
     for (const field of proposal.fieldNames) initial[field] = inputValue(proposal.proposedValues?.[field]);
@@ -712,7 +747,7 @@ function RevisionEditor({ proposal, submitting, disabled, error, onSubmit, onCan
   const setField = (field: string, next: string) => setValues((prev) => ({ ...prev, [field]: next }));
   const submit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (disabled || submitting) return;
+    if (disabled || submitting || Boolean(submitDisabledReason)) return;
     const proposedValues: Record<string, unknown> = {};
     for (const field of proposal.fieldNames) proposedValues[field] = values[field] ?? '';
     onSubmit(proposedValues);
@@ -725,6 +760,7 @@ function RevisionEditor({ proposal, submitting, disabled, error, onSubmit, onCan
         <Badge tone="yellow">人間修正版を作成</Badge>
       </div>
       <p className="mt-1 text-xs leading-5 text-fu-muted">元の提案の値を編集して、修正版を新しい提案として保存します。項目の追加・削除はできません。保存すると元の提案は「置換」になり、有効期限は元の提案から延長されません。</p>
+      {submitDisabledReason && <p role="status" className="mt-2 rounded-fu-md border border-fu-warning/25 bg-fu-warning-soft px-3 py-2 text-xs leading-5 text-fu-warning-text">{submitDisabledReason}</p>}
       <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
         {proposal.fieldNames.map((field) => (
           <div key={field} className={cn((field === 'next_step' || field === 'title') && 'sm:col-span-2')}>
@@ -735,7 +771,7 @@ function RevisionEditor({ proposal, submitting, disabled, error, onSubmit, onCan
       {error && <p role="alert" className="mt-3 rounded-fu-md bg-fu-negative-soft px-3 py-2 text-xs leading-5 text-fu-negative-text">{error}</p>}
       <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
         <Button type="button" size="sm" disabled={disabled} onClick={onCancel}>やめる</Button>
-        <Button type="submit" size="sm" variant="primary" disabled={disabled}>{submitting ? '修正版を作成中…' : '修正版を作成'}</Button>
+        <Button type="submit" size="sm" variant="primary" disabled={disabled || Boolean(submitDisabledReason) || submitting}>{submitting ? '修正版を作成中…' : '修正版を作成'}</Button>
       </div>
     </form>
   );

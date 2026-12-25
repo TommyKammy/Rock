@@ -9,13 +9,20 @@ import { isUuid } from './validation.ts';
 
 export type InvestigationResult = {
   db: string; tenantId: string; requestedBy: string; approvalRef: string; targetId: string;
-  expiresAt: string; viewedAt: string; auditAction: 'ai_proposal.investigation_viewed'; proposal: Record<string, unknown>;
+  expiresAt: string; viewedAt: string; viewingAuditId: number | null; auditAction: 'ai_proposal.investigation_viewed';
+  proposal: Record<string, unknown>;
+  applyRecord: Record<string, unknown> | null;
+  currentDeal: Record<string, unknown> | null;
+  createdTask: Record<string, unknown> | null;
+  historyEvents: Record<string, unknown>[];
+  auditEvents: Record<string, unknown>[];
 };
 
 const ISO_ZONE_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
 const INV_RE = /^PO-INV-(\d{4})(\d{2})(\d{2})-(\d{2})$/;
+const MAX_INVESTIGATION_MS = 72 * 3600 * 1000;
 
-function parseArgs(args: string[]): { tenantId: string; requestedBy: string; approvalRef: string; targetId: string; expiresAtRaw: string } {
+function parseArgs(args: string[]): { tenantId: string; requestedBy: string; approvalRef: string; targetId: string; expiresAtRaw: string; approvalDay: string } {
   let tenantId = ''; let requestedBy = ''; let approvalRef = ''; let targetId = ''; let expiresAtRaw = '';
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!; if (a === '--') continue;
@@ -33,19 +40,24 @@ function parseArgs(args: string[]): { tenantId: string; requestedBy: string; app
   if (!isUuid(targetId)) throw new Error('--target-id に調査対象の提案UUIDを指定してください。');
   const m = INV_RE.exec(approvalRef);
   if (!m) throw new Error('--approval-ref は PO-INV-YYYYMMDD-NN 形式で指定してください。');
-  const day = m[1] + '-' + m[2] + '-' + m[3]; const seq = Number(m[4]);
-  if (!isRealDay(day) || seq < 1 || seq > 99) throw new Error('--approval-ref は実在する日付と01〜99の連番で指定してください。');
+  const approvalDay = m[1] + '-' + m[2] + '-' + m[3]; const seq = Number(m[4]);
+  if (!isRealDay(approvalDay) || seq < 1 || seq > 99) throw new Error('--approval-ref は実在する日付と01〜99の連番で指定してください。');
   if (!ISO_ZONE_RE.test(expiresAtRaw) || !Number.isFinite(Date.parse(expiresAtRaw))) throw new Error('--expires-at はタイムゾーン付きISO-8601で指定してください。');
-  return { tenantId, requestedBy, approvalRef, targetId, expiresAtRaw };
+  return { tenantId, requestedBy, approvalRef, targetId, expiresAtRaw, approvalDay };
+}
+
+function jstDay(now: Date): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Tokyo', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
 }
 
 export async function runProposalInvestigationCli(args = process.argv.slice(2), env: Record<string, string | undefined> = process.env, now = new Date()): Promise<InvestigationResult> {
   const a = parseArgs(args);
   const dbName = (env.ROCK_DB ?? '').trim();
   if (!dbName) throw new Error('環境変数 ROCK_DB に対象データベース名を必須で指定してください（既定値へは接続しません）。');
+  if (a.approvalDay > jstDay(now)) throw new Error('--approval-ref の日付は未来日にできません。');
   const nowMs = now.getTime(); const expiresMs = Date.parse(a.expiresAtRaw);
   if (!(expiresMs > nowMs)) throw new Error('--expires-at は現在より未来の時刻を指定してください。');
-  if (expiresMs > nowMs + 72 * 3600 * 1000) throw new Error('--expires-at は現在から最長72時間以内を指定してください。');
+  if (expiresMs > nowMs + MAX_INVESTIGATION_MS) throw new Error('--expires-at は現在から最長72時間以内を指定してください。');
   const expiresAt = new Date(expiresMs).toISOString();
   const db = openAppDb(dbName);
   try {
@@ -55,18 +67,47 @@ export async function runProposalInvestigationCli(args = process.argv.slice(2), 
       if (!applicant) throw new Error('指定した調査申請者はこのテナントの有効な利用者ではありません。');
       const target = (await dbx.read((q) => q('select id from rock.ai_change_proposal where tenant_id=$1 and id=$2', [a.tenantId, a.targetId]))).rows[0];
       if (!target) throw new Error('調査対象の提案が見つかりません。');
+      // M6: pin the approval to its first viewing audit. A number is bound to one target and one expiry anchor;
+      // repeating it cannot extend the 72h window or move it to another proposal.
+      const prior = (await dbx.read((q) => q(
+        "select object_id, occurred_at, detail->>'expiresAt' as expires_at from rock.audit_event where tenant_id=$1 and action='ai_proposal.investigation_viewed' and detail->>'approvalRef'=$2 order by id asc limit 1",
+        [a.tenantId, a.approvalRef],
+      ))).rows[0];
+      if (prior) {
+        if (String(prior.object_id) !== a.targetId) throw new Error('--approval-ref は別の提案IDの調査に使用済みです。');
+        const priorExpires = Date.parse(String(prior.expires_at ?? ''));
+        if (!Number.isFinite(priorExpires)) throw new Error('先行する閲覧監査の期限を確認できないため、この承認番号は使用できません。');
+        if (expiresMs > priorExpires) throw new Error('--expires-at は最初の閲覧監査で指定された期限を超えられません。');
+        const firstViewMs = new Date(prior.occurred_at).getTime();
+        if (!Number.isFinite(firstViewMs) || expiresMs > firstViewMs + MAX_INVESTIGATION_MS) throw new Error('--expires-at は最初の閲覧から最長72時間以内に限ります。');
+      }
       const viewedAt = new Date().toISOString();
-      // Audit first, in its own committed transaction. If this fails, the payload query below is never executed.
+      // Audit first, in its own committed transaction. If this fails, none of the payload/ledger queries below are executed.
       await dbx.write((q) => recordAudit(q, { tenantId: a.tenantId, userId: a.requestedBy }, {
         action: 'ai_proposal.investigation_viewed', objectType: 'ai_proposal', objectId: a.targetId, outcome: 'success',
         detail: { approvalRef: a.approvalRef, expiresAt },
       }));
+      const viewingAudit = (await dbx.read((q) => q(
+        "select id from rock.audit_event where tenant_id=$1 and action='ai_proposal.investigation_viewed' and object_id=$2 and actor_id=$3 order by id desc limit 1",
+        [a.tenantId, a.targetId, a.requestedBy],
+      ))).rows[0];
       const row = (await dbx.read((q) => q(
         `select id, target_id, target_type, effect_kind, status, decision_reason_code, base_version, base_values, proposed_values, evidence, field_names, generator, origin_kind, derived_from_id, human_edited_fields, expires_at, payload_purged_at, retention_until, created_by, created_at, updated_at, decided_by, decided_at, applied_at, applied_by from rock.ai_change_proposal where tenant_id=$1 and id=$2`,
         [a.tenantId, a.targetId],
       ))).rows[0];
       if (!row) throw new Error('調査対象の提案が見つかりません。');
-      return { db: dbName, tenantId: a.tenantId, requestedBy: a.requestedBy, approvalRef: a.approvalRef, targetId: a.targetId, expiresAt, viewedAt, auditAction: 'ai_proposal.investigation_viewed' as const, proposal: row as Record<string, unknown> };
+      // Read-only supporting evidence for the investigation order in ADR 2.10: apply ledger, current deal, created task, history IDs/values and audit IDs/details.
+      const applyRecord = (await dbx.read((q) => q('select tenant_id, proposal_id, applied_by, applied_at, base_version, result_version, result_ref, result, idempotency_key, human_edited_fields, stale_evidence_applied from rock.ai_proposal_apply where tenant_id=$1 and proposal_id=$2', [a.tenantId, a.targetId]))).rows[0] ?? null;
+      const currentDeal = row.target_type === 'deal' ? ((await dbx.read((q) => q('select id, version, stage, next_step, next_step_due_date, archived_at, updated_at from rock.deal where tenant_id=$1 and id=$2', [a.tenantId, row.target_id]))).rows[0] ?? null) : null;
+      const createdTask = applyRecord?.result_ref ? ((await dbx.read((q) => q('select id, title, kind, priority, due_date, status, assignee_id, deal_id, archived_at, created_at, updated_at from rock.task where tenant_id=$1 and id=$2', [a.tenantId, applyRecord.result_ref]))).rows[0] ?? null) : null;
+      const historyEvents = currentDeal ? (await dbx.read((q) => q('select id, kind, actor_id, created_at, old_value, new_value from rock.deal_event where tenant_id=$1 and deal_id=$2 order by id asc', [a.tenantId, row.target_id]))).rows : [];
+      const auditEvents = (await dbx.read((q) => q("select id, occurred_at, actor_id, action, outcome, detail from rock.audit_event where tenant_id=$1 and object_type='ai_proposal' and object_id=$2 order by id asc", [a.tenantId, a.targetId]))).rows;
+      return {
+        db: dbName, tenantId: a.tenantId, requestedBy: a.requestedBy, approvalRef: a.approvalRef, targetId: a.targetId, expiresAt, viewedAt,
+        viewingAuditId: viewingAudit ? Number(viewingAudit.id) : null, auditAction: 'ai_proposal.investigation_viewed' as const,
+        proposal: row as Record<string, unknown>, applyRecord: applyRecord as Record<string, unknown> | null, currentDeal: currentDeal as Record<string, unknown> | null,
+        createdTask: createdTask as Record<string, unknown> | null, historyEvents: historyEvents as Record<string, unknown>[], auditEvents: auditEvents as Record<string, unknown>[],
+      };
     });
   } finally { await db.close(); }
 }

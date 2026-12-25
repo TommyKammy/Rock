@@ -68,6 +68,10 @@ test('WP4/D10/D35/D41: apply flag requires SSO, proposal flag, legacy OFF and a 
   assert.match(validateRuntimeConfig({ ...validApply, ROCK_P0_3_PROPOSALS_ENABLED: 'TRUE' }).join('\n'), /ROCK_P0_3_PROPOSALS_ENABLED/);
   assert.match(validateRuntimeConfig({ ...validApply, ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED: 'true' }).join('\n'), /ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED/);
   assert.match(validateRuntimeConfig({ ...validApply, ...validProduction(), ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED: 'true' }).join('\n'), /ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED/);
+  // L6: even with every apply prerequisite satisfied, production + apply flag is a startup error until an approved 2b change.
+  const prodApplyErrors = validateRuntimeConfig({ ...validApply, ...validProduction() }).join('\n');
+  assert.match(prodApplyErrors, /本番構成.*ROCK_P0_3_APPLY_ENABLED=true.*使用できません/);
+  assert.doesNotMatch(prodApplyErrors, /ROCK_AUTH_MODE=sso が必要|ROCK_P0_3_PROPOSALS_ENABLED=true が必要|合成データ専用宣言/);
   for (const patch of [
     { ROCK_DATA_MODE: undefined }, { ROCK_DATA_MODE: 'real' }, { ROCK_SYNTHETIC_ONLY_APPROVER: undefined }, { ROCK_SYNTHETIC_ONLY_PURPOSE: '' }, { ROCK_SYNTHETIC_ONLY_EXPIRES_AT: '2000-01-01T00:00:00Z' },
   ]) {

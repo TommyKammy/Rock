@@ -1,6 +1,6 @@
 import type { Hono } from 'hono';
 import type { Db } from '@rock/db';
-import { VISIBLE_DEALS, HttpError, type Ctx } from '../access.ts';
+import { VISIBLE_DEALS, HttpError, ownerVisiblePredicate, type Ctx } from '../access.ts';
 import { emitEvent, recordAudit, recordDenied } from '../audit.ts';
 import { check } from '../authz.ts';
 import type { AppEnv } from '../env.ts';
@@ -44,7 +44,7 @@ export function mountQuotas(app: Hono<AppEnv>, db: Db): void {
         from rock.app_user u
         left join rock.quota q on q.tenant_id = u.tenant_id and q.user_id = u.id and q.month = ($3 || '-01')::date
         left join agg on agg.owner_id = u.id
-        where u.tenant_id = $1 and u.id in (select user_id from rock.visible_users($1, $2))
+        where u.tenant_id = $1 and ${ownerVisiblePredicate('u.id', '$1', '$2')}
           and (u.active or exists (select 1 from rock.quota q2 where q2.tenant_id = u.tenant_id and q2.user_id = u.id)
                or u.id in (select v.owner_id from v))
         order by u.sort, u.id`;
@@ -78,7 +78,7 @@ export function mountQuotas(app: Hono<AppEnv>, db: Db): void {
     else if (typeof b.amount === 'number' && Number.isSafeInteger(b.amount) && b.amount >= 0 && b.amount <= 1_000_000_000_000) amount = b.amount;
     else throw new HttpError(422, '目標金額は 0〜1,000,000,000,000 の整数で入力してください。');
     const row = await db.write(async (q) => {
-      const visible = await q('select 1 from rock.visible_users($1, $2) where user_id = $3', [ctx.tenantId, ctx.userId, ownerId]);
+      const visible = await q(`select 1 where ${ownerVisiblePredicate('$3::uuid', '$1', '$2')}`, [ctx.tenantId, ctx.userId, ownerId]);
       if (!visible.rowCount) throw new HttpError(422, 'その担当者は目標設定の対象外です。');
       const active = await q('select 1 from rock.app_user where id = $2 and tenant_id = $1 and active', [ctx.tenantId, ownerId]);
       if (!active.rowCount) throw new HttpError(422, '無効な利用者には目標を設定できません。');

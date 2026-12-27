@@ -10,6 +10,7 @@ import { readJson } from '../http.ts';
 import { only } from '../validation.ts';
 import { isLoopbackHostname, isPrivateHostname } from '../host-policy.ts';
 import { isProduction } from '../runtime-config.ts';
+import { evaluateWebhookEgressGate } from '../data-policy.ts';
 import { RedirectNotAllowedError, ResponseTooLargeError, UnsafeProviderHostError, hostAllowlistedForUrl, safeRequest } from '../ai-safe-http.ts';
 import type dns from 'node:dns';
 
@@ -85,6 +86,8 @@ export async function deliverWebhookDeliveries(db: Db, options: { limit?: number
   const tenants = (await db.read((q) => q('select id from rock.tenant order by id'))).rows.map((r) => r.id as string);
   let delivered = 0, failed = 0, pending = 0;
   for (const tenantId of tenants) {
+    const egressGate = await evaluateWebhookEgressGate(db, tenantId);
+    if (!egressGate.allowed) continue;
     let claimed: DeliveryRow[] = [];
     try {
       claimed = await runWithTenant(tenantId, () => db.write(async (q) => {
@@ -104,6 +107,9 @@ export async function deliverWebhookDeliveries(db: Db, options: { limit?: number
       let responseStatus: number | null = null; let error: string | null = null; let permanentBlock = false;
       try {
         const url = validateWebhookUrl(row.url);
+        if (egressGate.allowedHosts.length > 0 && !hostAllowlistedForUrl(new URL(url), egressGate.allowedHosts)) {
+          throw new HttpError(403, 'テナントの Webhook 許可ホスト一覧に含まれない宛先です。', 'WEBHOOK_HOST_NOT_APPROVED');
+        }
         const res = await safeRequest(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(body)), 'User-Agent': 'Rock-Webhook/1.0', 'X-Rock-Delivery-Id': String(row.id), 'X-Rock-Event-Type': row.event_type, 'X-Rock-Attempt': String(attempt), 'X-Rock-Signature': sign(row.secret, body) },

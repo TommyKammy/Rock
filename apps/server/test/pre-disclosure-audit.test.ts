@@ -605,11 +605,11 @@ test('AI assistant pre-send audit: multi-round Chat Completions & Responses API 
       assert.equal(chatRes.body.answer, answerSentinel);
       assert.equal(callCount, 3);
 
-      // Paired check: verify every sentinel WAS genuinely sent in outbound HTTP request payloads!
+      // Paired check: verify allowed sentinels WERE sent, and Step 0 excludes task notes and managementNote by default!
       assert.ok(snapshots[0].bodyText.includes(promptSentinel), 'call 0 must contain prompt sentinel');
       assert.ok(snapshots[1].bodyText.includes(s.nextStepSecret), 'call 1 must contain deal nextStep');
-      assert.ok(snapshots[1].bodyText.includes(s.taskNoteSecret), 'call 1 must contain task note');
-      assert.ok(snapshots[2].bodyText.includes(s.mgmtNoteSecret), 'call 2 must contain manager-visible managementNote');
+      assert.equal(snapshots[1].bodyText.includes(s.taskNoteSecret), false, 'call 1 must exclude task note by default (Step 0 P1-1)');
+      assert.equal(snapshots[2].bodyText.includes(s.mgmtNoteSecret), false, 'call 2 must never send managementNote even for managers (Step 0 P1-1)');
 
       // Call 0 pre-send audit
       const r0 = snapshots[0].rows[0];

@@ -1,7 +1,7 @@
 import type { Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
 import type { AppEnv } from '../env.ts';
-import { OPEN, type Ctx, HttpError, VISIBLE_DEALS, assertAssignable } from '../access.ts';
+import { OPEN, type Ctx, HttpError, VISIBLE_DEALS, assertAssignable, ownerVisiblePredicate } from '../access.ts';
 import { emitEvent, readWithDeniedAudit, recordAudit, writeWithDeniedAudit } from '../audit.ts';
 import { assertAllowed, projectRow, validatePatch } from '../authz.ts';
 import { readJson, requireId } from '../http.ts';
@@ -26,7 +26,7 @@ const CONTACT_SELECT = `select c.id, c.tenant_id, c.account_id, a.name as accoun
 
 /** Layer 2 predicate. $1 = tenant, $2 = caller. */
 const VISIBLE_CONTACT = `c.tenant_id = $1 and c.archived_at is null
-  and c.owner_id in (select user_id from rock.visible_users($1, $2))`;
+  and ${ownerVisiblePredicate('c.owner_id', '$1', '$2')}`;
 
 const CONTACT_LIMITS = { name: 100, title: 60, department: 60, email: 254, phone: 40, mobile: 40 } as const;
 
@@ -94,7 +94,7 @@ export const listContacts = (db: Db, ctx: Ctx, filter: { accountId?: string | nu
   assertAllowed(ctx, 'Contact', 'read');
   const archived = filter.archived === true;
   const params: unknown[] = [ctx.tenantId, ctx.userId];
-  let where = archived ? `c.tenant_id = $1 and c.archived_at is not null and c.owner_id in (select user_id from rock.visible_users($1, $2))` : VISIBLE_CONTACT;
+  let where = archived ? `c.tenant_id = $1 and c.archived_at is not null and ${ownerVisiblePredicate('c.owner_id', '$1', '$2')}` : VISIBLE_CONTACT;
   const accountId = (filter.accountId ?? '').trim();
   if (accountId) {
     params.push(uuid(accountId, '取引先'));
@@ -210,7 +210,7 @@ export const getAccountDetail = (db: Db, ctx: Ctx, id: string) => readWithDenied
     `with ${VISIBLE_DEALS}
      select a.id, a.name, a.industry, a.website, a.phone, a.address, a.description, a.parent_account_id, a.custom,
        a.owner_id, u.name as owner_name, a.version,
-       (a.owner_id in (select user_id from rock.visible_users($1, $2))) as can_edit,
+       (${ownerVisiblePredicate('a.owner_id', '$1', '$2')}) as can_edit,
        a.created_at, a.updated_at,
        count(v.id) filter (where v.is_open)::int as open_count,
        coalesce(sum(v.amount) filter (where v.is_open), 0)::bigint as open_amount,
@@ -238,7 +238,7 @@ export const getAccountDetail = (db: Db, ctx: Ctx, id: string) => readWithDenied
 
 export const archiveAccount = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'account.archive', objectType: 'account', objectId: id }, async (q) => {
   const cur = (await q(
-    `select a.*, (a.owner_id in (select user_id from rock.visible_users($1, $2))) as can_edit
+    `select a.*, (${ownerVisiblePredicate('a.owner_id', '$1', '$2')}) as can_edit
        from rock.account a where a.id = $3 and a.tenant_id = $1 and a.archived_at is null for update`,
     [ctx.tenantId, ctx.userId, id])).rows[0];
   if (!cur) throw new HttpError(404, ACCOUNT_NOT_FOUND);
@@ -260,7 +260,7 @@ export const archiveAccount = (db: Db, ctx: Ctx, id: string, body: unknown) => w
 
 export const restoreContact = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'contact.restore', objectType: 'contact', objectId: id }, async (q) => {
   const cur = (await q(
-    `select c.* from rock.contact c where c.id = $3 and c.tenant_id = $1 and c.archived_at is not null and c.owner_id in (select user_id from rock.visible_users($1, $2)) for update`,
+    `select c.* from rock.contact c where c.id = $3 and c.tenant_id = $1 and c.archived_at is not null and ${ownerVisiblePredicate('c.owner_id', '$1', '$2')} for update`,
     [ctx.tenantId, ctx.userId, id])).rows[0];
   if (!cur) throw new HttpError(404, CONTACT_NOT_FOUND);
   const b = only(body, ['version']);
@@ -278,7 +278,7 @@ export const restoreContact = (db: Db, ctx: Ctx, id: string, body: unknown) => w
 
 export const restoreAccount = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'account.restore', objectType: 'account', objectId: id }, async (q) => {
   const cur = (await q(
-    `select a.*, (a.owner_id in (select user_id from rock.visible_users($1, $2))) as can_edit
+    `select a.*, (${ownerVisiblePredicate('a.owner_id', '$1', '$2')}) as can_edit
        from rock.account a where a.id = $3 and a.tenant_id = $1 and a.archived_at is not null for update`,
     [ctx.tenantId, ctx.userId, id])).rows[0];
   if (!cur) throw new HttpError(404, ACCOUNT_NOT_FOUND);

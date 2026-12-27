@@ -8,9 +8,11 @@ import { setup } from '@rock/db/setup';
 import { createApp } from '../src/app.ts';
 import { dispatchOutbox } from '../src/outbox.ts';
 import { deliverWebhookDeliveries } from '../src/modules/webhooks.ts';
+import { enableSyntheticTestPolicy } from './helpers/data-policy-env.ts';
 
 const DB = 'rock_mvp_test_webhooks';
 process.env.ROCK_DB = DB;
+enableSyntheticTestPolicy();
 let db: ReturnType<typeof openDb>; let app: ReturnType<typeof createApp>;
 let server: http.Server; let port = 0; let nextStatus = 200;
 let received: { headers: http.IncomingHttpHeaders; body: string }[] = [];

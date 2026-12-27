@@ -12,7 +12,7 @@ import type { AppEnv } from '../env.ts';
 import { HttpError, type Ctx } from '../access.ts';
 import { recordAudit, throwDenied } from '../audit.ts';
 import { safeRequest } from '../ai-safe-http.ts';
-import { evaluateExternalAiGate } from '../data-policy.ts';
+import { evaluateExternalAiGate, resolveDataPolicy } from '../data-policy.ts';
 import { readJson, requireId } from '../http.ts';
 import { isProduction } from '../runtime-config.ts';
 import { bool, oneOf, only, text } from '../validation.ts';
@@ -20,6 +20,9 @@ import { bool, oneOf, only, text } from '../validation.ts';
 export const AI_PURPOSES = ['deal_summary', 'next_action_draft', 'email_draft', 'qa_assistant'] as const;
 export type AiPurpose = (typeof AI_PURPOSES)[number];
 const FORBIDDEN_FIELDS = new Set(['management_note', 'managementNote', 'local_only', 'localOnly', 'token', 'token_encrypted', 'apiKey', 'password', 'secret']);
+const FREE_TEXT_FIELDS = new Set(['lost_reason', 'lostReason', 'activity_body', 'activityBody', 'body', 'notes']);
+const UUID_LIKE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ISO_TS_LIKE_RE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?$/;
 const CONV_NOT_FOUND = '会話が見つかりません。';
 
 const EMAIL_PII_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
@@ -79,12 +82,21 @@ export function applyPresidioFindings(
 
 /**
  * Runs deterministic DLP scrubbing plus optional Microsoft Presidio Analyzer/Anonymizer.
- * Fail-closed: if ROCK_PRESIDIO_URL is set and Presidio fails or returns non-2xx, throws 503 DLP_UNAVAILABLE.
+ * Fail-closed: if requirePresidio is true and ROCK_PRESIDIO_URL is unset, OR if Presidio fails/returns non-2xx,
+ * throws 503 DLP_UNAVAILABLE.
  */
-export async function runDlpScrub(input: string): Promise<{ text: string; redactions: number; engine: 'deterministic' | 'presidio' }> {
+export async function runDlpScrub(
+  input: string,
+  options: { requirePresidio?: boolean } = {},
+): Promise<{ text: string; redactions: number; engine: 'deterministic' | 'presidio' }> {
   const det = scrubPiiDeterministic(input);
   const presidioUrl = process.env.ROCK_PRESIDIO_URL?.trim();
-  if (!presidioUrl) return { ...det, engine: 'deterministic' };
+  if (!presidioUrl) {
+    if (options.requirePresidio) {
+      throw new HttpError(503, '実データ環境では DLP サービス（Presidio）の設定が必須です。送信を停止しました。', 'DLP_UNAVAILABLE');
+    }
+    return { ...det, engine: 'deterministic' };
+  }
 
   try {
     const analyzeUrl = new URL('/analyze', presidioUrl).toString();
@@ -112,7 +124,10 @@ export async function runDlpScrub(input: string): Promise<{ text: string; redact
 }
 
 function sanitizeNestedValue(value: unknown): unknown {
-  if (typeof value === 'string') return scrubPiiDeterministic(value).text;
+  if (typeof value === 'string') {
+    if (!value || UUID_LIKE_RE.test(value) || ISO_TS_LIKE_RE.test(value)) return value;
+    return scrubPiiDeterministic(value).text;
+  }
   if (Array.isArray(value)) return value.map((item) => sanitizeNestedValue(item));
   if (typeof value === 'object' && value !== null) {
     const out: Record<string, unknown> = {};
@@ -123,6 +138,83 @@ function sanitizeNestedValue(value: unknown): unknown {
     return out;
   }
   return value;
+}
+
+const DTO_FIELD_ALIASES: ReadonlyArray<readonly [string, string]> = [
+  ['account', 'account_name'],
+  ['owner', 'owner_name'],
+  ['assignee', 'assignee_name'],
+  ['deal', 'deal_name'],
+  ['stalled', 'is_stalled'],
+  ['overdue', 'is_overdue'],
+  ['next_step_overdue', 'is_next_step_overdue'],
+  ['nextStepOverdue', 'is_next_step_overdue'],
+];
+
+/**
+ * Expands a purpose policy's allowed_fields list to cover snake_case/camelCase and Rock DTO aliases,
+ * while strictly dropping forbidden keys and (unless allowFreeText=true) free-text fields.
+ */
+export function expandAllowedFieldsForProjection(
+  allowedFields: readonly string[],
+  allowFreeText: boolean,
+): string[] {
+  const expanded = new Set<string>();
+  const addKey = (k: string) => {
+    if (!k || FORBIDDEN_FIELDS.has(k)) return;
+    if (!allowFreeText && FREE_TEXT_FIELDS.has(k)) return;
+    expanded.add(k);
+  };
+  for (const raw of allowedFields) {
+    const key = String(raw).trim();
+    if (!key || FORBIDDEN_FIELDS.has(key)) continue;
+    if (!allowFreeText && FREE_TEXT_FIELDS.has(key)) continue;
+    addKey(key);
+    addKey(key.replace(/_([a-z])/g, (_, ch: string) => ch.toUpperCase()));
+    addKey(key.replace(/([A-Z])/g, '_$1').toLowerCase());
+  }
+  if (allowFreeText) {
+    if (expanded.has('activity_body') || expanded.has('activityBody')) {
+      addKey('body');
+      addKey('notes');
+    }
+    if (expanded.has('lost_reason') || expanded.has('lostReason')) {
+      addKey('lostReason');
+      addKey('lost_reason');
+    }
+  }
+  // Apply DTO alias pairs until fixed point so e.g. account_name -> account also works with camelCase.
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [a, b] of DTO_FIELD_ALIASES) {
+      if (expanded.has(a) && !expanded.has(b)) {
+        expanded.add(b);
+        changed = true;
+      } else if (expanded.has(b) && !expanded.has(a)) {
+        expanded.add(a);
+        changed = true;
+      }
+    }
+    for (const k of [...expanded]) {
+      const camel = k.replace(/_([a-z])/g, (_, ch: string) => ch.toUpperCase());
+      const snake = k.replace(/([A-Z])/g, '_$1').toLowerCase();
+      if (!expanded.has(camel)) {
+        expanded.add(camel);
+        changed = true;
+      }
+      if (!expanded.has(snake)) {
+        expanded.add(snake);
+        changed = true;
+      }
+    }
+  }
+  for (const k of [...expanded]) {
+    if (FORBIDDEN_FIELDS.has(k) || (!allowFreeText && FREE_TEXT_FIELDS.has(k))) {
+      expanded.delete(k);
+    }
+  }
+  return [...expanded];
 }
 
 /** Projects a structured record onto a Purpose allow-list, recursively stripping forbidden/local-only keys & masking PII. */
@@ -239,7 +331,7 @@ async function checkQuota(db: Db, ctx: Ctx, purpose: AiPurpose, estimatedTokens:
   return db.read((q) => checkQuotaInTx(q, ctx, purpose, estimatedTokens));
 }
 
-export function mountAiGovernance(app: Hono<AppEnv>, db: Db): void {
+function mountAiGovernanceAdminRoutes(app: Hono<AppEnv>, db: Db): void {
   // Admin-only approved route ledger.
   app.get('/ai/governance/routes', async (c) => {
     const ctx = c.var.ctx;
@@ -334,6 +426,166 @@ export function mountAiGovernance(app: Hono<AppEnv>, db: Db): void {
     });
     return c.json(saved, 201);
   });
+}
+
+export type QaAssistantFieldPolicy = {
+  policyActive: boolean;
+  allowedFields: string[];
+  allowFreeText: boolean;
+  allowLostReason: boolean;
+  allowActivityBody: boolean;
+  requirePresidio: boolean;
+};
+
+/**
+ * Resolves the active qa_assistant purpose policy for field projection and free-text gating.
+ * Always excludes management_note & local_only. Lost reason and activity bodies are excluded by default
+ * and enabled only when an enabled qa_assistant policy explicitly allows both the field and allow_free_text.
+ */
+export async function getQaAssistantFieldPolicy(db: Db, tenantId: string): Promise<QaAssistantFieldPolicy> {
+  const envPolicy = resolveDataPolicy();
+  const requirePresidio = envPolicy.effectiveMode === 'real';
+  const row = await db.read(async (q) => (await q(
+    "select enabled, allowed_fields, allow_free_text from rock.ai_purpose_policy where tenant_id = $1 and purpose = 'qa_assistant'",
+    [tenantId],
+  )).rows[0]);
+  if (!row) {
+    return {
+      policyActive: false,
+      allowedFields: [],
+      allowFreeText: false,
+      allowLostReason: false,
+      allowActivityBody: false,
+      requirePresidio,
+    };
+  }
+  if (!row.enabled) {
+    return {
+      policyActive: true,
+      allowedFields: [],
+      allowFreeText: false,
+      allowLostReason: false,
+      allowActivityBody: false,
+      requirePresidio,
+    };
+  }
+  const allowedFields: string[] = (Array.isArray(row.allowed_fields) ? row.allowed_fields.map(String) : [])
+    .filter((f: string) => !FORBIDDEN_FIELDS.has(f));
+  const allowFreeText = Boolean(row.allow_free_text);
+  const fields = new Set(allowedFields);
+  return {
+    policyActive: true,
+    allowedFields,
+    allowFreeText,
+    allowLostReason: allowFreeText && fields.has('lost_reason'),
+    allowActivityBody: allowFreeText && fields.has('activity_body'),
+    requirePresidio,
+  };
+}
+
+export type GovernedPreflightResult = {
+  routeKey: string;
+  endpointOrigin: string;
+  requirePresidio: boolean;
+  policyEnforced: boolean;
+  allowedFields: string[] | null;
+  allowFreeText: boolean;
+};
+
+/**
+ * Enforces ADR-0006 runtime gate, approved route endpoint_origin match, purpose policy & quota,
+ * and DLP readiness immediately before any outbound AI model request.
+ */
+export async function enforceGovernedAiPreflight(
+  db: Db,
+  ctx: Ctx,
+  input: { purpose: AiPurpose; targetUrl: string; estimatedTokens: number; requireApprovedRoute?: boolean },
+): Promise<GovernedPreflightResult> {
+  const gate = await evaluateExternalAiGate(db);
+  if (!gate.allowed) {
+    throw new HttpError(403, gate.message ?? '外部 AI 送信は無効です。', gate.reason ?? 'EXTERNAL_AI_DISABLED');
+  }
+  const isRealMode = gate.policy.effectiveMode === 'real';
+  let actualOrigin: string;
+  try {
+    actualOrigin = new URL(input.targetUrl).origin;
+  } catch {
+    throw new HttpError(403, 'AI 接続先 URL を検証できませんでした。', 'AI_ROUTE_NOT_APPROVED');
+  }
+
+  const routeInfo = await db.read(async (q) => {
+    const countRow = (await q('select count(*)::int as n from rock.ai_approved_route where tenant_id = $1', [ctx.tenantId])).rows[0];
+    const matching = (await q(
+      `select route_key, endpoint_origin from rock.ai_approved_route
+        where tenant_id = $1 and enabled = true and zdr_attested = true
+          and expires_at > now() and endpoint_origin = $2
+        order by route_key asc limit 1`,
+      [ctx.tenantId, actualOrigin],
+    )).rows[0];
+    return { totalRoutes: Number(countRow?.n ?? 0), matching };
+  });
+
+  const mustMatchRoute = isRealMode || Boolean(input.requireApprovedRoute) || routeInfo.totalRoutes > 0;
+  if (mustMatchRoute && !routeInfo.matching) {
+    await db.write((q) => recordAudit(q, ctx, {
+      action: 'ai_route.denied',
+      objectType: 'ai_approved_route',
+      outcome: 'denied',
+      detail: { reason: 'AI_ROUTE_NOT_APPROVED', purpose: input.purpose, origin: actualOrigin },
+    })).catch(() => {});
+    throw new HttpError(403, '承認済みの有効な AI ルート（endpoint_origin 一致）ではありません。', 'AI_ROUTE_NOT_APPROVED');
+  }
+
+  const policyRow = await db.read(async (q) => (await q(
+    'select enabled, max_tokens_per_req, daily_user_token_cap, daily_tenant_token_cap from rock.ai_purpose_policy where tenant_id = $1 and purpose = $2',
+    [ctx.tenantId, input.purpose],
+  )).rows[0]);
+  let policyEnforced = false;
+  let allowedFields: string[] | null = null;
+  let allowFreeText = false;
+  if (policyRow || isRealMode) {
+    const quotaPolicy = await checkQuota(db, ctx, input.purpose, input.estimatedTokens);
+    policyEnforced = true;
+    allowedFields = quotaPolicy.allowedFields.filter((f) => !FORBIDDEN_FIELDS.has(f));
+    allowFreeText = quotaPolicy.allowFreeText;
+  }
+
+  if (isRealMode && !process.env.ROCK_PRESIDIO_URL?.trim()) {
+    throw new HttpError(503, '実データ環境では DLP サービス（Presidio）の設定が必須です。送信を停止しました。', 'DLP_UNAVAILABLE');
+  }
+
+  return {
+    routeKey: routeInfo.matching ? String(routeInfo.matching.route_key) : 'default-synthetic',
+    endpointOrigin: actualOrigin,
+    requirePresidio: isRealMode,
+    policyEnforced,
+    allowedFields,
+    allowFreeText,
+  };
+}
+
+/**
+ * Persists actual usage to the append-only ledger under a per-tenant advisory lock.
+ * Pre-send budget enforcement belongs in enforceGovernedAiPreflight; completed calls are
+ * ALWAYS recorded (even when actual usage exceeded the remaining budget) so subsequent calls are blocked.
+ */
+export async function recordGovernedAiUsage(
+  db: Db,
+  ctx: Ctx,
+  input: { purpose: AiPurpose; routeKey: string; model: string; promptTokens: number; completionTokens: number },
+): Promise<void> {
+  const promptTokens = Math.max(0, Math.floor(input.promptTokens));
+  const completionTokens = Math.max(0, Math.floor(input.completionTokens));
+  const estCost = (promptTokens + completionTokens) * 2;
+  await db.write(async (q) => {
+    await q("select pg_advisory_xact_lock(hashtext('rock_ai_quota:' || $1))", [ctx.tenantId]);
+    await q(
+      `insert into rock.ai_usage_ledger (tenant_id, user_id, purpose, route_key, model, prompt_tokens, completion_tokens, estimated_cost_micro_usd)
+       values ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [ctx.tenantId, ctx.userId, input.purpose, input.routeKey, input.model.slice(0, 128), promptTokens, completionTokens, estCost],
+    );
+  });
+}
 
 async function assertApprovedRoute(db: Db, tenantId: string, routeKey: string): Promise<void> {
   const route = await db.read(async (q) => (await q(
@@ -344,6 +596,9 @@ async function assertApprovedRoute(db: Db, tenantId: string, routeKey: string): 
     throw new HttpError(403, '承認済みの有効な AI ルートではありません。', 'AI_ROUTE_NOT_APPROVED');
   }
 }
+
+export function mountAiGovernance(app: Hono<AppEnv>, db: Db): void {
+  mountAiGovernanceAdminRoutes(app, db);
 
   // Preflight check combining ADR-0006 runtime gate, approved route, purpose allow-list, quota, and DLP.
   app.post('/ai/governance/preflight', async (c) => {
@@ -376,7 +631,7 @@ async function assertApprovedRoute(db: Db, tenantId: string, routeKey: string): 
       } catch {
         throw new HttpError(503, '事前監査ログを記録できないため送信を停止しました。', 'AUDIT_WRITE_FAILED');
       }
-      dlp = await runDlpScrub(rawFree);
+      dlp = await runDlpScrub(rawFree, { requirePresidio: gate.policy.effectiveMode === 'real' });
     }
 
     return c.json({
@@ -482,7 +737,7 @@ async function assertApprovedRoute(db: Db, tenantId: string, routeKey: string): 
       throw new HttpError(503, '事前監査ログを記録できないため送信を停止しました。', 'AUDIT_WRITE_FAILED');
     }
 
-    const dlp = await runDlpScrub(prompt);
+    const dlp = await runDlpScrub(prompt, { requirePresidio: gate.policy.effectiveMode === 'real' });
     const promptTokens = estimateTokens(dlp.text);
 
     const replyText = `[governed:${purpose}] ${dlp.text}`;
@@ -510,6 +765,8 @@ async function assertApprovedRoute(db: Db, tenantId: string, routeKey: string): 
         controller.close();
       },
     });
-    return createTextStreamResponse({ stream });
+    const res = createTextStreamResponse({ stream });
+    res.headers.set('X-Rock-Ai-Mode', 'governed-preview');
+    return res;
   });
 }

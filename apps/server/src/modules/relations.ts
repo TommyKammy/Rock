@@ -2,7 +2,7 @@
 import type { Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
 import type { AppEnv } from '../env.ts';
-import { type Ctx, HttpError, VISIBLE_DEALS, dealForUpdate } from '../access.ts';
+import { type Ctx, HttpError, VISIBLE_DEALS, dealForUpdate, ownerVisiblePredicate } from '../access.ts';
 import { emitEvent, recordAudit, writeWithDeniedAudit } from '../audit.ts';
 import { assertAllowed, check } from '../authz.ts';
 import { readJson, requireId } from '../http.ts';
@@ -12,7 +12,7 @@ export const CONTACT_ROLES = ['decision_maker', 'champion', 'influencer', 'evalu
 const DEAL_NOT_FOUND = '商談が見つかりません。';
 const CONTACT_NOT_FOUND = '担当者が見つかりません。';
 const ACCOUNT_NOT_FOUND = '取引先が見つかりません。';
-const VISIBLE_CONTACT = `c.tenant_id = $1 and c.archived_at is null and c.owner_id in (select user_id from rock.visible_users($1, $2))`;
+const VISIBLE_CONTACT = `c.tenant_id = $1 and c.archived_at is null and ${ownerVisiblePredicate('c.owner_id', '$1', '$2')}`;
 
 function contactRoleDto(r: Record<string, any>) {
   return {
@@ -125,7 +125,7 @@ export function mountRelations(app: Hono<AppEnv>, db: Db): void {
           where r.tenant_id = $1
             and r.deal_id = $3
             and c.archived_at is null
-            and c.owner_id in (select user_id from rock.visible_users($1, $2))
+            and ${ownerVisiblePredicate('c.owner_id', '$1', '$2')}
           order by r.is_primary desc, c.name asc, r.id asc`,
         [ctx.tenantId, ctx.userId, dealId],
       )).rows;

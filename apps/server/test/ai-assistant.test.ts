@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
 import { after, before, test } from 'node:test';
-import { openDb } from '@rock/db';
+import { openDb, runWithTenant } from '@rock/db';
 import { setup } from '@rock/db/setup';
-import { USER } from '@rock/db/seed';
+import { TENANT, USER } from '@rock/db/seed';
 import { createApp } from '../src/app.ts';
 import { enableSyntheticTestPolicy } from './helpers/data-policy-env.ts';
 import { startLocalLiteLlmServer, type StartedLocalLiteLlm } from '../src/litellm-local.ts';
@@ -404,4 +404,241 @@ test('AI assistant: a key generated concurrently with a gateway admin-key change
     const overview = await ok(USER.director, 'GET', '/ai-gateway');
     assert.equal(overview.assistant.configured, false);
   } finally { race.release = null; await new Promise<void>((resolve) => custom.close(() => resolve())); }
+});
+
+test('Step 0: AI assistant strips management_note for admins, enforces approved route origin, and writes usage ledger', async () => {
+  const deals = await ok(USER.director, 'GET', '/deals');
+  const targetDeal = deals.find((d: any) => d.is_open);
+  assert.ok(targetDeal);
+  const patched = await call(USER.director, 'PATCH', `/deals/${targetDeal.id}`, {
+    version: targetDeal.version,
+    managementNote: 'ULTRA_SECRET_MGMT_NOTE_STEP0',
+  });
+  assert.equal(patched.status, 200, patched.text);
+
+  let llmCalls = 0;
+  const capturedPayloads: string[] = [];
+  const custom: Server = createServer(async (req, res) => {
+    const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const rawBody = Buffer.concat(chunks).toString('utf8');
+    let body: any = {}; try { body = JSON.parse(rawBody || '{}'); } catch { body = {}; }
+    const url = new URL(req.url ?? '/', 'http://step0.local');
+    const send = (status: number, payload: unknown) => {
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    };
+    if (url.pathname === '/model/info') {
+      send(200, { data: [{ model_name: 'step0-model', litellm_params: { model: 'openai/step0' }, model_info: { id: 'step0-model' } }] });
+      return;
+    }
+    if (url.pathname === '/key/generate') {
+      send(200, { key: 'sk-step0-virtual', token: 'tok_step0' });
+      return;
+    }
+    if (url.pathname === '/key/delete') {
+      send(200, { deleted_count: 1, deleted_keys: body.keys ?? [] });
+      return;
+    }
+    if (url.pathname === '/key/list') {
+      send(200, { keys: [], total_count: 0, total_pages: 1 });
+      return;
+    }
+    if (url.pathname === '/v1/chat/completions') {
+      llmCalls += 1;
+      capturedPayloads.push(rawBody);
+      if (llmCalls === 1) {
+        send(200, {
+          model: 'step0-model',
+          usage: { prompt_tokens: 12, completion_tokens: 6, total_tokens: 18 },
+          choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: 'tc1', type: 'function', function: { name: 'get_deal_details', arguments: JSON.stringify({ dealId: targetDeal.id }) } }] } }],
+        });
+        return;
+      }
+      send(200, {
+        model: 'step0-model',
+        usage: { prompt_tokens: 20, completion_tokens: 5, total_tokens: 25 },
+        choices: [{ message: { role: 'assistant', content: '確認しました。' } }],
+      });
+      return;
+    }
+    send(404, { error: { message: 'not found' } });
+  });
+
+  await new Promise<void>((resolve, reject) => { custom.once('error', reject); custom.listen(0, '127.0.0.1', () => resolve()); });
+  const address = custom.address();
+  const port = typeof address === 'object' && address ? address.port : 0;
+  const customUrl = `http://127.0.0.1:${port}`;
+  try {
+    await ok(USER.director, 'PUT', '/ai-gateway/settings', { baseUrl: customUrl, adminKey: 'sk-step0-admin' });
+    await ok(USER.director, 'PUT', '/ai-gateway/assistant', { model: 'step0-model' });
+
+    // Register a DIFFERENT origin -> /ai-assistant/chat must fail 403 with 0 LLM requests.
+    const badRoute = await call(USER.director, 'POST', '/ai/governance/routes', {
+      routeKey: 'step0-wrong-origin',
+      provider: 'openai',
+      endpointOrigin: 'https://other.example.com',
+      zdrAttested: true,
+      expiresAt: '2099-01-01T00:00:00Z',
+      enabled: true,
+    });
+    assert.equal(badRoute.status, 201, badRoute.text);
+
+    const blocked = await chat(USER.director, '商談詳細を教えてください');
+    assert.equal(blocked.status, 403, blocked.text);
+    assert.equal(blocked.body.code, 'AI_ROUTE_NOT_APPROVED');
+    assert.equal(llmCalls, 0);
+
+    // Register matching origin -> succeeds, strips management_note, records ledger rows.
+    const okRoute = await call(USER.director, 'POST', '/ai/governance/routes', {
+      routeKey: 'step0-local-ok',
+      provider: 'openai',
+      endpointOrigin: customUrl,
+      zdrAttested: true,
+      expiresAt: '2099-01-01T00:00:00Z',
+      enabled: true,
+    });
+    assert.equal(okRoute.status, 201, okRoute.text);
+
+    const ledgerBefore = Number((await runWithTenant(TENANT, () => db.read((q) => q(
+      'select count(*)::int as n from rock.ai_usage_ledger where tenant_id = $1',
+      [TENANT],
+    )))).rows[0]?.n ?? 0);
+
+    const reply = await chat(USER.director, '商談詳細を教えてください');
+    assert.equal(reply.status, 200, reply.text);
+    assert.equal(llmCalls, 2);
+    assert.equal(capturedPayloads.join('\n').includes('ULTRA_SECRET_MGMT_NOTE_STEP0'), false);
+    assert.equal(capturedPayloads.join('\n').includes('managementNote'), false);
+
+    const ledgerAfter = Number((await runWithTenant(TENANT, () => db.read((q) => q(
+      'select count(*)::int as n from rock.ai_usage_ledger where tenant_id = $1',
+      [TENANT],
+    )))).rows[0]?.n ?? 0);
+    assert.ok(ledgerAfter >= ledgerBefore + 2, `expected usage ledger rows to increase (${ledgerBefore} -> ${ledgerAfter})`);
+
+    await call(USER.director, 'DELETE', '/ai-gateway/assistant');
+  } finally {
+    await runWithTenant(TENANT, () => db.write((q) => q("delete from rock.ai_approved_route where tenant_id = $1 and route_key in ('step0-wrong-origin', 'step0-local-ok')", [TENANT])));
+    await new Promise<void>((resolve) => custom.close(() => resolve()));
+  }
+});
+
+test('PR #22 P1-2: qa_assistant allowedFields restricts search_deals and get_deal_details tool outputs sent upstream', async () => {
+  const deals = await ok(USER.director, 'GET', '/deals');
+  const targetDeal = deals.find((d: any) => d.is_open);
+  assert.ok(targetDeal);
+
+  let llmCalls = 0;
+  const capturedBodies: any[] = [];
+  const custom: Server = createServer(async (req, res) => {
+    const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const rawBody = Buffer.concat(chunks).toString('utf8');
+    let body: any = {}; try { body = JSON.parse(rawBody || '{}'); } catch { body = {}; }
+    const url = new URL(req.url ?? '/', 'http://allowlist.local');
+    const send = (status: number, payload: unknown) => {
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    };
+    if (url.pathname === '/model/info') {
+      send(200, { data: [{ model_name: 'allowlist-model', litellm_params: { model: 'openai/allowlist' }, model_info: { id: 'allowlist-model' } }] });
+      return;
+    }
+    if (url.pathname === '/key/generate') {
+      send(200, { key: 'sk-allowlist-virtual', token: 'tok_allowlist' });
+      return;
+    }
+    if (url.pathname === '/key/delete') {
+      send(200, { deleted_count: 1, deleted_keys: body.keys ?? [] });
+      return;
+    }
+    if (url.pathname === '/key/list') {
+      send(200, { keys: [], total_count: 0, total_pages: 1 });
+      return;
+    }
+    if (url.pathname === '/v1/chat/completions') {
+      llmCalls += 1;
+      capturedBodies.push(body);
+      if (llmCalls === 1) {
+        send(200, {
+          model: 'allowlist-model',
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+          choices: [{
+            message: {
+              role: 'assistant',
+              content: null,
+              tool_calls: [
+                { id: 'tc_search', type: 'function', function: { name: 'search_deals', arguments: JSON.stringify({ limit: 3 }) } },
+                { id: 'tc_detail', type: 'function', function: { name: 'get_deal_details', arguments: JSON.stringify({ dealId: targetDeal.id }) } },
+              ],
+            },
+          }],
+        });
+        return;
+      }
+      send(200, {
+        model: 'allowlist-model',
+        usage: { prompt_tokens: 15, completion_tokens: 5, total_tokens: 20 },
+        choices: [{ message: { role: 'assistant', content: '商談名とステージのみ確認しました。' } }],
+      });
+      return;
+    }
+    send(404, { error: { message: 'not found' } });
+  });
+
+  await new Promise<void>((resolve, reject) => { custom.once('error', reject); custom.listen(0, '127.0.0.1', () => resolve()); });
+  const address = custom.address();
+  const port = typeof address === 'object' && address ? address.port : 0;
+  const customUrl = `http://127.0.0.1:${port}`;
+  try {
+    await ok(USER.director, 'PUT', '/ai-gateway/settings', { baseUrl: customUrl, adminKey: 'sk-allowlist-admin' });
+    await ok(USER.director, 'PUT', '/ai-gateway/assistant', { model: 'allowlist-model' });
+    const route = await call(USER.director, 'POST', '/ai/governance/routes', {
+      routeKey: 'p12-allowlist-route',
+      provider: 'openai',
+      endpointOrigin: customUrl,
+      zdrAttested: true,
+      expiresAt: '2099-01-01T00:00:00Z',
+      enabled: true,
+    });
+    assert.equal(route.status, 201, route.text);
+    const policy = await call(USER.director, 'POST', '/ai/governance/policies', {
+      purpose: 'qa_assistant',
+      allowedFields: ['name', 'stage'],
+      allowFreeText: false,
+      maxTokensPerReq: 32000,
+      dailyUserTokenCap: 500000,
+      dailyTenantTokenCap: 500000,
+      enabled: true,
+    });
+    assert.equal(policy.status, 201, policy.text);
+
+    const reply = await chat(USER.director, '商談一覧と詳細を教えてください');
+    assert.equal(reply.status, 200, reply.text);
+    assert.equal(llmCalls, 2);
+
+    const toolMsgs = (capturedBodies[1]?.messages ?? []).filter((m: any) => m.role === 'tool');
+    assert.equal(toolMsgs.length, 2);
+    const searchPayload = JSON.parse(toolMsgs.find((m: any) => m.tool_call_id === 'tc_search').content);
+    const detailPayload = JSON.parse(toolMsgs.find((m: any) => m.tool_call_id === 'tc_detail').content);
+
+    assert.ok(Array.isArray(searchPayload.deals) && searchPayload.deals.length > 0);
+    for (const d of searchPayload.deals) {
+      assert.deepEqual(Object.keys(d).sort(), ['name', 'stage']);
+    }
+    assert.deepEqual(Object.keys(detailPayload.deal).sort(), ['name', 'stage']);
+    assert.equal('lostReason' in detailPayload, false);
+
+    const rawSecondCall = JSON.stringify(toolMsgs);
+    for (const forbiddenKey of ['"amount"', '"nextStep"', '"closeDate"', '"owner"', '"account"', '"management_note"', '"managementNote"', '"lostReason"']) {
+      assert.equal(rawSecondCall.includes(forbiddenKey), false, `unexpected field ${forbiddenKey} leaked in tool payload`);
+    }
+
+    await call(USER.director, 'DELETE', '/ai-gateway/assistant');
+  } finally {
+    await runWithTenant(TENANT, () => db.write(async (q) => {
+      await q("delete from rock.ai_purpose_policy where tenant_id = $1 and purpose = 'qa_assistant'", [TENANT]);
+      await q("delete from rock.ai_approved_route where tenant_id = $1 and route_key = 'p12-allowlist-route'", [TENANT]);
+    }));
+    await new Promise<void>((resolve) => custom.close(() => resolve()));
+  }
 });

@@ -9,7 +9,7 @@ Rock を「1顧客1環境」の独立クラウド環境で限定パイロット�
 | DB 移行 | `packages/db/src/schema.sql` を v0.2 の凍結ベースライン（001）とし、以降は `packages/db/migrations/NNN_name.sql` を番号順に一度だけ適用。適用履歴と SHA-256 を `rock.schema_migration` に記録し、改変された移行を検出したら停止 |
 | 既存 DB の更新 | `pnpm db:setup` または `pnpm db:migrate` は既存データを消さずに未適用の移行だけを適用（`--reset` は従来どおり破壊的。開発専用） |
 | 実行時ロール分離 | HTTP アプリは `rock_app`（非所有者・非スーパーユーザー）で接続。`openDb()` の所有者接続は setup・移行・テスト専用で、`apps/server/src/main.ts` は `openAppDb()` のみを使う |
-| テナント RLS | Phase 0 時点の業務22表に加え、以降に追加したテナント単位の表を含め **全44表**（移行 `031` 時点、`rock` 全49表）に `tenant_isolation` ポリシーを強制。認証済みコンテキストの `tenant_id` を `AsyncLocalStorage` で伝播し、各トランザクションの先頭で `set_config('rock.tenant_id', ..., true)` を設定。コンテキストなしでは0行。クロステナント INSERT は WITH CHECK で拒否（全表の分類は [docs/data-ownership.md](data-ownership.md)） |
+| テナント RLS | Phase 0 時点の業務22表に加え、以降に追加したテナント単位の表を含め **全60表**（移行 `039` 時点、`rock` 全65表）に `tenant_isolation` ポリシーを強制。認証済みコンテキストの `tenant_id` を `AsyncLocalStorage` で伝播し、各トランザクションの先頭で `set_config('rock.tenant_id', ..., true)` を設定。コンテキストなしでは0行。クロステナント INSERT は WITH CHECK で拒否（全表の分類は [docs/data-ownership.md](data-ownership.md)） |
 | RLS の対象外 | ログイン解決に必要な `rock.tenant` / `rock.sales_role` / `rock.app_user`、環境全体1行の `rock.ai_environment_control`、移行履歴 `rock.schema_migration`（所有者専用）の5表は RLS 対象外。ディレクトリ表はアプリコード側のテナント条件と最小権限で保護する。残リスクとして明記 |
 | 監査の追記専用 | `rock_app` から `audit_event` の UPDATE/DELETE/TRUNCATE 権限を剥奪。さらに所有者を含む全ロール向けに UPDATE/DELETE/TRUNCATE を拒否するトリガーを追加。INSERT と SELECT はテナント内のみ |
 | 実行時設定ガード | `ROCK_ENV` / `NODE_ENV` が両方未設定またはどちらかが `production` の場合は本番として扱い、不明・不正な環境名は設定エラーとして起動を拒否する。本番では SSO必須・HTTPS公開URL・明示テナントID・`rock_app` 接続・強固な秘密（DB/カーソル/暗号化/OIDC/SAML/SCIM）・開発用/試作用/RLS回避設定の1つ以上の残存拒否・試験用IdPの結合試験環境（`ROCK_ENV=test` 明示）限定を検証。起動時には実行用DBロールが SUPERUSER / BYPASSRLS / CREATEROLE / 表所有者およびその一員でないことと `row_security=on` を確認し、不備があればポートを開く前に終了。仮ログイン（`ROCK_AUTH_MODE=dev`）は `development` / `test` かつ有効な合成データ専用宣言とループバック限定ホスト/URLの両方がある場合のみ許可 |
@@ -70,6 +70,12 @@ Rock を「1顧客1環境」の独立クラウド環境で限定パイロット�
 | `ROCK_S3_ACCESS_KEY_ID` / `ROCK_S3_SECRET_ACCESS_KEY` / `ROCK_S3_FORCE_PATH_STYLE` | 任意。S3 認証情報と path-style 指定（`1`/`true`/`yes`）。未指定時は AWS SDK 標準認証チェーンを利用 |
 | `ROCK_ATTACHMENT_LOCAL_DIR` | 非本番環境専用（本番では拒否）。開発・テスト用のローカル添付保存先ディレクトリ |
 | `ROCK_SCIM_TOKENS` など | SCIM を使う場合のみ。必要最小限のトークンとロールを設定 |
+| `ROCK_PUBLIC_API_ENABLED` | 任意（`true`/`false`）。業務 Public API v1（`/api/v1/*`）の環境スイッチ（MCP ゲートから独立）。`false` は全環境で拒否。`synthetic-only` は未設定でも許可。`real` モードは `true` かつテナント別 `rock.egress_channel_policy`（`channel='public_api'`、有効・未期限切れ）が必須。環境単位の緊急停止が常に優先 |
+| `ROCK_WEBHOOK_EGRESS_ENABLED` | 任意（`true`/`false`）。Webhook 配信ワーカーの環境スイッチ。`false` は全環境で配信停止（配送行は `pending` 維持）。`synthetic-only` は未設定でも許可。`real` モードはテナント別 `rock.egress_channel_policy`（`channel='webhook'`、有効・未期限切れ）が必須。緊急停止が常に優先 |
+| `ROCK_EXTERNAL_SYNC_ENABLED` | 任意（`true`/`false`）。Google / Microsoft 365 同期・送信の環境スイッチ。`false` は全環境で拒否。`real` モードはテナント別 `rock.egress_channel_policy`（`channel='external_sync'`、有効・未期限切れ）が必須。送信前は fail-closed 事前監査を実施。緊急停止が常に優先 |
+| `ROCK_EXTERNAL_SYNC_ALLOW_IN_SYNTHETIC` | 任意・既定 `false`。`synthetic-only` 環境で実メール／カレンダー API へ接続する明示オプトイン（未設定時はテスト用アダプター以外を `403` で遮断し、実メール誤取込を防止） |
+
+- **チャネル別外部送信ポリシー管理 API（管理者専用・Step 0）**：`GET /api/admin/egress-policies` で一覧確認、`PUT /api/admin/egress-policies/:channel`（`:channel` は `public_api` / `webhook` / `external_sync` / `surf`）で有効化・`allowedHosts`・`allowedFields`・`ownerUserId`・`purpose`・`expiresAt` を登録・更新（監査 `egress_policy.upsert`）。緊急停止（`POST /api/ai-gateway/emergency-stop`）中は全チャネルの承認ポリシーより停止が優先され、再開（`emergency-resume`）後に有効・未期限切れポリシーが復帰する。
 
 - **ADR-0006 環境ゲート（Issue #1/#2、2026-12-24実装）**：環境は `ROCK_DATA_MODE` と合成データ専用宣言（承認者・用途・有効期限）で判定します。宣言が未設定・不正・期限切れの環境は実データ環境として扱い、`ROCK_EXTERNAL_AI_ENABLED` と `ROCK_MCP_ENABLED` は既定OFFです。AIアシスタントのモデル呼び出しは初回だけでなく各ループの直前にRockのゲートを確認し、外部AI送信が無効（WebUI設定または環境既定値OFF）・緊急停止中・実データ環境ではLiteLLM経由を含めて送信しません。外部AI送信は管理者がWebUIのAIゲートウェイ画面から有効/無効を切り替えられます（合成データ専用宣言が有効で緊急停止中でない環境でのみ有効化可能）。MCPは有効な合成データ専用宣言と `ROCK_MCP_ENABLED=true` の両方が揃い、緊急停止中でないときだけトークン発行と `/api/mcp` を許可します。
 - **緊急停止・状態確認（管理者専用）**：`GET /api/ai-gateway/policy` で環境の判定・スイッチ・停止状態を確認できます。`POST /api/ai-gateway/emergency-stop` はRockのDB（`rock.ai_environment_control`）に環境単位の停止を即時記録し、次のモデル呼び出しとMCP応答を拒否します。`POST /api/ai-gateway/emergency-resume` で再開します。停止・再開は同じトランザクションで監査ログ（`ai_policy.emergency_stop` / `ai_policy.emergency_resume`）に記録され、LiteLLMやプロバイダーのキー削除APIの成否には依存しません。緊急停止は全テナントに適用されます。

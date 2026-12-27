@@ -10,7 +10,7 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import type { Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
 import type { AppEnv } from '../env.ts';
-import { type Ctx, HttpError, VISIBLE_DEALS, WRITABLE_DEAL_PREDICATE } from '../access.ts';
+import { type Ctx, HttpError, VISIBLE_DEALS, WRITABLE_DEAL_PREDICATE, ownerVisiblePredicate } from '../access.ts';
 import { recordAudit } from '../audit.ts';
 import { assertAllowed } from '../authz.ts';
 import { logServerError, newErrorId } from '../error-response.ts';
@@ -195,7 +195,7 @@ async function assertParentAccess(q: Q, ctx: Ctx, objectType: AttachmentObjectTy
   if (objectType === 'account') {
     assertAllowed(ctx, 'Account', op);
     const r = await q(
-      'select id, (owner_id in (select user_id from rock.visible_users($1, $2))) as can_edit from rock.account where id = $3 and tenant_id = $1 and archived_at is null',
+      `select id, (${ownerVisiblePredicate('owner_id', '$1', '$2')}) as can_edit from rock.account where id = $3 and tenant_id = $1 and archived_at is null`,
       [ctx.tenantId, ctx.userId, objectId],
     );
     if (!r.rows[0]) throw new HttpError(404, PARENT_NOT_FOUND);
@@ -205,7 +205,7 @@ async function assertParentAccess(q: Q, ctx: Ctx, objectType: AttachmentObjectTy
   if (objectType === 'contact') {
     assertAllowed(ctx, 'Contact', op);
     const r = await q(
-      'select id from rock.contact where id = $3 and tenant_id = $1 and archived_at is null and owner_id in (select user_id from rock.visible_users($1, $2))',
+      `select id from rock.contact where id = $3 and tenant_id = $1 and archived_at is null and ${ownerVisiblePredicate('owner_id', '$1', '$2')}`,
       [ctx.tenantId, ctx.userId, objectId],
     );
     if (!r.rows[0]) throw new HttpError(404, PARENT_NOT_FOUND);

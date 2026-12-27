@@ -19,6 +19,15 @@ import { only } from '../validation.ts';
 import * as uc from '../usecases.ts';
 import { listTasks } from './tasks.ts';
 import { loadAssistantRuntime, type AssistantRuntime } from './ai-gateway.ts';
+import {
+  enforceGovernedAiPreflight,
+  expandAllowedFieldsForProjection,
+  getQaAssistantFieldPolicy,
+  projectForAiPurpose,
+  recordGovernedAiUsage,
+  runDlpScrub,
+  type QaAssistantFieldPolicy,
+} from './ai-governance.ts';
 import { evaluateExternalAiGate } from '../data-policy.ts';
 import { safeRequest, UnsafeProviderHostError, ResponseTooLargeError, RedirectNotAllowedError } from '../ai-safe-http.ts';
 
@@ -118,9 +127,14 @@ function optionalLimit(args: Record<string, unknown>, fallback = 10): number {
 
 const DEAL_STAGES = ['contact', 'discovery', 'proposal', 'negotiation', 'won', 'lost'] as const;
 
+function projectToolRecord(record: Record<string, unknown>, fieldPolicy: QaAssistantFieldPolicy): Record<string, unknown> {
+  if (!fieldPolicy.policyActive) return record;
+  return projectForAiPurpose(record, expandAllowedFieldsForProjection(fieldPolicy.allowedFields, fieldPolicy.allowFreeText));
+}
+
 type ToolOutput = { result: Record<string, unknown>; target: Omit<DisclosureToolTarget, 'tool' | 'status' | 'truncated'> };
 
-async function toolGetPipelineOverview(db: Db, ctx: Ctx, rawArgs: unknown): Promise<ToolOutput> {
+async function toolGetPipelineOverview(db: Db, ctx: Ctx, rawArgs: unknown, fieldPolicy: QaAssistantFieldPolicy): Promise<ToolOutput> {
   const args = objectArgs(rawArgs); allowArgs(args, []);
   const data = await uc.overview(db, ctx);
   const attention = data.attention.slice(0, 10);
@@ -128,18 +142,24 @@ async function toolGetPipelineOverview(db: Db, ctx: Ctx, rawArgs: unknown): Prom
   const ids = collectUniqueUuids([...attention.map((d: any) => d.id), ...moves.map((m: any) => m.deal_id)]);
   const aggregateCount = Number(data.kpi?.open_count ?? 0);
   const returnedCount = attention.length + moves.length + data.stages.length;
+  const stages = data.stages
+    .map((s) => projectToolRecord({ stage: s.stage, count: s.count, amount: Number(s.amount), stalledCount: s.stalled_count, stalledAmount: Number(s.stalled_amount) }, fieldPolicy))
+    .filter((item) => !fieldPolicy.policyActive || Object.keys(item).length > 0);
+  const projectedMoves = moves
+    .map((m) => projectToolRecord({ kind: m.kind, dealId: m.deal_id, deal: m.name, account: m.account_name, owner: m.owner_name, oldValue: truncateText(m.old_value, 120), newValue: truncateText(m.new_value, 120), createdAt: m.created_at }, fieldPolicy))
+    .filter((item) => !fieldPolicy.policyActive || Object.keys(item).length > 0);
   return {
     result: {
-      kpi: data.kpi,
-      stages: data.stages.map((s) => ({ stage: s.stage, count: s.count, amount: Number(s.amount), stalledCount: s.stalled_count, stalledAmount: Number(s.stalled_amount) })),
-      attention: attention.map((d) => compactDeal(d as Record<string, any>)),
-      moves: moves.map((m) => ({ kind: m.kind, dealId: m.deal_id, deal: m.name, account: m.account_name, owner: m.owner_name, oldValue: truncateText(m.old_value, 120), newValue: truncateText(m.new_value, 120), createdAt: m.created_at })),
+      kpi: projectToolRecord((data.kpi ?? {}) as Record<string, unknown>, fieldPolicy),
+      stages,
+      attention: attention.map((d) => projectToolRecord(compactDeal(d as Record<string, any>), fieldPolicy)),
+      moves: projectedMoves,
     },
     target: { kind: 'pipeline_overview', objectType: 'deal', ids, count: aggregateCount, aggregateCount, returnedCount, attentionCount: attention.length, movesCount: moves.length, stageCount: data.stages.length, filterKinds: [] },
   };
 }
 
-async function toolSearchDeals(db: Db, ctx: Ctx, rawArgs: unknown): Promise<ToolOutput> {
+async function toolSearchDeals(db: Db, ctx: Ctx, rawArgs: unknown, fieldPolicy: QaAssistantFieldPolicy): Promise<ToolOutput> {
   const args = objectArgs(rawArgs); allowArgs(args, ['query', 'stage', 'owner', 'onlyAttention', 'limit']);
   const query = optionalString(args, 'query', 100)?.toLowerCase();
   const stage = optionalEnum(args, 'stage', DEAL_STAGES);
@@ -163,30 +183,54 @@ async function toolSearchDeals(db: Db, ctx: Ctx, rawArgs: unknown): Promise<Tool
   const selected = filtered.slice(0, limit);
   const ids = collectUniqueUuids(selected.map((d: any) => d.id));
   return {
-    result: { total: filtered.length, limit, notes: ['検索対象は進行中の商談と、直近90日以内にステージが変更された商談です。それより前に終了した商談は含まれません。'], deals: selected.map((d: any) => compactDeal(d)) },
+    result: {
+      total: filtered.length,
+      limit,
+      notes: ['検索対象は進行中の商談と、直近90日以内にステージが変更された商談です。それより前に終了した商談は含まれません。'],
+      deals: selected.map((d: any) => projectToolRecord(compactDeal(d), fieldPolicy)),
+    },
     target: { kind: 'deal_list', objectType: 'deal', ids, count: selected.length, total: filtered.length, limit, filterKinds },
   };
 }
 
-async function toolGetDealDetails(db: Db, ctx: Ctx, rawArgs: unknown): Promise<ToolOutput> {
+async function toolGetDealDetails(db: Db, ctx: Ctx, rawArgs: unknown, fieldPolicy: QaAssistantFieldPolicy): Promise<ToolOutput> {
   const args = objectArgs(rawArgs); allowArgs(args, ['dealId']);
   const dealId = typeof args.dealId === 'string' ? args.dealId.trim() : '';
   if (!dealId) invalidToolInput('dealId を指定してください。');
   const deal = await uc.getDeal(db, ctx, uc.dealId(dealId)) as Record<string, any> & { events?: any[] };
-  const recentEvents = Array.isArray(deal.events) ? deal.events.slice(0, 10) : [];
+  const recentEvents = Array.isArray(deal.events)
+    ? deal.events.filter((e: any) => e?.kind !== 'management_note').slice(0, 10)
+    : [];
+  const projectedEvents = (await Promise.all(recentEvents.map(async (e: any) => {
+    const ev: Record<string, unknown> = {
+      kind: e.kind,
+      actor: e.actor,
+      createdAt: e.created_at,
+      oldValue: truncateText(e.old_value, 120),
+      newValue: truncateText(e.new_value, 120),
+    };
+    // P1-1: management_note events are filtered out above; activity body is excluded by default and allowed only under policy + DLP.
+    if (fieldPolicy.allowActivityBody && typeof e.body === 'string' && e.body) {
+      const scrubbed = await runDlpScrub(truncateText(e.body, 500), { requirePresidio: fieldPolicy.requirePresidio });
+      ev.body = scrubbed.text;
+    }
+    return projectToolRecord(ev, fieldPolicy);
+  }))).filter((item) => !fieldPolicy.policyActive || Object.keys(item).length > 0);
   const out: Record<string, unknown> = {
-    deal: compactDeal(deal as Record<string, any>),
-    recentEvents: recentEvents.map((e: any) => ({ kind: e.kind, body: truncateText(e.body, 500), actor: e.actor, createdAt: e.created_at, oldValue: truncateText(e.old_value, 120), newValue: truncateText(e.new_value, 120) })),
+    deal: projectToolRecord(compactDeal(deal as Record<string, any>), fieldPolicy),
+    recentEvents: projectedEvents,
   };
-  if (typeof deal.lost_reason === 'string' && deal.lost_reason) out.lostReason = truncateText(deal.lost_reason, 500);
-  if (typeof deal.management_note === 'string' && deal.management_note) out.managementNote = truncateText(deal.management_note, 1_000);
+  if (fieldPolicy.allowLostReason && typeof deal.lost_reason === 'string' && deal.lost_reason) {
+    const scrubbed = await runDlpScrub(truncateText(deal.lost_reason, 500), { requirePresidio: fieldPolicy.requirePresidio });
+    out.lostReason = scrubbed.text;
+  }
   return {
     result: out,
     target: { kind: 'deal', objectType: 'deal', ids: collectUniqueUuids([deal.id], 1), count: 1, eventCount: recentEvents.length, filterKinds: [] },
   };
 }
 
-async function toolListTasks(db: Db, ctx: Ctx, rawArgs: unknown): Promise<ToolOutput> {
+async function toolListTasks(db: Db, ctx: Ctx, rawArgs: unknown, fieldPolicy: QaAssistantFieldPolicy): Promise<ToolOutput> {
   const args = objectArgs(rawArgs); allowArgs(args, ['status', 'due', 'query', 'limit']);
   const status = optionalEnum(args, 'status', ['open', 'done'] as const);
   const due = optionalEnum(args, 'due', ['overdue', 'today', 'upcoming'] as const);
@@ -201,16 +245,21 @@ async function toolListTasks(db: Db, ctx: Ctx, rawArgs: unknown): Promise<ToolOu
   const rows = await listTasks(db, ctx, params);
   const selected = rows.slice(0, limit);
   const ids = collectUniqueUuids(selected.map((r: any) => r.id));
+  const tasks = await Promise.all(selected.map(async (r: any) => {
+    const item: Record<string, unknown> = { id: r.id, title: r.title, kind: r.kind, status: r.status, priority: r.priority, dueDate: r.due_date, assignee: r.assignee_name, deal: r.deal_name, account: r.account_name };
+    if (fieldPolicy.allowActivityBody && typeof r.notes === 'string' && r.notes) {
+      const scrubbed = await runDlpScrub(truncateText(r.notes, 300), { requirePresidio: fieldPolicy.requirePresidio });
+      item.notes = scrubbed.text;
+    }
+    return projectToolRecord(item, fieldPolicy);
+  }));
   return {
-    result: {
-      total: rows.length, limit,
-      tasks: selected.map((r: any) => ({ id: r.id, title: r.title, kind: r.kind, status: r.status, priority: r.priority, dueDate: r.due_date, assignee: r.assignee_name, deal: r.deal_name, account: r.account_name, notes: truncateText(r.notes, 300) })),
-    },
+    result: { total: rows.length, limit, tasks },
     target: { kind: 'task_list', objectType: 'task', ids, count: selected.length, total: rows.length, limit, filterKinds },
   };
 }
 
-async function toolSearchAccounts(db: Db, ctx: Ctx, rawArgs: unknown): Promise<ToolOutput> {
+async function toolSearchAccounts(db: Db, ctx: Ctx, rawArgs: unknown, fieldPolicy: QaAssistantFieldPolicy): Promise<ToolOutput> {
   const args = objectArgs(rawArgs); allowArgs(args, ['query', 'limit']);
   const query = optionalString(args, 'query', 100)?.toLowerCase();
   const limit = optionalLimit(args, 10);
@@ -223,13 +272,13 @@ async function toolSearchAccounts(db: Db, ctx: Ctx, rawArgs: unknown): Promise<T
   return {
     result: {
       total: filtered.length, limit,
-      accounts: selected.map((a: any) => ({ id: a.id, name: a.name, industry: a.industry, owner: a.owner_name, openCount: a.open_count, openAmount: Number(a.open_amount), stalledCount: a.stalled_count, stalledAmount: Number(a.stalled_amount ?? 0) })),
+      accounts: selected.map((a: any) => projectToolRecord({ id: a.id, name: a.name, industry: a.industry, owner: a.owner_name, openCount: a.open_count, openAmount: Number(a.open_amount), stalledCount: a.stalled_count, stalledAmount: Number(a.stalled_amount ?? 0) }, fieldPolicy)),
     },
     target: { kind: 'account_list', objectType: 'account', ids, count: selected.length, total: filtered.length, limit, filterKinds },
   };
 }
 
-const TOOL_HANDLERS: Record<string, { label: string; run: (db: Db, ctx: Ctx, args: unknown) => Promise<ToolOutput> }> = {
+const TOOL_HANDLERS: Record<string, { label: string; run: (db: Db, ctx: Ctx, args: unknown, fieldPolicy: QaAssistantFieldPolicy) => Promise<ToolOutput> }> = {
   get_pipeline_overview: { label: 'パイプライン概要', run: toolGetPipelineOverview },
   search_deals: { label: '商談検索', run: toolSearchDeals },
   get_deal_details: { label: '商談詳細', run: toolGetDealDetails },
@@ -346,6 +395,120 @@ function buildAiDestination(runtime: AssistantRuntime, targetUrl: string, apiSty
   };
 }
 
+const UUID_LIKE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ISO_TS_LIKE_RE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?$/;
+
+async function scrubJsonStrings(value: unknown, requirePresidio: boolean): Promise<unknown> {
+  if (typeof value === 'string') {
+    if (!value || UUID_LIKE_RE.test(value) || ISO_TS_LIKE_RE.test(value)) return value;
+    return (await runDlpScrub(value, { requirePresidio })).text;
+  }
+  if (Array.isArray(value)) {
+    return Promise.all(value.map((item) => scrubJsonStrings(item, requirePresidio)));
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (k === 'management_note' || k === 'managementNote' || k === 'local_only' || k === 'localOnly') continue;
+      out[k] = await scrubJsonStrings(v, requirePresidio);
+    }
+    return out;
+  }
+  return value;
+}
+
+const TOOL_OBJECT_CONTAINERS = ['deal', 'kpi'] as const;
+const TOOL_ARRAY_CONTAINERS = ['deals', 'recentEvents', 'tasks', 'accounts', 'stages', 'attention', 'moves'] as const;
+
+function applyAllowlistToToolPayload(parsed: unknown, effectiveAllowedFields: readonly string[]): unknown {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return parsed;
+  const src = parsed as Record<string, unknown>;
+  const out: Record<string, unknown> = { ...src };
+  const allowSet = new Set(effectiveAllowedFields);
+  for (const key of TOOL_OBJECT_CONTAINERS) {
+    const val = out[key];
+    if (val && typeof val === 'object' && !Array.isArray(val)) {
+      out[key] = projectForAiPurpose(val as Record<string, unknown>, effectiveAllowedFields);
+    }
+  }
+  for (const key of TOOL_ARRAY_CONTAINERS) {
+    const val = out[key];
+    if (Array.isArray(val)) {
+      out[key] = val.map((item) => (
+        item && typeof item === 'object' && !Array.isArray(item)
+          ? projectForAiPurpose(item as Record<string, unknown>, effectiveAllowedFields)
+          : item
+      ));
+    }
+  }
+  if ('lostReason' in out && !allowSet.has('lostReason') && !allowSet.has('lost_reason')) {
+    delete out.lostReason;
+  }
+  return out;
+}
+
+async function scrubToolOutputContent(
+  raw: string,
+  requirePresidio: boolean,
+  effectiveAllowedFields: readonly string[] | null,
+): Promise<string> {
+  try {
+    const parsed = JSON.parse(raw);
+    const projected = effectiveAllowedFields !== null
+      ? applyAllowlistToToolPayload(parsed, effectiveAllowedFields)
+      : parsed;
+    return JSON.stringify(await scrubJsonStrings(projected, requirePresidio));
+  } catch {
+    return (await runDlpScrub(raw, { requirePresidio })).text;
+  }
+}
+
+const UUID_GLOBAL_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+
+async function scrubUserTextPreservingUuids(input: string, requirePresidio: boolean): Promise<string> {
+  const saved: string[] = [];
+  const placeholderText = input.replace(UUID_GLOBAL_RE, (m) => {
+    const idx = saved.length;
+    saved.push(m);
+    return `__ROCK_UUID_${idx}__`;
+  });
+  const scrubbed = (await runDlpScrub(placeholderText, { requirePresidio })).text;
+  return scrubbed.replace(/__ROCK_UUID_(\d+)__/g, (_m, i) => saved[Number(i)] ?? _m);
+}
+
+async function scrubOutboundPayload(
+  payload: Record<string, unknown>,
+  requirePresidio: boolean,
+  effectiveAllowedFields: readonly string[] | null,
+): Promise<Record<string, unknown>> {
+  const out: Record<string, unknown> = { ...payload };
+  if (Array.isArray(payload.messages)) {
+    out.messages = await Promise.all(payload.messages.map(async (m: any) => {
+      if (!m || typeof m !== 'object') return m;
+      if (m.role === 'user' && typeof m.content === 'string') {
+        return { ...m, content: await scrubUserTextPreservingUuids(m.content, requirePresidio) };
+      }
+      if (m.role === 'tool' && typeof m.content === 'string') {
+        return { ...m, content: await scrubToolOutputContent(m.content, requirePresidio, effectiveAllowedFields) };
+      }
+      return m;
+    }));
+  }
+  if (Array.isArray(payload.input)) {
+    out.input = await Promise.all(payload.input.map(async (item: any) => {
+      if (!item || typeof item !== 'object') return item;
+      if (item.role === 'user' && typeof item.content === 'string') {
+        return { ...item, content: await scrubUserTextPreservingUuids(item.content, requirePresidio) };
+      }
+      if (item.type === 'function_call_output' && typeof item.output === 'string') {
+        return { ...item, output: await scrubToolOutputContent(item.output, requirePresidio, effectiveAllowedFields) };
+      }
+      return item;
+    }));
+  }
+  return out;
+}
+
 async function dispatchModelRequest(params: {
   db: Db;
   ctx: Ctx;
@@ -362,6 +525,12 @@ async function dispatchModelRequest(params: {
   dispatchState: DispatchState;
   signal?: AbortSignal;
 }): Promise<Record<string, any>> {
+  const estimatedPromptTokens = Math.max(1, Math.ceil(JSON.stringify(params.payload).length / 4));
+  const preflight = await enforceGovernedAiPreflight(params.db, params.ctx, {
+    purpose: 'qa_assistant',
+    targetUrl: params.targetUrl,
+    estimatedTokens: estimatedPromptTokens,
+  });
   const destination = buildAiDestination(params.runtime, params.targetUrl, params.apiStyle);
   await recordPreDisclosureAudit(params.db, params.ctx, {
     action: 'ai_assistant.outbound_dispatch',
@@ -371,14 +540,31 @@ async function dispatchModelRequest(params: {
     target: params.target,
     purpose: params.purpose,
     destination,
-    extra: { phase: 'pre_send', requestId: params.requestId, callIndex: params.callIndex },
+    extra: { phase: 'pre_send', requestId: params.requestId, callIndex: params.callIndex, routeKey: preflight.routeKey },
     failureMessage: AUDIT_WRITE_FAILED_MESSAGES.aiAssistant,
     logContext: 'ai_assistant.pre_send_audit',
   });
   params.dispatchState.auditCommittedCount += 1;
+  const effectiveAllowedFields = preflight.policyEnforced
+    ? expandAllowedFieldsForProjection(preflight.allowedFields ?? [], preflight.allowFreeText)
+    : null;
+  const scrubbedPayload = await scrubOutboundPayload(params.payload, preflight.requirePresidio, effectiveAllowedFields);
   if (params.signal?.aborted) throw clientAborted();
   params.dispatchState.dispatchAttemptCount += 1;
-  return gatewayRequest(params.runtime, params.targetUrl, params.payload, params.opencodeSession, params.timeoutMs, params.signal);
+  const data = await gatewayRequest(params.runtime, params.targetUrl, scrubbedPayload, params.opencodeSession, params.timeoutMs, params.signal);
+  const u = data.usage && typeof data.usage === 'object' ? data.usage : {};
+  const promptTokens = num(u.input_tokens ?? u.prompt_tokens) || estimatedPromptTokens;
+  const completionTokens = num(u.output_tokens ?? u.completion_tokens);
+  await recordGovernedAiUsage(params.db, params.ctx, {
+    purpose: 'qa_assistant',
+    routeKey: preflight.routeKey,
+    model: typeof data.model === 'string' && data.model.trim() ? data.model.trim() : params.runtime.model,
+    promptTokens,
+    completionTokens,
+  }).catch((e) => {
+    logServerError(newErrorId(), 'ai_assistant.usage_ledger', e);
+  });
+  return data;
 }
 
 const num = (v: unknown): number => { const n = typeof v === 'number' ? v : Number(v); return Number.isFinite(n) && n >= 0 ? n : 0; };
@@ -416,7 +602,7 @@ async function executeToolCall(db: Db, ctx: Ctx, name: string, rawArgs: string, 
       let parsedArgs: unknown;
       try { parsedArgs = JSON.parse(rawArgs || '{}'); } catch { invalidToolInput('引数のJSON形式が正しくありません。'); }
       parsedArgs = objectArgs(parsedArgs);
-      const output = await handler.run(db, ctx, parsedArgs);
+      const output = await handler.run(db, ctx, parsedArgs, await getQaAssistantFieldPolicy(db, ctx.tenantId));
       result = output.result;
       baseTarget = output.target;
     } catch (e) { status = 'error'; result = { error: safeToolError(e) }; }

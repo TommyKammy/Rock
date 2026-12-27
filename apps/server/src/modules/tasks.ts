@@ -1,7 +1,7 @@
 import type { Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
 import type { AppEnv } from '../env.ts';
-import { type Ctx, HttpError, assertAssignable } from '../access.ts';
+import { type Ctx, HttpError, assertAssignable, dealReadablePredicate, dealSharedReadPredicate, dealSharedWritePredicate, dealWritablePredicate, ownerVisiblePredicate } from '../access.ts';
 import { assertAllowed, validatePatch } from '../authz.ts';
 import { emitEvent, readWithDeniedAudit, recordAudit, writeWithDeniedAudit } from '../audit.ts';
 import { day, isUuid, oneOf, only, optionalDay, optionalUuid, text, uuid } from '../validation.ts';
@@ -19,24 +19,61 @@ const DUE_FILTERS = ['overdue', 'today', 'upcoming'] as const;
 const TASK_NOT_FOUND = 'タスクが見つかりません。';
 const TASK_STALE = 'ほかの人が先に更新しました。最新の内容を読み直してください。';
 
-/** Layer 2: exactly the tasks this caller may see. $1 = tenant, $2 = caller. */
+/** Layer 2: tasks this caller may read. Shared deal members may read tasks linked to a shared deal. $1 = tenant, $2 = caller. */
 export const VISIBLE_TASK = `t.tenant_id = $1 and t.archived_at is null
-  and t.assignee_id in (select user_id from rock.visible_users($1, $2))
-  and (t.deal_id is null or exists (
-    select 1 from rock.deal vd where vd.id = t.deal_id and vd.tenant_id = $1 and vd.archived_at is null
-      and vd.owner_id in (select user_id from rock.visible_users($1, $2))))
-  and (t.contact_id is null or exists (
-    select 1 from rock.contact vc where vc.id = t.contact_id and vc.tenant_id = $1 and vc.archived_at is null
-      and vc.owner_id in (select user_id from rock.visible_users($1, $2))))
-  and (t.lead_id is null or exists (
-    select 1 from rock.lead vl where vl.id = t.lead_id and vl.tenant_id = $1 and vl.archived_at is null
-      and vl.owner_id in (select user_id from rock.visible_users($1, $2))))
-  and (t.account_id is null or exists (
-    select 1 from rock.account va where va.id = t.account_id and va.tenant_id = $1 and va.archived_at is null))`;
+  and (
+    (${ownerVisiblePredicate('t.assignee_id', '$1', '$2')}
+      and (t.deal_id is null or exists (
+        select 1 from rock.deal vd where vd.id = t.deal_id and vd.tenant_id = $1 and vd.archived_at is null
+          and ${dealReadablePredicate('vd', '$1', '$2')}))
+      and (t.contact_id is null or exists (
+        select 1 from rock.contact vc where vc.id = t.contact_id and vc.tenant_id = $1 and vc.archived_at is null
+          and ${ownerVisiblePredicate('vc.owner_id', '$1', '$2')}))
+      and (t.lead_id is null or exists (
+        select 1 from rock.lead vl where vl.id = t.lead_id and vl.tenant_id = $1 and vl.archived_at is null
+          and ${ownerVisiblePredicate('vl.owner_id', '$1', '$2')}))
+      and (t.account_id is null or exists (
+        select 1 from rock.account va where va.id = t.account_id and va.tenant_id = $1 and va.archived_at is null)))
+    or (t.deal_id is not null and not (${ownerVisiblePredicate('t.assignee_id', '$1', '$2')}) and exists (
+      select 1 from rock.deal sd where sd.id = t.deal_id and sd.tenant_id = $1 and sd.archived_at is null
+        and ${dealSharedReadPredicate('sd', '$1', '$2')})
+      and (t.account_id is null or exists (
+        select 1 from rock.account sa where sa.id = t.account_id and sa.tenant_id = $1 and sa.archived_at is null))
+      and (t.contact_id is null or exists (
+        select 1 from rock.contact sc where sc.id = t.contact_id and sc.tenant_id = $1 and sc.archived_at is null))
+      and (t.lead_id is null or exists (
+        select 1 from rock.lead sl where sl.id = t.lead_id and sl.tenant_id = $1 and sl.archived_at is null)))
+  )`;
+
+/** Layer 2 for writes: assignee hierarchy-visible (with readable links) OR write-shared on the linked deal. */
+const WRITABLE_TASK = `t.tenant_id = $1 and t.archived_at is null
+  and (
+    (${ownerVisiblePredicate('t.assignee_id', '$1', '$2')}
+      and (t.deal_id is null or exists (
+        select 1 from rock.deal vd where vd.id = t.deal_id and vd.tenant_id = $1 and vd.archived_at is null
+          and ${dealReadablePredicate('vd', '$1', '$2')}))
+      and (t.contact_id is null or exists (
+        select 1 from rock.contact vc where vc.id = t.contact_id and vc.tenant_id = $1 and vc.archived_at is null
+          and ${ownerVisiblePredicate('vc.owner_id', '$1', '$2')}))
+      and (t.lead_id is null or exists (
+        select 1 from rock.lead vl where vl.id = t.lead_id and vl.tenant_id = $1 and vl.archived_at is null
+          and ${ownerVisiblePredicate('vl.owner_id', '$1', '$2')}))
+      and (t.account_id is null or exists (
+        select 1 from rock.account va where va.id = t.account_id and va.tenant_id = $1 and va.archived_at is null)))
+    or (t.deal_id is not null and not (${ownerVisiblePredicate('t.assignee_id', '$1', '$2')}) and exists (
+      select 1 from rock.deal sd where sd.id = t.deal_id and sd.tenant_id = $1 and sd.archived_at is null
+        and ${dealSharedWritePredicate('sd', '$1', '$2')})
+      and (t.account_id is null or exists (
+        select 1 from rock.account sa where sa.id = t.account_id and sa.tenant_id = $1 and sa.archived_at is null))
+      and (t.contact_id is null or exists (
+        select 1 from rock.contact sc where sc.id = t.contact_id and sc.tenant_id = $1 and sc.archived_at is null))
+      and (t.lead_id is null or exists (
+        select 1 from rock.lead sl where sl.id = t.lead_id and sl.tenant_id = $1 and sl.archived_at is null)))
+  )`;
 
 /** Layer 2 for archived tasks: the assignee must be visible to the caller. Linked records may be archived; restore checks them first. */
 const VISIBLE_ARCHIVED_TASK = `t.tenant_id = $1 and t.archived_at is not null
-  and t.assignee_id in (select user_id from rock.visible_users($1, $2))`;
+  and ${ownerVisiblePredicate('t.assignee_id', '$1', '$2')}`;
 
 // Names are joined only while the linked record is alive and visible to the caller; otherwise they come back null.
 const TASK_SELECT = `select t.id, t.title, t.kind, t.status, t.priority, t.due_date, t.notes,
@@ -49,12 +86,12 @@ const TASK_SELECT = `select t.id, t.title, t.kind, t.status, t.priority, t.due_d
   from rock.task t
   join rock.app_user au on au.id = t.assignee_id and au.tenant_id = t.tenant_id
   left join rock.deal d on d.id = t.deal_id and d.tenant_id = t.tenant_id and d.archived_at is null
-    and d.owner_id in (select user_id from rock.visible_users($1, $2))
+    and ${dealReadablePredicate('d', '$1', '$2')}
   left join rock.account a on a.id = t.account_id and a.tenant_id = t.tenant_id and a.archived_at is null
   left join rock.contact c on c.id = t.contact_id and c.tenant_id = t.tenant_id and c.archived_at is null
-    and c.owner_id in (select user_id from rock.visible_users($1, $2))
+    and ${ownerVisiblePredicate('c.owner_id', '$1', '$2')}
   left join rock.lead l on l.id = t.lead_id and l.tenant_id = t.tenant_id and l.archived_at is null
-    and l.owner_id in (select user_id from rock.visible_users($1, $2))`;
+    and ${ownerVisiblePredicate('l.owner_id', '$1', '$2')}`;
 
 const TASK_ORDER = `order by (t.status = 'open') desc, t.due_date asc nulls last, t.id`;
 
@@ -72,11 +109,15 @@ async function assertLinkVisibleToAssignee(q: Q, ctx: Ctx, assigneeId: string, k
   let ok: boolean;
   if (kind === 'account') {
     ok = Boolean((await q('select 1 from rock.account where id = $1 and tenant_id = $2 and archived_at is null', [id, ctx.tenantId])).rowCount);
+  } else if (kind === 'deal') {
+    ok = Boolean((await q(
+      `select 1 from rock.deal d where d.id = $1 and d.tenant_id = $2 and d.archived_at is null
+         and ${dealReadablePredicate('d', '$2', '$3')}`, [id, ctx.tenantId, assigneeId])).rowCount);
   } else {
-    const table = kind === 'deal' ? 'rock.deal' : kind === 'contact' ? 'rock.contact' : 'rock.lead';
+    const table = kind === 'contact' ? 'rock.contact' : 'rock.lead';
     ok = Boolean((await q(
       `select 1 from ${table} where id = $1 and tenant_id = $2 and archived_at is null
-         and owner_id in (select user_id from rock.visible_users($2, $3))`, [id, ctx.tenantId, assigneeId])).rowCount);
+         and ${ownerVisiblePredicate('owner_id', '$2', '$3')}`, [id, ctx.tenantId, assigneeId])).rowCount);
   }
   if (!ok) throw new HttpError(422, LINK_MESSAGES[kind]);
 }
@@ -109,10 +150,10 @@ async function readTask(q: Q, ctx: Ctx, id: string) {
   return taskDto(row);
 }
 
-/** Locks one visible task for writing. Invisible, archived and missing tasks give the same 404. */
+/** Locks one writable task for writing. Invisible, read-only shared, archived and missing tasks give the same 404. */
 async function lockVisibleTask(q: Q, ctx: Ctx, id: string) {
   if (!isUuid(id)) throw new HttpError(404, TASK_NOT_FOUND);
-  const row = (await q(`select t.* from rock.task t where ${VISIBLE_TASK} and t.id = $3 for update`, [ctx.tenantId, ctx.userId, id])).rows[0];
+  const row = (await q(`select t.* from rock.task t where ${WRITABLE_TASK} and t.id = $3 for update`, [ctx.tenantId, ctx.userId, id])).rows[0];
   if (!row) throw new HttpError(404, TASK_NOT_FOUND);
   return row;
 }
@@ -284,7 +325,7 @@ export const completeTask = (db: Db, ctx: Ctx, id: string, body: unknown) => wri
     // and reset the stall clock; completing an internal todo does not. The deal version is deliberately left alone.
     const deal = (await q(
       `select d.id from rock.deal d where d.id = $3 and d.tenant_id = $1 and d.archived_at is null
-         and d.owner_id in (select user_id from rock.visible_users($1, $2)) for update`, [ctx.tenantId, ctx.userId, cur.deal_id])).rows[0];
+         and ${dealWritablePredicate('d', '$1', '$2')} for update`, [ctx.tenantId, ctx.userId, cur.deal_id])).rows[0];
     if (deal) {
       await q('insert into rock.deal_event (tenant_id, deal_id, actor_id, kind, body) values ($1, $2, $3, $4, $5)',
         [ctx.tenantId, deal.id, ctx.userId, DEAL_EVENT_KIND[cur.kind] ?? 'task', `${cur.title} を完了`]);
@@ -324,7 +365,7 @@ export const restoreTask = (db: Db, ctx: Ctx, id: string, body: unknown) => writ
   if (!isUuid(id)) throw new HttpError(404, TASK_NOT_FOUND);
   const b = only(body, ['version']);
   const cur = (await q(
-    `select t.* from rock.task t where t.id = $3 and t.tenant_id = $1 and t.archived_at is not null and t.assignee_id in (select user_id from rock.visible_users($1, $2)) for update`,
+    `select t.* from rock.task t where t.id = $3 and t.tenant_id = $1 and t.archived_at is not null and ${ownerVisiblePredicate('t.assignee_id', '$1', '$2')} for update`,
     [ctx.tenantId, ctx.userId, id])).rows[0];
   if (!cur) throw new HttpError(404, TASK_NOT_FOUND);
   if (b.version !== cur.version) throw new HttpError(409, TASK_STALE);

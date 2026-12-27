@@ -8,7 +8,7 @@ import { type Db, runWithTenant } from '@rock/db';
 import type { AppEnv } from '../env.ts';
 import { type Ctx, HttpError } from '../access.ts';
 import { recordAudit, recordUnknownAuthAttempt } from '../audit.ts';
-import { evaluateMcpGate } from '../data-policy.ts';
+import { evaluatePublicApiGate } from '../data-policy.ts';
 import { readJson } from '../http.ts';
 import { sha256Hex } from '../request-auth.ts';
 import { createAccount, createDeal, dealId, getDeal, listAccounts, listDeals, updateDeal } from '../usecases.ts';
@@ -220,18 +220,22 @@ export function mountPublicApi(app: Hono<AppEnv>, db: Db): void {
   v1.get('/openapi.json', (c) => c.json(OPENAPI_DOC));
   v1.get('/docs', Scalar({ url: '/api/v1/openapi.json', theme: 'default' }));
 
-  // ADR-0006 runtime egress gate + scoped bearer authentication for all /api/v1/* CRM endpoints.
+  // Channel-separated egress gate (decoupled from AI/MCP) + scoped bearer auth for all /api/v1/* CRM endpoints.
   v1.use('*', async (c, next) => {
     if (c.req.path.endsWith('/openapi.json') || c.req.path.endsWith('/docs')) return next();
-    const gate = await evaluateMcpGate(db);
-    if (!gate.allowed) {
-      throw new HttpError(403, gate.message ?? '外部 API は現在無効です。', gate.reason ?? 'EXTERNAL_API_DISABLED');
+    const envGate = await evaluatePublicApiGate(db);
+    if (!envGate.allowed) {
+      throw new HttpError(403, envGate.message ?? '外部 API は現在無効です。', envGate.reason === 'emergency_stopped' ? 'EMERGENCY_STOPPED' : 'EXTERNAL_API_DISABLED');
     }
     const raw = bearerFrom(c);
     const tokenCtx = await resolveApiToken(db, raw);
     if (!tokenCtx) {
       recordUnknownAuthAttempt('mcp_bearer', c.req.method, c.req.path);
       throw new HttpError(401, '有効な API トークンが必要です。', 'UNAUTHORIZED');
+    }
+    const tenantGate = await evaluatePublicApiGate(db, tokenCtx.tenantId);
+    if (!tenantGate.allowed) {
+      throw new HttpError(403, tenantGate.message ?? 'このテナントの業務 Public API 連携は有効ではありません。', tenantGate.reason === 'emergency_stopped' ? 'EMERGENCY_STOPPED' : 'EXTERNAL_API_DISABLED');
     }
     const isRead = c.req.method === 'GET' || c.req.method === 'HEAD';
     const requiredScope = isRead ? 'api:read' : 'api:write';

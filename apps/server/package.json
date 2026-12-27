@@ -26,9 +26,14 @@
     "@pdfme/schemas": "^6.2.8",
     "@rock/db": "workspace:*",
     "@sinclair/typebox": "0.34.52",
+    "@slack/web-api": "^8.10.0",
     "decimal.js": "^10.6.0",
     "hono": "^5.0.4",
+    "nodemailer": "^7.0.13",
     "openid-client": "6.9.1",
     "pg-boss": "^12.43.0"
+  },
+  "devDependencies": {
+    "@types/nodemailer": "^8.0.2"
   }
 }

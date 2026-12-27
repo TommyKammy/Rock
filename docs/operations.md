@@ -59,6 +59,8 @@ Rock を「1顧客1環境」の独立クラウド環境で限定パイロット�
 | `ROCK_OIDC_*` または `ROCK_SAML_*` | いずれか一方以上。設定項目は [docs/identity.md](</Users/jp.infra/Dev/Rock/docs/identity.md>) を参照 |
 | `ROCK_HOST` / `PORT` | 例: `0.0.0.0` / `8790`。TLS終端プロキシの背後に置き、DBポートは公開しない |
 | `ROCK_JOB_RUNNER` | 任意・既定 `pg-boss`（MIT、`pgboss` スキーマを所有者移行で作成し、実行時は `rock_app` で `migrate: false` 接続）。`interval` を指定すると従来のインプロセス定期ポーリングへフォールバック |
+| `ROCK_SMTP_HOST` / `PORT` / `SECURE` / `USER` / `PASS` / `FROM` | 任意。外部メール通知（Nodemailer）。未設定時は `SMTP_NOT_CONFIGURED` で `skipped`（fail-closed） |
+| `ROCK_SLACK_BOT_TOKEN` / `ROCK_SLACK_WEBHOOK_URL` / `ROCK_NOTIFICATION_ALLOWED_HOSTS` | 任意。Slack 通知（`@slack/web-api` または `safeRequest` 検証済み Webhook）。未設定時は `SLACK_NOT_CONFIGURED` で `skipped` |
 | `ROCK_SCIM_TOKENS` など | SCIM を使う場合のみ。必要最小限のトークンとロールを設定 |
 
 - **ADR-0006 環境ゲート（Issue #1/#2、2026-12-24実装）**：環境は `ROCK_DATA_MODE` と合成データ専用宣言（承認者・用途・有効期限）で判定します。宣言が未設定・不正・期限切れの環境は実データ環境として扱い、`ROCK_EXTERNAL_AI_ENABLED` と `ROCK_MCP_ENABLED` は既定OFFです。AIアシスタントのモデル呼び出しは初回だけでなく各ループの直前にRockのゲートを確認し、外部AI送信が無効（WebUI設定または環境既定値OFF）・緊急停止中・実データ環境ではLiteLLM経由を含めて送信しません。外部AI送信は管理者がWebUIのAIゲートウェイ画面から有効/無効を切り替えられます（合成データ専用宣言が有効で緊急停止中でない環境でのみ有効化可能）。MCPは有効な合成データ専用宣言と `ROCK_MCP_ENABLED=true` の両方が揃い、緊急停止中でないときだけトークン発行と `/api/mcp` を許可します。
@@ -132,6 +134,7 @@ ROCK_RESTORE_FORCE=1 ./scripts/restore.sh .local/backups/rock_mvp-YYYYMMDDTHHMMS
 | AI アシスタント／プロバイダー推論 | `apps/server/src/modules/ai-assistant.ts` | `safeRequest` | 3xx即時破棄・拒否（502） | `ROCK_AI_ALLOWED_HOSTS`（非本番の明示loopbackのみ例外） |
 | OIDC IdP（Discovery / Token / JWKS） | `apps/server/src/modules/auth.ts`（`buildOidcSafeFetch`） | `safeRequest`（`openid-client` `customFetch`） | 3xx即時破棄・拒否 | 固定 `ROCK_OIDC_ISSUER` ホスト + `ROCK_OIDC_ALLOWED_HOSTS` |
 | 外部監視・アラート通知 | `apps/server/src/monitor.ts`（`monitor-cli.ts`） | `safeRequest`（全環境で非パブリックIP拒否） | 3xx即時破棄・拒否 | `ROCK_MONITOR_ALLOWED_HOSTS`（非本番の明示loopbackのみ例外） |
+| 外部通知 Webhook（Slack） | `apps/server/src/external-notifications.ts` | `safeRequest`（全環境で非パブリックIP拒否） | 3xx即時破棄・拒否 | `ROCK_NOTIFICATION_ALLOWED_HOSTS`（非本番の明示loopbackのみ例外） |
 | SAML IdP | `apps/server/src/modules/auth.ts` | ブラウザリダイレクトのみ（サーバー発外向きHTTPなし） | — | — |
 | Draflow ワークフロー実行 | `apps/server/src/draflow.ts` | インプロセス実行（SQLite台帳） | — | — |
 | PostgreSQL | `packages/db/src` | 運用設定のDB接続URL（`ROCK_APP_URL` / `ROCK_ADMIN_URL`） | — | — |

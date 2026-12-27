@@ -6,10 +6,11 @@ import { ROCK_JOB_SCHEMA, type RockJobQueue } from '@rock/db/pgboss-setup';
 import { PgBoss, type SendOptions } from 'pg-boss';
 import { logServerError, newErrorId } from './error-response.ts';
 import { deliverWebhookDeliveries } from './modules/webhooks.ts';
+import { deliverExternalNotifications } from './external-notifications.ts';
 import { dispatchOutbox } from './outbox.ts';
 
 export type NotificationJobHandler = (db: Db, limit: number) => Promise<unknown>;
-let notificationJobHandler: NotificationJobHandler = async () => ({ processed: 0 });
+let notificationJobHandler: NotificationJobHandler = (db, limit) => deliverExternalNotifications(db, { limit });
 
 /** Registers the external notification delivery handler invoked by rock.notification.send jobs (wired in Phase A4). */
 export function registerNotificationJobHandler(handler: NotificationJobHandler): void {

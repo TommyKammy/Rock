@@ -139,9 +139,15 @@ test('D6/WP1: legacy minutes assistant is default-off, returns fixed-code 410 be
     const suggestedAuditsBefore = (await one("select count(*)::int as n from rock.audit_event where action='deal.assistant_suggested'")).n;
 
     const suggestions = await call(USER.aoki, 'POST', '/deals/' + deal.id + '/assistant/suggestions', { text: marker });
-    assert.equal(suggestions.status, 410); assert.deepEqual(suggestions.body, { error: '旧議事録アシスタントは停止しています。', code: 'LEGACY_ASSISTANT_DISABLED' });
+    assert.equal(suggestions.status, 410);
+    assert.equal(suggestions.body.error, '旧議事録アシスタントは停止しています。');
+    assert.equal(suggestions.body.code, 'LEGACY_ASSISTANT_DISABLED');
+    assert.match(String(suggestions.body.errorId), /^err_[0-9a-f]{16}$/);
     const apply = await call(USER.aoki, 'POST', '/deals/' + deal.id + '/assistant/apply', { version: 999, text: marker, accept: ['stage'], fingerprint: 'a'.repeat(64) });
-    assert.equal(apply.status, 410); assert.deepEqual(apply.body, { error: '旧議事録アシスタントは停止しています。', code: 'LEGACY_ASSISTANT_DISABLED' });
+    assert.equal(apply.status, 410);
+    assert.equal(apply.body.error, '旧議事録アシスタントは停止しています。');
+    assert.equal(apply.body.code, 'LEGACY_ASSISTANT_DISABLED');
+    assert.match(String(apply.body.errorId), /^err_[0-9a-f]{16}$/);
     // Stop is checked before id validation, body parsing or body-size/extra-key validation.
     const badId = await call(USER.aoki, 'POST', '/deals/not-a-uuid/assistant/suggestions', { text: marker, extra: 1 });
     assert.equal(badId.status, 410); assert.equal(badId.body.code, 'LEGACY_ASSISTANT_DISABLED');
@@ -166,7 +172,10 @@ test('D6/WP1: legacy minutes assistant is default-off, returns fixed-code 410 be
 
     // W1: the global 1 MiB body limit runs before the route but now returns a fixed 413 code instead of a generic 500. It also writes no audit.
     const oversized = await call(USER.aoki, 'POST', '/deals/' + deal.id + '/assistant/suggestions', { text: 'x'.repeat(1024 * 1024) });
-    assert.equal(oversized.status, 413, JSON.stringify(oversized.body)); assert.deepEqual(oversized.body, { error: '送信データが大きすぎます。', code: 'PAYLOAD_TOO_LARGE' });
+    assert.equal(oversized.status, 413, JSON.stringify(oversized.body));
+    assert.equal(oversized.body.error, '送信データが大きすぎます。');
+    assert.equal(oversized.body.code, 'PAYLOAD_TOO_LARGE');
+    assert.match(String(oversized.body.errorId), /^err_[0-9a-f]{16}$/);
     assert.equal((await rows("select id from rock.audit_event where action='deal.assistant_blocked'")).length, blockedBefore + 5, 'oversized request is rejected before the legacy handler and writes no denial audit');
 
     // The isolated legacy tests (and a deliberately enabled old environment) still get the old behavior only with exact 'true'.

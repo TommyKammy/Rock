@@ -6,6 +6,7 @@ import { Hono } from 'hono';
 import { createApp } from './app.ts';
 import { validateRuntimeConfig } from './runtime-config.ts';
 import { startOutboxWorker } from './outbox.ts';
+import { jsonError } from './error-response.ts';
 
 // Fail before opening a listener or database pool when production still carries synthetic/dev settings.
 const configErrors = validateRuntimeConfig(process.env);
@@ -19,7 +20,7 @@ const web = fileURLToPath(new URL('../../web/dist', import.meta.url)); // built 
 const db: Db = openAppDb();
 const root = new Hono();
 root.route('/', createApp(db));
-root.all('/api/*', (c) => c.json({ error: '見つかりません。' }, 404)); // never answer an API path with the page
+root.all('/api/*', (c) => jsonError(c, 404, '見つかりません。', 'NOT_FOUND')); // never answer an API path with the page
 root.use('*', serveStatic({ root: web }));
 root.get('*', serveStatic({ root: web, path: 'index.html' }));
 const port = Number(process.env.PORT ?? 8790);

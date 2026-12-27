@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { inflateRawSync, inflateSync } from 'node:zlib';
-import type { Hono } from 'hono';
+import type { Context, Hono } from 'hono';
 import * as oidc from 'openid-client';
 import { SAML, ValidateInResponseTo, type CacheItem, type CacheProvider, type Profile } from '@node-saml/node-saml';
 import type { Db, Q } from '@rock/db';
@@ -12,6 +12,13 @@ import {
   publicUrl, readSessionToken, setSessionCookie, sha256Hex,
   type SessionRecord,
 } from '../request-auth.ts';
+import { jsonError, logServerError, newErrorId } from '../error-response.ts';
+
+function authError(c: Context<AppEnv>, status: number, error: string, code: string, cause?: unknown, context?: string): Response {
+  const errorId = newErrorId();
+  if (cause !== undefined || status >= 500) logServerError(errorId, context ?? `auth ${c.req.path}`, cause ?? new Error(code));
+  return jsonError(c, status, error, code, { errorId });
+}
 
 const OIDC_TX_TTL_MINUTES = 10;
 const SAML_TX_TTL_MINUTES = 10;
@@ -443,9 +450,9 @@ export function mountAuth(app: Hono<AppEnv>, db: Db): void {
     try {
       cfg = oidcConfig();
       client = await oidcClientConfig(cfg);
-    } catch {
+    } catch (err) {
       await auditAuthFailure(db, tenantId, 'auth.oidc.login_failed', 'failure', { provider: 'oidc', reason: 'configuration_or_discovery_error' });
-      return c.json({ error: 'IDプロバイダーに接続できません。' }, 503);
+      return authError(c, 503, 'IDプロバイダーに接続できません。', 'OIDC_UNAVAILABLE', err, 'auth.oidc.login.discovery');
     }
     const state = oidc.randomState();
     const nonce = oidc.randomNonce();
@@ -465,9 +472,9 @@ export function mountAuth(app: Hono<AppEnv>, db: Db): void {
           actorLabel: 'auth', action: 'auth.oidc.login_started', objectType: 'auth_transaction', outcome: 'success', detail: { provider: 'oidc', issuer: cfg.issuer },
         });
       });
-    } catch {
+    } catch (err) {
       await auditAuthFailure(db, tenantId, 'auth.oidc.login_failed', 'failure', { provider: 'oidc', reason: 'transaction_store_failed' });
-      return c.json({ error: 'ログインを開始できません。' }, 503);
+      return authError(c, 503, 'ログインを開始できません。', 'OIDC_LOGIN_START_FAILED', err, 'auth.oidc.login.tx_store');
     }
     c.header('Cache-Control', 'no-store');
     return c.redirect(authUrl.href, 302);
@@ -480,16 +487,16 @@ export function mountAuth(app: Hono<AppEnv>, db: Db): void {
     const idpError = c.req.query('error');
     if (idpError) {
       await auditAuthFailure(db, tenantId, 'auth.oidc.login_failed', 'failure', { provider: 'oidc', reason: 'idp_error', errorCode: idpError.slice(0, 80) });
-      return c.json({ error: 'ログインに失敗しました。' }, 401);
+      return authError(c, 401, 'ログインに失敗しました。', 'OIDC_LOGIN_FAILED');
     }
     if (!state || !code) {
       await auditAuthFailure(db, tenantId, 'auth.oidc.login_failed', 'failure', { provider: 'oidc', reason: 'missing_parameters' });
-      return c.json({ error: 'ログインに失敗しました。' }, 401);
+      return authError(c, 401, 'ログインに失敗しました。', 'OIDC_LOGIN_FAILED');
     }
     let cfg: OidcConfig;
-    try { cfg = oidcConfig(); } catch {
+    try { cfg = oidcConfig(); } catch (err) {
       await auditAuthFailure(db, tenantId, 'auth.oidc.login_failed', 'failure', { provider: 'oidc', reason: 'configuration_error' });
-      return c.json({ error: 'IDプロバイダーに接続できません。' }, 503);
+      return authError(c, 503, 'IDプロバイダーに接続できません。', 'OIDC_UNAVAILABLE', err, 'auth.oidc.callback.config');
     }
     const stateHash = sha256Hex(state);
     let tx: any;
@@ -503,9 +510,9 @@ export function mountAuth(app: Hono<AppEnv>, db: Db): void {
         );
         return r.rows[0];
       });
-    } catch {
+    } catch (err) {
       await auditAuthFailure(db, tenantId, 'auth.oidc.login_failed', 'failure', { provider: 'oidc', reason: 'transaction_store_failed' });
-      return c.json({ error: 'ログインに失敗しました。' }, 500);
+      return authError(c, 500, 'ログインに失敗しました。', 'OIDC_LOGIN_FAILED', err, 'auth.oidc.callback.tx_store');
     }
     if (!tx) {
       let reason = 'unknown_state';
@@ -514,12 +521,12 @@ export function mountAuth(app: Hono<AppEnv>, db: Db): void {
         if (old) reason = old.consumed_at ? 'state_replayed' : 'state_expired';
       } catch { /* reason stays unknown_state */ }
       await auditAuthFailure(db, tenantId, 'auth.oidc.login_failed', 'failure', { provider: 'oidc', issuer: cfg.issuer, reason });
-      return c.json({ error: 'ログインに失敗しました。' }, 401);
+      return authError(c, 401, 'ログインに失敗しました。', 'OIDC_LOGIN_FAILED');
     }
     const payload = (tx.payload ?? {}) as { nonce?: unknown; codeVerifier?: unknown; redirectUri?: unknown };
     if (typeof payload.nonce !== 'string' || typeof payload.codeVerifier !== 'string' || typeof payload.redirectUri !== 'string') {
       await auditAuthFailure(db, tenantId, 'auth.oidc.login_failed', 'failure', { provider: 'oidc', issuer: cfg.issuer, reason: 'transaction_payload_invalid' });
-      return c.json({ error: 'ログインに失敗しました。' }, 401);
+      return authError(c, 401, 'ログインに失敗しました。', 'OIDC_LOGIN_FAILED');
     }
     let tokens: oidc.TokenEndpointResponse & oidc.TokenEndpointResponseHelpers;
     try {
@@ -532,12 +539,12 @@ export function mountAuth(app: Hono<AppEnv>, db: Db): void {
       await auditAuthFailure(db, tenantId, 'auth.oidc.login_failed', 'failure', {
         provider: 'oidc', issuer: cfg.issuer, reason: 'token_or_id_token_validation_failed', errorName: e.name ?? 'Error', errorCode: e.code ?? null,
       });
-      return c.json({ error: 'ログインに失敗しました。' }, 401);
+      return authError(c, 401, 'ログインに失敗しました。', 'OIDC_LOGIN_FAILED');
     }
     const claims = tokens.claims();
     if (!claims || typeof claims.sub !== 'string' || !claims.sub || typeof claims.iss !== 'string' || claims.iss !== cfg.issuer) {
       await auditAuthFailure(db, tenantId, 'auth.oidc.login_failed', 'failure', { provider: 'oidc', issuer: cfg.issuer, reason: 'invalid_id_token_claims' });
-      return c.json({ error: 'ログインに失敗しました。' }, 401);
+      return authError(c, 401, 'ログインに失敗しました。', 'OIDC_LOGIN_FAILED');
     }
     const issuer = claims.iss;
     const subject = claims.sub;
@@ -546,13 +553,12 @@ export function mountAuth(app: Hono<AppEnv>, db: Db): void {
     try {
       linked = await db.write((q) => linkOidcIdentity(q, tenantId, issuer, subject, email, claims.email_verified));
     } catch (err) {
-      console.error('OIDC identity link failed:', (err as Error).message);
       await auditAuthFailure(db, tenantId, 'auth.oidc.login_failed', 'failure', { provider: 'oidc', issuer, subject, reason: 'identity_store_failed' });
-      return c.json({ error: 'ログインに失敗しました。' }, 500);
+      return authError(c, 500, 'ログインに失敗しました。', 'OIDC_LOGIN_FAILED', err, 'auth.oidc.callback.identity_link');
     }
     if (linked.denied) {
       await auditAuthFailure(db, tenantId, 'auth.oidc.login_failed', 'denied', { provider: 'oidc', issuer, subject, reason: linked.reason });
-      return c.json({ error: 'このアカウントではログインできません。' }, 403);
+      return authError(c, 403, 'このアカウントではログインできません。', 'AUTH_FORBIDDEN');
     }
     setSessionCookie(c, linked.session.token, linked.session.ttlSeconds);
     c.header('Cache-Control', 'no-store');
@@ -562,9 +568,9 @@ export function mountAuth(app: Hono<AppEnv>, db: Db): void {
   app.get('/auth/saml/login', async (c) => {
     const tenantId = authTenantId();
     let cfg: SamlConfig;
-    try { cfg = samlConfig(); } catch {
+    try { cfg = samlConfig(); } catch (err) {
       await auditAuthFailure(db, tenantId, 'auth.saml.login_failed', 'failure', { provider: 'saml', reason: 'configuration_error' });
-      return c.json({ error: 'SAML の設定が不足しています。' }, 503);
+      return authError(c, 503, 'SAML の設定が不足しています。', 'SAML_NOT_CONFIGURED', err, 'auth.saml.login.config');
     }
     try {
       const saml = makeSaml(cfg, db);
@@ -583,45 +589,45 @@ export function mountAuth(app: Hono<AppEnv>, db: Db): void {
       });
       c.header('Cache-Control', 'no-store');
       return c.redirect(url, 302);
-    } catch {
+    } catch (err) {
       await auditAuthFailure(db, tenantId, 'auth.saml.login_failed', 'failure', { provider: 'saml', issuer: cfg.idpIssuer, reason: 'login_start_failed' });
-      return c.json({ error: 'ログインを開始できません。' }, 503);
+      return authError(c, 503, 'ログインを開始できません。', 'SAML_LOGIN_START_FAILED', err, 'auth.saml.login.start');
     }
   });
 
   app.post('/auth/saml/acs', async (c) => {
     const tenantId = authTenantId();
     let cfg: SamlConfig;
-    try { cfg = samlConfig(); } catch {
+    try { cfg = samlConfig(); } catch (err) {
       await auditAuthFailure(db, tenantId, 'auth.saml.login_failed', 'failure', { provider: 'saml', reason: 'configuration_error' });
-      return c.json({ error: 'ログインに失敗しました。' }, 503);
+      return authError(c, 503, 'ログインに失敗しました。', 'SAML_NOT_CONFIGURED', err, 'auth.saml.acs.config');
     }
     let form: Record<string, unknown>;
     try { form = await c.req.parseBody(); } catch {
       await auditAuthFailure(db, tenantId, 'auth.saml.login_failed', 'failure', { provider: 'saml', issuer: cfg.idpIssuer, reason: 'invalid_form_body' });
-      return c.json({ error: 'ログインに失敗しました。' }, 401);
+      return authError(c, 401, 'ログインに失敗しました。', 'SAML_LOGIN_FAILED');
     }
     const raw = form.SAMLResponse;
     if (typeof raw !== 'string' || !raw) {
       await auditAuthFailure(db, tenantId, 'auth.saml.login_failed', 'failure', { provider: 'saml', issuer: cfg.idpIssuer, reason: 'missing_saml_response' });
-      return c.json({ error: 'ログインに失敗しました。' }, 401);
+      return authError(c, 401, 'ログインに失敗しました。', 'SAML_LOGIN_FAILED');
     }
     const rawXml = Buffer.from(raw, 'base64').toString('utf8');
     if (/<!DOCTYPE|<!ENTITY/i.test(rawXml)) {
       await auditAuthFailure(db, tenantId, 'auth.saml.login_failed', 'failure', { provider: 'saml', issuer: cfg.idpIssuer, reason: 'doctype_or_entity_rejected' });
-      return c.json({ error: 'ログインに失敗しました。' }, 401);
+      return authError(c, 401, 'ログインに失敗しました。', 'SAML_LOGIN_FAILED');
     }
     let validation: Awaited<ReturnType<SAML['validatePostResponseAsync']>>;
     try {
       validation = await makeSaml(cfg, db).validatePostResponseAsync({ SAMLResponse: raw });
     } catch (err) {
       await auditAuthFailure(db, tenantId, 'auth.saml.login_failed', 'failure', { provider: 'saml', issuer: cfg.idpIssuer, reason: classifySamlError(err) });
-      return c.json({ error: 'ログインに失敗しました。' }, 401);
+      return authError(c, 401, 'ログインに失敗しました。', 'SAML_LOGIN_FAILED');
     }
     const profile = validation.profile;
     if (!profile) {
       await auditAuthFailure(db, tenantId, 'auth.saml.login_failed', 'failure', { provider: 'saml', issuer: cfg.idpIssuer, reason: 'missing_profile' });
-      return c.json({ error: 'ログインに失敗しました。' }, 401);
+      return authError(c, 401, 'ログインに失敗しました。', 'SAML_LOGIN_FAILED');
     }
     let verifiedXml: string;
     try {
@@ -630,19 +636,19 @@ export function mountAuth(app: Hono<AppEnv>, db: Db): void {
       verifiedXml = getAssertionXml.call(profile);
     } catch {
       await auditAuthFailure(db, tenantId, 'auth.saml.login_failed', 'failure', { provider: 'saml', issuer: cfg.idpIssuer, reason: 'verified_assertion_unavailable' });
-      return c.json({ error: 'ログインに失敗しました。' }, 401);
+      return authError(c, 401, 'ログインに失敗しました。', 'SAML_LOGIN_FAILED');
     }
     const hostCheck = checkSamlHost(rawXml, verifiedXml, profile, cfg);
     if (!hostCheck.ok) {
       await auditAuthFailure(db, tenantId, 'auth.saml.login_failed', 'failure', { provider: 'saml', issuer: cfg.idpIssuer, reason: hostCheck.reason });
-      return c.json({ error: 'ログインに失敗しました。' }, 401);
+      return authError(c, 401, 'ログインに失敗しました。', 'SAML_LOGIN_FAILED');
     }
     const assertionId = extractAssertionId(verifiedXml);
     const issuer = profile.issuer as string;
     const subject = profile.nameID as string;
     if (!assertionId) {
       await auditAuthFailure(db, tenantId, 'auth.saml.login_failed', 'failure', { provider: 'saml', issuer, reason: 'missing_assertion_id' });
-      return c.json({ error: 'ログインに失敗しました。' }, 401);
+      return authError(c, 401, 'ログインに失敗しました。', 'SAML_LOGIN_FAILED');
     }
     let replayRecorded = false;
     try {
@@ -655,26 +661,25 @@ export function mountAuth(app: Hono<AppEnv>, db: Db): void {
         );
         return Boolean(r.rowCount);
       });
-    } catch {
+    } catch (err) {
       await auditAuthFailure(db, tenantId, 'auth.saml.login_failed', 'failure', { provider: 'saml', issuer, reason: 'replay_store_failed' });
-      return c.json({ error: 'ログインに失敗しました。' }, 500);
+      return authError(c, 500, 'ログインに失敗しました。', 'SAML_LOGIN_FAILED', err, 'auth.saml.acs.replay_store');
     }
     if (!replayRecorded) {
       await auditAuthFailure(db, tenantId, 'auth.saml.login_failed', 'denied', { provider: 'saml', issuer, assertionId, reason: 'assertion_replayed' });
-      return c.json({ error: 'ログインに失敗しました。' }, 401);
+      return authError(c, 401, 'ログインに失敗しました。', 'SAML_LOGIN_FAILED');
     }
     const email = extractSamlEmail(profile);
     let linked: LinkResult;
     try {
       linked = await db.write((q) => linkSamlIdentity(q, tenantId, issuer, subject, email, assertionId));
     } catch (err) {
-      console.error('SAML identity link failed:', (err as Error).message);
       await auditAuthFailure(db, tenantId, 'auth.saml.login_failed', 'failure', { provider: 'saml', issuer, subject, reason: 'identity_store_failed' });
-      return c.json({ error: 'ログインに失敗しました。' }, 500);
+      return authError(c, 500, 'ログインに失敗しました。', 'SAML_LOGIN_FAILED', err, 'auth.saml.acs.identity_link');
     }
     if (linked.denied) {
       await auditAuthFailure(db, tenantId, 'auth.saml.login_failed', 'denied', { provider: 'saml', issuer, subject, reason: linked.reason });
-      return c.json({ error: 'このアカウントではログインできません。' }, 403);
+      return authError(c, 403, 'このアカウントではログインできません。', 'AUTH_FORBIDDEN');
     }
     setSessionCookie(c, linked.session.token, linked.session.ttlSeconds);
     c.header('Cache-Control', 'no-store');
@@ -686,7 +691,7 @@ export function mountAuth(app: Hono<AppEnv>, db: Db): void {
       try { assertSameOriginOrCsrf(c); } catch (err) {
         if (err instanceof HttpError) {
           await auditAuthFailure(db, authTenantId(), 'auth.csrf_rejected', 'denied', { method: 'POST', path: '/api/auth/logout' });
-          return c.json({ error: err.message }, err.status as 400);
+          return authError(c, err.status, err.message, err.code || 'CSRF_REJECTED');
         }
         throw err;
       }

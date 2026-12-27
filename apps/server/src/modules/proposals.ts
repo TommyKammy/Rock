@@ -11,6 +11,7 @@ import { recordAudit, recordDenied } from '../audit.ts';
 import { resolveDataPolicy } from '../data-policy.ts';
 import { p03ApplyEnabled, p03ProposalsEnabled } from '../features.ts';
 import { readJson, requireId } from '../http.ts';
+import { defaultErrorCode, jsonError } from '../error-response.ts';
 import { enterProposalApply } from '../proposal-apply-entry.ts';
 import { bool, isUuid, only } from '../validation.ts';
 import {
@@ -899,8 +900,7 @@ function proposalRoute(fn: (c: Context<AppEnv>) => Promise<Response>) {
   return async (c: Context<AppEnv>) => {
     try { return await fn(c); } catch (e) {
       if (e instanceof HttpError) {
-        const body: Record<string, unknown> = { error: e.message }; if (e.code) body.code = e.code; if (e.details) body.details = e.details;
-        return c.json(body, e.status as any);
+        return jsonError(c, e.status, e.message, e.code || defaultErrorCode(e.status), { errorId: e.errorId, details: e.details });
       }
       throw e;
     }
@@ -927,7 +927,7 @@ export function mountProposals(app: Hono<AppEnv>, db: Db): void {
     await enterProposalApply(db, c);
     const body = await readJson(c);
     const r = await applyProposal(db, c.var.ctx, c.req.param('id') ?? '', body);
-    if (!r.ok) return c.json({ error: r.error, code: r.code }, r.status as any);
+    if (!r.ok) return jsonError(c, r.status, r.error, r.code);
     return c.json(r.body);
   }));
 
@@ -941,12 +941,12 @@ export function mountProposals(app: Hono<AppEnv>, db: Db): void {
   app.post('/proposals/:id/reject', gated(async (c) => {
     only(await readOptionalJson(c), []);
     const r = await rejectProposal(db, c.var.ctx, requireId(c.req.param('id') ?? '', '提案が見つかりません。'));
-    if (!r.ok) return c.json({ error: r.error, code: r.code }, r.status as any);
+    if (!r.ok) return jsonError(c, r.status, r.error, r.code);
     return c.json({ proposal: r.proposal });
   }));
   app.post('/proposals/:id/revision', gated(async (c) => {
     const r = await reviseProposal(db, c.var.ctx, requireId(c.req.param('id') ?? '', '提案が見つかりません。'), await readJson(c));
-    if (!r.ok) return c.json({ error: r.error, code: r.code }, r.status as any);
+    if (!r.ok) return jsonError(c, r.status, r.error, r.code);
     return c.json({ proposal: r.proposal, supersededProposalId: r.supersededProposalId }, 201);
   }));
   app.get('/proposals/:id', gated(async (c) => c.json(await getProposal(db, c.var.ctx, requireId(c.req.param('id') ?? '', '提案が見つかりません。')))));

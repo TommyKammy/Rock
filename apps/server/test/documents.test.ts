@@ -206,31 +206,36 @@ test('stale version gives 409 without changing anything; other reps and sideways
   assert.equal((await one('select count(*)::int as n from rock.outbox_event where aggregate_id = $1', [dealDocId])).n, beforeOutboxCount);
 
   const missing = '11111111-1111-4111-8111-111111111111';
+  const same404 = (a: { status: number; body: any }, b: { status: number; body: any }) => {
+    assert.deepEqual({ status: a.status, error: a.body.error, code: a.body.code }, { status: b.status, error: b.body.error, code: b.body.code });
+    assert.match(String(a.body.errorId), /^err_[0-9a-f]{16}$/);
+    assert.match(String(b.body.errorId), /^err_[0-9a-f]{16}$/);
+  };
   for (const other of [USER.fujino, USER.west]) {
     const docGet = await call(other, 'GET', `/documents/${dealDocId}`);
     const missingGet = await call(other, 'GET', `/documents/${missing}`);
     assert.equal(docGet.status, 404);
-    assert.deepEqual(docGet, missingGet);
+    same404(docGet, missingGet);
 
     const docPatch = await call(other, 'PATCH', `/documents/${dealDocId}`, { version: beforeDoc.version, title: '乗っ取り' });
     const missingPatch = await call(other, 'PATCH', `/documents/${missing}`, { version: beforeDoc.version, title: '乗っ取り' });
     assert.equal(docPatch.status, 404);
-    assert.deepEqual(docPatch, missingPatch);
+    same404(docPatch, missingPatch);
 
     const docArchive = await call(other, 'POST', `/documents/${dealDocId}/archive`, { version: beforeDoc.version });
     const missingArchive = await call(other, 'POST', `/documents/${missing}/archive`, { version: beforeDoc.version });
     assert.equal(docArchive.status, 404);
-    assert.deepEqual(docArchive, missingArchive);
+    same404(docArchive, missingArchive);
 
     const dealList = await call(other, 'GET', `/deals/${dealId}/documents`);
     const missingList = await call(other, 'GET', `/deals/${missing}/documents`);
     assert.equal(dealList.status, 404);
-    assert.deepEqual(dealList, missingList);
+    same404(dealList, missingList);
 
     const dealCreate = await call(other, 'POST', `/deals/${dealId}/documents`, { title: '侵入メモ', doc: noteDoc('侵入', 'x') });
     const missingCreate = await call(other, 'POST', `/deals/${missing}/documents`, { title: '侵入メモ', doc: noteDoc('侵入', 'x') });
     assert.equal(dealCreate.status, 404);
-    assert.deepEqual(dealCreate, missingCreate);
+    same404(dealCreate, missingCreate);
   }
   assert.deepEqual(await get(USER.east, `/documents/${dealDocId}`), beforeDoc);
   assert.equal((await one('select count(*)::int as n from rock.note_document where deal_id = $1', [dealId])).n, 1);
@@ -334,27 +339,30 @@ test('account documents follow the account owner\'s visibility; unrelated reps g
   assert.deepEqual(await get(USER.east, `/documents/${accountDocId}`), created.body);
 
   const missing = '22222222-2222-4222-8222-222222222222';
+  const same404 = (a: { status: number; body: any }, b: { status: number; body: any }) => {
+    assert.deepEqual({ status: a.status, error: a.body.error, code: a.body.code }, { status: b.status, error: b.body.error, code: b.body.code });
+  };
   for (const other of [USER.fujino, USER.west]) {
     const list = await call(other, 'GET', `/accounts/${accountId}/documents`);
     const missingList = await call(other, 'GET', `/accounts/${missing}/documents`);
     assert.equal(list.status, 404);
-    assert.deepEqual(list, missingList);
+    same404(list, missingList);
     const create = await call(other, 'POST', `/accounts/${accountId}/documents`, { title: '横取り', doc: {} });
     const missingCreate = await call(other, 'POST', `/accounts/${missing}/documents`, { title: '横取り', doc: {} });
     assert.equal(create.status, 404);
-    assert.deepEqual(create, missingCreate);
+    same404(create, missingCreate);
     const getDoc = await call(other, 'GET', `/documents/${accountDocId}`);
     const missingDoc = await call(other, 'GET', `/documents/${missing}`);
     assert.equal(getDoc.status, 404);
-    assert.deepEqual(getDoc, missingDoc);
+    same404(getDoc, missingDoc);
     const patch = await call(other, 'PATCH', `/documents/${accountDocId}`, { version: 1, title: '横取り更新' });
     const missingPatch = await call(other, 'PATCH', `/documents/${missing}`, { version: 1, title: '横取り更新' });
     assert.equal(patch.status, 404);
-    assert.deepEqual(patch, missingPatch);
+    same404(patch, missingPatch);
     const archive = await call(other, 'POST', `/documents/${accountDocId}/archive`, { version: 1 });
     const missingArchive = await call(other, 'POST', `/documents/${missing}/archive`, { version: 1 });
     assert.equal(archive.status, 404);
-    assert.deepEqual(archive, missingArchive);
+    same404(archive, missingArchive);
   }
   assert.equal((await one('select count(*)::int as n from rock.note_document where account_id = $1', [accountId])).n, 1);
 
@@ -412,7 +420,7 @@ test('deal document archive bumps version, emits audit/outbox, and hides it from
     const gone = await call(user, 'GET', `/documents/${dealDocId}`);
     const missingGet = await call(user, 'GET', `/documents/${missing}`);
     assert.equal(gone.status, 404);
-    assert.deepEqual(gone, missingGet);
+    assert.deepEqual({ status: gone.status, error: gone.body.error, code: gone.body.code }, { status: missingGet.status, error: missingGet.body.error, code: missingGet.body.code });
     const list = await get(user, `/deals/${dealId}/documents`);
     assert.equal(list.some((d: any) => d.id === dealDocId), false);
     assert.equal((await call(user, 'PATCH', `/documents/${dealDocId}`, { version: 4, title: '復活' })).status, 404);

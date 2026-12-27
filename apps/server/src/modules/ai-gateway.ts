@@ -7,6 +7,7 @@ import { recordAudit, recordDenied, type AuditEntry } from '../audit.ts';
 import { readJson } from '../http.ts';
 import { isUuid, only } from '../validation.ts';
 import { safeRequest, UnsafeProviderHostError, ResponseTooLargeError } from '../ai-safe-http.ts';
+import { defaultErrorCode, jsonError, logServerError, newErrorId } from '../error-response.ts';
 import { isProduction } from '../runtime-config.ts';
 import { evaluateExternalAiGate, readAiPolicyStatus, setEmergencyStop, setExternalAiEnabled } from '../data-policy.ts';
 import { isLoopbackHostname, isPrivateHostname } from '../host-policy.ts';
@@ -369,7 +370,13 @@ async function readConfig(db: Db, ctx: Ctx): Promise<{ row: SettingsRow | null; 
     let adminKey: string | null = null; let adminKeyError: string | null = null;
     if (row.admin_key_cipher) {
       try { adminKey = decryptSecret(row.admin_key_cipher); }
-      catch (e) { adminKeyError = e instanceof Error ? e.message : '保存された管理者キーを復号できませんでした。管理者キーを再入力してください。'; }
+      catch (e) {
+        if (e instanceof HttpError) adminKeyError = e.message;
+        else {
+          logServerError(newErrorId(), 'ai_gateway.decrypt_admin_key', e, { tenantId: ctx.tenantId });
+          adminKeyError = '保存された管理者キーを復号できませんでした。管理者キーを再入力してください。';
+        }
+      }
     }
     const config: GatewayConfig = { baseUrl: row.base_url, adminKey, monthlyBudgetUsd: row.monthly_budget_usd === null ? null : Number(row.monthly_budget_usd) };
     return { row, config, adminKeyError };
@@ -410,7 +417,11 @@ async function remoteFetch<T = unknown>(config: GatewayConfig, method: string, p
 async function tryRun<T>(fn: () => Promise<T>): Promise<{ ok: true; data: T; ms: number } | { ok: false; error: string; ms: number }> {
   const started = Date.now();
   try { return { ok: true, data: await fn(), ms: Date.now() - started }; }
-  catch (e) { return { ok: false, error: e instanceof Error ? e.message : 'LiteLLMとの通信に失敗しました。', ms: Date.now() - started }; }
+  catch (e) {
+    if (e instanceof HttpError) return { ok: false, error: e.message, ms: Date.now() - started };
+    logServerError(newErrorId(), 'ai_gateway.remote', e);
+    return { ok: false, error: 'LiteLLMとの通信に失敗しました。', ms: Date.now() - started };
+  }
 }
 
 async function loadModels(config: GatewayConfig): Promise<ModelRow[]> {
@@ -725,9 +736,8 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
       return c.json(await readAiPolicyStatus(db));
     } catch (e) {
       if (e instanceof HttpError) {
-        const body: Record<string, unknown> = { error: e.message };
-        if (e.code && PUBLIC_CODES.has(e.code)) body.code = e.code;
-        return c.json(body, e.status as any);
+        const code = e.code && PUBLIC_CODES.has(e.code) ? e.code : defaultErrorCode(e.status);
+        return jsonError(c, e.status, e.message, code, { errorId: e.errorId });
       }
       throw e;
     }

@@ -113,17 +113,21 @@ test('層②可視性: 青木の商談は藤野から404、不存在・不正ID�
   const fujinoTimeline = await timeline(USER.fujino, deal.id);
   const missingTimeline = await timeline(USER.fujino, missing);
   assert.equal(fujinoTimeline.status, 404);
-  assert.deepEqual(fujinoTimeline.body, { error: ERR_NOT_FOUND });
-  assert.deepEqual(missingTimeline.body, fujinoTimeline.body);
+  assert.equal(fujinoTimeline.body.error, ERR_NOT_FOUND);
+  assert.equal(fujinoTimeline.body.code, 'NOT_FOUND');
+  assert.match(String(fujinoTimeline.body.errorId), /^err_[0-9a-f]{16}$/);
+  assert.deepEqual({ error: missingTimeline.body.error, code: missingTimeline.body.code }, { error: fujinoTimeline.body.error, code: fujinoTimeline.body.code });
   assert.equal((await call(USER.fujino, 'GET', '/deals/' + deal.id + '/timeline/context')).status, 404);
   assert.equal((await call(USER.fujino, 'GET', '/deals/' + deal.id + '/timeline/context')).body.error, ERR_NOT_FOUND);
   const badId = await timeline(USER.fujino, 'not-a-uuid');
   assert.equal(badId.status, 404);
-  assert.deepEqual(badId.body, { error: ERR_NOT_FOUND });
+  assert.equal(badId.body.error, ERR_NOT_FOUND);
+  assert.equal(badId.body.code, 'NOT_FOUND');
 
   const fujinoPost = await call(USER.fujino, 'POST', '/deals/' + deal.id + '/timeline/comments', submission(scope, 'fujino-1', '見えてはいけない投稿'));
   assert.equal(fujinoPost.status, 404);
-  assert.deepEqual(fujinoPost.body, { error: ERR_NOT_FOUND });
+  assert.equal(fujinoPost.body.error, ERR_NOT_FOUND);
+  assert.equal(fujinoPost.body.code, 'NOT_FOUND');
   assert.equal((await call(USER.fujino, 'GET', '/deals/' + deal.id + '/timeline/submissions/fujino-1')).status, 404);
   const leaked = await db.read(async (q) => (await q('select count(*)::int as n from rock.deal_event where deal_id = $1 and body = $2', [deal.id, '見えてはいけない投稿'])).rows[0].n);
   assert.equal(leaked, 0);
@@ -140,7 +144,8 @@ test('層②可視性: 青木の商談は藤野から404、不存在・不正ID�
   try {
     const archived = await timeline(USER.aoki, deal.id);
     assert.equal(archived.status, 404);
-    assert.deepEqual(archived.body, { error: ERR_NOT_FOUND });
+    assert.equal(archived.body.error, ERR_NOT_FOUND);
+    assert.equal(archived.body.code, 'NOT_FOUND');
     assert.equal((await call(USER.aoki, 'POST', '/deals/' + deal.id + '/timeline/comments', submission(scope, 'archived-1', 'アーカイブ済み'))).status, 404);
     assert.equal((await timeline(USER.east, deal.id)).status, 404);
   } finally {
@@ -352,7 +357,9 @@ test('イベント写像: 作成・メモ・電話/面談/メール・項目変�
   for (const badLimit of ['0', '101', 'abc', '-1', '1.5']) {
     const bad = await timeline(USER.aoki, deal.id, '?limit=' + badLimit);
     assert.equal(bad.status, 422, 'limit=' + badLimit);
-    assert.deepEqual(bad.body, { error: '履歴の条件が正しくありません。' });
+    assert.equal(bad.body.error, '履歴の条件が正しくありません。');
+    assert.equal(bad.body.code, 'VALIDATION_ERROR');
+    assert.match(String(bad.body.errorId), /^err_[0-9a-f]{16}$/);
   }
   const tooMany = await timeline(USER.aoki, deal.id, '?' + Array.from({ length: 101 }, () => 'eventType=rock.call').join('&'));
   assert.equal(tooMany.status, 422);
@@ -478,7 +485,9 @@ test('cursor 拒否: 改ざん・期限切れ・閲覧者/商談/フィルタ不
   const refused = async (user: string, dealId: string, query: string) => {
     const response = await timeline(user, dealId, query);
     assert.equal(response.status, 410, query + ' -> ' + JSON.stringify(response.body));
-    assert.deepEqual(response.body, { error: ERR_CURSOR });
+    assert.equal(response.body.error, ERR_CURSOR);
+    assert.equal(response.body.code, 'CURSOR_INVALID');
+    assert.match(String(response.body.errorId), /^err_[0-9a-f]{16}$/);
   };
   // Tampered payload with the original signature.
   const tamperedPayload = { ...payload, lastEventId: String(Number(payload.lastEventId) - 1) };
@@ -583,7 +592,9 @@ test('投稿: ctx.userId の note として保存し touched_at を更新、audi
   // Same ID with different content is an idempotency conflict, not a second event.
   const conflict = await call(USER.aoki, 'POST', '/deals/' + deal.id + '/timeline/comments', submission(scope, 'sub-post-1', '別の本文'));
   assert.equal(conflict.status, 409);
-  assert.deepEqual(conflict.body, { error: '同じ投稿 ID で異なる内容は送信できません。' });
+  assert.equal(conflict.body.error, '同じ投稿 ID で異なる内容は送信できません。');
+  assert.equal(conflict.body.code, 'CONFLICT');
+  assert.match(String(conflict.body.errorId), /^err_[0-9a-f]{16}$/);
   const afterConflict = (await db.read(async (q) => (await q('select count(*)::int as n from rock.deal_event where deal_id = $1', [deal.id])).rows[0].n)) as number;
   assert.equal(afterConflict, countsAfterReplay.events);
 
@@ -615,11 +626,16 @@ test('投稿: ctx.userId の note として保存し touched_at を更新、audi
   for (const [label, body, message] of invalidBodies) {
     const response = await call(USER.aoki, 'POST', '/deals/' + deal.id + '/timeline/comments', body);
     assert.equal(response.status, 422, label + ' -> ' + JSON.stringify(response.body));
-    assert.deepEqual(response.body, { error: message }, label);
+    assert.equal(response.body.error, message, label);
+    assert.equal(response.body.code, 'VALIDATION_ERROR', label);
+    assert.match(String(response.body.errorId), /^err_[0-9a-f]{16}$/, label);
   }
   const malformed = await app.request('/api/deals/' + deal.id + '/timeline/comments', { method: 'POST', headers: { 'content-type': 'application/json', 'x-rock-user': USER.aoki }, body: '{not json' });
   assert.equal(malformed.status, 422);
-  assert.deepEqual(await malformed.json(), { error: ERR_BODY });
+  const malformedBody = await malformed.json() as Record<string, any>;
+  assert.equal(malformedBody.error, ERR_BODY);
+  assert.equal(malformedBody.code, 'VALIDATION_ERROR');
+  assert.match(String(malformedBody.errorId), /^err_[0-9a-f]{16}$/);
 
   // Valid shape but host-domain rejected: HTTP 200 SubmissionStatus rejected, no event, no audit.
   const blank = await call(USER.aoki, 'POST', '/deals/' + deal.id + '/timeline/comments', submission(scope, 'sub-blank', '  \r\n  '));

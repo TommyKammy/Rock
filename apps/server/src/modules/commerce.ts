@@ -10,6 +10,7 @@ import { emitEvent, recordAudit, recordDenied, writeWithDeniedAudit } from '../a
 import { assertAllowed, validatePatch } from '../authz.ts';
 import { bad, bool, integer, isUuid, oneOf, only, optionalDay, text, uuid } from '../validation.ts';
 import { readJson, requireId } from '../http.ts';
+import { logServerError, newErrorId } from '../error-response.ts';
 import {
   approvalEngine, cancelDraflowRun, deliverDraflowDecision, startDraflowApproval,
   type ApprovalEngine, type ApprovalRow,
@@ -805,11 +806,16 @@ export async function retryApproval(db: Db, ctx: Ctx, id: string): Promise<Row> 
         await startDraflowApproval(db, ctx.tenantId, target.approval);
         await waitForApprovalStatus(db, target.approval.id, ['pending'], 500);
       } catch (e) {
-        throw new HttpError(503, `Draflow承認サービスを起動できませんでした: ${(e as Error).message}`);
+        const errorId = newErrorId();
+        logServerError(errorId, 'draflow.start_approval', e, { quoteId: id, approvalId: target.approval.id });
+        throw new HttpError(503, 'Draflow承認サービスを起動できませんでした。', 'DRAFLOW_START_FAILED', undefined, errorId);
       }
     } else if (target.mode === 'deliver') {
       const delivery = await deliverDraflowDecision(db, ctx.tenantId, target.approval);
-      if (!delivery.delivered) throw new HttpError(503, `Draflowへの承認結果の配送に失敗しました: ${delivery.error ?? 'unknown error'}`);
+      if (!delivery.delivered) {
+        const errorId = delivery.errorId ?? newErrorId();
+        throw new HttpError(503, 'Draflowへの承認結果の配送に失敗しました。', delivery.code ?? 'DRAFLOW_DELIVERY_FAILED', undefined, errorId);
+      }
     }
     return db.read((q) => readQuote(q, ctx, id));
   } catch (e) {

@@ -111,7 +111,10 @@ test('seed: 可視リードは担当3件・上長9件・部長18件、DTOの形�
   assert.equal((await call('00000000-0000-4000-8000-000000000000', 'GET', '/leads')).status, 401);
   for (const [method, suffix, body] of [['GET', '', undefined], ['PATCH', '', { version: 1, notes: 'x' }], ['POST', '/archive', { version: 1 }], ['POST', '/convert', {}]] as const) {
     const r = await call(USER.aoki, method, `/leads/not-an-id${suffix}`, body);
-    assert.equal(r.status, 404, method + suffix); assert.deepEqual(r.body, { error: NOT_FOUND });
+    assert.equal(r.status, 404, method + suffix);
+    assert.equal(r.body.error, NOT_FOUND);
+    assert.equal(r.body.code, 'NOT_FOUND');
+    assert.match(String(r.body.errorId), /^err_[0-9a-f]{16}$/);
   }
 });
 
@@ -413,7 +416,7 @@ test('アーカイブ: version CAS、archived_at、以後は不存在と同じ40
     const gone = await call(USER.aoki, method, `/leads/${lead.id}${suffix}`, body);
     const missing = await call(USER.aoki, method, `/leads/${MISSING}${suffix}`, body);
     assert.equal(gone.status, 404, method + suffix);
-    assert.deepEqual(gone, missing, 'archived looks exactly like missing: ' + method + suffix);
+    assert.deepEqual({ status: gone.status, error: gone.body.error, code: gone.body.code }, { status: missing.status, error: missing.body.error, code: missing.body.code }, 'archived looks exactly like missing: ' + method + suffix);
   }
   const list = await get(USER.aoki, '/leads');
   assert.equal(list.some((l: any) => l.id === lead.id), false);
@@ -443,11 +446,16 @@ test('不可視リードは不存在と同一404（GET/PATCH/convert/archive）�
     const a = await call(USER.aoki, method, `/leads/${theirs.id}${suffix}`, body);
     const b = await call(USER.aoki, method, `/leads/${MISSING}${suffix}`, body);
     assert.equal(a.status, 404, method + suffix); assert.equal(a.body.error, NOT_FOUND);
-    assert.deepEqual(a, b, 'invisible and missing responses must match for ' + method + suffix);
+    assert.deepEqual({ status: a.status, error: a.body.error, code: a.body.code }, { status: b.status, error: b.body.error, code: b.body.code }, 'invisible and missing responses must match for ' + method + suffix);
+    assert.match(String(a.body.errorId), /^err_[0-9a-f]{16}$/);
+    assert.match(String(b.body.errorId), /^err_[0-9a-f]{16}$/);
   }
   // a sideways manager (west) cannot reach the east team either
   const sideways = await call(USER.west, 'POST', `/leads/${theirs.id}/convert`, {});
-  assert.equal(sideways.status, 404); assert.deepEqual(sideways.body, { error: NOT_FOUND });
+  assert.equal(sideways.status, 404);
+  assert.equal(sideways.body.error, NOT_FOUND);
+  assert.equal(sideways.body.code, 'NOT_FOUND');
+  assert.match(String(sideways.body.errorId), /^err_[0-9a-f]{16}$/);
   const after = await counts();
   assert.deepEqual([after.leads, after.accounts, after.contacts, after.deals, after.deal_events, after.audits, after.outbox], [before.leads, before.accounts, before.contacts, before.deals, before.deal_events, before.audits, before.outbox]);
   const intact = await get(USER.fujino, `/leads/${theirs.id}`);

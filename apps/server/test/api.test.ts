@@ -49,7 +49,10 @@ test('an invisible deal looks exactly like a missing one, for reads and writes',
   const missing = '11111111-1111-4111-8111-111111111111';
   for (const [m, suffix, body] of [['GET', '', undefined], ['PATCH', '', { version: 1, stage: 'won' }], ['POST', '/notes', { kind: 'note', body: 'x' }]] as const) {
     const a = await call(USER.aoki, m, `/deals/${theirs.id}${suffix}`, body); const b = await call(USER.aoki, m, `/deals/${missing}${suffix}`, body);
-    assert.equal(a.status, 404); assert.deepEqual(a, b);
+    assert.equal(a.status, 404);
+    assert.deepEqual({ status: a.status, error: a.body.error, code: a.body.code }, { status: b.status, error: b.body.error, code: b.body.code });
+    assert.match(String(a.body.errorId), /^err_[0-9a-f]{16}$/);
+    assert.match(String(b.body.errorId), /^err_[0-9a-f]{16}$/);
   }
   assert.equal((await get(USER.fujino, `/deals/${theirs.id}`)).version, theirs.version);
   assert.equal((await call(USER.aoki, 'GET', '/deals/not-an-id')).status, 404);

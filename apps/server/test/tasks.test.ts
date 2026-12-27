@@ -105,7 +105,9 @@ async function assertLooksMissing(user: string, id: string, version: number) {
     const a = await call(user, method, '/tasks/' + id + suffix, body);
     const b = await call(user, method, '/tasks/' + MISSING + suffix, body);
     assert.equal(a.status, 404, method + ' ' + suffix + ' -> ' + JSON.stringify(a.body));
-    assert.deepEqual(a, b, method + ' ' + suffix + ' must look exactly like a missing task');
+    assert.deepEqual({ status: a.status, error: a.body.error, code: a.body.code }, { status: b.status, error: b.body.error, code: b.body.code }, method + ' ' + suffix + ' must look exactly like a missing task');
+    assert.match(String(a.body.errorId), /^err_[0-9a-f]{16}$/);
+    assert.match(String(b.body.errorId), /^err_[0-9a-f]{16}$/);
   }
 }
 
@@ -178,7 +180,9 @@ test('another team\'s task is indistinguishable from a missing id for every read
   for (const [method, suffix, body] of [['GET', '', undefined], ['PATCH', '', { version: 1, title: 'x' }], ['POST', '/complete', { version: 1 }], ['POST', '/archive', { version: 1 }]] as const) {
     const r = await call(USER.aoki, method, '/tasks/not-a-uuid' + suffix, body);
     assert.equal(r.status, 404);
-    assert.deepEqual(r.body, { error: 'タスクが見つかりません。' });
+    assert.equal(r.body.error, 'タスクが見つかりません。');
+    assert.equal(r.body.code, 'NOT_FOUND');
+    assert.match(String(r.body.errorId), /^err_[0-9a-f]{16}$/);
   }
   const still = await get(USER.fujino, '/tasks/' + fujinoTask.id);
   assert.deepEqual([still.title, still.version, still.status], [fujinoTask.title, fujinoTask.version, fujinoTask.status]);
@@ -868,7 +872,7 @@ test('archive: hides the task from every operation with the same 404 as a missin
   await assertLooksMissing(USER.director, t.id, t.version + 1);
   const again = await call(USER.aoki, 'POST', '/tasks/' + t.id + '/archive', { version: t.version + 1 });
   const missing = await call(USER.aoki, 'POST', '/tasks/' + MISSING + '/archive', { version: 1 });
-  assert.deepEqual(again, missing);
+  assert.deepEqual({ status: again.status, error: again.body.error, code: again.body.code }, { status: missing.status, error: missing.body.error, code: missing.body.code });
   const after = await one('select status, version, archived_at from rock.task where id = $1', [t.id]);
   assert.deepEqual([after.status, after.version, after.archived_at !== null], ['open', t.version + 1, true]);
   // an archive never touches the linked deal or writes a deal_event

@@ -32,6 +32,7 @@ import { mountProposals } from './modules/proposals.ts';
 import { mountAuth } from './modules/auth.ts';
 import { mountScim } from './modules/scim.ts';
 import { authMiddleware } from './request-auth.ts';
+import { defaultErrorCode, jsonError, logServerError, newErrorId } from './error-response.ts';
 
 export function createApp(ownerDb: Db) {
   // Every HTTP handler runs on the least-privilege app role; RLS receives the tenant from AsyncLocalStorage.
@@ -41,14 +42,20 @@ export function createApp(ownerDb: Db) {
   app.use(bodyLimit({
     maxSize: 1024 * 1024,
     // Hono's HTTPException would otherwise be caught by the generic 500 handler (Opus review W1).
-    onError: (c) => c.json({ error: '送信データが大きすぎます。', code: 'PAYLOAD_TOO_LARGE' }, 413),
+    onError: (c) => jsonError(c, 413, '送信データが大きすぎます。', 'PAYLOAD_TOO_LARGE'),
   }));
   app.onError((e, c) => {
-    if (e instanceof HttpError) return c.json({ error: e.message }, e.status as 400);
-    console.error(e);
-    return c.json({ error: 'サーバーで問題が起きました。もう一度お試しください。' }, 500);
+    if (e instanceof HttpError) {
+      const errorId = e.errorId ?? newErrorId();
+      const code = e.code || defaultErrorCode(e.status);
+      if (e.status >= 500 && !e.errorId) logServerError(errorId, `${c.req.method} ${c.req.path}`, e);
+      return jsonError(c, e.status, e.message, code, { errorId, details: e.details });
+    }
+    const errorId = newErrorId();
+    logServerError(errorId, `${c.req.method} ${c.req.path}`, e);
+    return jsonError(c, 500, 'サーバーで問題が起きました。もう一度お試しください。', 'INTERNAL_ERROR', { errorId });
   });
-  app.notFound((c) => c.json({ error: '見つかりません。' }, 404));
+  app.notFound((c) => jsonError(c, 404, '見つかりません。', 'NOT_FOUND'));
   const json = async (c: Context) => { try { return await c.req.json(); } catch { throw new HttpError(400, '入力を読み取れません。'); } };
 
   // Unauthenticated liveness/readiness probe for a reverse proxy or orchestrator. No tenant data is returned.

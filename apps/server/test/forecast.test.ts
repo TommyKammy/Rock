@@ -376,9 +376,10 @@ test('snapshot reads only expose currently visible rows; zero-visible snapshots 
   const missingDetail = await call(USER.west, 'GET', `/forecast/snapshots/${randomUUID()}`);
   const invalidDetail = await call(USER.west, 'GET', '/forecast/snapshots/not-a-uuid');
   assert.equal(hiddenDetail.status, 404);
-  assert.deepEqual(hiddenDetail, missingDetail);
-  assert.deepEqual(invalidDetail, missingDetail);
-  assert.deepEqual(Object.keys(hiddenDetail.body), ['error']);
+  assert.deepEqual({ status: hiddenDetail.status, error: hiddenDetail.body.error, code: hiddenDetail.body.code }, { status: missingDetail.status, error: missingDetail.body.error, code: missingDetail.body.code });
+  assert.deepEqual({ status: invalidDetail.status, error: invalidDetail.body.error, code: invalidDetail.body.code }, { status: missingDetail.status, error: missingDetail.body.error, code: missingDetail.body.code });
+  assert.deepEqual(Object.keys(hiddenDetail.body).sort(), ['code', 'error', 'errorId']);
+  assert.match(String(hiddenDetail.body.errorId), /^err_[0-9a-f]{16}$/);
   // West still sees the west team's slice of the director's company-wide snapshot, not others' rows.
   const westExpected = expectedForecast(await visibleDealsFor(USER.west));
   const westDetail = await call(USER.west, 'GET', `/forecast/snapshots/${directorSnapshot.id}`);

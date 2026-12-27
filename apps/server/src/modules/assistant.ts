@@ -7,6 +7,7 @@ import { check } from '../authz.ts';
 import type { AppEnv } from '../env.ts';
 import { legacyMinutesAssistantEnabled } from '../features.ts';
 import { readJson, requireId } from '../http.ts';
+import { jsonError } from '../error-response.ts';
 import { getDeal, updateDeal } from '../usecases.ts';
 import { isUuid, only } from '../validation.ts';
 
@@ -129,7 +130,7 @@ export function mountAssistant(app: Hono<AppEnv>, db: Db): void {
     if (legacyMinutesAssistantEnabled()) return null;
     const rawId = c.req.param('id') ?? '';
     await recordDenied(db, c.var.ctx, 'deal.assistant_blocked', 'deal', isUuid(rawId) ? rawId : '', { reason: LEGACY_ASSISTANT_DISABLED_CODE });
-    return c.json({ error: '旧議事録アシスタントは停止しています。', code: LEGACY_ASSISTANT_DISABLED_CODE }, 410);
+    return jsonError(c, 410, '旧議事録アシスタントは停止しています。', LEGACY_ASSISTANT_DISABLED_CODE);
   };
 
   app.post('/deals/:id/assistant/suggestions', async (c) => {

@@ -33,6 +33,7 @@ import { HttpError, dealForUpdate, type Ctx } from '../access.ts';
 import { emitEvent, recordAudit, writeWithDeniedAudit } from '../audit.ts';
 import { assertAllowed, check } from '../authz.ts';
 import type { AppEnv } from '../env.ts';
+import { jsonError } from '../error-response.ts';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const IDENTIFIER = /^[^\u0000-\u001f\u007f]+$/u;
@@ -448,7 +449,7 @@ export function mountTimeline(app: Hono<AppEnv>, db: Db): void {
     const eventTypes = parseEventTypes(c.req.queries('eventType') ?? []);
     const cursorRaw = c.req.query('cursor');
     if (cursorRaw !== undefined && (cursorRaw.length === 0 || cursorRaw.length > MAX_CURSOR_LENGTH)) {
-      return c.json({ error: ERR_CURSOR }, 410);
+      return jsonError(c, 410, ERR_CURSOR, 'CURSOR_INVALID');
     }
     try {
       const page = await db.read(async (q) => {
@@ -531,7 +532,7 @@ export function mountTimeline(app: Hono<AppEnv>, db: Db): void {
       });
       return c.json(page, 200, { 'cache-control': 'no-store' });
     } catch (e) {
-      if (e instanceof CursorError) return c.json({ error: ERR_CURSOR }, 410, { 'cache-control': 'no-store' });
+      if (e instanceof CursorError) return jsonError(c, 410, ERR_CURSOR, 'CURSOR_INVALID', { headers: { 'cache-control': 'no-store' } });
       throw e;
     }
   });

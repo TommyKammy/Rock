@@ -133,41 +133,46 @@ test('another team\'s contact is indistinguishable from a missing one for GET, P
   const auditsBefore = await countSuccessAudits('contact.update');
   const outboxBefore = await countOutbox('contact.updated');
 
+  const same404 = (a: { status: number; body: any }, b: { status: number; body: any }) => {
+    assert.deepEqual({ status: a.status, error: a.body.error, code: a.body.code }, { status: b.status, error: b.body.error, code: b.body.code });
+    assert.match(String(a.body.errorId), /^err_[0-9a-f]{16}$/);
+    assert.match(String(b.body.errorId), /^err_[0-9a-f]{16}$/);
+  };
   const getTheirs = await call(USER.aoki, 'GET', `/contacts/${theirs.id}`);
   const getMissing = await call(USER.aoki, 'GET', `/contacts/${MISSING}`);
   assert.equal(getTheirs.status, 404);
-  assert.deepEqual(getTheirs, getMissing);
+  same404(getTheirs, getMissing);
   const getMalformed = await call(USER.aoki, 'GET', '/contacts/not-a-uuid');
   assert.equal(getMalformed.status, 404);
-  assert.deepEqual(getMalformed.body, getMissing.body);
+  same404(getMalformed, getMissing);
 
   const patchBody = { version: theirs.version, name: '乗っ取り 太郎', email: 'evil@example.test' };
   const patchTheirs = await call(USER.aoki, 'PATCH', `/contacts/${theirs.id}`, patchBody);
   const patchMissing = await call(USER.aoki, 'PATCH', `/contacts/${MISSING}`, patchBody);
   assert.equal(patchTheirs.status, 404);
-  assert.deepEqual(patchTheirs, patchMissing);
+  same404(patchTheirs, patchMissing);
   const patchMalformed = await call(USER.aoki, 'PATCH', '/contacts/not-a-uuid', patchBody);
   assert.equal(patchMalformed.status, 404);
-  assert.deepEqual(patchMalformed.body, patchMissing.body);
+  same404(patchMalformed, patchMissing);
   // Even asking for ownership of a visible person does not reveal that the row exists.
   const ownerTheirs = await call(USER.aoki, 'PATCH', `/contacts/${theirs.id}`, { version: theirs.version, ownerId: USER.aoki });
   const ownerMissing = await call(USER.aoki, 'PATCH', `/contacts/${MISSING}`, { version: theirs.version, ownerId: USER.aoki });
   assert.equal(ownerTheirs.status, 404);
-  assert.deepEqual(ownerTheirs, ownerMissing);
+  same404(ownerTheirs, ownerMissing);
 
   const archiveTheirs = await call(USER.aoki, 'POST', `/contacts/${theirs.id}/archive`, { version: theirs.version });
   const archiveMissing = await call(USER.aoki, 'POST', `/contacts/${MISSING}/archive`, { version: theirs.version });
   assert.equal(archiveTheirs.status, 404);
-  assert.deepEqual(archiveTheirs, archiveMissing);
+  same404(archiveTheirs, archiveMissing);
   const archiveMalformed = await call(USER.aoki, 'POST', '/contacts/not-a-uuid/archive', { version: theirs.version });
   assert.equal(archiveMalformed.status, 404);
-  assert.deepEqual(archiveMalformed.body, archiveMissing.body);
+  same404(archiveMalformed, archiveMissing);
 
   // Sideways managers cannot see the other team's contact either.
   const westGet = await call(USER.west, 'GET', `/contacts/${CONTACT(1)}`);
   const westMissing = await call(USER.west, 'GET', `/contacts/${MISSING}`);
   assert.equal(westGet.status, 404);
-  assert.deepEqual(westGet, westMissing);
+  same404(westGet, westMissing);
   const westPatch = await call(USER.west, 'PATCH', `/contacts/${CONTACT(1)}`, { version: 1, title: '横取り' });
   assert.equal(westPatch.status, 404);
 
@@ -240,7 +245,7 @@ test('create: defaults, optional fields, assignment, audit and outbox', async ()
   const repGet = await call(USER.aoki, 'GET', `/contacts/${ownByManager.body.id}`);
   const repMissing = await call(USER.aoki, 'GET', `/contacts/${MISSING}`);
   assert.equal(repGet.status, 404);
-  assert.deepEqual(repGet, repMissing);
+  assert.deepEqual({ error: repGet.body.error, code: repGet.body.code }, { error: repMissing.body.error, code: repMissing.body.code });
   assert.equal((await get(USER.aoki, '/contacts')).some((x: any) => x.id === ownByManager.body.id), false);
   assert.equal((await get(USER.west, '/contacts')).some((x: any) => x.id === ownByManager.body.id), false);
   assert.equal((await get(USER.director, `/contacts/${ownByManager.body.id}`)).owner_id, USER.east);
@@ -369,7 +374,8 @@ test('owner changes: managers move contacts inside their team; reps get FIELD_NO
   // The old owner loses read access, identical to a missing contact; the new owner gains it.
   const oldGet = await call(USER.aoki, 'GET', `/contacts/${CONTACT(2)}`);
   assert.equal(oldGet.status, 404);
-  assert.deepEqual(oldGet, await call(USER.aoki, 'GET', `/contacts/${MISSING}`));
+  const oldMissing = await call(USER.aoki, 'GET', `/contacts/${MISSING}`);
+  assert.deepEqual({ status: oldGet.status, error: oldGet.body.error, code: oldGet.body.code }, { status: oldMissing.status, error: oldMissing.body.error, code: oldMissing.body.code });
   assert.equal((await get(USER.aoki, '/contacts')).some((x: any) => x.id === CONTACT(2)), false);
   assert.equal((await get(USER.aoki, `/accounts/${ACCOUNT(1)}`)).contacts.some((x: any) => x.id === CONTACT(2)), false);
   const newGet = await get(USER.manabe, `/contacts/${CONTACT(2)}`);
@@ -583,7 +589,7 @@ test('archive a contact: own rep or a manager can archive; it disappears everywh
   for (const user of [USER.aoki, USER.east, USER.director]) {
     const gone = await call(user, 'GET', `/contacts/${id}`);
     assert.equal(gone.status, 404);
-    assert.deepEqual(gone.body, missing.body);
+    assert.deepEqual({ error: gone.body.error, code: gone.body.code }, { error: missing.body.error, code: missing.body.code });
     assert.equal((await get(user, '/contacts')).some((c: any) => c.id === id), false);
     assert.equal((await get(user, `/accounts/${ACCOUNT(1)}`)).contacts.some((c: any) => c.id === id), false);
   }
@@ -591,10 +597,12 @@ test('archive a contact: own rep or a manager can archive; it disappears everywh
   assert.equal(listAfter.length, listBefore.length - 1);
   const patchGone = await call(USER.aoki, 'PATCH', `/contacts/${id}`, { version: 2, name: '復活' });
   assert.equal(patchGone.status, 404);
-  assert.deepEqual(patchGone.body, (await call(USER.aoki, 'PATCH', `/contacts/${MISSING}`, { version: 2, name: '復活' })).body);
+  const patchMissing2 = await call(USER.aoki, 'PATCH', `/contacts/${MISSING}`, { version: 2, name: '復活' });
+  assert.deepEqual({ error: patchGone.body.error, code: patchGone.body.code }, { error: patchMissing2.body.error, code: patchMissing2.body.code });
   const archiveGone = await call(USER.aoki, 'POST', `/contacts/${id}/archive`, { version: 2 });
   assert.equal(archiveGone.status, 404);
-  assert.deepEqual(archiveGone.body, (await call(USER.aoki, 'POST', `/contacts/${MISSING}/archive`, { version: 2 })).body);
+  const archiveMissing2 = await call(USER.aoki, 'POST', `/contacts/${MISSING}/archive`, { version: 2 });
+  assert.deepEqual({ error: archiveGone.body.error, code: archiveGone.body.code }, { error: archiveMissing2.body.error, code: archiveMissing2.body.code });
   assert.equal((await dbContact(id)).archived_at !== null, true);
   assert.equal((await dbContact(id)).name, 'アーカイブ 対象');
 
@@ -684,7 +692,7 @@ test('account detail: shared profile with figures matching the list, PII only fo
   assert.equal(missing.status, 404);
   const malformed = await call(USER.aoki, 'GET', '/accounts/not-a-uuid');
   assert.equal(malformed.status, 404);
-  assert.deepEqual(malformed.body, missing.body);
+  assert.deepEqual({ error: malformed.body.error, code: malformed.body.code }, { error: missing.body.error, code: missing.body.code });
   assert.equal((await call(null, 'GET', `/accounts/${ACCOUNT(1)}`)).status, 401);
   assert.equal((await call(USER.aoki, 'GET', `/contacts/${'x'.repeat(36)}`)).status, 404);
 });

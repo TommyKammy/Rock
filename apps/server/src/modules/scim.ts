@@ -4,6 +4,7 @@ import { type Db, type Q, runWithTenant } from '@rock/db';
 import { emitEvent, recordAudit, type AuditOutcome } from '../audit.ts';
 import type { AppEnv } from '../env.ts';
 import { constantTimeEqual, publicUrl } from '../request-auth.ts';
+import { ERROR_ID_HEADER, logServerError, newErrorId } from '../error-response.ts';
 import { isUuid } from '../validation.ts';
 import { syncUserRolesFromScimGroups } from './scim-roles.ts';
 
@@ -29,8 +30,8 @@ function scimResponse(status: number, body: unknown, headers: Record<string, str
   });
 }
 
-function scimError(status: number, detail: string, scimType?: string, headers: Record<string, string> = {}): Response {
-  return scimResponse(status, { schemas: [SCHEMA_ERROR], status: String(status), ...(scimType ? { scimType } : {}), detail }, headers);
+function scimError(status: number, detail: string, scimType?: string, headers: Record<string, string> = {}, errorId = newErrorId()): Response {
+  return scimResponse(status, { schemas: [SCHEMA_ERROR], status: String(status), ...(scimType ? { scimType } : {}), detail }, { [ERROR_ID_HEADER]: errorId, ...headers });
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -922,8 +923,9 @@ export function mountScim(app: Hono<AppEnv>, db: Db): void {
         return scimError(e.status, e.message, e.scimType, e.status === 401 ? { 'www-authenticate': 'Bearer' } : {});
       }
       if (isUniqueViolation(e)) return scimError(409, 'Resource already exists', 'uniqueness');
-      console.error('SCIM handler failed:', e);
-      return scimError(500, 'Internal SCIM error');
+      const errorId = newErrorId();
+      logServerError(errorId, 'scim.request', e);
+      return scimError(500, 'Internal SCIM error', undefined, {}, errorId);
     }
   };
 

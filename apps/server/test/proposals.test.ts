@@ -731,6 +731,6 @@ test('WP3 D33/D36/D42/D28: normal vs incident stops, no downgrade, separate-admi
   assert.equal(normal2.body.stopKind, 'normal');
   // WP3 lock/404 order: an invisible proposal is 404 even while the tenant is stopped; only a visible proposal gets the stop 409.
   const invisibleRevision = await call(USER.aoki, 'POST', '/proposals/' + randomUUID() + '/revision', { proposedValues: { next_step: '停止中見えない修正' } });
-  assert.equal(invisibleRevision.status, 404, invisibleRevision.text); assert.equal(invisibleRevision.body.code, undefined);
+  assert.equal(invisibleRevision.status, 404, invisibleRevision.text); assert.equal(invisibleRevision.body.code, 'NOT_FOUND');
   const visibleResume = await call(USER.director, 'PUT', '/proposal-control', { enabled: true, reasonCode: 'WP3_FINAL_RESUME' }); assert.equal(visibleResume.status, 200, visibleResume.text);
 });

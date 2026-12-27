@@ -12,6 +12,7 @@ import {
   principalOf, projectRow, validatePatch,
   type AccessType,
 } from '../src/authz.ts';
+import { readableDealEventKinds, readableDealEventKindsForFields } from '../src/usecases.ts';
 
 const DB_NAME = 'rock_mvp_test_accesspolicy';
 process.env.ROCK_DB = DB_NAME;
@@ -522,4 +523,244 @@ test('API: account denials — rep cannot set ownerId on create/patch; manager c
   assert.equal(mgrEdit.body.owner_id, USER.manabe);
   assert.equal(mgrEdit.body.name, 'アクセス制御テスト商会（更新）');
   assert.equal(mgrEdit.body.version, 2);
+});
+
+test('API: deal history filters hidden kinds in SQL before LIMIT 200 across GET, PATCH, and POST notes (#3)', async () => {
+  const accounts = await call(USER.aoki, 'GET', '/accounts');
+  assert.equal(accounts.status, 200);
+  const created = await call(USER.aoki, 'POST', '/deals', {
+    name: '履歴制限テスト商談A', accountId: accounts.body[0].id, amount: 500000, closeDate: '2027-06-30',
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const dealId = created.body.id;
+
+  // Insert 205 visible note events (older) and 205 hidden management_note events (newer).
+  await db.write(async (q) => {
+    await q(
+      `insert into rock.deal_event (tenant_id, deal_id, actor_id, kind, body, created_at)
+       select $1, $2, $3, 'note', 'visible-' || lpad(g::text, 3, '0'), now() - interval '2 days' + (g * interval '1 second')
+       from generate_series(1, 205) as g`,
+      [TENANT, dealId, USER.aoki],
+    );
+    await q(
+      `insert into rock.deal_event (tenant_id, deal_id, actor_id, kind, body, old_value, new_value, created_at)
+       select $1, $2, $3, 'management_note', '', '', 'hidden-secret-' || lpad(g::text, 3, '0'), now() - interval '1 hour' + (g * interval '1 second')
+       from generate_series(1, 205) as g`,
+      [TENANT, dealId, USER.east],
+    );
+  });
+
+  // GET /deals/:id as rep: returns exactly 200 newest visible events (created at now() + 199 newest notes), zero management_note.
+  const repGet = await call(USER.aoki, 'GET', '/deals/' + dealId);
+  assert.equal(repGet.status, 200);
+  assert.equal(repGet.body.events.length, 200);
+  assert.ok(repGet.body.events.every((e: any) => e.kind === 'created' || e.kind === 'note'), 'only visible event kinds returned');
+  assert.equal(repGet.body.events[0].kind, 'created');
+  assert.equal(repGet.body.events[1].body, 'visible-205');
+  assert.equal(repGet.body.events[199].body, 'visible-007');
+  assert.equal(JSON.stringify(repGet.body).includes('hidden-secret-'), false);
+
+  // PATCH /deals/:id as rep: response uses readDeal() and also returns 200 visible events with new next_step at index 0.
+  const repPatch = await call(USER.aoki, 'PATCH', '/deals/' + dealId, { version: repGet.body.version, nextStep: '提案書送付' });
+  assert.equal(repPatch.status, 200, JSON.stringify(repPatch.body));
+  assert.equal(repPatch.body.events.length, 200);
+  assert.equal(repPatch.body.events[0].kind, 'next_step');
+  assert.equal(repPatch.body.events[1].kind, 'created');
+  assert.equal(repPatch.body.events[2].body, 'visible-205');
+  assert.ok(repPatch.body.events.every((e: any) => e.kind !== 'management_note'));
+  assert.equal(JSON.stringify(repPatch.body).includes('hidden-secret-'), false);
+
+  // POST /deals/:id/notes as rep: response also returns 200 visible events with new note at index 0.
+  const repNote = await call(USER.aoki, 'POST', '/deals/' + dealId + '/notes', { kind: 'note', body: '追加メモ' });
+  assert.equal(repNote.status, 201, JSON.stringify(repNote.body));
+  assert.equal(repNote.body.events.length, 200);
+  assert.equal(repNote.body.events[0].kind, 'note');
+  assert.equal(repNote.body.events[0].body, '追加メモ');
+  assert.equal(repNote.body.events[1].kind, 'next_step');
+  assert.ok(repNote.body.events.every((e: any) => e.kind !== 'management_note'));
+  assert.equal(JSON.stringify(repNote.body).includes('hidden-secret-'), false);
+
+  // Manager and admin still see 200 events including management_note.
+  for (const viewer of [USER.east, USER.director]) {
+    const res = await call(viewer, 'GET', '/deals/' + dealId);
+    assert.equal(res.status, 200);
+    assert.equal(res.body.events.length, 200);
+    assert.ok(res.body.events.some((e: any) => e.kind === 'management_note' && e.new_value === 'hidden-secret-205'));
+  }
+});
+
+test('API: hidden deal events do not leak content or count in detail, reports, review, or timeline (#3)', async () => {
+  const accounts = await call(USER.aoki, 'GET', '/accounts');
+  const accountId = accounts.body[0].id;
+  const dealA = (await call(USER.aoki, 'POST', '/deals', {
+    name: '比較用商談（非表示あり）', accountId, amount: 300000, closeDate: '2027-07-31',
+  })).body;
+  const dealB = (await call(USER.aoki, 'POST', '/deals', {
+    name: '比較用商談（非表示なし）', accountId, amount: 300000, closeDate: '2027-07-31',
+  })).body;
+
+  // Give both deals the exact same 3 visible note events; add 210 newer management_note events only to dealA.
+  await db.write(async (q) => {
+    for (const dealId of [dealA.id, dealB.id]) {
+      await q(
+        `insert into rock.deal_event (tenant_id, deal_id, actor_id, kind, body, created_at)
+         select $1, $2, $3, 'note', 'common-note-' || g::text, now() - interval '3 hours' + (g * interval '1 second')
+         from generate_series(1, 3) as g`,
+        [TENANT, dealId, USER.aoki],
+      );
+    }
+    await q(
+      `insert into rock.deal_event (tenant_id, deal_id, actor_id, kind, body, old_value, new_value, created_at)
+       select $1, $2, $3, 'management_note', '', '', 'secret-only-' || g::text, now() - interval '10 minutes' + (g * interval '1 second')
+       from generate_series(1, 210) as g`,
+      [TENANT, dealA.id, USER.east],
+    );
+  });
+
+  const repA = await call(USER.aoki, 'GET', '/deals/' + dealA.id);
+  const repB = await call(USER.aoki, 'GET', '/deals/' + dealB.id);
+  assert.equal(repA.status, 200);
+  assert.equal(repB.status, 200);
+  const simplify = (events: any[]) => events.map((e) => ({ kind: e.kind, body: e.body, old_value: e.old_value, new_value: e.new_value }));
+  assert.equal(repA.body.events.length, 4);
+  assert.equal(repB.body.events.length, 4);
+  assert.deepEqual(simplify(repA.body.events), simplify(repB.body.events));
+  assert.equal(repA.body.events.filter((e: any) => e.kind === 'note').length, 3);
+  assert.equal(Object.keys(repA.body).sort().join(','), Object.keys(repB.body).sort().join(','));
+  assert.equal(JSON.stringify(repA.body).includes('secret-only-'), false);
+
+  // Reports and review must also exclude management_note from counts and entries for rep.
+  const reportsRep = await call(USER.aoki, 'GET', '/reports');
+  assert.equal(reportsRep.status, 200);
+  assert.equal(reportsRep.body.activity.some((a: any) => a.kind === 'management_note'), false);
+
+  const reviewRep = await call(USER.aoki, 'GET', '/review');
+  assert.equal(reviewRep.status, 200);
+  const reviewDealA = reviewRep.body.items.find((d: any) => d.id === dealA.id);
+  const reviewDealB = reviewRep.body.items.find((d: any) => d.id === dealB.id);
+  assert.ok(reviewDealA && reviewDealB);
+  assert.equal(reviewDealA.changes.some((ch: any) => ch.kind === 'management_note'), false);
+  assert.equal(reviewDealA.changes.length, 4);
+  assert.equal(reviewDealB.changes.length, 4);
+  assert.equal(reviewDealA.changes.filter((ch: any) => ch.kind === 'note').length, 3);
+  assert.deepEqual(simplify(reviewDealA.changes), simplify(reviewDealB.changes));
+
+  // Timeline endpoint must return the exact same visible entries and nextCursor=null without management_note crowding out the page.
+  const timelineRepA = await call(USER.aoki, 'GET', '/deals/' + dealA.id + '/timeline?limit=10');
+  const timelineRepB = await call(USER.aoki, 'GET', '/deals/' + dealB.id + '/timeline?limit=10');
+  assert.equal(timelineRepA.status, 200);
+  assert.equal(timelineRepB.status, 200);
+  assert.equal(timelineRepA.body.entries.length, 4);
+  assert.equal(timelineRepB.body.entries.length, 4);
+  assert.equal(timelineRepA.body.nextCursor, null);
+  assert.equal(timelineRepB.body.nextCursor, null);
+  const simplifyEntry = (entries: any[]) => entries.map((en) => ({ eventType: en.eventType, summary: en.summary, content: en.content }));
+  assert.deepEqual(simplifyEntry(timelineRepA.body.entries), simplifyEntry(timelineRepB.body.entries));
+  assert.deepEqual(
+    timelineRepA.body.entries.filter((en: any) => en.eventType === 'comment.created').map((en: any) => en.content?.body?.text),
+    ['common-note-3', 'common-note-2', 'common-note-1'],
+  );
+  assert.equal(JSON.stringify(timelineRepA.body).includes('secret-only-'), false);
+  assert.equal(timelineRepA.body.entries.some((en: any) => String(en.title ?? '').includes('上長メモ') || String(en.summary ?? '').includes('上長メモ')), false);
+
+  // Overview moves must exclude management_note.
+  const overviewRep = await call(USER.aoki, 'GET', '/overview');
+  assert.equal(overviewRep.status, 200);
+  assert.equal(overviewRep.body.moves.some((m: any) => m.kind === 'management_note'), false);
+
+  // Exact visible-event boundary checks with 205 newer management_note events: 0, 199, 200, 201 visible rows.
+  for (const visibleCount of [0, 199, 200, 201]) {
+    const d = (await call(USER.aoki, 'POST', '/deals', {
+      name: `境界テスト商談-${visibleCount}`, accountId, amount: 100000, closeDate: '2027-08-31',
+    })).body;
+    await db.write(async (q) => {
+      await q('delete from rock.deal_event where tenant_id = $1 and deal_id = $2', [TENANT, d.id]);
+      if (visibleCount > 0) {
+        await q(
+          `insert into rock.deal_event (tenant_id, deal_id, actor_id, kind, body, created_at)
+           select $1, $2, $3, 'note', 'b-' || g::text, now() - interval '2 days' + (g * interval '1 second')
+           from generate_series(1, $4::int) as g`,
+          [TENANT, d.id, USER.aoki, visibleCount],
+        );
+      }
+      await q(
+        `insert into rock.deal_event (tenant_id, deal_id, actor_id, kind, body, old_value, new_value, created_at)
+         select $1, $2, $3, 'management_note', '', '', 'boundary-secret-' || g::text, now() - interval '10 minutes' + (g * interval '1 second')
+         from generate_series(1, 205) as g`,
+        [TENANT, d.id, USER.east],
+      );
+    });
+    const res = await call(USER.aoki, 'GET', '/deals/' + d.id);
+    assert.equal(res.status, 200);
+    assert.equal(res.body.events.length, Math.min(visibleCount, 200), `visibleCount=${visibleCount}`);
+    assert.ok(res.body.events.every((e: any) => e.kind === 'note'));
+    assert.equal(JSON.stringify(res.body).includes('boundary-secret-'), false);
+  }
+});
+
+test('unit: readableDealEventKindsForFields and readableDealEventKinds filter by field permissions (#3)', () => {
+  const emptyFieldKinds = readableDealEventKindsForFields([]);
+  assert.equal(emptyFieldKinds.includes('management_note'), false);
+  assert.equal(emptyFieldKinds.includes('stage'), false);
+  assert.equal(emptyFieldKinds.includes('amount'), false);
+  assert.equal(emptyFieldKinds.includes('close_date'), false);
+  assert.equal(emptyFieldKinds.includes('note'), true);
+  assert.equal(emptyFieldKinds.includes('created'), true);
+
+  const partialKinds = readableDealEventKindsForFields(['stage', 'amount']);
+  assert.equal(partialKinds.includes('stage'), true);
+  assert.equal(partialKinds.includes('amount'), true);
+  assert.equal(partialKinds.includes('close_date'), false);
+  assert.equal(partialKinds.includes('management_note'), false);
+
+  const managerKinds = readableDealEventKindsForFields(['stage', 'amount', 'close_date', 'next_step', 'owner_id', 'primary_contact_id', 'lost_reason', 'management_note', 'name']);
+  assert.equal(managerKinds.includes('management_note'), true);
+
+  // Unregistered role fails closed to empty array.
+  assert.deepEqual(readableDealEventKinds(ctxOf(['unknown_role'])), []);
+  // Rep excludes management_note; manager includes it.
+  assert.equal(readableDealEventKinds(repCtx()).includes('management_note'), false);
+  assert.equal(readableDealEventKinds(managerCtx()).includes('management_note'), true);
+});
+
+test('API: /search respects readable fields for all 4 resources and never matches hidden management_note (#3)', async () => {
+  const marker = 'SRCHPERM741';
+  const secretToken = 'MGMT_ONLY_SEARCH_TOKEN_987654';
+  const acc = await call(USER.aoki, 'POST', '/accounts', {
+    name: `検索権限取引先-${marker}`, industry: '卸売', website: 'https://example.test/srch', description: '合成データ',
+  });
+  assert.equal(acc.status, 201);
+  const accountId = acc.body.id;
+  await db.write(async (q) => {
+    await q(
+      'insert into rock.contact (tenant_id, account_id, owner_id, name, email) values ($1, $2, $3, $4, $5)',
+      [TENANT, accountId, USER.aoki, `検索権限担当-${marker}`, `${marker.toLowerCase()}@example.test`],
+    );
+    await q(
+      'insert into rock.lead (tenant_id, owner_id, company_name, contact_name, email, source, status) values ($1, $2, $3, $4, $5, \'web\', \'new\')',
+      [TENANT, USER.aoki, `検索権限リード-${marker}`, '担当太郎', `lead-${marker.toLowerCase()}@example.test`],
+    );
+  });
+  const created = await call(USER.aoki, 'POST', '/deals', {
+    name: `検索権限商談-${marker}`, accountId, amount: 250000, closeDate: '2027-09-30',
+  });
+  assert.equal(created.status, 201);
+  const mgrSet = await call(USER.east, 'PATCH', '/deals/' + created.body.id, {
+    version: created.body.version, managementNote: secretToken,
+  });
+  assert.equal(mgrSet.status, 200);
+
+  const secretSearch = await call(USER.aoki, 'GET', '/search?q=' + encodeURIComponent(secretToken));
+  assert.equal(secretSearch.status, 200);
+  assert.equal(secretSearch.body.deals.length, 0);
+  assert.equal(JSON.stringify(secretSearch.body).includes(secretToken), false);
+
+  const visibleSearch = await call(USER.aoki, 'GET', '/search?q=' + encodeURIComponent(marker));
+  assert.equal(visibleSearch.status, 200);
+  assert.deepEqual(Object.keys(visibleSearch.body).sort(), ['accounts', 'contacts', 'deals', 'leads']);
+  for (const bucket of ['deals', 'accounts', 'contacts', 'leads']) {
+    assert.equal(visibleSearch.body[bucket].length, 1, `expected 1 hit in ${bucket}`);
+    assert.deepEqual(Object.keys(visibleSearch.body[bucket][0]).sort(), ['id', 'subtitle', 'title', 'type']);
+  }
+  assert.equal(JSON.stringify(visibleSearch.body).includes(secretToken), false);
 });

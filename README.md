@@ -16,14 +16,14 @@
  - **タスク**：ToDo・電話・打合せ・メール。完了すると商談の活動履歴に残る。電話・打合せ・メールは顧客接点として停滞を解除し、社内 ToDo は解除しない
 - **見積（CPQ-lite）**：商品カタログ、スナップショット定価、明細、値引き率・金額のサーバー計算。基準（既定10%）を超える値引きや自由明細は上長承認が必要
 - **活動と議事録**：[TimelineKit](https://github.com/TommyKammy/TimelineKit) の活動フィード、[Nobita](https://github.com/TommyKammy/Nobita) のリッチ文書エディタによる議事録
- - **権限・監査・テナント分離**：[AccessKit](https://github.com/TommyKammy/AccessKit) による層①の機能・項目権限（部下に上長メモを見せない）と SQL の可視範囲（層②）。HTTP アプリは非所有者ロール `rock_app` で接続し、業務22表に PostgreSQL のテナント RLS、監査テーブルは追記専用（権限剥奪＋トリガー）
+ - **権限・監査・テナント分離**：[AccessKit](https://github.com/TommyKammy/AccessKit) による層①の機能・項目権限（部下に上長メモを見せない）と SQL の可視範囲（層②）。HTTP アプリは非所有者ロール `rock_app` で接続し、Phase 0 時点の業務22表に加え以降に追加したテナント単位の表を含め **全38表**（`rock` スキーマ全43表）に PostgreSQL のテナント RLS を適用（全表の分類は [docs/data-ownership.md](docs/data-ownership.md)）。監査テーブルは追記専用（権限剥奪＋トリガー）
 - **設定・管理・検索**：Proodの管理画面を参考にしたグループ化ナビゲーション（営業設定／AI・モデル／データ・連携／組織・監査）で、営業プロセス、カスタム項目、データ保持、AIゲートウェイ（LiteLLM／ローカル互換API）、CSV入出力、重複統合、Webhook、APIトークン、SCIMロール同期、利用者・ロール、担当の一括移管、監査ログを1カテゴリずつ表示。横断検索（ヘッダーの「検索」から商談・取引先・担当者・リードを検索）
  - **組織管理・通知・予実・分析**：管理者による利用者追加・編集・ロール変更（最後の管理者保護、セッション失効）と担当の一括移管。承認依頼/結果・タスク割当/期限・移管の通知センターと再試行付き outbox ワーカー。月別目標と着地見込み（予測画面）、次の一手の期限と超過表示。分析・レビュー画面（週次案件レビュー、受注率・失注理由・滞留・活動の定型レポート、予測ブリッジ。EChartsグラフの選択と、GridStack.jsによるウィジェットのドラッグ・リサイズ・ユーザー別レイアウト保存に対応）
 - **ID 連携**：OIDC（Authorization Code + PKCE）、SAML（SP-initiated）、SCIM 2.0 Users / Groups（[mock-idp](https://github.com/ssojet/mock-idp) で検証）
 
 引き継ぎ用の現況・実装履歴・コマンド・残課題は [docs/handoff.md](docs/handoff.md) を参照してください。
 
-自作 OSS の組み込み方、API、デモ手順、制限は [docs/oss-integration.md](docs/oss-integration.md)、権限は [docs/access-control.md](docs/access-control.md)、認証・SCIM は [docs/identity.md](docs/identity.md)、移行・本番設定・バックアップ/復元は [docs/operations.md](docs/operations.md)、評価基盤は [docs/f1-evaluation.md](docs/f1-evaluation.md)、第1スプリントの試作APIは [docs/first-sprint-prototypes.md](docs/first-sprint-prototypes.md)、ADR-0007段階1の保存済み提案は [docs/proposal-stage1.md](docs/proposal-stage1.md) にあります。仮説と割り切りは [docs/mvp.md](docs/mvp.md) です。
+自作 OSS の組み込み方、API、デモ手順、制限は [docs/oss-integration.md](docs/oss-integration.md)、権限は [docs/access-control.md](docs/access-control.md)、認証・SCIM は [docs/identity.md](docs/identity.md)、データ正本・全テーブル分類は [docs/data-ownership.md](docs/data-ownership.md)、移行・本番設定・バックアップ/復元は [docs/operations.md](docs/operations.md)、評価基盤は [docs/f1-evaluation.md](docs/f1-evaluation.md)、第1スプリントの試作APIは [docs/first-sprint-prototypes.md](docs/first-sprint-prototypes.md)、ADR-0007段階1の保存済み提案は [docs/proposal-stage1.md](docs/proposal-stage1.md) にあります。仮説と割り切りは [docs/mvp.md](docs/mvp.md) です。
 
 ## 起動
 
@@ -102,7 +102,7 @@ mise をシェルで有効にしていない場合は、`pnpm` の前に `mise e
  | `apps/web` | 画面（React、Tailwind CSS、Loopo のデザイントークン）。`src/views/*`、`src/ui/{TimelineFeed,NobitaEditor,DocumentsDialog,CustomFields,GlobalSearch,DashboardGrid,EChart}.tsx`（分析・予測の可視化にECharts、レイアウトにGridStack.js） |
  | `packages/db` | 凍結ベースライン `schema.sql` と番号付き移行 `migrations/*.sql`、移行ランナー、`rock_app` 最小権限、テナント RLS、追記専用監査、`visible_users` 関数、合成データ |
 | `vendor` | AccessKit / TimelineKit / Nobita / Draflow のビルド成果物・ライセンス・SHA-256（[vendor/README.md](vendor/README.md)、[vendor/draflow/README.md](vendor/draflow/README.md)） |
- | `docs` | 仮説、権限、ID 連携、OSS 組み込み、運用（移行・バックアップ/復元）、残リスク |
+ | `docs` | 仮説、権限、ID 連携、データ正本・テーブル分類（`data-ownership.md`）、OSS 組み込み、運用（移行・バックアップ/復元）、残リスク |
  | `scripts` | 起動、DB 起動、バックアップ（`backup.sh`）、復元（`restore.sh`） |
 
 ## 主な割り切り（詳細は各ドキュメント）
@@ -110,7 +110,7 @@ mise をシェルで有効にしていない場合は、`pnpm` の前に `mise e
  - 既定の `dev` 認証は仮ログイン。本番・公開には `sso` と HTTPS が必須で、`ROCK_ENV=production` では設定不備や `dev` 認証を起動時に拒否。
 - `outbox_event` は通知・Webhookの配送ワーカーが処理します（イベントごとの再試行・指数バックオフあり）。
  - 監査ログは `rock_app` の UPDATE/DELETE/TRUNCATE 権限剥奪＋トリガーで追記専用。ただし同一テナント内の権限変更と読み取りの直列化（固定 epoch）や監査の完全網羅性・改ざん検知は未実装。
- - テナント RLS は業務22表に適用（コンテキストなしは0行、越境書込み拒否）。ログイン解決用の `tenant` / `sales_role` / `app_user` はディレクトリ表として対象外で、アプリ層のテナント条件に依存。
+ - テナント RLS はテナント単位の **38表**に適用（Phase 0 時点の22表＋以降に追加した業務/設定表。コンテキストなしは0行、越境書込み拒否）。対象外の5表（`tenant` / `sales_role` / `app_user` / `ai_environment_control` / `schema_migration`）を含め全43表の分類は [docs/data-ownership.md](docs/data-ownership.md)。
 - 限定パイロット前の残課題：実 IdP でのブラウザ E2E、クラウド環境での TLS/リバースプロキシ/監視、オフサイトバックアップ自動化、ペネトレーションテスト。仮説は未実施・未検証で、D22により30分検証を限定的な2bの開始条件から外し、2b内の上長・担当者への聞き取り（2組以上）と本格展開前のPO確認に置き換えた（仮説が支持されたという意味ではない）。詳細は [docs/operations.md](docs/operations.md)。
  - Phase 1〜3 のうち、組織管理・通知・予実・分析レビュー（ECharts＋GridStack.jsによるカスタマイズ可能なダッシュボードを含む）・CSV移行（取引先/担当者/商談）・重複検知/統合・Excel向けCSV出力・確率/停滞日数の設定化・保持/匿名化・Webhook・読み取り専用APIトークン/MCP・議事録からのルールベース更新案（旧アシスタント経路はD6で既定停止中）・保存済み提案のルールv3プレビュー・SCIMグループのオプトインロール同期まで実装済み。見積PDF/消費税/採用見積、外部カレンダー/メール、外部LLMによるAI更新案、業種テンプレートは未実装または顧客・同意待ちで見送り。詳細と残リスクは [docs/oss-integration.md](docs/oss-integration.md) 第8章以降。
 - Draflow の既定台帳は SQLite。複数インスタンス運用では PostgreSQL 台帳を推奨。

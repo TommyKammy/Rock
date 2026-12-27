@@ -87,26 +87,35 @@ const EVENT_FIELD: Record<string, string> = {
 };
 const DEAL_EVENT_KINDS = ['created', 'stage', 'amount', 'close_date', 'next_step', 'owner', 'name', 'note', 'call', 'meeting', 'email', 'task', 'contact', 'lost_reason', 'management_note', 'custom', 'quote', 'document'] as const;
 
+/** Event kinds whose payload/body are visible under the given readable Deal fields.
+ *  Manager-only history such as management_note must be filtered in SQL before LIMIT everywhere deal events are exposed. */
+export function readableDealEventKindsForFields(fields: Iterable<string>): string[] {
+  const readable = new Set(fields);
+  return DEAL_EVENT_KINDS.filter((kind) => !(EVENT_FIELD[kind] && !readable.has(EVENT_FIELD[kind])));
+}
+
 /** Event kinds whose payload/body the caller may see under the current Deal.read field grants.
  *  Manager-only history such as management_note must be filtered in SQL/JS everywhere deal events are exposed. */
 export function readableDealEventKinds(ctx: Ctx): string[] {
   const decision = check(ctx, 'Deal', 'read');
   if (!decision.allow) return [];
-  return DEAL_EVENT_KINDS.filter((kind) => !(EVENT_FIELD[kind] && !decision.fields.includes(EVENT_FIELD[kind])));
+  return readableDealEventKindsForFields(decision.fields);
 }
 
 export async function readDeal(q: Q, ctx: Ctx, id: string) {
   const raw = (await q(`with ${VISIBLE_DEALS} select ${DEAL_COLS} from v where id = $3`, P(ctx, id))).rows[0];
   if (!raw) throw new HttpError(404, '商談が見つかりません。');
   const deal = readDealDto(ctx, raw);
-  const readable = new Set(check(ctx, 'Deal', 'read', raw).fields);
-  const all = (await q(
+  const decision = check(ctx, 'Deal', 'read', raw);
+  const allowedKinds = decision.allow ? readableDealEventKindsForFields(decision.fields) : [];
+  // Filter hidden field-history kinds in SQL before LIMIT 200 so hidden entries never crowd out visible history.
+  const events = allowedKinds.length === 0 ? [] : (await q(
     `select e.id, e.kind, e.body, e.created_at, u.name as actor,
-        case when e.kind = 'owner' then (select name from rock.app_user where id::text = e.old_value) else e.old_value end as old_value,
-        case when e.kind = 'owner' then (select name from rock.app_user where id::text = e.new_value) else e.new_value end as new_value
-      from rock.deal_event e join rock.app_user u on u.id = e.actor_id where e.deal_id = $1 order by e.created_at desc, e.id desc limit 200`, [id])).rows;
-  // A field-history entry is shown only when the caller may read that field. Hidden entries are dropped, not masked.
-  const events = all.filter((e) => !(EVENT_FIELD[e.kind] && !readable.has(EVENT_FIELD[e.kind])));
+        case when e.kind = 'owner' then (select au.name from rock.app_user au where au.id::text = e.old_value and au.tenant_id = e.tenant_id) else e.old_value end as old_value,
+        case when e.kind = 'owner' then (select au.name from rock.app_user au where au.id::text = e.new_value and au.tenant_id = e.tenant_id) else e.new_value end as new_value
+      from rock.deal_event e join rock.app_user u on u.id = e.actor_id and u.tenant_id = e.tenant_id
+      where e.tenant_id = $1 and e.deal_id = $2 and e.kind = any($3::text[])
+      order by e.created_at desc, e.id desc limit 200`, [ctx.tenantId, id, allowedKinds])).rows;
   return { ...deal, events };
 }
 export const getDeal = (db: Db, ctx: Ctx, id: string) => db.read((q) => readDeal(q, ctx, id));
@@ -345,10 +354,12 @@ export const overview = (db: Db, ctx: Ctx) => db.read(async (q) => {
   const attention = (await q(
     `with ${VISIBLE_DEALS} select ${DEAL_COLS} from v where is_stalled or is_overdue or is_next_step_overdue
       order by is_stalled desc, quiet_days desc, amount desc, id limit 50`, P(ctx))).rows.map((r) => readDealDto(ctx, r));
-  const moves = (await q(
+  const allowedKinds = readableDealEventKinds(ctx);
+  const moveKinds = ['stage', 'amount', 'close_date', 'created'].filter((k) => allowedKinds.includes(k));
+  const moves = moveKinds.length === 0 ? [] : (await q(
     `with ${VISIBLE_DEALS} select e.id, e.kind, e.old_value, e.new_value, e.created_at, v.id as deal_id, v.name, v.account_name, v.owner_name, v.amount
       from rock.deal_event e join v on v.id = e.deal_id
-      where e.created_at > now() - interval '7 days' and e.kind in ('stage', 'amount', 'close_date', 'created')
-      order by e.created_at desc, e.id desc limit 30`, P(ctx))).rows;
+      where e.tenant_id = $1 and e.created_at > now() - interval '7 days' and e.kind = any($3::text[])
+      order by e.created_at desc, e.id desc limit 30`, P(ctx, moveKinds))).rows;
   return { kpi, stages, members, attention, moves };
 });

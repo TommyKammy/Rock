@@ -640,7 +640,9 @@ test('API: hidden deal events do not leak content or count in detail, reports, r
   const reviewDealB = reviewRep.body.items.find((d: any) => d.id === dealB.id);
   assert.ok(reviewDealA && reviewDealB);
   assert.equal(reviewDealA.changes.some((ch: any) => ch.kind === 'management_note'), false);
-  assert.equal(reviewDealA.changes.length, reviewDealB.changes.length);
+  assert.equal(reviewDealA.changes.length, 4);
+  assert.equal(reviewDealB.changes.length, 4);
+  assert.equal(reviewDealA.changes.filter((ch: any) => ch.kind === 'note').length, 3);
   assert.deepEqual(simplify(reviewDealA.changes), simplify(reviewDealB.changes));
 
   // Timeline endpoint must return the exact same visible entries and nextCursor=null without management_note crowding out the page.
@@ -652,8 +654,12 @@ test('API: hidden deal events do not leak content or count in detail, reports, r
   assert.equal(timelineRepB.body.entries.length, 4);
   assert.equal(timelineRepA.body.nextCursor, null);
   assert.equal(timelineRepB.body.nextCursor, null);
-  const simplifyEntry = (entries: any[]) => entries.map((en) => ({ eventType: en.eventType, title: en.title, summary: en.summary, body: en.body }));
+  const simplifyEntry = (entries: any[]) => entries.map((en) => ({ eventType: en.eventType, summary: en.summary, content: en.content }));
   assert.deepEqual(simplifyEntry(timelineRepA.body.entries), simplifyEntry(timelineRepB.body.entries));
+  assert.deepEqual(
+    timelineRepA.body.entries.filter((en: any) => en.eventType === 'comment.created').map((en: any) => en.content?.body?.text),
+    ['common-note-3', 'common-note-2', 'common-note-1'],
+  );
   assert.equal(JSON.stringify(timelineRepA.body).includes('secret-only-'), false);
   assert.equal(timelineRepA.body.entries.some((en: any) => String(en.title ?? '').includes('上長メモ') || String(en.summary ?? '').includes('上長メモ')), false);
 

@@ -6,6 +6,9 @@ packages:
 allowBuilds:
   core-js: false
 
+minimumReleaseAgeExclude:
+  - nodemailer@11.4.1
+
 overrides:
   '@timelinekit/core': 'file:./vendor/timelinekit/timelinekit-core-0.5.1.tgz'
   '@draflow/core': 'file:./vendor/draflow/tarballs/draflow-core-0.1.0.tgz'

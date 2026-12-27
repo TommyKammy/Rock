@@ -61,8 +61,39 @@ export function escapeSlackMrkdwn(input: string): string {
     .replaceAll('>', '&gt;');
 }
 
+const EMAIL_LOCAL_RE = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+$/;
+const EMAIL_LABEL_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
+const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
+const CONTROL_CHARS_GLOBAL_RE = /[\x00-\x1f\x7f]+/g;
+
+/**
+ * Strictly validates a single RFC-5321-safe email address without display names, comments,
+ * multiple recipients, quoting, whitespace, or control characters.
+ */
+export function isValidEmailAddress(input: string): boolean {
+  if (typeof input !== 'string') return false;
+  if (input.length === 0 || input.length > 254) return false;
+  if (CONTROL_CHARS_RE.test(input)) return false;
+  if (/[\s,;<>()"'\\]/.test(input)) return false;
+  const at = input.indexOf('@');
+  if (at <= 0 || at !== input.lastIndexOf('@')) return false;
+  const local = input.slice(0, at);
+  const domain = input.slice(at + 1);
+  if (local.length === 0 || local.length > 64) return false;
+  if (local.startsWith('.') || local.endsWith('.') || local.includes('..')) return false;
+  if (!EMAIL_LOCAL_RE.test(local)) return false;
+  if (domain.length === 0 || domain.length > 253) return false;
+  const labels = domain.split('.');
+  if (labels.length < 2) return false;
+  return labels.every((label) => EMAIL_LABEL_RE.test(label));
+}
+
+function sanitizeEmailSubject(input: string): string {
+  return String(input ?? '').replace(CONTROL_CHARS_GLOBAL_RE, ' ').trim().slice(0, 180) || 'Rock notification';
+}
+
 export function renderNotificationEmail(title: string, body: string, kind: string): { subject: string; text: string; html: string } {
-  const safeTitle = String(title ?? '').replace(/[\r\n]+/g, ' ').trim().slice(0, 180) || 'Rock notification';
+  const safeTitle = sanitizeEmailSubject(title);
   const safeBody = String(body ?? '').trim().slice(0, 2000);
   const safeKind = String(kind ?? 'system').replace(/[^a-z0-9_]/g, '').slice(0, 40) || 'system';
   const text = `${safeTitle}\n\n${safeBody}\n\n---\nRock Notification (${safeKind})`;
@@ -79,11 +110,13 @@ export function renderNotificationEmail(title: string, body: string, kind: strin
 
 function configuredEmailSender(): { sender: EmailSender; from: string } | null {
   if (emailSenderForTest) {
-    return { sender: emailSenderForTest, from: process.env.ROCK_SMTP_FROM?.trim() || 'noreply@rock.local' };
+    const testFrom = process.env.ROCK_SMTP_FROM?.trim() || 'noreply@rock.local';
+    if (!isValidEmailAddress(testFrom)) return null;
+    return { sender: emailSenderForTest, from: testFrom };
   }
   const host = process.env.ROCK_SMTP_HOST?.trim() ?? '';
   const from = process.env.ROCK_SMTP_FROM?.trim() ?? '';
-  if (!host || !from) return null;
+  if (!host || !from || !isValidEmailAddress(from)) return null;
   const rawPort = Number(process.env.ROCK_SMTP_PORT ?? 587);
   const port = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 587;
   const secure = ['1', 'true', 'yes'].includes((process.env.ROCK_SMTP_SECURE ?? '').trim().toLowerCase());
@@ -98,10 +131,13 @@ function configuredEmailSender(): { sender: EmailSender; from: string } | null {
   return {
     from,
     sender: async (msg) => {
+      if (!isValidEmailAddress(msg.from)) throw new Error('EMAIL_SENDER_INVALID');
+      if (!isValidEmailAddress(msg.to)) throw new Error('EMAIL_RECIPIENT_INVALID');
+      const subject = sanitizeEmailSubject(msg.subject);
       await transport.sendMail({
         from: msg.from,
         to: msg.to,
-        subject: msg.subject,
+        subject,
         text: msg.text,
         html: msg.html,
       });
@@ -208,6 +244,14 @@ function mapSafeErrorCode(channel: 'email' | 'slack', err: unknown): string {
     return 'SLACK_SEND_FAILED';
   }
   if (msg === 'EMAIL_RECIPIENT_MISSING') return 'EMAIL_RECIPIENT_MISSING';
+  if (msg === 'EMAIL_RECIPIENT_INVALID') return 'EMAIL_RECIPIENT_INVALID';
+  if (msg === 'EMAIL_SENDER_INVALID') return 'EMAIL_SENDER_INVALID';
+  const errCode = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code ?? '') : '';
+  if (errCode === 'EENVELOPE') return 'EMAIL_ENVELOPE_REJECTED';
+  if (errCode === 'ENOAUTH' || errCode === 'EAUTH') return 'EMAIL_AUTH_FAILED';
+  if (errCode === 'ECONNECTION' || errCode === 'ETIMEDOUT' || errCode === 'ESOCKET' || errCode === 'ECONNREFUSED') {
+    return 'EMAIL_CONNECTION_FAILED';
+  }
   return 'EMAIL_SEND_FAILED';
 }
 
@@ -338,6 +382,11 @@ export async function deliverExternalNotifications(db: Db, options: { limit?: nu
           const to = String(row.user_email ?? '').trim();
           if (!to) {
             await markSkipped(db, tenantId, row.id, attempts, 'EMAIL_RECIPIENT_MISSING');
+            skipped += 1;
+            continue;
+          }
+          if (!isValidEmailAddress(to)) {
+            await markSkipped(db, tenantId, row.id, attempts, 'EMAIL_RECIPIENT_INVALID');
             skipped += 1;
             continue;
           }

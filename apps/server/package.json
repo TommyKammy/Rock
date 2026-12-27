@@ -43,12 +43,9 @@
     "hono-openapi": "^1.7.0",
     "hono-rate-limiter": "^0.5.5",
     "i18next": "27.2.17",
-    "nodemailer": "^7.0.13",
+    "nodemailer": "^11.4.1",
     "openid-client": "6.9.1",
     "pg-boss": "^12.43.0",
     "pino": "10.4.0"
-  },
-  "devDependencies": {
-    "@types/nodemailer": "^8.0.2"
   }
 }

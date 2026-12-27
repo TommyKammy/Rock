@@ -268,18 +268,46 @@ test('withdraw persists cancel delivery state across outage and retry cancels th
 });
 
 test('P1-01: production outcome classification never marks ignored decision or false cancel as delivered', async () => {
-  // 1. Decision returns { status: 'ignored', reason: 'decision_conflict' } -> must stay 'unknown', never 'delivered'.
+  // 1. Decision returns { status: 'ignored', reason: 'decision_conflict' } -> must stay 'unknown' with DRAFLOW_DECISION_CONFLICT, even on retry.
   const target = await createWaitingApproval(0, 'P1-01 ignored decision');
   try {
     setDraflowDeliveryHookForTest(async () => ({ sendOutcome: { status: 'ignored', reason: 'decision_conflict' } }));
     const decided = await ok(USER.east, 'POST', `/approvals/${target.approval.id}/decide`, { decision: 'approved' });
     assert.equal(decided.draflow_delivery.delivered, false);
     assert.equal(decided.draflow_delivery.status, 'unknown');
-    assert.equal(decided.draflow_delivery.code, 'DRAFLOW_DELIVERY_UNKNOWN');
-    assert.equal((await deliveryRow(target.approval.id, 'decision')).status, 'unknown');
+    assert.equal(decided.draflow_delivery.code, 'DRAFLOW_DECISION_CONFLICT');
+    const row = await deliveryRow(target.approval.id, 'decision');
+    assert.equal(row.status, 'unknown');
+    assert.equal(row.last_error_code, 'DRAFLOW_DECISION_CONFLICT');
   } finally {
     setDraflowDeliveryHookForTest(undefined);
   }
+  // Retry on the normal (no-hook) path must NOT promote DRAFLOW_DECISION_CONFLICT to 'delivered',
+  // even when the Draflow ledger already contains an approval:approved transition for the run.
+  const conflictRow = await deliveryRow(target.approval.id, 'decision');
+  const retriedConflict = await ok(USER.east, 'POST', `/approvals/deliveries/${conflictRow.id}/retry`);
+  assert.equal(retriedConflict.status, 'unknown');
+  assert.equal(retriedConflict.draflow_delivery.delivered, false);
+  assert.equal(retriedConflict.draflow_delivery.code, 'DRAFLOW_DECISION_CONFLICT');
+  // Even after the run actually transitions with approval:approved in Draflow, retrying MUST stay held as DRAFLOW_DECISION_CONFLICT.
+  await executeDraflowDelivery(db, TENANT, conflictRow.id);
+  const stillHeldAfterCheck = await deliveryRow(target.approval.id, 'decision');
+  assert.equal(stillHeldAfterCheck.status, 'unknown');
+  assert.equal(stillHeldAfterCheck.last_error_code, 'DRAFLOW_DECISION_CONFLICT');
+  // Simulate a prior resumed approval transition on Draflow's ledger, then retry: must STILL stay held.
+  setDraflowDeliveryHookForTest(async (_d, _seq, defaults) => {
+    await defaults.send();
+    return { sendOutcome: { status: 'ignored', reason: 'decision_conflict' } };
+  });
+  try {
+    await executeDraflowDelivery(db, TENANT, conflictRow.id);
+  } finally {
+    setDraflowDeliveryHookForTest(undefined);
+  }
+  const retriedWithTransition = await ok(USER.east, 'POST', `/approvals/deliveries/${conflictRow.id}/retry`);
+  assert.equal(retriedWithTransition.status, 'unknown');
+  assert.equal(retriedWithTransition.draflow_delivery.delivered, false);
+  assert.equal(retriedWithTransition.draflow_delivery.code, 'DRAFLOW_DECISION_CONFLICT');
 
   // 2. Cancel returns { canceled: false } on non-canceled waiting run -> must stay 'pending', never 'delivered'.
   const cancelTarget = await createWaitingApproval(1, 'P1-01 false cancel');
@@ -295,7 +323,7 @@ test('P1-01: production outcome classification never marks ignored decision or f
 
   // 3. Explicit conflict / false cancel must NEVER become 'delivered' even if reconciliation query returns 'delivered'.
   const conflictRes = await classifyDraflowSendOutcome('decision', { status: 'ignored', reason: 'decision_conflict' }, async () => 'delivered');
-  assert.deepEqual(conflictRes, { status: 'unknown', code: 'DRAFLOW_DELIVERY_UNKNOWN' });
+  assert.deepEqual(conflictRes, { status: 'unknown', code: 'DRAFLOW_DECISION_CONFLICT' });
   const cancelFalseRes = await classifyDraflowSendOutcome('cancel', { canceled: false }, async () => 'delivered');
   assert.deepEqual(cancelFalseRes, { status: 'pending', code: 'DRAFLOW_CANCEL_FAILED' });
   const resumedRes = await classifyDraflowSendOutcome('decision', { status: 'resumed' }, async () => 'not_delivered');

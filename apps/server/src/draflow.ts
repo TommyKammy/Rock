@@ -233,8 +233,9 @@ export function setDraflowDeliveryHookForTest(hook: DraflowDeliveryHook | undefi
 
 /**
  * Classifies the resolved return value of Draflow's acceptApprovalDecision() or cancel().
- * Never assumes a resolved call succeeded: ignored/conflict/false outcomes are reconciled first
- * and left as 'pending' or 'unknown' if unresolved.
+ * Explicit 'ignored' (e.g. decision_conflict / request_mismatch) holds as 'unknown' with
+ * code 'DRAFLOW_DECISION_CONFLICT' without querying transitions; explicit canceled === false
+ * holds as 'pending' with code 'DRAFLOW_CANCEL_FAILED' without querying transitions.
  */
 export async function classifyDraflowSendOutcome(
   kind: 'decision' | 'cancel',
@@ -248,9 +249,9 @@ export async function classifyDraflowSendOutcome(
       return { status: 'delivered', code: null };
     }
     // An explicit 'ignored' (e.g. decision_conflict / request_mismatch) must NEVER be converted to 'delivered'
-    // by a transition-only ledger query: hold it as 'unknown' for operator investigation.
+    // by a transition-only ledger query: persist DRAFLOW_DECISION_CONFLICT for operator investigation.
     if (st === 'ignored') {
-      return { status: 'unknown', code: 'DRAFLOW_DELIVERY_UNKNOWN' };
+      return { status: 'unknown', code: 'DRAFLOW_DECISION_CONFLICT' };
     }
     const reconciled = await query();
     if (reconciled === 'delivered') return { status: 'delivered', code: null };
@@ -415,9 +416,11 @@ export async function executeDraflowDelivery(db: Db, tenantId: string, deliveryI
         if (nextStatus !== 'delivered') {
           errorId = newErrorId();
           errorCode = classified.code ?? (nextStatus === 'unknown' ? 'DRAFLOW_DELIVERY_UNKNOWN' : (row.kind === 'cancel' ? 'DRAFLOW_CANCEL_FAILED' : 'DRAFLOW_DELIVERY_FAILED'));
-          publicError = nextStatus === 'unknown'
-            ? 'Draflowへの配送結果を確認できませんでした。状態確認後に再試行してください。'
-            : (row.kind === 'cancel' ? 'Draflowの承認実行の取消に失敗しました。' : 'Draflowへの承認結果の配送に失敗しました。');
+          publicError = errorCode === 'DRAFLOW_DECISION_CONFLICT'
+            ? 'Draflow側の決定内容と一致しないため自動配送を停止しました。状態を確認してください。'
+            : nextStatus === 'unknown'
+              ? 'Draflowへの配送結果を確認できませんでした。状態確認後に再試行してください。'
+              : (row.kind === 'cancel' ? 'Draflowの承認実行の取消に失敗しました。' : 'Draflowへの承認結果の配送に失敗しました。');
           logServerError(errorId, row.kind === 'cancel' ? 'draflow.cancel_run' : 'draflow.deliver_decision', hookResult.error ?? errorCode, { deliveryId: row.id, approvalId: row.approval_id, status: nextStatus });
         }
       } else {
@@ -457,8 +460,15 @@ export async function executeDraflowDelivery(db: Db, tenantId: string, deliveryI
       }
     }
   } else {
-    // Normal path: if previously unknown, reconcile first before resending.
-    if (row.status === 'unknown') {
+    // Explicit decision conflicts persisted as DRAFLOW_DECISION_CONFLICT must NEVER be auto-promoted to
+    // 'delivered' on retry via a transition-only ledger query; hold for operator investigation.
+    if (row.status === 'unknown' && row.last_error_code === 'DRAFLOW_DECISION_CONFLICT') {
+      nextStatus = 'unknown';
+      errorId = row.last_error_id ?? newErrorId();
+      errorCode = 'DRAFLOW_DECISION_CONFLICT';
+      publicError = 'Draflow側の決定内容と一致しないため自動配送を停止しました。状態を確認してください。';
+    } else if (row.status === 'unknown') {
+      // Normal path: if previously unknown due to an ambiguous error, reconcile first before resending.
       const reconciled = await doQuery();
       if (reconciled === 'delivered') {
         nextStatus = 'delivered';
@@ -470,7 +480,7 @@ export async function executeDraflowDelivery(db: Db, tenantId: string, deliveryI
         publicError = 'Draflowへの配送結果を確認できませんでした。状態確認後に再試行してください。';
       }
     }
-    if (nextStatus !== 'delivered' && !(row.status === 'unknown' && errorCode === 'DRAFLOW_DELIVERY_UNKNOWN')) {
+    if (nextStatus !== 'delivered' && !(row.status === 'unknown' && (errorCode === 'DRAFLOW_DELIVERY_UNKNOWN' || errorCode === 'DRAFLOW_DECISION_CONFLICT'))) {
       try {
         const sent = await doSend();
         const classified = await classifyDraflowSendOutcome(row.kind, sent.outcome, doQuery);
@@ -479,9 +489,11 @@ export async function executeDraflowDelivery(db: Db, tenantId: string, deliveryI
         if (nextStatus !== 'delivered') {
           errorId = newErrorId();
           errorCode = classified.code ?? (nextStatus === 'unknown' ? 'DRAFLOW_DELIVERY_UNKNOWN' : (row.kind === 'cancel' ? 'DRAFLOW_CANCEL_FAILED' : 'DRAFLOW_DELIVERY_FAILED'));
-          publicError = nextStatus === 'unknown'
-            ? 'Draflowへの配送結果を確認できませんでした。状態確認後に再試行してください。'
-            : (row.kind === 'cancel' ? 'Draflowの承認実行の取消に失敗しました。' : 'Draflowへの承認結果の配送に失敗しました。');
+          publicError = errorCode === 'DRAFLOW_DECISION_CONFLICT'
+            ? 'Draflow側の決定内容と一致しないため自動配送を停止しました。状態を確認してください。'
+            : nextStatus === 'unknown'
+              ? 'Draflowへの配送結果を確認できませんでした。状態確認後に再試行してください。'
+              : (row.kind === 'cancel' ? 'Draflowの承認実行の取消に失敗しました。' : 'Draflowへの承認結果の配送に失敗しました。');
           logServerError(errorId, row.kind === 'cancel' ? 'draflow.cancel_run' : 'draflow.deliver_decision', errorCode, { deliveryId: row.id, approvalId: row.approval_id, status: nextStatus, outcome: sent.outcome });
         }
       } catch (e) {
@@ -543,7 +555,9 @@ export async function executeDraflowDelivery(db: Db, tenantId: string, deliveryI
     attempts: Number(persisted.attempts),
     delivered: false,
     code: persisted.last_error_code ?? errorCode ?? (persisted.status === 'unknown' ? 'DRAFLOW_DELIVERY_UNKNOWN' : 'DRAFLOW_DELIVERY_FAILED'),
-    error: publicError ?? (persisted.status === 'unknown'
+    error: publicError ?? (persisted.last_error_code === 'DRAFLOW_DECISION_CONFLICT'
+      ? 'Draflow側の決定内容と一致しないため自動配送を停止しました。状態を確認してください。'
+      : persisted.status === 'unknown'
       ? 'Draflowへの配送結果を確認できませんでした。状態確認後に再試行してください。'
       : (row.kind === 'cancel' ? 'Draflowの承認実行の取消に失敗しました。' : 'Draflowへの承認結果の配送に失敗しました。')),
     errorId: persisted.last_error_id ?? errorId ?? undefined,

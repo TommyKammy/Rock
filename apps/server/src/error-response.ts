@@ -40,6 +40,7 @@ const PUBLIC_5XX_MESSAGE_BY_CODE: Record<string, string> = {
   DRAFLOW_START_FAILED: 'Draflow承認サービスを起動できませんでした。',
   DRAFLOW_DELIVERY_FAILED: 'Draflowへの承認結果の配送に失敗しました。',
   DRAFLOW_DELIVERY_UNKNOWN: 'Draflowへの配送結果を確認できませんでした。状態確認後に再試行してください。',
+  DRAFLOW_DECISION_CONFLICT: 'Draflow側の決定内容と一致しないため自動配送を停止しました。状態を確認してください。',
   DRAFLOW_UNAVAILABLE: 'Draflow承認サービスに接続できませんでした。',
   DRAFLOW_CANCEL_FAILED: 'Draflow承認リクエストの取消に失敗しました。',
   AI_POLICY_STORE_UNAVAILABLE: '外部AI制御状態を確認できないため、操作を停止しています。',

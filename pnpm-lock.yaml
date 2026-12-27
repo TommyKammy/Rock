@@ -248,6 +248,9 @@ importers:
       '@rock/db':
         specifier: workspace:*
         version: link:../../packages/db
+      '@scalar/hono-api-reference':
+        specifier: ^0.12.34
+        version: 0.12.34(hono@5.0.4)
       '@sinclair/typebox':
         specifier: 0.34.52
         version: 0.34.52
@@ -263,6 +266,12 @@ importers:
       hono:
         specifier: ^5.0.4
         version: 5.0.4
+      hono-openapi:
+        specifier: ^1.7.0
+        version: 1.7.0(hono@5.0.4)(zod@4.6.7)
+      hono-rate-limiter:
+        specifier: ^0.5.5
+        version: 0.5.5(hono@5.0.4)
       nodemailer:
         specifier: ^7.0.13
         version: 7.0.13
@@ -583,6 +592,12 @@ packages:
     peerDependencies:
       hono: ^4 || ^5.0.0-0
 
+  '@hono/standard-validator@0.4.3':
+    resolution: {integrity: sha512-JwGs2ScQ8sVurnvbw++wFdcH9uC/+P+cAeCf4UpBzov8eOUSi+HIFROT/drOfKm2q1y3mxpB0oLEwi7mTL5h+Q==}
+    peerDependencies:
+      '@standard-schema/spec': ^1.0.0
+      hono: '>=4.11.2'
+
   '@jridgewell/gen-mapping@0.3.13':
     resolution: {integrity: sha512-2kkt/7niJ6MgEPxF0bYdQ6etZaA+fQvDcLKckhy1yIQOzaoKjBBjSj63/aLVjYE3qhRt5dvM+uUyfCg6UKCBbA==}
 
@@ -784,6 +799,32 @@ packages:
   '@rolldown/pluginutils@1.1.2':
     resolution: {integrity: sha512-9r1cDtD0TxNBF9lVoW3Xj29xy+K+6581w4SN++wpqCDp+PG7i6hL1iU6H3pxy0ULkApALahn4s8uvN/AsKAIWA==}
 
+  '@scalar/client-side-rendering@0.4.33':
+    resolution: {integrity: sha512-gR4EE9ZADIwxH8K+UwBpwHwvoYU6TqzDiZkBr0Ombzt2aCDDGVopNK6dnR0oOZ8EDR5pomd91ePmbpFTdxy/qQ==}
+    engines: {node: '>=22'}
+
+  '@scalar/helpers@0.21.5':
+    resolution: {integrity: sha512-cg2fDVn1+77nh1U7O7u1bhkMEptJVy9zO4dMiZkes6omK+5vZQqHnGEhpqNdw/yq3qiz1YUhenKI03WciEy35g==}
+    engines: {node: '>=22'}
+
+  '@scalar/hono-api-reference@0.12.34':
+    resolution: {integrity: sha512-xb7PUdh0rxoEGRNoA7ymd2OxNzRoTIiBOBxa/nvzeyjgatXki1OqJxoj1of/Q/E+ZyX77pAvAeEwPUpTK0N9WA==}
+    engines: {node: '>=22'}
+    peerDependencies:
+      hono: ^4.12.5 || ^5.0.0
+
+  '@scalar/schemas@0.25.0':
+    resolution: {integrity: sha512-JszcFZLq1K5S5TogXQOWl5JZVwJCCuIv1nADZ4/9ovoR+UVLW0JqgUaNJ4qtHiYvW9U+uXRyYFVlh3xMkMpq5w==}
+    engines: {node: '>=22'}
+
+  '@scalar/types@0.37.0':
+    resolution: {integrity: sha512-rZXKK++qjr9Lu2/LSosY816lCghKKWv6OP5wGPYQRaLf1b3uStu8C1H6bw6BbXbn7ED7XIhK4ah7IM/qKscJDg==}
+    engines: {node: '>=22'}
+
+  '@scalar/validation@0.6.11':
+    resolution: {integrity: sha512-v2o8UbLkD6lg72IQU5K92vv0Jm/lfrx+qm2Vs34bMUETJysqMxWPvh76I93NRJOrw1jJYkPrUkIFiTyyLIP0BA==}
+    engines: {node: '>=20'}
+
   '@sinclair/typebox@0.34.52':
     resolution: {integrity: sha512-XiMQh7qqVlxZzcVD+kkGMNGMzcTrDMLWI7S4x7z1MkCkbDPrekpZXEUK0eZqZFMuHQg2a2DZOcDIh9o5v3Gonw==}
 
@@ -822,6 +863,66 @@ packages:
   '@smithy/types@4.21.0':
     resolution: {integrity: sha512-4zXqqxCPZFUQ5ByaqaCrMCiaKo2aJ7df05sVEy+hdWMtDzNXIkPoy8S0ZpgYZSrBAii/3YtLAAkfq92lNeEd0g==}
     engines: {node: '>=18.0.0'}
+
+  '@standard-community/standard-json@0.4.1':
+    resolution: {integrity: sha512-WU3elfzw8C8oTEAGcMhY9Fl86jI+0At/oLRjruQaUBPqX1JYRUwtrxzNGu5fIpUvFHXl7jze7HhuxxOf36h3Wg==}
+    peerDependencies:
+      '@standard-schema/spec': ^1.0.0
+      '@types/json-schema': ^7.0.15
+      '@valibot/to-json-schema': ^1.3.0
+      arktype: ^2.1.20
+      effect: ^3.20.0 || ^4.0.0
+      sury: ^10.0.0 || ^11.0.0
+      typebox: ^1.0.17
+      valibot: ^1.4.2
+      zod: ^3.25.0 || ^4.0.0
+      zod-to-json-schema: ^3.24.5
+    peerDependenciesMeta:
+      '@valibot/to-json-schema':
+        optional: true
+      arktype:
+        optional: true
+      effect:
+        optional: true
+      sury:
+        optional: true
+      typebox:
+        optional: true
+      valibot:
+        optional: true
+      zod:
+        optional: true
+      zod-to-json-schema:
+        optional: true
+
+  '@standard-community/standard-openapi@0.2.13':
+    resolution: {integrity: sha512-2wcSlepMf7WxYU6ASpgU2do0/+czEfKBG8fEf3ZvY/luYUEAXr5BJY4INVbHsJMWQObJ3AHt0IQshIz6xH1DIQ==}
+    peerDependencies:
+      '@standard-community/standard-json': ^0.4.1
+      '@standard-schema/spec': ^1.0.0
+      arktype: ^2.1.20
+      effect: ^3.20.0
+      openapi-types: ^12.1.3
+      sury: ^10.0.0
+      typebox: ^1.0.0
+      valibot: ^1.4.2
+      zod: ^3.25.0 || ^4.0.0
+      zod-openapi: ^4
+    peerDependenciesMeta:
+      arktype:
+        optional: true
+      effect:
+        optional: true
+      sury:
+        optional: true
+      typebox:
+        optional: true
+      valibot:
+        optional: true
+      zod:
+        optional: true
+      zod-openapi:
+        optional: true
 
   '@standard-schema/spec@1.1.0':
     resolution: {integrity: sha512-l2aFy5jALhniG5HgqrD6jXLi/rUWrKvqN/qJx6yoJsgKhblVd+iqqU4RCXavm/jPityDo5TCvKMnpjKnOriy0w==}
@@ -973,6 +1074,9 @@ packages:
 
   '@types/json-logic-js@2.0.8':
     resolution: {integrity: sha512-WgNsDPuTPKYXl0Jh0IfoCoJoAGGYZt5qzpmjuLSEg7r0cKp/kWtWp0HAsVepyPSPyXiHo6uXp/B/kW/2J1fa2Q==}
+
+  '@types/json-schema@7.0.15':
+    resolution: {integrity: sha512-5+fP8P8MFNC+AyZCDxrB2pkZFPGzqQWUzpSeuuVLvm8VMcorNYavBqoFcxK8bQz4Qsbn4oUEEem4wDLfcysGHA==}
 
   '@types/node@14.18.63':
     resolution: {integrity: sha512-fAtCfv4jJg+ExtXhvCkCqUKZ+4ok/JQk01qDKhL5BDDoS3AxKXhV5/MAVUZyQnSEd2GT92fkgZl0pz0Q0AzcIQ==}
@@ -1571,6 +1675,20 @@ packages:
     resolution: {integrity: sha512-T2UbfbBEF32wiepXIsMlTW9+dDYC6wMh/t/vYA4tuOMKqWz/n3vr1NFSxQiyP+zk2mXsoMA/i/7qV6LKut1t1A==}
     engines: {node: '>= 0.4'}
 
+  hono-openapi@1.7.0:
+    resolution: {integrity: sha512-rwG4FxZTaTh8CHg3kkDzI9ZM1g4vV43Uxm/PDwQH8os5SNOMXPzI5nmCStV6no2PM7XcGrwOg6SzVyNQHoqcnw==}
+    peerDependencies:
+      hono: ^4.11.2 || ^5.0.0
+
+  hono-rate-limiter@0.5.5:
+    resolution: {integrity: sha512-ukmCVpYmc70QNetah5FzMoHRVEp9JvqqpONm1G1GycWdvQ4q6vl0r53S5HTkNlIcue/On/u3FY6k/0+pWwPfzA==}
+    peerDependencies:
+      hono: ^4.10.8 || ^5.0.0
+      unstorage: ^1.17.3
+    peerDependenciesMeta:
+      unstorage:
+        optional: true
+
   hono@5.0.4:
     resolution: {integrity: sha512-W/f29eDpgufXaNC7fciTRv5kWzK8clsJ5a6iK2qqqFA/z+t+Px7XkzV57TTwwOPLZEi2eCzYBEePyJ/vHQQ4nQ==}
     engines: {node: '>=22.12.0'}
@@ -1966,6 +2084,9 @@ packages:
   once@1.4.0:
     resolution: {integrity: sha512-lNaJgI+2Q5URQBkccEKHTQOPaXdUxnZZElQTZY0MFUAuaEqe1E+Nyvgdz/aIyNi6Z9MzO5dv1H8n58/GELp3+w==}
 
+  openapi-types@12.1.3:
+    resolution: {integrity: sha512-N4YtSYJqghVu4iek2ZUvcN/0aqH1kRDuNqzcycDxhOUpg7GdvLa2F3DgS6yBNhInhv2r/6I0Flkn7CqL8+nIcw==}
+
   openid-client@6.9.1:
     resolution: {integrity: sha512-wysSRjtNRRpu1S/HCVaQ7LRPSNc42lhS1szB1SihVTcA2kAarpzKyvAd+sjFX41ky7iDblGerORC8ASwpt3zqA==}
 
@@ -2103,6 +2224,9 @@ packages:
   punycode@2.3.1:
     resolution: {integrity: sha512-vYt7UD1U9Wg6138shLtLOvdAu+8DsC/ilFtEVHcH+wydcSpNE20AfSOduf6MkRFahL5FY7X1oU7nKVZFtfq8Fg==}
     engines: {node: '>=6'}
+
+  quansync@0.2.11:
+    resolution: {integrity: sha512-AifT7QEbW9Nri4tAwR5M/uzpBuqfZf+zwaEM/QkzEjj7NBuFD2rBuy0K3dE+8wltbezDV7JMA0WfnCPYRSYbXA==}
 
   react-dom@19.3.1:
     resolution: {integrity: sha512-Y0bARz53lhEC1NMCASs0/j+faB/zqt3R8hpvg1e8+61ZVJ4UL0UdC4cBbXfZMcIuhrfgeILTLe+ZeBCavQPtKQ==}
@@ -2840,6 +2964,11 @@ snapshots:
     dependencies:
       hono: 5.0.4
 
+  '@hono/standard-validator@0.4.3(@standard-schema/spec@1.1.0)(hono@5.0.4)':
+    dependencies:
+      '@standard-schema/spec': 1.1.0
+      hono: 5.0.4
+
   '@jridgewell/gen-mapping@0.3.13':
     dependencies:
       '@jridgewell/sourcemap-codec': 1.6.0
@@ -2997,6 +3126,35 @@ snapshots:
 
   '@rolldown/pluginutils@1.1.2': {}
 
+  '@scalar/client-side-rendering@0.4.33':
+    dependencies:
+      '@scalar/helpers': 0.21.5
+      '@scalar/schemas': 0.25.0
+      '@scalar/types': 0.37.0
+      '@scalar/validation': 0.6.11
+
+  '@scalar/helpers@0.21.5': {}
+
+  '@scalar/hono-api-reference@0.12.34(hono@5.0.4)':
+    dependencies:
+      '@scalar/client-side-rendering': 0.4.33
+      hono: 5.0.4
+
+  '@scalar/schemas@0.25.0':
+    dependencies:
+      '@scalar/helpers': 0.21.5
+      '@scalar/types': 0.37.0
+      '@scalar/validation': 0.6.11
+
+  '@scalar/types@0.37.0':
+    dependencies:
+      '@scalar/helpers': 0.21.5
+      nanoid: 6.0.2
+      type-fest: 5.10.0
+      zod: 4.6.7
+
+  '@scalar/validation@0.6.11': {}
+
   '@sinclair/typebox@0.34.52': {}
 
   '@slack/logger@5.0.0':
@@ -3048,6 +3206,22 @@ snapshots:
   '@smithy/types@4.21.0':
     dependencies:
       tslib: 2.9.1
+
+  '@standard-community/standard-json@0.4.1(@standard-schema/spec@1.1.0)(@types/json-schema@7.0.15)(zod@4.6.7)':
+    dependencies:
+      '@standard-schema/spec': 1.1.0
+      '@types/json-schema': 7.0.15
+      quansync: 0.2.11
+    optionalDependencies:
+      zod: 4.6.7
+
+  '@standard-community/standard-openapi@0.2.13(@standard-community/standard-json@0.4.1(@standard-schema/spec@1.1.0)(@types/json-schema@7.0.15)(zod@4.6.7))(@standard-schema/spec@1.1.0)(openapi-types@12.1.3)(zod@4.6.7)':
+    dependencies:
+      '@standard-community/standard-json': 0.4.1(@standard-schema/spec@1.1.0)(@types/json-schema@7.0.15)(zod@4.6.7)
+      '@standard-schema/spec': 1.1.0
+      openapi-types: 12.1.3
+    optionalDependencies:
+      zod: 4.6.7
 
   '@standard-schema/spec@1.1.0': {}
 
@@ -3167,6 +3341,8 @@ snapshots:
       '@ts-jison/lexer': 0.4.1-alpha.4
 
   '@types/json-logic-js@2.0.8': {}
+
+  '@types/json-schema@7.0.15': {}
 
   '@types/node@14.18.63': {}
 
@@ -3818,6 +3994,30 @@ snapshots:
     dependencies:
       function-bind: 1.1.2
 
+  hono-openapi@1.7.0(hono@5.0.4)(zod@4.6.7):
+    dependencies:
+      '@hono/standard-validator': 0.4.3(@standard-schema/spec@1.1.0)(hono@5.0.4)
+      '@standard-community/standard-json': 0.4.1(@standard-schema/spec@1.1.0)(@types/json-schema@7.0.15)(zod@4.6.7)
+      '@standard-community/standard-openapi': 0.2.13(@standard-community/standard-json@0.4.1(@standard-schema/spec@1.1.0)(@types/json-schema@7.0.15)(zod@4.6.7))(@standard-schema/spec@1.1.0)(openapi-types@12.1.3)(zod@4.6.7)
+      '@standard-schema/spec': 1.1.0
+      '@types/json-schema': 7.0.15
+      hono: 5.0.4
+      openapi-types: 12.1.3
+    transitivePeerDependencies:
+      - '@valibot/to-json-schema'
+      - arktype
+      - effect
+      - sury
+      - typebox
+      - valibot
+      - zod
+      - zod-openapi
+      - zod-to-json-schema
+
+  hono-rate-limiter@0.5.5(hono@5.0.4):
+    dependencies:
+      hono: 5.0.4
+
   hono@5.0.4: {}
 
   html-encoding-sniffer@6.0.0:
@@ -4177,6 +4377,8 @@ snapshots:
     dependencies:
       wrappy: 1.0.2
 
+  openapi-types@12.1.3: {}
+
   openid-client@6.9.1:
     dependencies:
       jose: 6.3.1
@@ -4300,6 +4502,8 @@ snapshots:
   process-nextick-args@2.0.1: {}
 
   punycode@2.3.1: {}
+
+  quansync@0.2.11: {}
 
   react-dom@19.3.1(react@19.3.1):
     dependencies:

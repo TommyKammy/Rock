@@ -78,6 +78,24 @@ test('data policy: valid synthetic-only environment is allowed only with explici
   assert.equal(mcpGateForPolicy(enabled, { ok: false, error: 'policy_store_unavailable' }).reason, 'policy_store_unavailable');
 });
 
+test('data policy: WebUI external AI override wins over the env default while real-data/expiry/emergency gates stay authoritative', () => {
+  const ok = { ok: true as const, runtimeStopped: false, stoppedAt: null, stoppedBy: null, updatedAt: null };
+  const envOff = resolveDataPolicy(synthetic(), NOW);
+  const envOn = resolveDataPolicy(synthetic({ ROCK_EXTERNAL_AI_ENABLED: 'true' }), NOW);
+  const on = externalAiGateForPolicy(envOff, { ...ok, externalAiOverride: true });
+  assert.deepEqual([on.allowed, on.reason], [true, 'allowed']);
+  const off = externalAiGateForPolicy(envOn, { ...ok, externalAiOverride: false });
+  assert.deepEqual([off.allowed, off.reason, off.message], [false, 'external_ai_disabled', DATA_POLICY_MESSAGES.externalAiDisabled]);
+  assert.match(DATA_POLICY_MESSAGES.externalAiDisabled, /AIゲートウェイ/); assert.match(DATA_POLICY_MESSAGES.externalAiDisabled, /ROCK_EXTERNAL_AI_ENABLED/);
+  assert.equal(externalAiGateForPolicy(envOff, { ...ok, externalAiOverride: null }).reason, 'external_ai_disabled');
+  assert.equal(externalAiGateForPolicy(envOff, ok).reason, 'external_ai_disabled');
+  assert.equal(externalAiGateForPolicy(envOff, { ...ok, runtimeStopped: true, externalAiOverride: true }).reason, 'emergency_stopped');
+  const real = resolveDataPolicy({ ROCK_DATA_MODE: 'real' }, NOW);
+  assert.equal(externalAiGateForPolicy(real, { ...ok, externalAiOverride: true }).reason, 'real_data_policy_not_ready');
+  const expired = resolveDataPolicy(synthetic({ ROCK_SYNTHETIC_ONLY_EXPIRES_AT: '2020-01-01T00:00:00Z' }), NOW);
+  assert.equal(externalAiGateForPolicy(expired, { ...ok, externalAiOverride: true }).reason, 'real_data_policy_not_ready');
+});
+
 test('startup validation includes data-policy errors in every environment and still accepts safe defaults', () => {
   const production: RuntimeEnv = {
     ROCK_ENV: 'production', ROCK_AUTH_MODE: 'sso', ROCK_PUBLIC_URL: 'https://rock.example.jp',

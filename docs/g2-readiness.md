@@ -1,7 +1,7 @@
 # G2（合成データでの限定パイロット）準備手順・訓練計画・証跡台帳
 
 > **状態（2026-12-25更新）：PO指示D44・D45により、ローカル・合成データ専用のG2-local検証を開始済み（formalな自然人指名・模擬誤適用訓練・A7確認はPO判断でスキップ・未実施）。本番・実データ・2bには適用しません。**
-> 実装側（G1）はWP1〜WP7まで完了し、最終実装`7306ad0`は全279件合格・CI成功済みです。再レビュー指摘修正（N1〜N8・L2）後は全302件合格（コミット`bfd5209`、CI成功 run 51712868702）。再々レビュー指摘（Q1〜Q7）修正後は全308件合格（コミット`694d934`、CI成功 run 51715823473）。残実装（**L4**の旧stage撤去・**L5**の不正データ422/非終端化・適用vs却下/修正版/パージおよび担当替え再送の並行回帰）後は**全311件合格**（server 267・web 32・DB 12、実DOMテスト10件を含む）。修正コミット`3019281`、CI成功（run 51718345940）。D44に基づき、下表#2〜#7・#12の自然人指名・訓練・A7は**未実施のままスキップ**し、実施記録を装いません。D45に基づき、専用DB・mock-idp OIDC・合成データ宣言を推奨値で作成し、ローカルサーバーで実測検証しました（詳細は7章、G2-localの位置づけと制限は7.6）。記録テンプレートは将来の正式運用・2b用に残します。
+> 実装側（G1）はWP1〜WP7まで完了し、最終実装`7306ad0`は全279件合格・CI成功済みです。再レビュー指摘修正（N1〜N8・L2）後は全302件合格（コミット`bfd5209`、CI成功 run 51712868702）。再々レビュー指摘（Q1〜Q7）修正後は全308件合格（コミット`694d934`、CI成功 run 51715823473）。残実装（**L4**の旧stage撤去・**L5**の不正データ422/非終端化・適用vs却下/修正版/パージおよび担当替え再送の並行回帰）後は全311件合格（コミット`3019281`、CI成功 run 51718345940）。管理者限定の外部AI送信WebUIトグル（DB永続化・監査・合成データ専用環境ガード）追加後は**全313件合格**（server 269・web 32・DB 12、実DOMテスト10件を含む）。修正コミット・CIはリポジトリ履歴参照。D44に基づき、下表#2〜#7・#12の自然人指名・訓練・A7は**未実施のままスキップ**し、実施記録を装いません。D45に基づき、専用DB・mock-idp OIDC・合成データ宣言を推奨値で作成し、ローカルサーバーで実測検証しました（詳細は7章、G2-localの位置づけと制限は7.6）。記録テンプレートは将来の正式運用・2b用に残します。
 
 ## 1. G2開始チェックリスト（PO記録用）
 
@@ -193,7 +193,7 @@ ROCK_DB=<専用DB名> pnpm --filter @rock/server proposals:reconcile -- --tenant
 | 起動ヘルパー | `.local/g2-start.sh`（同じくgitignore済み。envを読み込み`node apps/server/src/main.ts`をexec） |
 | 認証・環境 | `ROCK_ENV=development`、`ROCK_AUTH_MODE=sso`、`ROCK_PUBLIC_URL=http://127.0.0.1:8790`、`ROCK_TENANT_ID=00000000-0000-4000-8000-000100000001`、`ROCK_SESSION_COOKIE_SECURE=false`（ループバックHTTP） |
 | 提案・適用 | `ROCK_P0_3_PROPOSALS_ENABLED=true`、`ROCK_P0_3_APPLY_ENABLED=true`（ローカル専用プロセスのみ。リポジトリ既定はOFFのまま） |
-| 旧アシスタント・外部送信 | `ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED=false`、`ROCK_EXTERNAL_AI_ENABLED=false`、`ROCK_MCP_ENABLED=false` |
+| 旧アシスタント・外部送信 | `ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED=false`、`ROCK_EXTERNAL_AI_ENABLED=false`（WebUIの外部AI送信トグルが未設定のときの既定値）、`ROCK_MCP_ENABLED=false`。ローカル合成評価では管理者がAIゲートウェイ画面から外部AI送信を有効/無効にできる（`PUT /api/ai-gateway/external-ai`、DB永続化・監査付き） |
 | 合成データ専用宣言 | `ROCK_DATA_MODE=synthetic-only`、承認者=`PO (Rock solo-development project owner instruction 2026-12-25)`、用途=`Rock G2 synthetic-only local engineering validation (no real data)`、有効期限=`2027-03-31T23:59:59+09:00`（21日と調査期間を十分に覆う） |
 
 ### 7.3 合成アカウントの便宜対応（自然人の別人性は主張しない）

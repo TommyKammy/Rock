@@ -8,7 +8,7 @@ import { readJson } from '../http.ts';
 import { isUuid, only } from '../validation.ts';
 import { safeRequest, UnsafeProviderHostError, ResponseTooLargeError } from '../ai-safe-http.ts';
 import { isProduction } from '../runtime-config.ts';
-import { evaluateExternalAiGate, readAiPolicyStatus, setEmergencyStop } from '../data-policy.ts';
+import { evaluateExternalAiGate, readAiPolicyStatus, setEmergencyStop, setExternalAiEnabled, resolveDataPolicy } from '../data-policy.ts';
 import { isLoopbackHostname, isPrivateHostname } from '../host-policy.ts';
 
 // Admin-only LiteLLM gateway settings. Rock stores only the tenant's gateway URL, encrypted admin key and optional
@@ -699,6 +699,24 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
   app.post('/ai-gateway/emergency-resume', async (c) => {
     const ctx = c.var.ctx; await requireAdmin(db, ctx, 'ai_policy.emergency_resume');
     await setEmergencyStop(db, ctx, false);
+    return c.json(await readAiPolicyStatus(db));
+  });
+
+  // ADR-0006: an administrator can enable/disable external AI transmission from the WebUI.
+  // The first explicit true/false is persisted environment-wide and overrides the legacy env default for this switch;
+  // enabling is still impossible in real/undeclared/expired environments, and emergency stop always takes precedence.
+  app.put('/ai-gateway/external-ai', async (c) => {
+    const ctx = c.var.ctx; await requireAdmin(db, ctx, 'ai_policy.external_ai_update');
+    const b = only(await readJson(c), ['enabled']);
+    if (typeof b.enabled !== 'boolean') throw new HttpError(422, '外部AI送信の有効・無効は真偽値で指定してください。', 'INVALID_VALUE');
+    if (b.enabled) {
+      const policy = resolveDataPolicy(process.env, new Date());
+      if (policy.effectiveMode !== 'synthetic-only') {
+        await recordDenied(db, ctx, 'ai_policy.external_ai_update', 'ai_environment_control', 'environment', { reason: 'REAL_DATA_ENV' });
+        throw new HttpError(409, '合成データ専用宣言が有効な環境でのみ外部AI送信を有効にできます。実データ環境・未宣言・期限切れの環境では有効化できません。', 'EXTERNAL_AI_NOT_ALLOWED');
+      }
+    }
+    await setExternalAiEnabled(db, ctx, b.enabled);
     return c.json(await readAiPolicyStatus(db));
   });
 

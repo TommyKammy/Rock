@@ -61,6 +61,23 @@ test('semantic query enforces strict allowlists, visibility scope, and executes 
   const totalDir = dirAgg.body.data.reduce((s: number, r: any) => s + Number(r['deals.count']), 0);
   assert.ok(totalDir > aokiDeals.length);
 
+  // Reject null filter entry and invalid numeric equals/in values.
+  assert.equal((await api(USER.aoki, 'POST', '/reports/semantic/query', {
+    cube: 'deals',
+    query: { measures: ['deals.count'], filters: [null] },
+  })).status, 422);
+  assert.equal((await api(USER.aoki, 'POST', '/reports/semantic/query', {
+    cube: 'deals',
+    query: { measures: ['deals.count'], filters: [{ member: 'deals.amount', operator: 'in', values: ['abc'] }] },
+  })).status, 422);
+
+  // Numeric IN filter executes cleanly against bigint column.
+  const numIn = await api(USER.aoki, 'POST', '/reports/semantic/query', {
+    cube: 'deals',
+    query: { measures: ['deals.count'], filters: [{ member: 'deals.amount', operator: 'in', values: ['0', '999999999'] }] },
+  });
+  assert.equal(numIn.status, 200);
+
   // Activities cube excludes management_note events.
   const actAgg = await api(USER.east, 'POST', '/reports/semantic/query', {
     cube: 'activities',

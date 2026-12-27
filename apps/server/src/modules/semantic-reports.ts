@@ -120,6 +120,9 @@ function validateSemanticQuery(cube: CubeName, rawQuery: unknown): NormalizedQue
   }
   const filters: CompiledFilter[] = [];
   for (const rf of rawFilters) {
+    if (typeof rf !== 'object' || rf === null || Array.isArray(rf)) {
+      throw new HttpError(422, 'フィルタ形式が正しくありません。', 'VALIDATION_ERROR');
+    }
     const f = rf as Record<string, unknown>;
     const member = String(f.member ?? '');
     const op = String(f.operator ?? '');
@@ -133,9 +136,12 @@ function validateSemanticQuery(cube: CubeName, rawQuery: unknown): NormalizedQue
     if (vals.length < 1 || vals.length > 20) {
       throw new HttpError(422, 'フィルタ values は1〜20件で指定してください。', 'VALIDATION_ERROR');
     }
-    if ((op === 'gte' || op === 'lte') && filterAllowed[member].numeric) {
-      if (!Number.isFinite(Number(vals[0]))) {
-        throw new HttpError(422, '数値フィルタには数値を指定してください。', 'VALIDATION_ERROR');
+    if (filterAllowed[member].numeric) {
+      const checkVals = op === 'in' ? vals : [vals[0]];
+      for (const v of checkVals) {
+        if (!v.trim() || !Number.isFinite(Number(v))) {
+          throw new HttpError(422, '数値フィルタには数値を指定してください。', 'VALIDATION_ERROR');
+        }
       }
     }
     filters.push({ member, operator: op, values: vals });
@@ -144,6 +150,10 @@ function validateSemanticQuery(cube: CubeName, rawQuery: unknown): NormalizedQue
   const rawLimit = q.limit === undefined ? 100 : Number(q.limit);
   const limit = Number.isInteger(rawLimit) && rawLimit >= 1 && rawLimit <= MAX_LIMIT ? rawLimit : 100;
   return { cube, measures, dimensions, filters, limit };
+}
+
+function serializeQuery(nq: NormalizedQuery) {
+  return { measures: nq.measures, dimensions: nq.dimensions, filters: nq.filters, limit: nq.limit };
 }
 
 function queryUsesMonetary(nq: NormalizedQuery): boolean {
@@ -185,8 +195,13 @@ async function runSemanticQuery(db: Db, ctx: Ctx, nq: NormalizedQuery) {
       params.push(spec.numeric ? Number(f.values[0]) : f.values[0]);
       whereClauses.push(`${spec.sql} = $${params.length}`);
     } else if (f.operator === 'in') {
-      params.push(f.values);
-      whereClauses.push(`${spec.sql} = any($${params.length}::text[])`);
+      if (spec.numeric) {
+        params.push(f.values.map((v) => Number(v)));
+        whereClauses.push(`${spec.sql} = any($${params.length}::bigint[])`);
+      } else {
+        params.push(f.values);
+        whereClauses.push(`${spec.sql} = any($${params.length}::text[])`);
+      }
     } else if (f.operator === 'gte') {
       params.push(spec.numeric ? Number(f.values[0]) : f.values[0]);
       whereClauses.push(`${spec.sql} >= $${params.length}`);
@@ -288,7 +303,7 @@ export function mountSemanticReports(app: Hono<AppEnv>, db: Db): void {
         `insert into rock.custom_report (tenant_id, owner_id, scope, name, cube_name, query_json, chart_type, schedule_cron)
          values ($1, $2, $3, $4, $5, $6::jsonb, $7, $8)
          returning id, owner_id, scope, name, cube_name, query_json, chart_type, schedule_cron, created_at, updated_at`,
-        [ctx.tenantId, ctx.userId, scope, name, cubeName, JSON.stringify({ measures: nq.measures, dimensions: nq.dimensions, filters: nq.filters, limit: nq.limit }), chartType, scheduleCron],
+        [ctx.tenantId, ctx.userId, scope, name, cubeName, JSON.stringify(serializeQuery(nq)), chartType, scheduleCron],
       )).rows[0];
       await recordAudit(q, ctx, { action: 'custom_report.create', objectType: 'custom_report', objectId: inserted.id, detail: { name, scope, cubeName } });
       return reportDto(inserted);
@@ -327,7 +342,7 @@ export function mountSemanticReports(app: Hono<AppEnv>, db: Db): void {
       if (nextScope === 'team' && !ctx.isAdmin && !(ctx.roles ?? []).includes('manager')) {
         throw new HttpError(403, 'チーム共有への変更は上長以上の権限が必要です。', 'NO_GRANT');
       }
-      const nextQuery = b.query === undefined ? cur.query_json : validateSemanticQuery(cur.cube_name as CubeName, b.query);
+      const nextQuery = b.query === undefined ? cur.query_json : serializeQuery(validateSemanticQuery(cur.cube_name as CubeName, b.query));
       const nextChart = b.chartType === undefined ? String(cur.chart_type) : oneOf(b.chartType, CHART_TYPES, 'グラフ種別');
       const nextCron = b.scheduleCron === undefined
         ? (cur.schedule_cron ?? null)

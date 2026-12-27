@@ -12,7 +12,7 @@ import { openDb } from '@rock/db';
 import { TENANT, USER } from '@rock/db/seed';
 import { setup } from '@rock/db/setup';
 import { createApp } from '../src/app.ts';
-import { getSecurityAuditMetrics } from '../src/audit.ts';
+import { getSecurityAuditMetrics, recordPreDisclosureAudit } from '../src/audit.ts';
 import {
   DEFAULT_MONITOR_THRESHOLDS,
   emptyMonitorState,
@@ -388,4 +388,124 @@ test('Codex Round 1 regressions: no false resolve on outage, failed_at window, a
   });
   assert.equal(daemonCode, 0);
   assert.doesNotThrow(() => JSON.parse(readFileSync(cliStatePath, 'utf8')));
+});
+
+test('PR #20 follow-up regressions: pre-disclosure audit failures trigger critical error_spike, disabled webhook endpoints are excluded from backlog, and CLI rejects >32-bit interval-ms', async () => {
+  process.env.ROCK_MONITOR_TOKEN = MONITOR_TOKEN;
+
+  // 1. Pre-disclosure audit write failure must emit alert and trigger critical error_spike even with 0 HTTP 5xx.
+  resetOpsMetricsForTest();
+  const beforeDenied = getSecurityAuditMetrics().deniedWriteFailures;
+  const failingDb = {
+    write: async () => {
+      throw new Error('simulated pre-disclosure audit write failure');
+    },
+  } as any;
+  const origError = console.error;
+  const captured: string[] = [];
+  console.error = (...args: unknown[]) => {
+    captured.push(args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '));
+  };
+  try {
+    await assert.rejects(
+      () => recordPreDisclosureAudit(
+        failingDb,
+        { tenantId: TENANT, userId: USER.aoki },
+        {
+          action: 'mcp.tool_call',
+          objectType: 'mcp_tool',
+          objectId: randomUUID(),
+          actor: { userId: USER.aoki, tokenId: randomUUID() },
+          target: { kind: 'deal', objectType: 'deal', ids: [], count: 0 },
+          purpose: 'list_deals',
+          destination: {
+            kind: 'mcp_client',
+            channel: 'mcp_http',
+            client: 'test-client',
+            clientKind: 'mcp_http',
+            tokenId: randomUUID(),
+            hasClientHeader: false,
+            hasUserAgent: false,
+          },
+        },
+      ),
+      (err: any) => err?.status === 503 && err?.code === 'AUDIT_WRITE_FAILED',
+    );
+  } finally {
+    console.error = origError;
+  }
+  assert.equal(getSecurityAuditMetrics().deniedWriteFailures, beforeDenied + 1);
+  assert.ok(captured.some((line) => line.includes('[rock-audit-alert]') && line.includes('audit_write_failed')));
+
+  const monAfterPreAudit = await (await app.request('/api/ops/monitor?windowSeconds=300', { headers: { authorization: `Bearer ${MONITOR_TOKEN}` } })).json() as any;
+  assert.equal(monAfterPreAudit.errors.http5xx, 0);
+  assert.equal(monAfterPreAudit.errors.deniedAuditWriteFailures, 1);
+
+  receivedAlerts = [];
+  const preAuditAlert = await runMonitorCheck(
+    makeConfig({ thresholds: { ...DEFAULT_MONITOR_THRESHOLDS, outboxPendingThreshold: 99, webhookFailedThreshold: 99, cooldownSeconds: 60 } }),
+    emptyMonitorState(),
+    1_700_000_800_000,
+  );
+  const errorSpike = preAuditAlert.activeAlerts.find((a) => a.alertKey === 'error_spike');
+  assert.ok(errorSpike, 'expected error_spike alert for pre-disclosure audit failure');
+  assert.equal(errorSpike.severity, 'critical');
+
+  // 2. Disabled webhook endpoint (active = false) stale pending/processing deliveries must NOT trigger webhook_backlog.
+  resetOpsMetricsForTest();
+  const inactiveEpId = randomUUID();
+  const activeEpId = randomUUID();
+  try {
+    await db.write(async (q) => {
+      await q("insert into rock.webhook_endpoint (id, tenant_id, name, url, secret, events, active, created_by) values ($1, $2, 'DisabledHook', 'https://example.test/disabled', 'whsec_disabled_1234', '[\"*\"]'::jsonb, false, $3)", [inactiveEpId, TENANT, USER.director]);
+      await q("insert into rock.webhook_delivery (tenant_id, endpoint_id, event_type, payload, status, created_at) values ($1, $2, 'deal.created', '{}'::jsonb, 'pending', now() - interval '20 minutes')", [TENANT, inactiveEpId]);
+      await q("insert into rock.webhook_delivery (tenant_id, endpoint_id, event_type, payload, status, created_at) values ($1, $2, 'deal.updated', '{}'::jsonb, 'processing', now() - interval '20 minutes')", [TENANT, inactiveEpId]);
+    });
+
+    const monInactive = await (await app.request('/api/ops/monitor?windowSeconds=300&webhookStaleSeconds=300', { headers: { authorization: `Bearer ${MONITOR_TOKEN}` } })).json() as any;
+    assert.equal(monInactive.webhook.pendingCount, 0);
+    assert.equal(monInactive.webhook.processingCount, 0);
+    assert.equal(monInactive.webhook.stalePendingCount, 0);
+    assert.equal(monInactive.webhook.oldestPendingAgeSeconds, 0);
+
+    receivedAlerts = [];
+    const inactiveCheck = await runMonitorCheck(
+      makeConfig({ thresholds: { ...DEFAULT_MONITOR_THRESHOLDS, outboxPendingThreshold: 99, webhookFailedThreshold: 99, cooldownSeconds: 60 } }),
+      emptyMonitorState(),
+      1_700_000_810_000,
+    );
+    assert.equal(inactiveCheck.activeAlerts.some((a) => a.alertKey === 'webhook_backlog'), false);
+
+    // Active endpoint stale pending delivery MUST be counted and trigger webhook_backlog.
+    await db.write(async (q) => {
+      await q("insert into rock.webhook_endpoint (id, tenant_id, name, url, secret, events, active, created_by) values ($1, $2, 'ActiveHook', 'https://example.test/active', 'whsec_active_1234', '[\"*\"]'::jsonb, true, $3)", [activeEpId, TENANT, USER.director]);
+      await q("insert into rock.webhook_delivery (tenant_id, endpoint_id, event_type, payload, status, created_at) values ($1, $2, 'deal.created', '{}'::jsonb, 'pending', now() - interval '20 minutes')", [TENANT, activeEpId]);
+    });
+
+    const monActive = await (await app.request('/api/ops/monitor?windowSeconds=300&webhookStaleSeconds=300', { headers: { authorization: `Bearer ${MONITOR_TOKEN}` } })).json() as any;
+    assert.equal(monActive.webhook.pendingCount, 1);
+    assert.equal(monActive.webhook.processingCount, 0);
+    assert.equal(monActive.webhook.stalePendingCount, 1);
+    assert.ok(monActive.webhook.oldestPendingAgeSeconds >= 1000);
+
+    receivedAlerts = [];
+    const activeCheck = await runMonitorCheck(
+      makeConfig({ thresholds: { ...DEFAULT_MONITOR_THRESHOLDS, outboxPendingThreshold: 99, webhookFailedThreshold: 99, cooldownSeconds: 60 } }),
+      emptyMonitorState(),
+      1_700_000_820_000,
+    );
+    assert.ok(activeCheck.activeAlerts.some((a) => a.alertKey === 'webhook_backlog'));
+  } finally {
+    await db.write(async (q) => {
+      await q('delete from rock.webhook_delivery where endpoint_id = any($1::uuid[])', [[inactiveEpId, activeEpId]]);
+      await q('delete from rock.webhook_endpoint where id = any($1::uuid[])', [[inactiveEpId, activeEpId]]);
+    });
+  }
+
+  // 3. CLI rejects --interval-ms > 2_147_483_647 (32-bit signed setTimeout overflow guard).
+  const overflowCode = await new Promise<number | null>((resolve) => {
+    const child = spawn(process.execPath, ['src/monitor-cli.ts', '--interval-ms', '2147483648'], { cwd: process.cwd(), env: { ...process.env, ROCK_ENV: 'test' } });
+    child.on('exit', resolve);
+  });
+  assert.notEqual(overflowCode, 0);
 });

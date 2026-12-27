@@ -232,6 +232,10 @@ export async function recordPreDisclosureAudit(db: Db, actorCtx: Actor, input: P
       objectType: input.objectType,
       ...(input.actor?.tokenId ? { tokenId: input.actor.tokenId } : {}),
     });
+    emitAuditWriteAlert(errorId, logContext, {
+      action: input.action,
+      objectType: input.objectType,
+    });
     throw new HttpError(503, failureMessage, AUDIT_WRITE_FAILED_CODE, errorId);
   }
 }

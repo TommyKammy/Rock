@@ -65,12 +65,14 @@ export function mountOpsMonitor(app: Hono<AppEnv>, db: Db): void {
       const snap = await runWithTenant(tenantId, () => db.read(async (q) => {
         const wh = (await q(
           `select
-             count(*) filter (where status = 'pending')::int as pending_count,
-             count(*) filter (where status = 'processing')::int as processing_count,
-             count(*) filter (where status in ('pending', 'processing') and created_at <= now() - make_interval(secs => $1::int))::int as stale_pending_count,
-             count(*) filter (where status = 'failed' and coalesce(failed_at, created_at) >= now() - make_interval(secs => $2::int))::int as failed_recent_count,
-             coalesce(extract(epoch from (now() - min(created_at) filter (where status in ('pending', 'processing')))), 0)::float8 as oldest_pending_age_seconds
-           from rock.webhook_delivery`,
+             count(*) filter (where w.active and dl.status = 'pending')::int as pending_count,
+             count(*) filter (where w.active and dl.status = 'processing')::int as processing_count,
+             count(*) filter (where w.active and dl.status in ('pending', 'processing') and dl.created_at <= now() - make_interval(secs => $1::int))::int as stale_pending_count,
+             count(*) filter (where dl.status = 'failed' and coalesce(dl.failed_at, dl.created_at) >= now() - make_interval(secs => $2::int))::int as failed_recent_count,
+             coalesce(extract(epoch from (now() - min(dl.created_at) filter (where w.active and dl.status in ('pending', 'processing')))), 0)::float8 as oldest_pending_age_seconds
+           from rock.webhook_delivery dl
+           join rock.webhook_endpoint w
+             on w.id = dl.endpoint_id and w.tenant_id = dl.tenant_id`,
           [webhookStaleSeconds, windowSeconds],
         )).rows[0];
         const df = (await q(

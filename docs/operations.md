@@ -172,8 +172,8 @@ ROCK_RESTORE_FORCE=1 ./scripts/restore.sh .local/backups/rock_mvp-YYYYMMDDTHHMMS
 | `alertKey` | 重要度 | 既定しきい値（環境変数で上書き可） | 通知先担当ロール（既定） |
 |---|---|---|---|
 | `service_down` | `critical` | `/api/healthz` または `/api/ops/monitor` が非 2xx / 接続不能 / タイムアウト | `ROCK_MONITOR_OWNER_ROLE`（`ops-primary`） |
-| `error_spike` | `warning`（監査書込失敗時は `critical`） | 直近 `300` 秒（`ROCK_MONITOR_ERROR_WINDOW_SECONDS`）の HTTP 5xx が `5` 件以上（`ROCK_MONITOR_ERROR_5XX_THRESHOLD`）、または `deniedAuditWriteFailures > 0` | 同上 |
-| `webhook_backlog` | `warning` | 未完了 `10` 件以上（`ROCK_MONITOR_WEBHOOK_PENDING_THRESHOLD`）、作成から `300` 秒超の未完了あり（`ROCK_MONITOR_WEBHOOK_STALE_SECONDS`）、または直近の恒久失敗 `1` 件以上（`ROCK_MONITOR_WEBHOOK_FAILED_THRESHOLD`） | 同上 |
+| `error_spike` | `warning`（監査書込失敗時は `critical`） | 直近 `300` 秒（`ROCK_MONITOR_ERROR_WINDOW_SECONDS`）の HTTP 5xx が `5` 件以上（`ROCK_MONITOR_ERROR_5XX_THRESHOLD`）、または `deniedAuditWriteFailures > 0`（拒否監査・事前開示監査の書込失敗を含む） | 同上 |
+| `webhook_backlog` | `warning` | 有効宛先（`active = true`）の未完了 `10` 件以上（`ROCK_MONITOR_WEBHOOK_PENDING_THRESHOLD`）、作成から `300` 秒超の未完了あり（`ROCK_MONITOR_WEBHOOK_STALE_SECONDS`）、または直近の恒久失敗 `1` 件以上（`ROCK_MONITOR_WEBHOOK_FAILED_THRESHOLD`） | 同上 |
 | `draflow_backlog` | `warning`（競合時は `critical`） | 未完了（`pending`/`unknown`）`1` 件以上（`ROCK_MONITOR_DRAFLOW_OPEN_THRESHOLD`）、作成から `300` 秒超あり（`ROCK_MONITOR_DRAFLOW_STALE_SECONDS`）、`unknown` あり、または `DRAFLOW_DECISION_CONFLICT` あり | 同上 |
 | `outbox_backlog` | `warning` | 未処理 `20` 件以上（`ROCK_MONITOR_OUTBOX_PENDING_THRESHOLD`）、または作成から `300` 秒超あり（`ROCK_MONITOR_OUTBOX_STALE_SECONDS`） | 同上 |
 

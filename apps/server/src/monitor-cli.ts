@@ -6,6 +6,8 @@
 //   node src/monitor-cli.ts --test-alert
 import { loadMonitorConfigFromEnv, loadMonitorState, runMonitorCheck, saveMonitorState, sendTestAlert } from './monitor.ts';
 
+const MAX_INTERVAL_MS = 2_147_483_647;
+
 function parseArgs(argv: string[]) {
   let once = false;
   let testAlert = false;
@@ -18,7 +20,9 @@ function parseArgs(argv: string[]) {
     else if (arg === '--test-alert') testAlert = true;
     else if (arg === '--interval-ms' && argv[i + 1]) {
       const n = Number(argv[++i]);
-      if (!Number.isSafeInteger(n) || n < 5000) throw new Error('--interval-ms must be an integer >= 5000');
+      if (!Number.isSafeInteger(n) || n < 5000 || n > MAX_INTERVAL_MS) {
+        throw new Error(`--interval-ms must be an integer between 5000 and ${MAX_INTERVAL_MS}`);
+      }
       intervalMs = n;
     } else if (arg === '--state-file' && argv[i + 1]) {
       stateFile = argv[++i];

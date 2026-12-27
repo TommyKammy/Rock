@@ -22,10 +22,25 @@ async function denyNonAdmin(db: Db, ctx: Ctx, action: string, objectId = ''): Pr
   assertAdmin(ctx);
 }
 
+function roleDto(row: any) {
+  return {
+    id: row.id, name: row.name, parent_id: row.parent_id ?? null, is_admin: Boolean(row.is_admin),
+    sort: Number(row.sort), user_count: Number(row.user_count),
+  };
+}
+
+function orgUserDto(row: any) {
+  return {
+    id: row.id, name: row.name, email: row.email ?? null, title: row.title ?? '',
+    active: Boolean(row.active), role_id: row.role_id, role: row.role, is_admin: Boolean(row.is_admin),
+    sort: Number(row.sort), created_at: row.created_at,
+  };
+}
+
 async function readOrgUser(q: Q, ctx: Ctx, id: string) {
   const row = (await q(`${USER_SELECT} where u.id = $1 and u.tenant_id = $2`, [id, ctx.tenantId])).rows[0];
   if (!row) throw new HttpError(404, USER_NOT_FOUND);
-  return row;
+  return orgUserDto(row);
 }
 
 async function validateRole(q: Q, ctx: Ctx, roleId: string) {
@@ -89,17 +104,17 @@ async function parseHandover(db: Db, ctx: Ctx, body: unknown) {
 export function mountOrg(app: Hono<AppEnv>, db: Db): void {
   app.get('/admin/roles', async (c) => {
     const ctx = c.var.ctx; await denyNonAdmin(db, ctx, 'role.list');
-    const rows = await db.read(async (q) => (await q(
+    const roles = await db.read(async (q) => (await q(
       `select r.id, r.name, r.parent_id, r.is_admin, r.sort, count(u.id)::int as user_count
          from rock.sales_role r left join rock.app_user u on u.role_id = r.id and u.tenant_id = r.tenant_id
-        where r.tenant_id = $1 group by r.id order by r.sort, r.id`, [ctx.tenantId])).rows);
-    return c.json(rows);
+        where r.tenant_id = $1 group by r.id order by r.sort, r.id`, [ctx.tenantId])).rows.map(roleDto));
+    return c.json(roles);
   });
 
   app.get('/admin/org/users', async (c) => {
     const ctx = c.var.ctx; await denyNonAdmin(db, ctx, 'org.users');
-    const rows = await db.read(async (q) => (await q(`${USER_SELECT} where u.tenant_id = $1 order by u.sort, u.id`, [ctx.tenantId])).rows);
-    return c.json(rows);
+    const orgUsers = await db.read(async (q) => (await q(`${USER_SELECT} where u.tenant_id = $1 order by u.sort, u.id`, [ctx.tenantId])).rows.map(orgUserDto));
+    return c.json(orgUsers);
   });
 
   app.post('/admin/org/users', async (c) => {
@@ -109,7 +124,7 @@ export function mountOrg(app: Hono<AppEnv>, db: Db): void {
     const mail = email(b.email, 'メールアドレス', true);
     const title = text(b.title ?? '', '役職', 100, false);
     const roleId = uuid(b.roleId, 'ロール');
-    const row = await db.write(async (q) => {
+    const createdUser = await db.write(async (q) => {
       const role = await validateRole(q, ctx, roleId);
       const dup = await q('select 1 from rock.app_user where tenant_id = $1 and lower(email) = lower($2)', [ctx.tenantId, mail]);
       if (dup.rowCount) throw new HttpError(409, '同じメールアドレスの利用者がすでにいます。');
@@ -120,7 +135,7 @@ export function mountOrg(app: Hono<AppEnv>, db: Db): void {
       await emitEvent(q, ctx, { type: 'user.created', aggregateType: 'user', aggregateId: id, payload: { roleId: role.id } });
       return readOrgUser(q, ctx, id);
     });
-    return c.json(row, 201);
+    return c.json(createdUser, 201);
   });
 
   app.patch('/admin/users/:id', async (c) => {
@@ -133,7 +148,7 @@ export function mountOrg(app: Hono<AppEnv>, db: Db): void {
     if (b.title !== undefined) patch.title = text(b.title ?? '', '役職', 100, false);
     if (b.roleId !== undefined) patch.role_id = uuid(b.roleId, 'ロール');
     if (b.active !== undefined) patch.active = bool(b.active, '有効');
-    const row = await db.write(async (q) => {
+    const updatedUser = await db.write(async (q) => {
       // Serialise role/active changes per tenant so two admins cannot concurrently remove the last active admin.
       await q('select id from rock.tenant where id = $1 for update', [ctx.tenantId]);
       const cur = (await q(`${USER_SELECT} where u.id = $1 and u.tenant_id = $2 for update of u`, [id, ctx.tenantId])).rows[0];
@@ -161,7 +176,7 @@ export function mountOrg(app: Hono<AppEnv>, db: Db): void {
       await emitEvent(q, ctx, { type: 'user.updated', aggregateType: 'user', aggregateId: id, payload: { fields, sessionsRevoked } });
       return readOrgUser(q, ctx, id);
     });
-    return c.json(row);
+    return c.json(updatedUser);
   });
 
   app.post('/admin/handover/preview', async (c) => {

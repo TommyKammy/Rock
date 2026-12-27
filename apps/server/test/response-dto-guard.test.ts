@@ -95,7 +95,10 @@ const PROPOSAL_KEYS = ['id', 'dealId', 'effectKind', 'originKind', 'status', 'de
 const APPLY_RESPONSE_KEYS = ['applied', 'status', 'proposalId', 'effectKind', 'appliedAt', 'appliedBy', 'resultVersion', 'resultRef', 'result', 'idempotentReplay', 'proposal'] as const;
 const APPLY_RESULT_KEYS = ['effectKind', 'status', 'resultVersion', 'resultRef'] as const;
 const WEBHOOK_ENDPOINT_KEYS = ['id', 'name', 'url', 'events', 'active', 'created_at', 'updated_at', 'created_by_name', 'last_delivery'] as const;
+const WEBHOOK_DELIVERY_SUMMARY_KEYS = ['id', 'event_type', 'status', 'attempts', 'response_status', 'last_error', 'delivered_at', 'created_at'] as const;
 const WEBHOOK_DELIVERY_KEYS = ['id', 'event_type', 'status', 'attempts', 'response_status', 'last_error', 'next_attempt_at', 'delivered_at', 'created_at'] as const;
+const EXPORT_DEALS_HEADER = 'id,name,account_name,owner_name,stage,amount,close_date,next_step,primary_contact_id,lost_reason,management_note';
+const EXPORT_QUOTES_HEADER = 'id,quote_number,deal_name,title,status,valid_until,notes,subtotal,discount_total,total,requires_approval,content_revision';
 
 async function req(
   user: string | null,
@@ -172,6 +175,20 @@ test('dto-guard detects wildcard SELECT/RETURNING, arbitrary variable spreads, d
   const badArrowSpread = "const list = (await q('select id from rock.deal')).rows;\nreturn list.map((entity) => ({ ...entity, extra: 1 }));";
   assert.ok(
     findResponseDtoViolations('arrow.ts', badArrowSpread).some((v) => v.rule === 'raw-row-spread'),
+  );
+
+  // Regression cases: bare variable returns and mid-object spreads into c.json(...)
+  const badBareRow = "const item = (await q('select id from rock.deal')).rows[0];\nreturn c.json(item);";
+  assert.ok(
+    findResponseDtoViolations('bare-row.ts', badBareRow).some((v) => v.rule === 'raw-row-return'),
+  );
+  const badBareArray = "const items = (await q('select id from rock.deal')).rows;\nreturn c.json(items);";
+  assert.ok(
+    findResponseDtoViolations('bare-arr.ts', badBareArray).some((v) => v.rule === 'raw-row-return'),
+  );
+  const badMidSpread = "const item = (await q('select id from rock.deal')).rows[0];\nreturn c.json({ ok: true, ...item });";
+  assert.ok(
+    findResponseDtoViolations('mid-spread.ts', badMidSpread).some((v) => v.rule === 'raw-row-spread'),
   );
 
   const good = [
@@ -305,14 +322,20 @@ test('live API, export, MCP, webhook, and proposal replay responses match exact 
   assertExactKeys('POST /api/approvals/:id/decide', decided.json, APPROVAL_DECIDE_KEYS);
   assertExactKeys('POST /api/approvals/:id/decide.lines[0]', decided.json.lines[0], QUOTE_LINE_KEYS);
 
-  // 5. Exports (CSV / JSON)
-  for (const exportPath of ['/api/exports/quotes', '/api/exports/deals']) {
+  // 5. Exports (CSV exact headers & clean body)
+  const expectedHeaders: Record<string, string> = {
+    '/api/exports/quotes': EXPORT_QUOTES_HEADER,
+    '/api/exports/deals': EXPORT_DEALS_HEADER,
+  };
+  for (const [exportPath, expectedHeader] of Object.entries(expectedHeaders)) {
     const res = await req(USER.director, 'GET', exportPath);
     assert.equal(res.status, 200, `${exportPath} -> ${res.status}`);
     assertCleanPayload(`GET ${exportPath}`, res.text, res.json);
+    const firstLine = res.text.split(/\r?\n/)[0].replace(/^\uFEFF/, '');
+    assert.equal(firstLine, expectedHeader, `${exportPath} CSV header mismatch`);
   }
 
-  // 6. MCP (list_deals, get_deal)
+  // 6. MCP (list_deals, get_deal exact payload allowlists)
   const patRes = await req(USER.director, 'POST', '/api/tokens', {
     body: { name: 'dto-guard-mcp', userId: USER.aoki, expiresInDays: 7 },
   });
@@ -327,6 +350,10 @@ test('live API, export, MCP, webhook, and proposal replay responses match exact 
   assert.equal(mcpList.status, 200, mcpList.text);
   assert.equal(mcpList.json.error, undefined, mcpList.text);
   assertCleanPayload('MCP list_deals', mcpList.text, mcpList.json);
+  const mcpListData = JSON.parse(mcpList.json.result.content[0].text);
+  assertExactKeys('MCP list_deals payload', mcpListData, ['total', 'returned', 'truncated', 'items']);
+  assert.ok(Array.isArray(mcpListData.items) && mcpListData.items.length > 0);
+  assertExactKeys('MCP list_deals.items[0]', mcpListData.items[0], DEAL_KEYS);
 
   const mcpGet = await req(null, 'POST', '/api/mcp', {
     headers: { authorization: `Bearer ${pat}` },
@@ -335,8 +362,10 @@ test('live API, export, MCP, webhook, and proposal replay responses match exact 
   assert.equal(mcpGet.status, 200, mcpGet.text);
   assert.equal(mcpGet.json.error, undefined, mcpGet.text);
   assertCleanPayload('MCP get_deal', mcpGet.text, mcpGet.json);
+  const mcpGetData = JSON.parse(mcpGet.json.result.content[0].text);
+  assertExactKeys('MCP get_deal payload', mcpGetData, [...DEAL_KEYS, 'events']);
 
-  // 7. Webhooks & deliveries DTO keys
+  // 7. Webhooks & deliveries DTO keys (including nested last_delivery)
   const whCreate = await req(USER.director, 'POST', '/api/webhooks', {
     body: { name: 'DTO Guard Hook', url: 'http://127.0.0.1:19999/hook', events: ['webhook.ping'] },
   });
@@ -348,6 +377,8 @@ test('live API, export, MCP, webhook, and proposal replay responses match exact 
   const whItem = whList.json.endpoints.find((e: any) => e.id === whCreate.json.id);
   assert.ok(whItem);
   assertExactKeys('GET /api/webhooks endpoint', whItem, WEBHOOK_ENDPOINT_KEYS);
+  assert.ok(whItem.last_delivery, 'expected nested last_delivery after test ping');
+  assertExactKeys('GET /api/webhooks endpoint.last_delivery', whItem.last_delivery, WEBHOOK_DELIVERY_SUMMARY_KEYS);
   const whDeliveries = await req(USER.director, 'GET', `/api/webhooks/${whCreate.json.id}/deliveries`);
   assert.equal(whDeliveries.status, 200);
   assertExactKeys('GET /api/webhooks/:id/deliveries[0]', whDeliveries.json.deliveries[0], WEBHOOK_DELIVERY_KEYS);

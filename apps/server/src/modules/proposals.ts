@@ -372,6 +372,104 @@ async function auditProposalDenial<T>(db: Db, ctx: Ctx, meta: { action: string; 
   }
 }
 
+async function computeCandidateConflicts(
+  q: Q,
+  ctx: Ctx,
+  deal: { id: string; version: number; next_step: string | null; next_step_due_date: string | null },
+  text: string,
+  replaceRevisionIds: string[],
+  openProposalRows: Record<string, any>[],
+  nowMs: number,
+  today: string,
+  canUpdateDeal: boolean,
+  canCreateTask: boolean,
+) {
+  const lockedOpenByEffect = new Map(openProposalRows.map((r: any) => [String(r.effect_kind), r]));
+  const openNextSteps = (await q(
+    `select proposed_values->>'next_step' as next_step from rock.ai_change_proposal
+      where tenant_id = $1 and created_by = $2 and target_id = $3 and effect_kind = 'deal.update'
+        and status = 'open' and expires_at > clock_timestamp()`,
+    [ctx.tenantId, ctx.userId, deal.id],
+  )).rows.map((r: any) => String(r.next_step ?? '')).filter(Boolean);
+
+  // Normalized text is used only in memory for rule extraction and its hash; it is never persisted.
+  const normalizedText = normalizeText(text);
+  const generatedCandidates = generateRuleCandidates({
+    deal: { id: deal.id, version: Number(deal.version), next_step: deal.next_step ?? '', next_step_due_date: deal.next_step_due_date ?? null },
+    text: normalizedText, today, canUpdateDeal, canCreateTask, pendingNextSteps: openNextSteps,
+  }).slice(0, PROPOSAL_MAX_PER_GENERATION);
+
+  // D5/N5: compare existing unfinished task titles with the same NFKC + whitespace normalization used by the rules.
+  const openTasks = (await q(
+    `select title from rock.task t
+      where t.tenant_id = $1 and t.deal_id = $2 and t.assignee_id = $3
+        and t.status = 'open' and t.archived_at is null`,
+    [ctx.tenantId, deal.id, ctx.userId],
+  )).rows;
+  const existingTaskKeys = new Set(openTasks.map((r: any) => normalizeComparableText(String(r.title ?? ''))));
+  const candidates: typeof generatedCandidates = [];
+  for (const candidate of generatedCandidates) {
+    if (candidate.effectKind === 'task.create') {
+      const titleKey = normalizeComparableText(String(candidate.proposedValues.title ?? ''));
+      if (existingTaskKeys.has(titleKey)) continue;
+    }
+    candidates.push(candidate);
+  }
+  const evidence = buildEvidence(text, Number(deal.version));
+
+  type Prepared = {
+    candidate: (typeof candidates)[number];
+    proposedValues: Record<string, unknown>;
+    fieldNames: string[];
+    baseValues: Record<string, unknown>;
+    draft: { proposedValues: Record<string, unknown>; baseValues: Record<string, unknown>; baseVersion: number; evidence: Record<string, unknown>; generator: Record<string, unknown> };
+    existingRow: Record<string, any> | undefined;
+    previous: Record<string, any> | undefined;
+  };
+  const prepared: Prepared[] = [];
+  const revisionConflicts: string[] = [];
+  const replaceSet = new Set(replaceRevisionIds);
+  for (const candidate of candidates) {
+    const proposedValues = validateProposalValues(candidate.effectKind, candidate.proposedValues, today);
+    const fieldNames = candidate.fieldNames;
+    const baseValues = candidate.baseValues;
+    const generator = buildGenerator(candidate.ruleIds);
+    const draft = { proposedValues, baseValues, baseVersion: Number(deal.version), evidence, generator };
+    const existingRow = lockedOpenByEffect.get(candidate.effectKind);
+    const previous = existingRow && new Date(existingRow.expires_at).getTime() > nowMs ? existingRow : undefined;
+    const isHumanRevision = !!previous && (previous.derived_from_id !== null || [...(previous.human_edited_fields ?? [])].length > 0);
+    if (previous && isHumanRevision && !sameDraft(previous, draft) && !replaceSet.has(String(previous.id))) revisionConflicts.push(String(previous.id));
+    prepared.push({ candidate, proposedValues, fieldNames, baseValues, draft, existingRow, previous });
+  }
+  return { candidates, evidence, prepared, revisionConflicts };
+}
+
+export async function previewProposalConflicts(db: Db, ctx: Ctx, dealId: string, body: unknown): Promise<{ conflictingRevisionIds: string[] }> {
+  if (!isUuid(dealId)) throw new HttpError(404, '商談が見つかりません。');
+  assertSyntheticProposalEnvironment();
+  const { text, replaceRevisionIds } = parseProposalText(body);
+  return db.read(async (q) => {
+    const deal = await visibleDeal(q, ctx, dealId, { requireOpen: true });
+    const dealDecision = check(ctx, 'Deal', 'update', { id: deal.id, version: Number(deal.version), tenant_id: ctx.tenantId });
+    const canUpdateDeal = dealDecision.allow && dealDecision.fields.includes('next_step');
+    const taskDecision = check(ctx, 'Task', 'create');
+    const canCreateTask = taskDecision.allow && ['title', 'kind', 'priority', 'due_date', 'assignee_id', 'deal_id'].every((f) => taskDecision.fields.includes(f));
+    if (!canUpdateDeal && !canCreateTask) throw new HttpError(403, '提案を作成する権限がありません。', 'NO_GRANT');
+    const openRows = (await q(
+      `select ${PROPOSAL_SELECT_COLS} from rock.ai_change_proposal p
+        where p.tenant_id = $1 and p.created_by = $2 and p.target_id = $3 and p.status = 'open'
+        order by p.id`,
+      [ctx.tenantId, ctx.userId, dealId],
+    )).rows;
+    const today = (await q('select current_date::text as d')).rows[0].d as string;
+    const nowMs = await dbNowMs(q);
+    const { revisionConflicts } = await computeCandidateConflicts(
+      q, ctx, deal, text, replaceRevisionIds, openRows, nowMs, today, canUpdateDeal, canCreateTask,
+    );
+    return { conflictingRevisionIds: revisionConflicts };
+  });
+}
+
 export async function generateProposals(db: Db, ctx: Ctx, dealId: string, body: unknown) {
   if (!isUuid(dealId)) throw new HttpError(404, '商談が見つかりません。');
   return auditProposalDenial(db, ctx, { action: 'ai_proposal.generate', objectType: 'deal', objectId: dealId }, async () => {
@@ -409,66 +507,10 @@ export async function generateProposals(db: Db, ctx: Ctx, dealId: string, body: 
       )).rows[0].n);
       if (used >= PROPOSAL_DAILY_GENERATION_LIMIT) throw new HttpError(429, '本日の提案生成の上限（' + PROPOSAL_DAILY_GENERATION_LIMIT + '回）に達しました。明日もう一度お試しください。', 'GENERATION_LIMIT_REACHED');
 
-      // D25: a saved unexpired open next-step proposal counts as pending when this generation does not create a new next step.
-      const openNextSteps = (await q(
-        `select proposed_values->>'next_step' as next_step from rock.ai_change_proposal
-          where tenant_id = $1 and created_by = $2 and target_id = $3 and effect_kind = 'deal.update'
-            and status = 'open' and expires_at > clock_timestamp()`,
-        [ctx.tenantId, ctx.userId, dealId],
-      )).rows.map((r: any) => String(r.next_step ?? '')).filter(Boolean);
-
-      // Normalized text is used only in memory for rule extraction and its hash; it is never persisted.
-      const normalizedText = normalizeText(text);
-      const generatedCandidates = generateRuleCandidates({
-        deal: { id: deal.id, version: Number(deal.version), next_step: deal.next_step ?? '', next_step_due_date: deal.next_step_due_date ?? null },
-        text: normalizedText, today, canUpdateDeal, canCreateTask, pendingNextSteps: openNextSteps,
-      }).slice(0, PROPOSAL_MAX_PER_GENERATION);
-
-      // D5/N5: compare existing unfinished task titles with the same NFKC + whitespace normalization used by the rules.
-      const openTasks = (await q(
-        `select title from rock.task t
-          where t.tenant_id = $1 and t.deal_id = $2 and t.assignee_id = $3
-            and t.status = 'open' and t.archived_at is null`,
-        [ctx.tenantId, dealId, ctx.userId],
-      )).rows;
-      const existingTaskKeys = new Set(openTasks.map((r: any) => normalizeComparableText(String(r.title ?? ''))));
-      const candidates: typeof generatedCandidates = [];
-      for (const candidate of generatedCandidates) {
-        if (candidate.effectKind === 'task.create') {
-          const titleKey = normalizeComparableText(String(candidate.proposedValues.title ?? ''));
-          if (existingTaskKeys.has(titleKey)) continue;
-        }
-        candidates.push(candidate);
-      }
-      const evidence = buildEvidence(text, Number(deal.version));
       const created: ProposalDto[] = []; const replaced: ProposalDto[] = []; const unchanged: ProposalDto[] = [];
-
-      type Prepared = {
-        candidate: (typeof candidates)[number];
-        proposedValues: Record<string, unknown>;
-        fieldNames: string[];
-        baseValues: Record<string, unknown>;
-        draft: { proposedValues: Record<string, unknown>; baseValues: Record<string, unknown>; baseVersion: number; evidence: Record<string, unknown>; generator: Record<string, unknown> };
-        existingRow: Record<string, any> | undefined;
-        previous: Record<string, any> | undefined;
-      };
-      const prepared: Prepared[] = [];
-      const revisionConflicts: string[] = [];
-      const replaceSet = new Set(replaceRevisionIds);
-      // F7: inspect every candidate before any write (including expiry and the generated count audit). A different open human revision needs explicit confirmation.
-      for (const candidate of candidates) {
-        const proposedValues = validateProposalValues(candidate.effectKind, candidate.proposedValues, today);
-        const fieldNames = candidate.fieldNames;
-        const baseValues = candidate.baseValues;
-        const generator = buildGenerator(candidate.ruleIds);
-        const draft = { proposedValues, baseValues, baseVersion: Number(deal.version), evidence, generator };
-        // M2: these rows were already locked in id order above; never take a new per-effect lock here.
-        const existingRow = lockedOpenByEffect.get(candidate.effectKind);
-        const previous = existingRow && new Date(existingRow.expires_at).getTime() > nowMs ? existingRow : undefined;
-        const isHumanRevision = !!previous && (previous.derived_from_id !== null || [...(previous.human_edited_fields ?? [])].length > 0);
-        if (previous && isHumanRevision && !sameDraft(previous, draft) && !replaceSet.has(String(previous.id))) revisionConflicts.push(String(previous.id));
-        prepared.push({ candidate, proposedValues, fieldNames, baseValues, draft, existingRow, previous });
-      }
+      const { candidates, evidence, prepared, revisionConflicts } = await computeCandidateConflicts(
+        q, ctx, deal, text, replaceRevisionIds, lockedOpenRows, nowMs, today, canUpdateDeal, canCreateTask,
+      );
       if (revisionConflicts.length > 0) {
         throw new HttpError(409, '人間修正版があります。内容を確認してから、置き換える修正版を指定して再生成してください。', 'HUMAN_REVISION_EXISTS');
       }
@@ -934,6 +976,7 @@ export function mountProposals(app: Hono<AppEnv>, db: Db): void {
   app.get('/proposals/availability', proposalRoute(async (c) => c.json(await availability(db, c.var.ctx))));
 
   app.get('/deals/:id/proposals', gated(async (c) => c.json(await listDealProposals(db, c.var.ctx, requireId(c.req.param('id') ?? '', '商談が見つかりません。')))));
+  app.post('/deals/:id/proposals/conflicts', gated(async (c) => c.json(await previewProposalConflicts(db, c.var.ctx, requireId(c.req.param('id') ?? '', '商談が見つかりません。'), await readJson(c)))));
   app.post('/deals/:id/proposals', gated(async (c) => c.json(await generateProposals(db, c.var.ctx, requireId(c.req.param('id') ?? '', '商談が見つかりません。'), await readJson(c)), 201)));
 
   app.get('/proposal-control', gated(async (c) => c.json(await readControl(db, c.var.ctx))));

@@ -249,8 +249,8 @@ function ProposalWorkspace({ dealId, dealVersion, dealName, availability, onDirt
     const replacing = options.replaceRevisionIds !== undefined;
     setPending({ kind: mode }); setInputError(''); setNotice('');
     if (!replacing) setRevisionConfirm(null);
+    const payload = replacing ? { text: submitted, replaceRevisionIds: options.replaceRevisionIds } : { text: submitted };
     try {
-      const payload = replacing ? { text: submitted, replaceRevisionIds: options.replaceRevisionIds } : { text: submitted };
       const r = await api<ProposalGenerationResponse>('POST', `/deals/${encodeURIComponent(dealId)}/proposals`, payload);
       if (!alive.current) return;
       setRevisionConfirm(null);
@@ -259,14 +259,16 @@ function ProposalWorkspace({ dealId, dealVersion, dealName, availability, onDirt
     } catch (e) {
       if (!alive.current) return;
       if (e instanceof ApiError && e.code === 'HUMAN_REVISION_EXISTS') {
-        // F7: show the exact human revisions currently on the server. Confirmation sends only the IDs shown on screen;
-        // if another revision appears meanwhile, the server returns 409 again and this list is refreshed before retry.
-        const latest = await api<ProposalListResponse>('GET', `/deals/${encodeURIComponent(dealId)}/proposals`).catch(() => null);
+        // F7/R7: keep error bodies strictly fixed (error/code/errorId) and fetch the exact conflicting IDs from the dedicated read-only preflight endpoint.
+        const [latest, conflicts] = await Promise.all([
+          api<ProposalListResponse>('GET', `/deals/${encodeURIComponent(dealId)}/proposals`).catch(() => null),
+          api<{ conflictingRevisionIds: string[] }>('POST', `/deals/${encodeURIComponent(dealId)}/proposals/conflicts`, payload).catch(() => null),
+        ]);
         if (!alive.current) return;
         if (latest) setList(latest);
         const openHumanRevisions = (latest?.proposals ?? []).filter(isOpenHumanRevision);
-        // Refresh open human revisions from the server; error responses carry only fixed text, code and errorId.
-        const revisions = openHumanRevisions;
+        const conflictIds = Array.isArray(conflicts?.conflictingRevisionIds) ? new Set(conflicts.conflictingRevisionIds.map(String)) : null;
+        const revisions = conflictIds ? openHumanRevisions.filter((r) => conflictIds.has(r.id)) : [];
         if (revisions.length > 0) {
           setRevisionConfirm({ mode, text: submitted, revisions, changed: replacing });
           setInputError('');

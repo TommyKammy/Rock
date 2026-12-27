@@ -185,6 +185,7 @@ function isQueryResultExpr(expr: string, taintedRows: Set<string>, taintedArrays
 
 function isQueryArrayExpr(expr: string, taintedArrays: Set<string>): boolean {
   const trimmed = expr.trim();
+  if (/\.\s*rows\s*\.\s*map\s*\(/.test(trimmed)) return false;
   if (/\b(?:await\s+)?(?:q|query)\s*\(/.test(trimmed) && /\.rows\b(?!\s*\[)/.test(trimmed)) return true;
   if (/\.\s*rows\b(?!\s*\[)/.test(trimmed)) return true;
   const aliasMatch = new RegExp(`^(?:await\\s+)?(${IDENT})(?:\\s+as\\s+[^,;)]+)?$`).exec(trimmed);
@@ -317,14 +318,16 @@ export function findResponseDtoViolations(filePath: string, source: string): Dto
   }
 
   // Flag `return ...` expressions carrying tainted spreads, or returning raw rows from `returning *` / non-locking `select *`.
-  // (`c.json(r.rows[0])` / `c.json(r.rows)` is always flagged below regardless of query columns.)
+  // (`c.json(...)` checks tainted rows, arrays, and spreads at any property position below.)
   const returnRe = /\breturn\s+([^;\n]+)/g;
   while ((rm = returnRe.exec(code)) !== null) {
     const expr = rm[1].trim();
-    const spreads = findSpreadVars(expr);
-    if (/^\{\s*\.\.\./.test(expr) && spreads.some((sv) => taintedRows.has(sv) || spreadPayloads.has(sv))) {
-      pushViolation(rm.index, 'raw-row-spread');
-      continue;
+    if (/^\{\s*[^}]*\.\.\./.test(expr) || /\{[\s\S]*?\.\.\./.test(expr)) {
+      const spreads = findSpreadVars(expr);
+      if (spreads.some((sv) => taintedRows.has(sv) || spreadPayloads.has(sv))) {
+        pushViolation(rm.index, 'raw-row-spread');
+        continue;
+      }
     }
     const ident = new RegExp(`^(${IDENT})\\s*$`).exec(expr);
     if (ident && spreadPayloads.has(ident[1])) {
@@ -339,16 +342,20 @@ export function findResponseDtoViolations(filePath: string, source: string): Dto
       pushViolation(rm.index, 'raw-row-return');
       continue;
     }
-    if (/^\{\s*\.\.\./.test(arg)) {
+    if (arg.startsWith('{') && arg.includes('...')) {
       const spreads = findSpreadVars(arg);
-      if (spreads.some((sv) => taintedRows.has(sv) || spreadPayloads.has(sv))) {
+      if (spreads.some((sv) => taintedRows.has(sv) || taintedArrays.has(sv) || spreadPayloads.has(sv))) {
         pushViolation(rm.index, 'raw-row-spread');
         continue;
       }
     }
     const ident = new RegExp(`^(${IDENT})$`).exec(arg);
-    if (ident && spreadPayloads.has(ident[1])) {
-      pushViolation(rm.index, 'raw-row-spread');
+    if (ident) {
+      if (spreadPayloads.has(ident[1])) {
+        pushViolation(rm.index, 'raw-row-spread');
+      } else if (taintedRows.has(ident[1]) || taintedArrays.has(ident[1])) {
+        pushViolation(rm.index, 'raw-row-return');
+      }
     }
   }
 

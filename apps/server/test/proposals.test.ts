@@ -563,6 +563,9 @@ test('F7/D5/N10: human revisions need explicit confirmation, replacement audits 
   const blocked = await call(USER.aoki, 'POST', '/deals/' + deal.id + '/proposals', { text: textA });
   assert.equal(blocked.status, 409, blocked.text); assert.equal(blocked.body.code, 'HUMAN_REVISION_EXISTS');
   assert.deepEqual(Object.keys(blocked.body).sort(), ['code', 'error', 'errorId']);
+  const blockedConflicts = await call(USER.aoki, 'POST', '/deals/' + deal.id + '/proposals/conflicts', { text: textA });
+  assert.equal(blockedConflicts.status, 200, blockedConflicts.text);
+  assert.deepEqual(blockedConflicts.body, { conflictingRevisionIds: [child1.id] });
   assert.equal(await countProposals(), proposalCountBefore, 'conflict changes no proposal row');
   assert.equal(await generatedCount(), generatedBefore, 'conflict consumes no daily generation count');
   assert.equal((await get(USER.aoki, '/proposals/' + child1.id)).status, 'open');
@@ -611,8 +614,17 @@ test('F7/D5/N10: human revisions need explicit confirmation, replacement audits 
   const rmTask = await call(USER.aoki, 'POST', '/proposals/' + pmTask.id + '/revision', { proposedValues: { title: '人間修正した両種別のタスク', kind: pmTask.proposedValues.kind, priority: pmTask.proposedValues.priority } }); assert.equal(rmTask.status, 201, rmTask.text); const childTask = rmTask.body.proposal;
   const conflictBoth = await call(USER.aoki, 'POST', '/deals/' + dm.id + '/proposals', { text: textM }); assert.equal(conflictBoth.status, 409, conflictBoth.text);
   assert.deepEqual(Object.keys(conflictBoth.body).sort(), ['code', 'error', 'errorId']);
+  const conflictBothList = await call(USER.aoki, 'POST', '/deals/' + dm.id + '/proposals/conflicts', { text: textM });
+  assert.equal(conflictBothList.status, 200, conflictBothList.text);
+  assert.deepEqual([...conflictBothList.body.conflictingRevisionIds].sort(), [childDeal.id, childTask.id].sort());
   const partial = await call(USER.aoki, 'POST', '/deals/' + dm.id + '/proposals', { text: textM, replaceRevisionIds: [childDeal.id] });
   assert.equal(partial.status, 409, partial.text); assert.deepEqual(Object.keys(partial.body).sort(), ['code', 'error', 'errorId']);
+  const partialConflicts = await call(USER.aoki, 'POST', '/deals/' + dm.id + '/proposals/conflicts', { text: textM, replaceRevisionIds: [childDeal.id] });
+  assert.equal(partialConflicts.status, 200, partialConflicts.text);
+  assert.deepEqual(partialConflicts.body, { conflictingRevisionIds: [childTask.id] });
+  const taskOnlyConflicts = await call(USER.aoki, 'POST', '/deals/' + dm.id + '/proposals/conflicts', { text: 'タスク[電話]: F7別のタスク' });
+  assert.equal(taskOnlyConflicts.status, 200, taskOnlyConflicts.text);
+  assert.deepEqual(taskOnlyConflicts.body, { conflictingRevisionIds: [childTask.id] }, 'only the conflicting effect kind is returned');
   assert.equal((await get(USER.aoki, '/proposals/' + childDeal.id)).status, 'open');
   const both = await call(USER.aoki, 'POST', '/deals/' + dm.id + '/proposals', { text: textM, replaceRevisionIds: [childDeal.id.toUpperCase(), childTask.id] });
   assert.equal(both.status, 201, both.text); assert.equal(both.body.result.created.length, 2); assert.equal(both.body.result.replaced.length, 2);

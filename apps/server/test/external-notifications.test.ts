@@ -413,7 +413,13 @@ test('interval fallback worker delivers pending external notifications', async (
   });
   const stop = startOutboxWorker(db.app!, { intervalMs: 1000, stopTimeoutMs: 5000 });
   try {
-    await sendStarted;
+    await Promise.race([
+      sendStarted,
+      new Promise<never>((_, reject) => {
+        const t = setTimeout(() => reject(new Error('Timed out waiting for interval delivery to start')), 5000);
+        t.unref?.();
+      }),
+    ]);
     let stoppedResolved = false;
     const stopPromise = stop().then(() => { stoppedResolved = true; });
     await new Promise((r) => setTimeout(r, 30));
@@ -452,6 +458,32 @@ test('stale sending deliveries converge to unknown without resending', async () 
     const res = await deliverExternalNotifications(db.app!);
     assert.equal(res.sent, 0);
     assert.equal(sendCount, 0);
+    const rows = (await api(USER.aoki, 'GET', '/notifications/deliveries')).body.items as any[];
+    assert.equal(rows[0].status, 'unknown');
+    assert.equal(rows[0].lastErrorCode, 'STALE_SENDING_RECOVERED');
+  } finally {
+    setEmailTransportForTest(undefined);
+  }
+
+  // CAS guard: if a stale worker recovers a row to 'unknown' mid-flight, a delayed failure must NOT revert it to 'pending'.
+  await clearDeliveries();
+  await api(USER.aoki, 'PUT', '/notifications/preferences', {
+    emailEnabled: true, slackEnabled: false, slackChannel: '', digestEnabled: false, kinds: ['task_assigned'],
+  });
+  await runWithTenant(TENANT, () => db.write((q) => createNotification(q, TENANT, {
+    userId: USER.aoki, kind: 'task_assigned', title: 'CAS race test', body: 'Stale beats late fail', dedupeKey: 'ext-test-cas-race',
+  })));
+  setEmailTransportForTest(async () => {
+    await runWithTenant(TENANT, () => db.write((q) => q(
+      "update rock.notification_delivery set status = 'unknown', last_error_code = 'STALE_SENDING_RECOVERED' where tenant_id = $1 and status = 'sending'",
+      [TENANT],
+    )));
+    throw new Error('late send failure');
+  });
+  try {
+    const raceRes = await deliverExternalNotifications(db.app!);
+    assert.equal(raceRes.failed, 0);
+    assert.equal(raceRes.unknown, 1);
     const rows = (await api(USER.aoki, 'GET', '/notifications/deliveries')).body.items as any[];
     assert.equal(rows[0].status, 'unknown');
     assert.equal(rows[0].lastErrorCode, 'STALE_SENDING_RECOVERED');

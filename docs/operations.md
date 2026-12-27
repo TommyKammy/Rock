@@ -64,7 +64,7 @@ Rock を「1顧客1環境」の独立クラウド環境で限定パイロット�
 | `ROCK_SMTP_USER` / `ROCK_SMTP_PASS` | 任意。SMTP 認証ユーザー名とパスワード（`ROCK_SMTP_USER` 設定時のみ認証を使用） |
 | `ROCK_SLACK_BOT_TOKEN` | 任意。Slack Bot トークン（`@slack/web-api` 使用時は優先され、利用者設定の `slackChannel` 入力が必須） |
 | `ROCK_SLACK_WEBHOOK_URL` | 任意。Slack Incoming Webhook URL（Bot 未設定時に使用、`safeRequest` で DNS ピン止め・リダイレクト拒否） |
-| `ROCK_NOTIFICATION_ALLOWED_HOSTS` | 任意。外部通知 Webhook の内部ホスト許可リスト（カンマ区切り）。全環境で非パブリック IP は拒否し、非本番の明示 loopback のみ例外 |
+| `ROCK_NOTIFICATION_ALLOWED_HOSTS` | 任意。外部通知 Webhook の内部ホスト許可リスト（カンマ区切り）。許可リストに一致するホスト以外は非パブリック IP を拒否（非本番の明示 loopback のみ例外） |
 | `ROCK_PDF_FONT_PATH` | 任意。見積 PDF で使用する日本語 TTF/OTF フォントパス。未設定時は OS 既定候補を探索し、日本語本文を含みフォントが見つからない場合は `503 PDF_FONT_UNAVAILABLE` で fail-closed |
 | `ROCK_SCIM_TOKENS` など | SCIM を使う場合のみ。必要最小限のトークンとロールを設定 |
 

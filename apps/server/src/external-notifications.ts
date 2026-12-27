@@ -211,49 +211,50 @@ function mapSafeErrorCode(channel: 'email' | 'slack', err: unknown): string {
   return 'EMAIL_SEND_FAILED';
 }
 
-async function markSkipped(db: Db, tenantId: string, id: string, code: string): Promise<void> {
+async function markSkipped(db: Db, tenantId: string, id: string, attempts: number, code: string): Promise<void> {
   await db.write((q) => q(
-    "update rock.notification_delivery set status = 'skipped', last_error_code = $2, updated_at = now() where id = $1 and tenant_id = $3",
-    [id, code, tenantId],
+    "update rock.notification_delivery set status = 'skipped', last_error_code = $2, updated_at = now() where id = $1 and tenant_id = $3 and status = 'sending' and attempts = $4",
+    [id, code, tenantId, attempts],
   ));
 }
 
-async function markSentOrUnknown(db: Db, tenantId: string, id: string, channel: 'email' | 'slack'): Promise<'sent' | 'unknown'> {
+async function markSentOrUnknown(db: Db, tenantId: string, id: string, attempts: number, channel: 'email' | 'slack'): Promise<'sent' | 'unknown'> {
   try {
     if (afterSendBeforeCommitForTest) {
       await afterSendBeforeCommitForTest(id, channel);
     }
-    await db.write((q) => q(
-      "update rock.notification_delivery set status = 'sent', sent_at = now(), last_error_code = null, updated_at = now() where id = $1 and tenant_id = $2",
-      [id, tenantId],
+    const r = await db.write((q) => q(
+      "update rock.notification_delivery set status = 'sent', sent_at = now(), last_error_code = null, updated_at = now() where id = $1 and tenant_id = $2 and status = 'sending' and attempts = $3",
+      [id, tenantId, attempts],
     ));
-    return 'sent';
+    return (r.rowCount ?? 0) > 0 ? 'sent' : 'unknown';
   } catch (dbErr) {
     // External send ALREADY succeeded. Never revert to 'pending' (would cause duplicate resend).
     logServerError(newErrorId(), `notification.deliver.${channel}.post_send_db`, dbErr, { deliveryId: id });
     await db.write((q) => q(
-      "update rock.notification_delivery set status = 'unknown', last_error_code = 'POST_SEND_DB_FAILED', updated_at = now() where id = $1 and tenant_id = $2",
-      [id, tenantId],
+      "update rock.notification_delivery set status = 'unknown', last_error_code = 'POST_SEND_DB_FAILED', updated_at = now() where id = $1 and tenant_id = $2 and status = 'sending' and attempts = $3",
+      [id, tenantId, attempts],
     )).catch(() => undefined);
     return 'unknown';
   }
 }
 
-async function markRetryOrFailed(db: Db, tenantId: string, id: string, channel: 'email' | 'slack', attempts: number, err: unknown): Promise<void> {
+async function markRetryOrFailed(db: Db, tenantId: string, id: string, channel: 'email' | 'slack', attempts: number, err: unknown): Promise<boolean> {
   const code = mapSafeErrorCode(channel, err);
   logServerError(newErrorId(), `notification.deliver.${channel}`, err, { deliveryId: id, attempts, code });
   if (attempts >= MAX_DELIVERY_ATTEMPTS) {
-    await db.write((q) => q(
-      "update rock.notification_delivery set status = 'failed', last_error_code = $2, updated_at = now() where id = $1 and tenant_id = $3",
-      [id, code, tenantId],
+    const r = await db.write((q) => q(
+      "update rock.notification_delivery set status = 'failed', last_error_code = $2, updated_at = now() where id = $1 and tenant_id = $3 and status = 'sending' and attempts = $4",
+      [id, code, tenantId, attempts],
     ));
-    return;
+    return (r.rowCount ?? 0) > 0;
   }
   const delaySec = retryDelaySeconds(attempts);
-  await db.write((q) => q(
-    "update rock.notification_delivery set status = 'pending', last_error_code = $2, next_attempt_at = now() + make_interval(secs => $3), updated_at = now() where id = $1 and tenant_id = $4",
-    [id, code, delaySec, tenantId],
+  const r = await db.write((q) => q(
+    "update rock.notification_delivery set status = 'pending', last_error_code = $2, next_attempt_at = now() + make_interval(secs => $3), updated_at = now() where id = $1 and tenant_id = $4 and status = 'sending' and attempts = $5",
+    [id, code, delaySec, tenantId, attempts],
   ));
+  return (r.rowCount ?? 0) > 0;
 }
 
 /**
@@ -313,7 +314,7 @@ export async function deliverExternalNotifications(db: Db, options: { limit?: nu
         const kind = String(row.kind ?? 'system');
 
         if (!row.user_active) {
-          await markSkipped(db, tenantId, row.id, 'RECIPIENT_INACTIVE');
+          await markSkipped(db, tenantId, row.id, attempts, 'RECIPIENT_INACTIVE');
           skipped += 1;
           continue;
         }
@@ -322,7 +323,7 @@ export async function deliverExternalNotifications(db: Db, options: { limit?: nu
         const allowedKinds = Array.isArray(row.pref_kinds) ? row.pref_kinds.map(String) : [];
         const channelEnabled = channel === 'email' ? Boolean(row.email_enabled) : Boolean(row.slack_enabled);
         if (!channelEnabled || !allowedKinds.includes(kind)) {
-          await markSkipped(db, tenantId, row.id, 'PREFERENCE_DISABLED');
+          await markSkipped(db, tenantId, row.id, attempts, 'PREFERENCE_DISABLED');
           skipped += 1;
           continue;
         }
@@ -330,13 +331,13 @@ export async function deliverExternalNotifications(db: Db, options: { limit?: nu
         if (channel === 'email') {
           const emailCfg = configuredEmailSender();
           if (!emailCfg) {
-            await markSkipped(db, tenantId, row.id, 'SMTP_NOT_CONFIGURED');
+            await markSkipped(db, tenantId, row.id, attempts, 'SMTP_NOT_CONFIGURED');
             skipped += 1;
             continue;
           }
           const to = String(row.user_email ?? '').trim();
           if (!to) {
-            await markSkipped(db, tenantId, row.id, 'EMAIL_RECIPIENT_MISSING');
+            await markSkipped(db, tenantId, row.id, attempts, 'EMAIL_RECIPIENT_MISSING');
             skipped += 1;
             continue;
           }
@@ -346,17 +347,17 @@ export async function deliverExternalNotifications(db: Db, options: { limit?: nu
             await emailCfg.sender({ to, from: emailCfg.from, ...rendered });
             sendOk = true;
           } catch (e) {
-            await markRetryOrFailed(db, tenantId, row.id, 'email', attempts, e);
-            failed += 1;
+            const updated = await markRetryOrFailed(db, tenantId, row.id, 'email', attempts, e);
+            if (updated) failed += 1; else unknown += 1;
           }
           if (sendOk) {
-            const outcome = await markSentOrUnknown(db, tenantId, row.id, 'email');
+            const outcome = await markSentOrUnknown(db, tenantId, row.id, attempts, 'email');
             if (outcome === 'sent') sent += 1; else unknown += 1;
           }
         } else {
           const slackSender = configuredSlackSender();
           if (!slackSender) {
-            await markSkipped(db, tenantId, row.id, 'SLACK_NOT_CONFIGURED');
+            await markSkipped(db, tenantId, row.id, attempts, 'SLACK_NOT_CONFIGURED');
             skipped += 1;
             continue;
           }
@@ -374,11 +375,11 @@ export async function deliverExternalNotifications(db: Db, options: { limit?: nu
             });
             sendOk = true;
           } catch (e) {
-            await markRetryOrFailed(db, tenantId, row.id, 'slack', attempts, e);
-            failed += 1;
+            const updated = await markRetryOrFailed(db, tenantId, row.id, 'slack', attempts, e);
+            if (updated) failed += 1; else unknown += 1;
           }
           if (sendOk) {
-            const outcome = await markSentOrUnknown(db, tenantId, row.id, 'slack');
+            const outcome = await markSentOrUnknown(db, tenantId, row.id, attempts, 'slack');
             if (outcome === 'sent') sent += 1; else unknown += 1;
           }
         }

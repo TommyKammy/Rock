@@ -151,6 +151,17 @@ test('expired quote guard blocks confirmation, adoption preserves deal amount un
   assert.equal(bytes.subarray(0, 5).toString('ascii'), '%PDF-');
   assert.ok(bytes.length > 500);
 
+  // When CJK font is missing, Japanese quote PDF must fail closed with 503 PDF_FONT_UNAVAILABLE instead of '?' loss.
+  const prevFontPath = process.env.ROCK_PDF_FONT_PATH;
+  process.env.ROCK_PDF_FONT_PATH = '/nonexistent/rock-missing-font.ttf';
+  try {
+    const missingFontRes = await app.request(`/api/quotes/${q2.id}/pdf`, { headers: { 'x-rock-user': USER.east } });
+    assert.equal(missingFontRes.status, 503);
+    assert.equal((await missingFontRes.json() as any).code, 'PDF_FONT_UNAVAILABLE');
+  } finally {
+    if (prevFontPath === undefined) delete process.env.ROCK_PDF_FONT_PATH; else process.env.ROCK_PDF_FONT_PATH = prevFontPath;
+  }
+
   const otherUserPdf = await app.request(`/api/quotes/${q2.id}/pdf`, { headers: { 'x-rock-user': USER.west } });
   assert.equal(otherUserPdf.status, 404);
 

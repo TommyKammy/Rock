@@ -3,6 +3,7 @@ import { emitEvent, readWithDeniedAudit, recordAudit, writeWithDeniedAudit } fro
 import { assertAllowed, capabilitiesFor, check, dealAccessValues, projectRow, validatePatch } from './authz.ts';
 import { customFieldDefs, normalizeCustomValues } from './modules/admin.ts';
 import { lockAccountHierarchy, validateParentAccount } from './modules/relations.ts';
+import { assertStageExitCriteria } from './modules/pipelines.ts';
 import { amount, bad, day, oneOf, only, optionalDay, text, uuid } from './validation.ts';
 import type { Db, Q } from '@rock/db';
 
@@ -160,7 +161,7 @@ const DEAL_API_TO_DB: Record<string, string> = {
 };
 
 export const createDeal = (db: Db, ctx: Ctx, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'deal.create', objectType: 'deal', operation: 'create' }, async (q) => {
-  const b = only(body, ['name', 'accountId', 'amount', 'closeDate', 'stage', 'ownerId', 'nextStep', 'nextStepDueDate', 'primaryContactId', 'lostReason', 'managementNote', 'custom']);
+  const b = only(body, ['name', 'accountId', 'amount', 'closeDate', 'stage', 'ownerId', 'nextStep', 'nextStepDueDate', 'primaryContactId', 'lostReason', 'managementNote', 'pipelineId', 'custom']);
   const fields = assertAllowed(ctx, 'Deal', 'create');
   const allowed = new Set(fields);
   for (const apiKey of Object.keys(DEAL_API_TO_DB)) {
@@ -168,6 +169,10 @@ export const createDeal = (db: Db, ctx: Ctx, body: unknown) => writeWithDeniedAu
   }
   const accountId = uuid(b.accountId, '取引先');
   const ownerId = b.ownerId === undefined ? ctx.userId : uuid(b.ownerId, '担当者');
+  const pipelineId = b.pipelineId === undefined || b.pipelineId === null || b.pipelineId === '' ? null : uuid(b.pipelineId, 'パイプライン');
+  if (pipelineId && !(await q('select 1 from rock.pipeline where id = $1 and tenant_id = $2 and archived_at is null', [pipelineId, ctx.tenantId])).rowCount) {
+    throw bad('指定されたパイプラインが見つかりません。');
+  }
   const stage = oneOf(b.stage ?? 'contact', STAGES, 'ステージ');
   const lostReason = text(b.lostReason ?? '', '失注理由', 500, false);
   if (stage === 'lost' && !lostReason) throw bad('失注のときは失注理由を入力してください。');
@@ -182,8 +187,8 @@ export const createDeal = (db: Db, ctx: Ctx, body: unknown) => writeWithDeniedAu
   if (!(await q('select 1 from rock.account where id = $1 and tenant_id = $2 and archived_at is null', [accountId, ctx.tenantId])).rowCount) throw bad('取引先を選んでください。');
   const contactId = await primaryContact(q, ctx, accountId, b.primaryContactId);
   const id = (await q(
-    `insert into rock.deal (tenant_id, account_id, owner_id, name, stage, amount, close_date, next_step, primary_contact_id, lost_reason, management_note, custom, next_step_due_date) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13::date) returning id`,
-    [ctx.tenantId, accountId, ownerId, name, stage, amt, closeDate, nextStep, contactId, lostReason, managementNote, customJson, nextStepDueDate])).rows[0].id;
+    `insert into rock.deal (tenant_id, account_id, owner_id, name, stage, amount, close_date, next_step, primary_contact_id, lost_reason, management_note, custom, next_step_due_date, pipeline_id) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13::date, $14) returning id`,
+    [ctx.tenantId, accountId, ownerId, name, stage, amt, closeDate, nextStep, contactId, lostReason, managementNote, customJson, nextStepDueDate, pipelineId])).rows[0].id;
   await addEvent(q, ctx, id, 'created', '');
   await recordAudit(q, ctx, { action: 'deal.create', objectType: 'deal', objectId: id, detail: { stage } });
   await emitEvent(q, ctx, { type: 'deal.created', aggregateType: 'deal', aggregateId: id, payload: { stage, ownerId } });
@@ -231,6 +236,12 @@ export async function updateDealInTx(q: Q, ctx: Ctx, id: string, body: unknown) 
   } as const;
   const changed = (Object.keys(kinds) as (keyof typeof kinds)[]).filter((k) => next[k] !== cur[k]);
   if (next.stage === 'lost' && !next.lost_reason) throw bad('失注のときは失注理由を入力してください。');
+  if (changed.includes('stage') && cur.pipeline_id) {
+    await assertStageExitCriteria(q, ctx.tenantId, String(cur.pipeline_id), String(next.stage), {
+      ...next,
+      custom: JSON.parse(nextCustomJson),
+    });
+  }
   if (changed.includes('primary_contact_id')) next.primary_contact_id = await primaryContact(q, ctx, cur.account_id, next.primary_contact_id);
   if (changed.length || customChanged || nextDueChanged) {
     if (changed.includes('owner_id')) await assertAssignable(q, ctx, next.owner_id);

@@ -1,7 +1,7 @@
-// Phase C3: No-code rule automation evaluated safely via cel-js (MIT) — zero eval/Function.
-// Enforces trigger/action allowlists (zero privilege escalation), recursion depth <= 2,
-// event deduplication via UNIQUE(tenant_id, rule_id, event_id), and max 20 rules per event.
-import { evaluate, parse } from 'cel-js';
+// Phase C3: No-code rule automation evaluated safely via @marcbachmann/cel-js (MIT) — zero eval/Function.
+// Enforces trigger/action allowlists (zero privilege escalation), CEL length/depth/AST limits,
+// recursion depth <= 2, event deduplication via UNIQUE(tenant_id, rule_id, event_id), and max 20 rules per event.
+import { Environment } from '@marcbachmann/cel-js';
 import type { Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
 import type { AppEnv } from '../env.ts';
@@ -14,11 +14,34 @@ import { createNotification } from './notifications.ts';
 export const TRIGGER_EVENTS = ['deal.created', 'deal.stage_changed', 'opportunity.closed_won', 'deal.updated', 'quote.approval_requested'] as const;
 const RULE_SCOPES = ['tenant', 'team'] as const;
 type RuleScope = (typeof RULE_SCOPES)[number];
-const MAX_CEL_LEN = 500;
+export const MAX_CEL_LEN = 500;
+export const MAX_CEL_DEPTH = 32;
+export const MAX_CEL_AST_NODES = 200;
 const MAX_ACTIONS = 5;
 const MAX_RULES_PER_EVENT = 20;
 const MAX_DEPTH = 2;
 const NOT_FOUND = '自動化ルールが見つかりません。';
+
+const celEnv = new Environment({
+  unlistedVariablesAreDyn: true,
+  limits: {
+    maxDepth: MAX_CEL_DEPTH,
+    maxAstNodes: MAX_CEL_AST_NODES,
+    maxListElements: 50,
+    maxMapEntries: 50,
+    maxCallArguments: 16,
+  },
+});
+
+/**
+ * Normalizes JS safe integers to bigint so CEL integer literals (e.g. `500000`, `1`)
+ * match `@marcbachmann/cel-js` v8 strict int/double typing without breaking existing rules.
+ */
+export function toCelNumber(val: unknown): bigint | number {
+  const n = Number(val ?? 0);
+  if (Number.isSafeInteger(n)) return BigInt(n);
+  return n;
+}
 
 type AutomationAction =
   | { type: 'create_task'; title: string; priority: 'low' | 'normal' | 'high'; dueDays: number }
@@ -30,18 +53,76 @@ function isAutomationAdmin(ctx: Ctx): boolean {
   return Boolean(ctx.isAdmin || roles.includes('manager'));
 }
 
-function validateCelExpression(raw: unknown): string {
+export function validateCelExpression(raw: unknown): string {
   const expr = text(raw, '条件式 (CEL)', MAX_CEL_LEN, true);
-  let parsed: ReturnType<typeof parse>;
   try {
-    parsed = parse(expr);
-  } catch {
-    throw new HttpError(422, 'CEL 条件式の構文が正しくありません。', 'VALIDATION_ERROR');
-  }
-  if (!parsed || !parsed.isSuccess) {
+    celEnv.parse(expr);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (/Exceeded maxDepth|Exceeded maxAstNodes|Exceeded maxListElements|Exceeded maxMapEntries|Exceeded maxCallArguments/i.test(msg)) {
+      throw new HttpError(422, 'CEL 条件式が複雑すぎるか入れ子が深すぎます。', 'VALIDATION_ERROR');
+    }
     throw new HttpError(422, 'CEL 条件式の構文が正しくありません。', 'VALIDATION_ERROR');
   }
   return expr;
+}
+
+export type CelEvalResult =
+  | { ok: true; value: boolean }
+  | { ok: false; errorCode: 'CEL_EVAL_ERROR' | 'CEL_NON_BOOLEAN' };
+
+/**
+ * Evaluates a CEL condition safely with fail-closed semantics:
+ * syntax/runtime errors and non-boolean results never trigger actions.
+ */
+export function evaluateCelCondition(expr: string, ctx: Record<string, unknown>): CelEvalResult {
+  try {
+    const evaluated = celEnv.evaluate(expr, ctx);
+    if (typeof evaluated !== 'boolean') {
+      return { ok: false, errorCode: 'CEL_NON_BOOLEAN' };
+    }
+    return { ok: true, value: evaluated };
+  } catch {
+    return { ok: false, errorCode: 'CEL_EVAL_ERROR' };
+  }
+}
+
+const SAMPLE_COMPAT_CTX: Record<string, unknown> = {
+  deal: { id: 'compat-deal', name: 'Sample Deal', stage: 'proposal', amount: 800000n, close_date: '2027-01-01', is_open: true },
+  quote: { id: 'compat-quote', title: 'Sample Quote', total: 1000000n },
+  event: { type: 'deal.stage_changed', from: 'discovery', to: 'proposal' },
+};
+
+/** Checks saved automation rules against the active CEL parser and sample context. */
+export async function checkAutomationRulesCompatibility(
+  q: Q,
+  tenantId: string,
+): Promise<{ total: number; compatible: number; incompatible: Array<{ id: string; name: string; reason: string }> }> {
+  const rows = (await q(
+    'select id, name, condition_cel from rock.automation_rule where tenant_id = $1 order by created_at asc, id asc',
+    [tenantId],
+  )).rows;
+  const incompatible: Array<{ id: string; name: string; reason: string }> = [];
+  for (const r of rows) {
+    const id = String(r.id);
+    const name = String(r.name ?? '');
+    const expr = String(r.condition_cel ?? '');
+    try {
+      validateCelExpression(expr);
+    } catch {
+      incompatible.push({ id, name, reason: 'CEL_PARSE_OR_LIMIT_ERROR' });
+      continue;
+    }
+    const res = evaluateCelCondition(expr, SAMPLE_COMPAT_CTX);
+    if (!res.ok) {
+      incompatible.push({ id, name, reason: res.errorCode });
+    }
+  }
+  return {
+    total: rows.length,
+    compatible: rows.length - incompatible.length,
+    incompatible,
+  };
 }
 
 function validateActions(raw: unknown): AutomationAction[] {
@@ -154,7 +235,7 @@ export async function evaluateAutomationRules(
         id: String(d.id),
         name: String(d.name),
         stage: String(d.stage),
-        amount: Number(d.amount ?? 0),
+        amount: toCelNumber(d.amount),
         close_date: String(d.close_date ?? ''),
         is_open: ['contact', 'discovery', 'proposal', 'negotiation'].includes(String(d.stage)),
       };
@@ -172,14 +253,14 @@ export async function evaluateAutomationRules(
       quoteCtx = {
         id: String(qr.quote_id),
         title: String(qr.quote_title ?? ''),
-        total: Number(qr.quote_total ?? 0),
+        total: toCelNumber(qr.quote_total),
       };
       dealRow = { id: String(qr.id), owner_id: String(qr.owner_id), name: String(qr.name) };
       dealCtx = {
         id: String(qr.id),
         name: String(qr.name),
         stage: String(qr.stage),
-        amount: Number(qr.amount ?? 0),
+        amount: toCelNumber(qr.amount),
         close_date: String(qr.close_date ?? ''),
         is_open: ['contact', 'discovery', 'proposal', 'negotiation'].includes(String(qr.stage)),
       };
@@ -237,16 +318,16 @@ export async function evaluateAutomationRules(
         }
       }
 
-      const evaluated = evaluate(String(rule.condition_cel), celCtx);
-      if (typeof evaluated !== 'boolean') {
+      const evalRes = evaluateCelCondition(String(rule.condition_cel), celCtx);
+      if (!evalRes.ok) {
         await q('release savepoint auto_rule');
         await q(
-          "update rock.automation_run set status = 'failed', error_code = 'CEL_NON_BOOLEAN' where id = $1 and tenant_id = $2",
-          [runId, tenantId],
+          "update rock.automation_run set status = 'failed', error_code = $3 where id = $1 and tenant_id = $2",
+          [runId, tenantId, evalRes.errorCode],
         );
         continue;
       }
-      if (!evaluated) {
+      if (!evalRes.value) {
         await q('release savepoint auto_rule');
         continue;
       }

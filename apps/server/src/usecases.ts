@@ -16,7 +16,7 @@ export const DEAL_COLS = `id, name, account_id, account_name, owner_id, owner_na
   version, is_open, is_stalled, is_overdue, is_next_step_overdue, quiet_days`;
 
 /** Layer-1 projection of a deal row: fields the caller's roles may not read disappear from the DTO. */
-function readDealDto(ctx: Ctx, row: Record<string, any>): Record<string, any> {
+export function readDealDto(ctx: Ctx, row: Record<string, any>): Record<string, any> {
   const dto = projectRow(ctx, 'Deal', { id: row.id, version: row.version, tenant_id: row.tenant_id ?? ctx.tenantId } as { id: string; version: number; tenant_id: string }, dealAccessValues(row));
   if (!dto) throw new HttpError(403, 'この商談を読む権限がありません。', 'NO_GRANT');
   const out: Record<string, any> = {

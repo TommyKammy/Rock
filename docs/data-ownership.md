@@ -2,8 +2,8 @@
 
 Rock が扱う業務データ・ID連携データ・派生データおよび全 DB テーブルの「正本（System of Record）」「受け取り元」「再生成可否」を一覧にした公開文書です。
 
-- **検証ベースライン**：DB 移行 `028_notification_delivery_hardening.sql`（2026-12-27 時点）
-- **スキーマ規模**：`rock` スキーマ全 **46 テーブル**（テナント RLS 有効 **41** / 対象外 **5**）。これとは別に非同期ジョブキュー用に `pg-boss`（MIT）管理スキーマ `pgboss` を所有者移行で作成し、実行時ロール `rock_app` には最小権限 DML/EXECUTE のみを付与します（業務正本は引き続き `rock` スキーマ）。
+- **検証ベースライン**：DB 移行 `029_saved_views.sql`（2026-12-27 時点）
+- **スキーマ規模**：`rock` スキーマ全 **47 テーブル**（テナント RLS 有効 **42** / 対象外 **5**）。これとは別に非同期ジョブキュー用に `pg-boss`（MIT）管理スキーマ `pgboss` を所有者移行で作成し、実行時ロール `rock_app` には最小権限 DML/EXECUTE のみを付与します（業務正本は引き続き `rock` スキーマ）。
 - **前提**：Rock は合成データ限定の実験開発アプリです。この文書はデータ所有権と設計境界の整理であり、実顧客データの投入承認や本番適合を意味しません。
 
 ---
@@ -139,6 +139,7 @@ Rock は **Better Auth を使用していません**。認証セッションは 
 | `rock.retention_policy` | 有効 | データ保持・匿名化ポリシー設定 |
 | `rock.scim_settings` | 有効 | SCIM グループ→ロール同期設定（既定 OFF） |
 | `rock.dashboard_layout` | 有効 | 利用者別ダッシュボードレイアウト設定 |
+| `rock.saved_view` | 有効 | 保存ビュー（個人／チーム共有、ホワイトリスト条件・並び順・表示列） |
 | `rock.ai_gateway_settings` | 有効 | LiteLLM 接続設定（暗号化キー・予算） |
 | `rock.ai_provider_connection` | 有効 | AI プロバイダー接続設定（暗号化キー＋再取得可能な `models_cache` 列） |
 | `rock.ai_assistant_config` | 有効 | テナント別 AI アシスタント設定（モデル・Effort・有効化） |

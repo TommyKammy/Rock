@@ -1,9 +1,9 @@
 // Quote PDF generator powered by @pdfme/generator (MIT) and @pdfme/schemas (MIT).
-// Loads a CJK font from ROCK_PDF_FONT_PATH (or OS TTF/OTF paths) when available; otherwise uses
-// @pdfme's bundled fallback font with safe ASCII transliteration of labels/non-ASCII glyphs so
-// PDF export never crashes in minimal headless environments.
+// Dynamically paginates all quote lines and long notes across A4 pages so printed totals always match
+// line items with zero truncation. Loads a CJK font from ROCK_PDF_FONT_PATH (or OS TTF/OTF paths) when
+// available; otherwise uses @pdfme's bundled fallback font with safe ASCII sanitization.
 import { existsSync, readFileSync } from 'node:fs';
-import { BLANK_PDF, type Font, type Template } from '@pdfme/common';
+import { BLANK_PDF, type Font, type Schema, type Template } from '@pdfme/common';
 import { generate } from '@pdfme/generator';
 import { line, text } from '@pdfme/schemas';
 
@@ -86,9 +86,24 @@ const formatYen = (amount: number, unicode: boolean): string =>
 const safeText = (value: string, hasCjk: boolean): string => {
   const cleaned = String(value ?? '').replace(/\r\n/g, '\n');
   if (hasCjk) return cleaned;
-  // Replace non-printable/non-ASCII glyphs when using fallback font to avoid fontkit encoding failures.
   return cleaned.replace(/[^\x09\x0A\x20-\x7E]/g, '?');
 };
+
+function wrapText(str: string, maxUnits: number): string[] {
+  const out: string[] = [];
+  for (const rawLine of str.split('\n')) {
+    if (rawLine.length === 0) {
+      out.push('');
+      continue;
+    }
+    let idx = 0;
+    while (idx < rawLine.length) {
+      out.push(rawLine.slice(idx, idx + maxUnits));
+      idx += maxUnits;
+    }
+  }
+  return out.length ? out : [''];
+}
 
 const ROUNDING_LABELS: Record<'floor' | 'round' | 'ceil', { ja: string; en: string }> = {
   floor: { ja: '切り捨て', en: 'floor' },
@@ -96,7 +111,7 @@ const ROUNDING_LABELS: Record<'floor' | 'round' | 'ceil', { ja: string; en: stri
   ceil: { ja: '切り上げ', en: 'ceil' },
 };
 
-/** Generates an A4 PDF byte buffer for a quote that has already passed Rock authorization/RLS checks. */
+/** Generates a multi-page A4 PDF byte buffer containing ALL lines and full notes without truncation. */
 export async function generateQuotePdf(input: QuotePdfInput): Promise<Uint8Array> {
   const cjk = loadCjkFont();
   const hasCjk = Boolean(cjk);
@@ -104,29 +119,38 @@ export async function generateQuotePdf(input: QuotePdfInput): Promise<Uint8Array
   const fontOpt: Font | undefined = cjk ? { [cjk.name]: { data: cjk.data, fallback: true } } : undefined;
   const styleFont = fontName ? { fontName } : {};
 
-  const lineRows = input.lines.slice(0, 40).map((l) => {
+  // Build wrapped text rows for EVERY line item so nothing is ever silently truncated.
+  const detailRows: string[] = [];
+  for (const l of input.lines) {
     const rate = `${Math.round(l.tax_rate_bp / 100)}%`;
     const disc = l.discount_bp > 0 ? `-${(l.discount_bp / 100).toFixed(l.discount_bp % 100 === 0 ? 0 : 2)}%` : '0%';
-    return `${String(l.line_no).padStart(2, '0')}  ${safeText(l.description, hasCjk).slice(0, 42)}  |  qty ${l.quantity}  |  ${formatYen(l.unit_price, hasCjk)}  |  disc ${disc}  |  tax ${rate}  |  ${formatYen(l.net_amount, hasCjk)}`;
-  });
-  if (input.lines.length > 40) {
-    lineRows.push(`... (${input.lines.length - 40} more lines)`);
+    const fullDesc = safeText(l.description, hasCjk);
+    const wrappedDesc = wrapText(fullDesc, hasCjk ? 40 : 60);
+    detailRows.push(`${String(l.line_no).padStart(3, '0')}  ${wrappedDesc[0]}`);
+    for (let i = 1; i < wrappedDesc.length; i += 1) {
+      detailRows.push(`     ${wrappedDesc[i]}`);
+    }
+    detailRows.push(`     qty ${l.quantity}  |  unit ${formatYen(l.unit_price, hasCjk)}  |  disc ${disc}  |  tax ${rate}  |  net ${formatYen(l.net_amount, hasCjk)}`);
   }
 
   const taxLines = input.tax_breakdown.map(
     (b) => `${hasCjk ? '税率' : 'Tax'} ${Math.round(b.tax_rate_bp / 100)}%: ${hasCjk ? '対象額' : 'base'} ${formatYen(b.taxable_amount, hasCjk)} / ${hasCjk ? '税額' : 'tax'} ${formatYen(b.tax_amount, hasCjk)}`,
   );
 
-  const heading = hasCjk ? '御見積書' : 'QUOTE';
-  const summaryText = [
+  const summaryRows = [
     `${hasCjk ? '定価小計' : 'List Subtotal'}: ${formatYen(input.subtotal, hasCjk)}`,
     `${hasCjk ? '値引き合計' : 'Discount'}: -${formatYen(input.discount_total, hasCjk)}`,
     `${hasCjk ? '税抜合計' : 'Subtotal (excl. tax)'}: ${formatYen(input.total, hasCjk)}`,
     ...taxLines,
     `${hasCjk ? '消費税合計' : 'Tax Total'} (${hasCjk ? ROUNDING_LABELS[input.tax_rounding].ja : ROUNDING_LABELS[input.tax_rounding].en}): ${formatYen(input.tax_total, hasCjk)}`,
     `${hasCjk ? '税込合計' : 'Grand Total (incl. tax)'}: ${formatYen(input.grand_total, hasCjk)}`,
-  ].join('\n');
+  ];
 
+  const noteRows = input.notes
+    ? [hasCjk ? '備考:' : 'Notes:', ...wrapText(safeText(input.notes, hasCjk), hasCjk ? 52 : 84)]
+    : [];
+
+  const heading = hasCjk ? '御見積書' : 'QUOTE';
   const metaText = [
     `${hasCjk ? '見積番号' : 'Quote No'}: ${safeText(input.quote_number, hasCjk)}`,
     `${hasCjk ? '件名' : 'Title'}: ${safeText(input.title || '-', hasCjk)}`,
@@ -136,42 +160,52 @@ export async function generateQuotePdf(input: QuotePdfInput): Promise<Uint8Array
     `${hasCjk ? '有効期限' : 'Valid Until'}: ${safeText(input.valid_until ?? '-', hasCjk)}`,
   ].join('\n');
 
-  const template: Template = {
-    basePdf: BLANK_PDF,
-    schemas: [
-      [
-        { name: 'heading', type: 'text', position: { x: 15, y: 15 }, width: 180, height: 12, fontSize: 18, ...styleFont },
-        { name: 'divider1', type: 'line', position: { x: 15, y: 29 }, width: 180, height: 0.5, color: '#333333' },
-        { name: 'meta', type: 'text', position: { x: 15, y: 34 }, width: 180, height: 34, fontSize: 10, lineHeight: 1.4, ...styleFont },
-        { name: 'linesHeading', type: 'text', position: { x: 15, y: 74 }, width: 180, height: 8, fontSize: 11, ...styleFont },
-        { name: 'divider2', type: 'line', position: { x: 15, y: 83 }, width: 180, height: 0.3, color: '#888888' },
-        { name: 'lines', type: 'text', position: { x: 15, y: 87 }, width: 180, height: 110, fontSize: 8.5, lineHeight: 1.45, ...styleFont },
-        { name: 'divider3', type: 'line', position: { x: 15, y: 202 }, width: 180, height: 0.3, color: '#888888' },
-        { name: 'summary', type: 'text', position: { x: 95, y: 207 }, width: 100, height: 42, fontSize: 9.5, lineHeight: 1.45, alignment: 'right', ...styleFont },
-        { name: 'notes', type: 'text', position: { x: 15, y: 254 }, width: 180, height: 28, fontSize: 8.5, lineHeight: 1.35, ...styleFont },
-      ],
-    ],
-  };
-
-  const inputs = [
-    {
-      heading,
-      divider1: '',
-      meta: metaText,
-      linesHeading: hasCjk ? '明細' : 'Line Items',
-      divider2: '',
-      lines: lineRows.join('\n'),
-      divider3: '',
-      summary: summaryText,
-      notes: input.notes ? `${hasCjk ? '備考' : 'Notes'}: ${safeText(input.notes, hasCjk).slice(0, 600)}` : '',
-    },
+  // Assemble sequential body blocks and paginate cleanly across A4 pages.
+  const firstPageCap = 36;
+  const contPageCap = 52;
+  const allBodyLines: string[] = [
+    hasCjk ? '【明細】' : '[Line Items]',
+    ...detailRows,
+    '',
+    hasCjk ? '【合計】' : '[Summary]',
+    ...summaryRows,
+    ...(noteRows.length ? ['', ...noteRows] : []),
   ];
 
-  const pdfBytes = await generate({
+  const pages: string[][] = [];
+  let cursor = 0;
+  let pageIndex = 0;
+  while (cursor < allBodyLines.length || pages.length === 0) {
+    const cap = pageIndex === 0 ? firstPageCap : contPageCap;
+    pages.push(allBodyLines.slice(cursor, cursor + cap));
+    cursor += cap;
+    pageIndex += 1;
+  }
+
+  // Use a uniform A4 page schema with one input object per page so @pdfme emits exactly pages.length PDF pages.
+  const pageSchema: Schema[] = [
+    { name: 'header', type: 'text', position: { x: 15, y: 14 }, width: 180, height: 9, fontSize: 12, ...styleFont },
+    { name: 'divider1', type: 'line', position: { x: 15, y: 24 }, width: 180, height: 0.4, color: '#333333' },
+    { name: 'meta', type: 'text', position: { x: 15, y: 28 }, width: 180, height: 24, fontSize: 8.5, lineHeight: 1.35, ...styleFont },
+    { name: 'divider2', type: 'line', position: { x: 15, y: 54 }, width: 180, height: 0.25, color: '#888888' },
+    { name: 'body', type: 'text', position: { x: 15, y: 58 }, width: 180, height: 222, fontSize: 8.5, lineHeight: 1.4, ...styleFont },
+  ];
+
+  const pageInputs = pages.map((lines, idx) => ({
+    header: idx === 0
+      ? `${heading}  ${safeText(input.quote_number, hasCjk)}  (1/${pages.length})`
+      : `${heading}  ${safeText(input.quote_number, hasCjk)}  (${idx + 1}/${pages.length})`,
+    divider1: '',
+    meta: idx === 0 ? metaText : `${hasCjk ? '商談' : 'Deal'}: ${safeText(input.deal_name, hasCjk)}  |  ${hasCjk ? '担当' : 'Owner'}: ${safeText(input.owner_name, hasCjk)}`,
+    divider2: '',
+    body: lines.join('\n'),
+  }));
+
+  const template: Template = { basePdf: BLANK_PDF, schemas: [pageSchema] };
+  return generate({
     template,
-    inputs,
+    inputs: pageInputs,
     plugins: { text, line },
     ...(fontOpt ? { options: { font: fontOpt } } : {}),
   });
-  return pdfBytes;
 }

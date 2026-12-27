@@ -1,7 +1,7 @@
 import { Plus } from 'lucide-react';
 import { type FormEvent, useEffect, useState } from 'react';
 import type { ViewProps } from '@/App';
-import { type Deal, type Me, api, useData } from '@/lib/api';
+import { type Deal, type Me, api, currentUser, useData } from '@/lib/api';
 import { money, when } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { Badge, Button, CloseButton, Empty, Field, FormFooter, Loading, Modal, Segments, Stale, cardClass, formOk, inputClass, selectClass, table } from '@/ui/kit';
@@ -15,6 +15,7 @@ type ApprovalRow = {
   decider_name?: string | null; decided_at: string | null; decision_note: string; updated_at: string;
   quote_number?: string; quote_title?: string; quote_status?: string; deal_id?: string; deal_name?: string;
   deal_owner_name?: string; subtotal?: number; discount_total?: number; total?: number;
+  tax_rounding?: 'floor' | 'round' | 'ceil'; tax_total?: number; grand_total?: number;
   effective_discount_bp?: number; threshold_bp?: number; line_count?: number; lines?: LineRow[];
   draflow_delivery?: { delivered: boolean; error?: string; outcome?: unknown } | null;
 };
@@ -205,7 +206,23 @@ function QuoteDrawer({ id, me, say, onClose, onChanged, onEdit }: { id: string; 
           <section><h3 className="mb-2 text-sm font-medium">明細</h3><LinesTable lines={quote.lines} /><div className="mt-2 flex flex-col items-end gap-1 text-[13px] tabular-nums"><div className="flex flex-wrap justify-end gap-4"><span className="text-fu-muted">定価合計 {money(quote.subtotal)}</span><span className="text-fu-muted">値引き合計 −{money(quote.discount_total)}</span><span>税抜合計 {money(quote.total)}</span></div>{(quote.tax_breakdown ?? []).map((b) => <div key={b.tax_rate_bp} className="text-xs text-fu-muted">税率 {Math.round(b.tax_rate_bp / 100)}%（対象 {money(b.taxable_amount)}）: {money(b.tax_amount)}</div>)}<div className="flex flex-wrap justify-end gap-4"><span className="text-fu-muted">消費税（{TAX_ROUNDING_LABEL[quote.tax_rounding ?? 'floor']}）{money(quote.tax_total ?? 0)}</span><span className="font-medium">税込合計 {money(quote.grand_total ?? quote.total)}</span></div></div></section>
           <section><h3 className="mb-2 text-sm font-medium">操作</h3>
             <div className="flex flex-wrap items-center gap-2">
-              <Button onClick={() => { window.open(`/api/quotes/${quote.id}/pdf`, '_blank', 'noopener'); }}>PDFダウンロード</Button>
+              {canManage && <Button disabled={busy} onClick={() => {
+                setBusy(true); setError('');
+                const u = currentUser();
+                fetch(`/api/quotes/${quote.id}/pdf`, { credentials: 'include', headers: u ? { 'x-rock-user': u } : {} })
+                  .then(async (res) => {
+                    if (!res.ok) throw new Error('PDFの出力に失敗しました。');
+                    const blob = await res.blob();
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `${quote.quote_number.replace(/[^A-Za-z0-9._-]/g, '_') || 'quote'}.pdf`;
+                    document.body.appendChild(a); a.click(); a.remove();
+                    URL.revokeObjectURL(url);
+                  })
+                  .catch((e) => setError((e as Error).message))
+                  .finally(() => setBusy(false));
+              }}>PDFダウンロード</Button>}
               {quote.status === 'draft' && <Button onClick={() => onEdit(quote)}>編集する</Button>}
               {quote.status === 'rejected' && <Button onClick={() => onEdit(quote)}>修正して下書きに戻す</Button>}
               {quote.status === 'draft' && quote.requires_approval && <Button variant="primary" disabled={busy} onClick={() => void act('POST', `/quotes/${quote.id}/submit`, { version: quote.version }, '承認を申請しました。')}>承認を申請</Button>}
@@ -330,7 +347,7 @@ function ApprovalDrawer({ id, me, say, onClose, onChanged }: { id: string; me: M
             <div><p className="text-xs text-fu-muted">基準</p><p>{rateText(approval.threshold_bp ?? 1000)} 超 / 自由明細を含む場合は常に必要</p></div>
             <div><p className="text-xs text-fu-muted">判断</p><p>{approval.decided_at ? `${approval.decided_by_name ?? approval.decider_name ?? '—'} · ${when(approval.decided_at)}${approval.decision_note ? ` — ${approval.decision_note}` : ''}` : '未判断'}</p></div>
           </div>
-          <section><h3 className="mb-2 text-sm font-medium">見積内容（内容版 {approval.content_revision}）</h3><LinesTable lines={approval.lines ?? []} /><div className="mt-2 text-right text-[13px] tabular-nums"><span className="text-fu-muted">定価合計 {money(approval.subtotal ?? 0)} · 値引き合計 −{money(approval.discount_total ?? 0)} · </span><span className="font-medium">実売合計 {money(approval.total ?? 0)}</span></div></section>
+          <section><h3 className="mb-2 text-sm font-medium">見積内容（内容版 {approval.content_revision}）</h3><LinesTable lines={approval.lines ?? []} /><div className="mt-2 text-right text-[13px] tabular-nums"><span className="text-fu-muted">定価合計 {money(approval.subtotal ?? 0)} · 値引き合計 −{money(approval.discount_total ?? 0)} · 税抜 {money(approval.total ?? 0)} · 税（{TAX_ROUNDING_LABEL[approval.tax_rounding ?? 'floor']}）{money(approval.tax_total ?? 0)} · </span><span className="font-medium">税込合計 {money(approval.grand_total ?? approval.total ?? 0)}</span></div></section>
           <details className="text-xs text-fu-muted"><summary className="cursor-pointer">内容ハッシュ・ポリシー・実行ID</summary><p className="mt-1 break-all">hash {approval.content_hash}</p><p className="break-all">policy {approval.policy_version}</p><p className="break-all">run {approval.run_id ?? '未登録'}</p></details>
           {own && <p className="rounded-fu-md border border-fu-warning/25 bg-fu-warning-soft px-3 py-2 text-[13px] text-fu-warning-text">自分の申請のため、承認・却下はできません。別の上長が判断します。</p>}
           {approval.status === 'pending_dispatch' && <p className="rounded-fu-md border border-fu-warning/25 bg-fu-warning-soft px-3 py-2 text-[13px] text-fu-warning-text">Draflowへの登録待ちです。登録が終わるまで承認・却下はできません（上長は一覧の見積詳細から再試行できます）。</p>}

@@ -953,6 +953,7 @@ export async function confirmQuote(db: Db, ctx: Ctx, id: string, body: unknown):
       [ctx.tenantId, cur.deal_id, id],
     )).rows[0];
     const shouldAdopt = explicitAdopt === true || !existingAdopted;
+    const previousAdoptedQuoteId = shouldAdopt && existingAdopted ? String(existingAdopted.id) : null;
     if (shouldAdopt && existingAdopted) {
       await q('update rock.quote set is_adopted = false, version = version + 1, updated_at = now() where id = $1 and tenant_id = $2', [existingAdopted.id, ctx.tenantId]);
     }
@@ -972,7 +973,7 @@ export async function confirmQuote(db: Db, ctx: Ctx, id: string, body: unknown):
       await recordAudit(q, ctx, { action: 'deal.update', objectType: 'deal', objectId: deal.id, detail: { fields: ['amount'] } });
       await emitEvent(q, ctx, { type: 'deal.updated', aggregateType: 'deal', aggregateId: deal.id, payload: { fields: ['amount'] } });
     }
-    await recordAudit(q, ctx, { action: 'quote.confirm', objectType: 'quote', objectId: id, detail: { approvalId, adopted: shouldAdopt } });
+    await recordAudit(q, ctx, { action: 'quote.confirm', objectType: 'quote', objectId: id, detail: { approvalId, adopted: shouldAdopt, ...(previousAdoptedQuoteId ? { previousAdoptedQuoteId } : {}) } });
     await emitEvent(q, ctx, { type: 'quote.confirmed', aggregateType: 'quote', aggregateId: id, payload: { dealId: cur.deal_id, adopted: shouldAdopt } });
     return readQuote(q, ctx, id);
   });
@@ -987,6 +988,11 @@ export async function adoptQuote(db: Db, ctx: Ctx, id: string, body: unknown): P
     if (cur.status !== 'confirmed') throw new HttpError(409, '確定済みの見積のみ採用見積に設定できます。');
     if (cur.is_adopted) return readQuote(q, ctx, id);
     const deal = (await q('select id, stage, amount, archived_at from rock.deal where id = $1 and tenant_id = $2 and archived_at is null for update', [cur.deal_id, ctx.tenantId])).rows[0];
+    const prevAdopted = (await q(
+      'select id from rock.quote where tenant_id = $1 and deal_id = $2 and is_adopted = true and archived_at is null and id <> $3',
+      [ctx.tenantId, cur.deal_id, id],
+    )).rows[0];
+    const previousAdoptedQuoteId = prevAdopted ? String(prevAdopted.id) : null;
     await q(
       'update rock.quote set is_adopted = false, version = version + 1, updated_at = now() where tenant_id = $1 and deal_id = $2 and is_adopted = true and archived_at is null and id <> $3',
       [ctx.tenantId, cur.deal_id, id],
@@ -1001,7 +1007,7 @@ export async function adoptQuote(db: Db, ctx: Ctx, id: string, body: unknown): P
       await recordAudit(q, ctx, { action: 'deal.update', objectType: 'deal', objectId: deal.id, detail: { fields: ['amount'] } });
       await emitEvent(q, ctx, { type: 'deal.updated', aggregateType: 'deal', aggregateId: deal.id, payload: { fields: ['amount'] } });
     }
-    await recordAudit(q, ctx, { action: 'quote.adopt', objectType: 'quote', objectId: id, detail: { dealId: cur.deal_id } });
+    await recordAudit(q, ctx, { action: 'quote.adopt', objectType: 'quote', objectId: id, detail: { dealId: cur.deal_id, ...(previousAdoptedQuoteId ? { previousAdoptedQuoteId } : {}) } });
     await emitEvent(q, ctx, { type: 'quote.adopted', aggregateType: 'quote', aggregateId: id, payload: { dealId: cur.deal_id } });
     return readQuote(q, ctx, id);
   });
@@ -1019,6 +1025,9 @@ function approvalDto(row: Row): Dto {
     decided_at: row.decided_at ?? null, decision_note: row.decision_note ?? '', updated_at: row.updated_at,
     quote_number: row.quote_number, quote_title: row.quote_title, quote_status: row.quote_status,
     subtotal, discount_total: discount, total: Number(row.total ?? 0),
+    tax_rounding: (row.tax_rounding ?? 'floor') as TaxRounding,
+    tax_total: Number(row.tax_total ?? 0),
+    grand_total: Number(row.grand_total ?? row.total ?? 0),
     requires_approval: Boolean(row.requires_approval), valid_until: row.valid_until ?? null,
     deal_id: row.deal_id, quote_content_revision: Number(row.quote_content_revision), quote_version: Number(row.quote_version),
     deal_name: row.deal_name, deal_owner_id: row.deal_owner_id, deal_stage: row.deal_stage, deal_owner_name: row.deal_owner_name,
@@ -1030,6 +1039,7 @@ function approvalDto(row: Row): Dto {
 
 const APPROVAL_JOIN_SELECT = `${APPROVAL_SELECT_COLS}, ru.name as requester_name, du.name as decider_name,
   q.quote_number, q.title as quote_title, q.status as quote_status, q.subtotal, q.discount_total, q.total,
+  q.tax_rounding, q.tax_total, q.grand_total,
   q.requires_approval, q.valid_until, q.deal_id, q.content_revision as quote_content_revision, q.version as quote_version,
   d.name as deal_name, d.owner_id as deal_owner_id, d.stage as deal_stage, ou.name as deal_owner_name,
   (select count(*)::int from rock.quote_line l where l.quote_id = q.id and l.tenant_id = q.tenant_id) as line_count`;
@@ -1224,7 +1234,14 @@ export function mountCommerce(app: Hono<AppEnv>, db: Db): void {
   app.get('/quotes', async (c) => c.json(await listQuotes(db, c.var.ctx, c.req.query())));
   app.get('/quotes/:id', async (c) => c.json(await getQuote(db, c.var.ctx, requireId(c.req.param('id'), '見積が見つかりません。'))));
   app.get('/quotes/:id/pdf', async (c) => {
-    const quote = await getQuote(db, c.var.ctx, requireId(c.req.param('id'), '見積が見つかりません。'));
+    const ctx = c.var.ctx;
+    const id = requireId(c.req.param('id'), '見積が見つかりません。');
+    if (!isManagerOrAdmin(ctx)) {
+      await throwDenied(db, ctx, { action: 'quote.pdf_export', objectType: 'quote', objectId: id, detail: { reason: 'NO_GRANT', operation: 'export' } }, new HttpError(403, '見積PDFの出力は上長以上の権限が必要です。', 'NO_GRANT'));
+    }
+    assertAllowed(ctx, 'Quote', 'export');
+    const quote = await getQuote(db, ctx, id);
+    await db.write((q) => recordAudit(q, ctx, { action: 'quote.pdf_export', objectType: 'quote', objectId: id, detail: { lineCount: (quote.lines ?? []).length } }));
     const pdfBytes = await generateQuotePdf({
       quote_number: String(quote.quote_number),
       title: String(quote.title ?? ''),

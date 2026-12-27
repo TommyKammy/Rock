@@ -199,7 +199,7 @@ test('AI gateway degrades cleanly when LiteLLM is unreachable or rejects the adm
 test('H1/M2: production ROCK_ENV alone blocks the fallback key, decrypt failure is recoverable, and private destinations need an allowlist', async () => {
   const savedEnv = { ROCK_AI_ENCRYPTION_KEY: process.env.ROCK_AI_ENCRYPTION_KEY, ROCK_ENV: process.env.ROCK_ENV, NODE_ENV: process.env.NODE_ENV, ROCK_AI_ALLOWED_HOSTS: process.env.ROCK_AI_ALLOWED_HOSTS };
   try {
-    delete process.env.ROCK_AI_ENCRYPTION_KEY; delete process.env.ROCK_ENV; delete process.env.NODE_ENV; delete process.env.ROCK_AI_ALLOWED_HOSTS;
+    delete process.env.ROCK_AI_ENCRYPTION_KEY; process.env.ROCK_ENV = 'test'; delete process.env.NODE_ENV; delete process.env.ROCK_AI_ALLOWED_HOSTS;
     // Re-save under the development fallback key.
     await ok(USER.director, 'PUT', '/ai-gateway/settings', { baseUrl: local.url, adminKey: ADMIN_KEY, monthlyBudgetUsd: 2.5 });
     // A changed encryption key makes decryption fail, but GET stays 200 and the UI can re-enter the admin key.

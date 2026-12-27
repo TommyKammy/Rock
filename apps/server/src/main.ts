@@ -4,11 +4,11 @@ import { serveStatic } from '@hono/node-server/serve-static';
 import { type Db, openAppDb } from '@rock/db';
 import { Hono } from 'hono';
 import { createApp } from './app.ts';
-import { validateRuntimeConfig } from './runtime-config.ts';
+import { validateRuntimeConfig, verifyRuntimeDbRole } from './runtime-config.ts';
 import { startOutboxWorker } from './outbox.ts';
-import { jsonError } from './error-response.ts';
+import { jsonError, logServerError, newErrorId } from './error-response.ts';
 
-// Fail before opening a listener or database pool when production still carries synthetic/dev settings.
+// Fail before opening a listener or database pool when environment/secrets are missing or insecure.
 const configErrors = validateRuntimeConfig(process.env);
 if (configErrors.length) {
   console.error('Rock を起動できません:\n- ' + configErrors.join('\n- '));
@@ -18,8 +18,22 @@ if (configErrors.length) {
 const web = fileURLToPath(new URL('../../web/dist', import.meta.url)); // built by `pnpm build`
 // Runtime only ever holds the least-privilege app role; migrations/setup use the owner connection separately.
 const db: Db = openAppDb();
+try {
+  const roleErrors = await verifyRuntimeDbRole(db);
+  if (roleErrors.length) {
+    console.error('Rock を起動できません（DBロール検証エラー）:\n- ' + roleErrors.join('\n- '));
+    await db.close();
+    process.exit(1);
+  }
+} catch (err) {
+  const errorId = newErrorId();
+  logServerError(errorId, 'startup.verify_db_role', err);
+  console.error(`Rock を起動できません（DBロール検証に失敗しました / ${errorId}）。`);
+  await db.close().catch(() => undefined);
+  process.exit(1);
+}
 const root = new Hono();
-root.route('/', createApp(db));
+root.route('/', createApp(db, { enforceDevRuntimeGate: true }));
 root.all('/api/*', (c) => jsonError(c, 404, '見つかりません。', 'NOT_FOUND')); // never answer an API path with the page
 root.use('*', serveStatic({ root: web }));
 root.get('*', serveStatic({ root: web, path: 'index.html' }));

@@ -24,7 +24,8 @@ before(async () => {
   local = await startLocalLiteLlmServer({ port: 0, adminKey: ADMIN_KEY, seedDemoData: false });
 });
 after(async () => {
-  delete process.env.ROCK_AI_ENCRYPTION_KEY; delete process.env.ROCK_AI_ALLOWED_HOSTS; delete process.env.ROCK_AI_REMOTE_TIMEOUT_MS; delete process.env.ROCK_AI_ASSISTANT_TIMEOUT_MS; delete process.env.ROCK_AI_PROVIDER_TIMEOUT_MS; delete process.env.ROCK_ENV;
+  process.env.ROCK_ENV = 'test';
+  delete process.env.ROCK_AI_ENCRYPTION_KEY; delete process.env.ROCK_AI_ALLOWED_HOSTS; delete process.env.ROCK_AI_REMOTE_TIMEOUT_MS; delete process.env.ROCK_AI_ASSISTANT_TIMEOUT_MS; delete process.env.ROCK_AI_PROVIDER_TIMEOUT_MS;
   for (const s of started) await new Promise<void>((ok) => s.close(() => ok()));
   await db.close(); await local.close();
 });
@@ -226,7 +227,7 @@ test('provider key rotation, SSRF and upstream error handling never leak keys', 
   process.env.ROCK_ENV = 'production'; process.env.ROCK_AI_ENCRYPTION_KEY = 'production-provider-test-encryption-key-0123456789';
   const privateHost = await call(USER.director, 'POST', '/ai-gateway/providers', { provider: 'custom', baseUrl: 'https://10.0.0.5/v1', apiKey: 'sk-custom-private-key-123456' });
   assert.equal(privateHost.status, 422); assert.ok(privateHost.text.includes('ROCK_AI_ALLOWED_HOSTS'));
-  delete process.env.ROCK_ENV; delete process.env.ROCK_AI_ENCRYPTION_KEY;
+  process.env.ROCK_ENV = 'test'; delete process.env.ROCK_AI_ENCRYPTION_KEY;
   assert.equal((await ok(USER.director, 'GET', '/ai-gateway')).providers.length, 0);
 });
 

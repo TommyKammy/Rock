@@ -8,6 +8,7 @@ import { recordAudit } from './audit.ts';
 import { logServerError, newErrorId } from './error-response.ts';
 import type { AppEnv } from './env.ts';
 import { resolveUser } from './usecases.ts';
+import { validateDevAuthConfig } from './runtime-config.ts';
 import { isUuid } from './validation.ts';
 
 export type AuthMode = 'dev' | 'sso';
@@ -177,7 +178,7 @@ export function assertSameOriginOrCsrf(c: Context<AppEnv>): void {
  * - sso: x-rock-user is ignored; only an opaque session cookie is accepted. Public
  *   paths are /api/auth/* and /api/scim/v2/*. Unsafe methods need Origin/CSRF.
  */
-export function authMiddleware(db: Db): MiddlewareHandler<AppEnv> {
+export function authMiddleware(db: Db, opts: { enforceDevRuntimeGate?: boolean } = {}): MiddlewareHandler<AppEnv> {
   return async (c, next) => {
     if (c.req.path === '/api/healthz') { await next(); return; }
     const mode = getAuthMode();
@@ -189,6 +190,9 @@ export function authMiddleware(db: Db): MiddlewareHandler<AppEnv> {
     }
 
     if (mode === 'dev') {
+      if (opts.enforceDevRuntimeGate && validateDevAuthConfig(process.env).length > 0) {
+        throw new HttpError(403, '仮ログインは現在利用できません。有効な合成データ専用宣言と手元環境の設定を確認してください。', 'DEV_AUTH_DISABLED');
+      }
       if (c.req.method === 'GET' && c.req.path === '/api/users') { await runWithTenant(authTenantId(), next); return; }
       const id = c.req.header('x-rock-user');
       // app_user / sales_role are directory tables outside RLS; resolveUser runs before the tenant is known.

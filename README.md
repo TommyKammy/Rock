@@ -5,7 +5,7 @@
 *Rock is a small CRM/SFA experiment (UI and docs in Japanese). It runs on synthetic data only by default and is not production-hardened.*
 
 > [!WARNING]
- > **合成データ専用です。既定の `dev` 認証は、ブラウザが名乗った利用者をそのまま信じる仮のログインです。** `ROCK_AUTH_MODE=sso` で OIDC / SAML のセッション認証と SCIM プロビジョニングを使え、Phase 0 の土台改善（版付き DB 移行、実行時ロール分離、テナント RLS、監査の追記専用化、本番設定ガード、バックアップ/復元手順）を追加しました。ただし実顧客データの投入は原則として、実 IdP での通し確認、クラウド環境での運用検証、オフサイトバックアップ等を終えるまで行わないでください（[docs/operations.md](docs/operations.md)）。元の仮説の検証は、ADR-0007 D22により限定的な段階2bの開始条件から外し、POが残余リスクを記録して2b内で上長・担当者への聞き取りを行い、本格展開はその結果または同等の検証をPOが確認するまで行わないこととしました。`ROCK_ENV=production` では `dev` 認証の起動を拒否します。
+ > **合成データ専用です。既定の `dev` 認証は、ブラウザが名乗った利用者をそのまま信じる仮のログインです。** `ROCK_ENV` / `NODE_ENV` が両方未設定またはどちらかが `production` の場合は本番として扱われ、不明・不正な環境名は設定エラーとして起動を拒否します（本番では `dev` 認証・開発用設定・弱い秘密・試験用IdPで起動しません）。`NODE_ENV=development` / `test` 単独でも開発・試験扱いになりますが、試験用 IdP（`mock-idp` 等）は `ROCK_ENV=test` の明示が必要です。`dev` 認証は `development` / `test` に加えて、**有効な合成データ専用宣言（承認者・用途・有効期限）と手元のループバック限定（`ROCK_HOST=127.0.0.1` / `localhost` / `::1`、`ROCK_PUBLIC_URL` もループバック）** の両方を満たすときだけ利用できます（`./scripts/start.sh` が手元用の既定値を設定します）。共有の試用環境では `dev` 認証を使わず、`ROCK_AUTH_MODE=sso`（企業 IdP、または結合試験なら `ROCK_ENV=test` + `mock-idp`）を使用してください。実顧客データの投入は、実 IdP での通し確認、クラウド環境での運用検証、オフサイトバックアップ等を終えるまで行わないでください（[docs/operations.md](docs/operations.md)）。
 
 ## できること
 
@@ -34,7 +34,7 @@ mise trust && mise install
 ./scripts/start.sh
 ```
 
-http://127.0.0.1:8790 を開き、使う人を選びます（`dev` モード）。初回だけ、データベース（PostgreSQL のコンテナ `rock-mvp-pg`）と合成データを作ります。
+http://127.0.0.1:8790 を開き、使う人を選びます（`dev` モード）。`scripts/start.sh` は手元開発用に `ROCK_ENV=development`、`ROCK_HOST=127.0.0.1`、`ROCK_AUTH_MODE=dev`、および 30 日間有効な合成データ専用宣言（`ROCK_DATA_MODE=synthetic-only`・`ROCK_SYNTHETIC_ONLY_APPROVER`・`ROCK_SYNTHETIC_ONLY_PURPOSE`・`ROCK_SYNTHETIC_ONLY_EXPIRES_AT`）を未設定時だけ補完します。`node apps/server/src/main.ts` を直接起動する場合は、`ROCK_ENV` と `NODE_ENV` の両方が未設定だと本番扱いとなるため、手元開発ならこれらを明示してください（`NODE_ENV=development` / `test` 単独でも非本番扱いになりますが、試験用IdPには `ROCK_ENV=test` の明示が必要です）。初回だけ、データベース（PostgreSQL のコンテナ `rock-mvp-pg`）と合成データを作ります。
 
 すでに DB がある場合は、起動時に `pnpm db:setup` が未適用の移行だけを適用します（データは保持）。実行時は最小権限ロール `rock_app` で接続し、所有者資格情報は移行・テスト時だけ使います。手動で移行だけ適用する場合は `pnpm db:migrate` です。
 
@@ -43,7 +43,7 @@ http://127.0.0.1:8790 を開き、使う人を選びます（`dev` モード）�
 `ROCK_AUTH_MODE=sso` と `ROCK_PUBLIC_URL`、プロバイダー別の環境変数を設定します。例（mock-idp の Okta テナントを使う場合は [docs/identity.md](docs/identity.md) の設定例を参照）：
 
 ```bash
-ROCK_AUTH_MODE=sso ROCK_PUBLIC_URL=http://127.0.0.1:8790 \
+ROCK_ENV=test ROCK_AUTH_MODE=sso ROCK_PUBLIC_URL=http://127.0.0.1:8790 \
 ROCK_OIDC_ISSUER=http://127.0.0.1:7070/t/okta ROCK_OIDC_CLIENT_ID=... \
 node apps/server/src/main.ts
 ```

@@ -24,21 +24,49 @@ export class HttpError extends Error {
 export const STALL_DAYS = 14;
 export const OPEN = `('contact', 'discovery', 'proposal', 'negotiation')`;
 
-export const READABLE_DEAL_PREDICATE = `(
-  d.owner_id in (select user_id from rock.visible_users($1, $2))
-  or exists (select 1 from rock.deal_team_member tm where tm.tenant_id = $1 and tm.deal_id = d.id and tm.user_id = $2)
-  or exists (select 1 from rock.sharing_rule sr where sr.tenant_id = $1 and sr.enabled = true
-    and (sr.target_user_id = $2 or sr.target_role_id = (select role_id from rock.app_user where id = $2 and tenant_id = $1))
-    and (sr.source_owner_id is null or sr.source_owner_id = d.owner_id))
-)`;
+/** Parameterized predicate for owner-hierarchy visibility (Layer 2). Use instead of writing rock.visible_users inline. */
+export function ownerVisiblePredicate(ownerExpr: string, tenantParam = '$1', userParam = '$2'): string {
+  return `${ownerExpr} in (select user_id from rock.visible_users(${tenantParam}, ${userParam}))`;
+}
 
-export const WRITABLE_DEAL_PREDICATE = `(
-  d.owner_id in (select user_id from rock.visible_users($1, $2))
-  or exists (select 1 from rock.deal_team_member tm where tm.tenant_id = $1 and tm.deal_id = d.id and tm.user_id = $2 and tm.access_level = 'write')
-  or exists (select 1 from rock.sharing_rule sr where sr.tenant_id = $1 and sr.enabled = true and sr.access_level = 'write'
-    and (sr.target_user_id = $2 or sr.target_role_id = (select role_id from rock.app_user where id = $2 and tenant_id = $1))
-    and (sr.source_owner_id is null or sr.source_owner_id = d.owner_id))
+/** Parameterized predicate for explicit deal sharing ONLY (deal team + enabled sharing rules; excludes owner hierarchy). */
+export function dealSharedReadPredicate(alias = 'd', tenantParam = '$1', userParam = '$2'): string {
+  return `(
+  exists (select 1 from rock.deal_team_member tm where tm.tenant_id = ${tenantParam} and tm.deal_id = ${alias}.id and tm.user_id = ${userParam})
+  or exists (select 1 from rock.sharing_rule sr where sr.tenant_id = ${tenantParam} and sr.enabled = true
+    and (sr.target_user_id = ${userParam} or sr.target_role_id = (select role_id from rock.app_user where id = ${userParam} and tenant_id = ${tenantParam}))
+    and (sr.source_owner_id is null or sr.source_owner_id = ${alias}.owner_id))
 )`;
+}
+
+/** Parameterized predicate for explicit deal write sharing ONLY (write deal team + write sharing rules). */
+export function dealSharedWritePredicate(alias = 'd', tenantParam = '$1', userParam = '$2'): string {
+  return `(
+  exists (select 1 from rock.deal_team_member tm where tm.tenant_id = ${tenantParam} and tm.deal_id = ${alias}.id and tm.user_id = ${userParam} and tm.access_level = 'write')
+  or exists (select 1 from rock.sharing_rule sr where sr.tenant_id = ${tenantParam} and sr.enabled = true and sr.access_level = 'write'
+    and (sr.target_user_id = ${userParam} or sr.target_role_id = (select role_id from rock.app_user where id = ${userParam} and tenant_id = ${tenantParam}))
+    and (sr.source_owner_id is null or sr.source_owner_id = ${alias}.owner_id))
+)`;
+}
+
+/** Parameterized predicate for deal read access (owner hierarchy + deal team + enabled sharing rules). */
+export function dealReadablePredicate(alias = 'd', tenantParam = '$1', userParam = '$2'): string {
+  return `(
+  ${ownerVisiblePredicate(`${alias}.owner_id`, tenantParam, userParam)}
+  or ${dealSharedReadPredicate(alias, tenantParam, userParam)}
+)`;
+}
+
+/** Parameterized predicate for deal write access (owner hierarchy + write deal team + write sharing rules). */
+export function dealWritablePredicate(alias = 'd', tenantParam = '$1', userParam = '$2'): string {
+  return `(
+  ${ownerVisiblePredicate(`${alias}.owner_id`, tenantParam, userParam)}
+  or ${dealSharedWritePredicate(alias, tenantParam, userParam)}
+)`;
+}
+
+export const READABLE_DEAL_PREDICATE = dealReadablePredicate('d', '$1', '$2');
+export const WRITABLE_DEAL_PREDICATE = dealWritablePredicate('d', '$1', '$2');
 
 /** CTE `v`: exactly the deals this user may see. $1 = tenant, $2 = user. Lists, totals and details all start from it. */
 export const VISIBLE_DEALS = `cfg as (
@@ -93,6 +121,12 @@ export async function assertAssignable(q: Q, ctx: Ctx, ownerId: string) {
 /** True when userId is the caller or someone in a role below them (same tenant). */
 export async function canSeeUser(q: Q, ctx: Ctx, userId: string): Promise<boolean> {
   return Boolean((await q('select 1 from rock.visible_users($1, $2) where user_id = $3', [ctx.tenantId, ctx.userId, userId])).rowCount);
+}
+
+/** Returns the hierarchy-visible user IDs for a given user within the tenant. */
+export async function visibleUserIds(q: Q, tenantId: string, userId: string): Promise<Set<string>> {
+  const r = await q('select user_id from rock.visible_users($1, $2)', [tenantId, userId]);
+  return new Set(r.rows.map((row) => String(row.user_id)));
 }
 
 export async function canAssignUser(q: Q, ctx: Ctx, userId: string): Promise<boolean> {

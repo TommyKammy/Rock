@@ -1,6 +1,6 @@
 import type { Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
-import { VISIBLE_DEALS, HttpError } from '../access.ts';
+import { VISIBLE_DEALS, HttpError, ownerVisiblePredicate, visibleUserIds } from '../access.ts';
 import { check } from '../authz.ts';
 import type { AppEnv } from '../env.ts';
 import { readableDealEventKinds } from '../usecases.ts';
@@ -31,7 +31,7 @@ async function loadSnapshotRows(q: Q, ctx: { tenantId: string; userId: string; r
   const rows = (await q(
     `select r.deal_id, r.owner_id, r.owner_name, r.stage, r.amount, r.probability, r.weighted_amount, r.close_date::text as close_date, r.period
        from rock.forecast_snapshot_row r
-      where r.snapshot_id = $3 and r.tenant_id = $1 and r.owner_id in (select user_id from rock.visible_users($1, $2))`,
+      where r.snapshot_id = $3 and r.tenant_id = $1 and ${ownerVisiblePredicate('r.owner_id', '$1', '$2')}`,
     [ctx.tenantId, ctx.userId, snapshotId],
   )).rows as Row[];
   // A snapshot with no rows visible to this caller is indistinguishable from a missing snapshot (same rule as GET detail).
@@ -185,7 +185,7 @@ export function mountInsights(app: Hono<AppEnv>, db: Db): void {
       else { const snap = await loadSnapshotRows(q, ctx, toRaw); if (!snap) throw new HttpError(404, '比較先のスナップショットが見つかりません。'); to = { kind: 'snapshot', id: String(snap.header.id), captured_at: snap.header.captured_at, label: String(snap.header.label ?? ''), rows: snap.rows }; }
       // A snapshot only represents the deals visible to its photographer. Compare like-for-like: restrict current rows
       // to the from-snapshot scope, and restrict snapshot-vs-snapshot to the intersection of both photographers' scopes.
-      const scopeOf = async (userId: string): Promise<Set<string>> => new Set((await q('select user_id from rock.visible_users($1, $2)', [ctx.tenantId, userId])).rows.map((r) => String(r.user_id)));
+      const scopeOf = (userId: string): Promise<Set<string>> => visibleUserIds(q, ctx.tenantId, userId);
       const fromScope = await scopeOf(String(from.header.captured_by));
       if (to.kind === 'current') {
         to.rows = to.rows.filter((r) => fromScope.has(String(r.owner_id)));

@@ -192,3 +192,83 @@ test('high-value quote requires 2-step approval with independent admin and four-
   assert.equal(dirStep2.status, 403);
   assert.equal(dirStep2.body.code, 'SEPARATION_OF_DUTIES');
 });
+
+test('Step 0: automation enforces scope, creator visibility at runtime, inactive-creator skip, and records deal_event + audit_event', async () => {
+  // Non-admin manager cannot create tenant-wide rule.
+  const deniedScope = await api(USER.east, 'POST', '/automation/rules', {
+    name: 'GlobalAttempt',
+    scope: 'tenant',
+    triggerEvent: 'deal.created',
+    conditionCel: 'true',
+    actions: [{ type: 'create_task', title: 'Forbidden', priority: 'low', dueDays: 1 }],
+  });
+  assert.equal(deniedScope.status, 403);
+
+  // Manager rule defaults to 'team' scope.
+  const eastRule = await api(USER.east, 'POST', '/automation/rules', {
+    name: 'EastOnlyStep0',
+    triggerEvent: 'deal.created',
+    conditionCel: 'deal.name == "Step0OutOfScope" || deal.name == "Step0InScope"',
+    actions: [{ type: 'update_deal_next_step', nextStep: 'Step0自動更新' }],
+  });
+  assert.equal(eastRule.status, 201);
+  assert.equal(eastRule.body.scope, 'team');
+
+  // West manager creates a deal invisible to east manager -> eastRule must NOT fire (OUT_OF_SCOPE).
+  const westAcc = (await api(USER.west, 'GET', '/accounts')).body[0];
+  const westDeal = (await api(USER.west, 'POST', '/deals', {
+    accountId: westAcc.id, name: 'Step0OutOfScope', stage: 'contact', amount: 100000, closeDate: '2027-10-01',
+  })).body;
+  await dispatchOutbox(db.app!);
+  const westAfter = (await api(USER.west, 'GET', `/deals/${westDeal.id}`)).body;
+  assert.notEqual(westAfter.next_step, 'Step0自動更新');
+  const outRuns = (await runWithTenant(TENANT, () => db.read((q) => q(
+    "select status, error_code from rock.automation_run where tenant_id = $1 and rule_id = $2 and error_code = 'OUT_OF_SCOPE'",
+    [TENANT, eastRule.body.id],
+  )))).rows;
+  assert.equal(outRuns.length, 1);
+
+  // East manager creates an in-scope deal -> fires, writes deal_event AND audit_event.
+  const eastAcc = (await api(USER.east, 'GET', '/accounts')).body[0];
+  const eastDeal = (await api(USER.east, 'POST', '/deals', {
+    accountId: eastAcc.id, name: 'Step0InScope', stage: 'contact', amount: 100000, closeDate: '2027-10-01',
+  })).body;
+  await dispatchOutbox(db.app!);
+  const eastAfter = (await api(USER.east, 'GET', `/deals/${eastDeal.id}`)).body;
+  assert.equal(eastAfter.next_step, 'Step0自動更新');
+  const evRows = (await runWithTenant(TENANT, () => db.read((q) => q(
+    "select kind, new_value from rock.deal_event where tenant_id = $1 and deal_id = $2 and kind = 'next_step'",
+    [TENANT, eastDeal.id],
+  )))).rows;
+  assert.ok(evRows.some((r) => r.new_value === 'Step0自動更新'));
+  const auditRows = (await runWithTenant(TENANT, () => db.read((q) => q(
+    "select action from rock.audit_event where tenant_id = $1 and object_id = $2 and action = 'automation.update_deal_next_step'",
+    [TENANT, eastDeal.id],
+  )))).rows;
+  assert.equal(auditRows.length, 1);
+
+  // Deactivate creator -> rule skips with CREATOR_INACTIVE.
+  const inactiveRule = await api(USER.east, 'POST', '/automation/rules', {
+    name: 'InactiveCreatorRule',
+    triggerEvent: 'deal.created',
+    conditionCel: 'true',
+    actions: [{ type: 'create_task', title: 'ShouldSkipInactive', priority: 'low', dueDays: 1 }],
+  });
+  assert.equal(inactiveRule.status, 201);
+  await runWithTenant(TENANT, () => db.write((q) => q('update rock.app_user set active = false where id = $1 and tenant_id = $2', [USER.east, TENANT])));
+  try {
+    const d2 = (await api(USER.director, 'POST', '/deals', {
+      accountId: eastAcc.id, name: 'AfterDeactivate', stage: 'contact', amount: 100000, closeDate: '2027-10-01',
+    })).body;
+    await dispatchOutbox(db.app!);
+    const skipped = (await runWithTenant(TENANT, () => db.read((q) => q(
+      "select error_code from rock.automation_run where tenant_id = $1 and rule_id = $2 and error_code = 'CREATOR_INACTIVE'",
+      [TENANT, inactiveRule.body.id],
+    )))).rows;
+    assert.ok(skipped.length >= 1);
+    const createdTasks = (await api(USER.director, 'GET', `/tasks?dealId=${d2.id}`)).body as any[];
+    assert.equal(createdTasks.some((t) => t.title === 'ShouldSkipInactive'), false);
+  } finally {
+    await runWithTenant(TENANT, () => db.write((q) => q('update rock.app_user set active = true where id = $1 and tenant_id = $2', [USER.east, TENANT])));
+  }
+});

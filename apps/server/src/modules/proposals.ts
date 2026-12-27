@@ -3,7 +3,7 @@
 import { type Context, Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
 import type { AppEnv } from '../env.ts';
-import { type Ctx, HttpError, dealForUpdate } from '../access.ts';
+import { type Ctx, HttpError, dealForUpdate, dealReadablePredicate, dealWritablePredicate } from '../access.ts';
 import { updateDealInTx } from '../usecases.ts';
 import { createTaskInTx } from './tasks.ts';
 import { check } from '../authz.ts';
@@ -60,7 +60,7 @@ async function visibleDeal(q: Q, ctx: Ctx, id: string, opts: { requireOpen?: boo
     `select d.id, d.version, d.next_step, d.next_step_due_date::text as next_step_due_date, d.stage
        from rock.deal d
       where d.id = $3 and d.tenant_id = $1 and d.archived_at is null
-        and d.owner_id in (select user_id from rock.visible_users($1, $2))`,
+        and ${dealReadablePredicate('d', '$1', '$2')}`,
     [ctx.tenantId, ctx.userId, id],
   )).rows[0];
   if (!row) throw new HttpError(404, '商談が見つかりません。');
@@ -74,7 +74,7 @@ async function lockOwnedProposal(q: Q, ctx: Ctx, id: string): Promise<Record<str
     `select p.* from rock.ai_change_proposal p
        join rock.deal d on d.id = p.target_id and d.tenant_id = p.tenant_id
       where p.id = $3 and p.tenant_id = $1 and p.created_by = $2 and d.archived_at is null
-        and d.owner_id in (select user_id from rock.visible_users($1, $2))
+        and ${dealWritablePredicate('d', '$1', '$2')}
       for update of p`,
     [ctx.tenantId, ctx.userId, id],
   )).rows[0];
@@ -98,7 +98,7 @@ async function readOwnedProposal(q: Q, ctx: Ctx, id: string): Promise<Record<str
     `select ${PROPOSAL_SELECT_COLS} from rock.ai_change_proposal p
        join rock.deal d on d.id = p.target_id and d.tenant_id = p.tenant_id
       where p.id = $3 and p.tenant_id = $1 and p.created_by = $2 and d.archived_at is null
-        and d.owner_id in (select user_id from rock.visible_users($1, $2))`,
+        and ${dealReadablePredicate('d', '$1', '$2')}`,
     [ctx.tenantId, ctx.userId, id],
   )).rows[0];
 }
@@ -287,7 +287,7 @@ export async function listDealProposals(db: Db, ctx: Ctx, dealId: string) {
     const deal = (await q(
       `select d.id, d.version, d.next_step, d.next_step_due_date::text as next_step_due_date from rock.deal d
         where d.id = $3 and d.tenant_id = $1 and d.archived_at is null
-          and d.owner_id in (select user_id from rock.visible_users($1, $2))`,
+          and ${dealReadablePredicate('d', '$1', '$2')}`,
       [ctx.tenantId, ctx.userId, dealId],
     )).rows[0];
     if (!deal) throw new HttpError(404, '商談が見つかりません。');

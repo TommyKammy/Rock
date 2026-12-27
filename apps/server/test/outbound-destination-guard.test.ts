@@ -8,9 +8,11 @@ import { createApp } from '../src/app.ts';
 import { RedirectNotAllowedError, UnsafeProviderHostError, safeRequest } from '../src/ai-safe-http.ts';
 import { buildOidcSafeFetch } from '../src/modules/auth.ts';
 import { deliverWebhookDeliveries, validateWebhookUrl } from '../src/modules/webhooks.ts';
+import { enableSyntheticTestPolicy } from './helpers/data-policy-env.ts';
 
 const DB = 'rock_mvp_test_outbound_guard';
 process.env.ROCK_DB = DB;
+enableSyntheticTestPolicy();
 
 let db: ReturnType<typeof openDb>;
 let app: ReturnType<typeof createApp>;

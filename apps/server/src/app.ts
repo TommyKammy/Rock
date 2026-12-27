@@ -43,6 +43,7 @@ import { mountExternalSync } from './modules/external-sync.ts';
 import { mountSharing } from './modules/sharing.ts';
 import { mountSemanticReports } from './modules/semantic-reports.ts';
 import { mountAiGovernance } from './modules/ai-governance.ts';
+import { mountEgressPolicies } from './modules/egress-policies.ts';
 import { mountI18n } from './i18n.ts';
 import { recordHttpLatencyMs, withHttpSpan } from './observability.ts';
 import { authMiddleware } from './request-auth.ts';
@@ -194,5 +195,6 @@ export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean }
   mountSharing(app, db);
   mountSemanticReports(app, db);
   mountAiGovernance(app, db);
+  mountEgressPolicies(app, db);
   return app;
 }

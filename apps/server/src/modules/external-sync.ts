@@ -6,10 +6,11 @@ import { google } from 'googleapis';
 import type { Hono } from 'hono';
 import type { Db } from '@rock/db';
 import type { AppEnv } from '../env.ts';
-import { HttpError } from '../access.ts';
+import { HttpError, dealWritablePredicate } from '../access.ts';
 import { assertAllowed } from '../authz.ts';
 import { isProduction } from '../runtime-config.ts';
 import { recordAudit } from '../audit.ts';
+import { evaluateExternalSyncGate } from '../data-policy.ts';
 import { readJson, requireId } from '../http.ts';
 import { bool, oneOf, only, text, uuid } from '../validation.ts';
 
@@ -589,6 +590,12 @@ export function mountExternalSync(app: Hono<AppEnv>, db: Db): void {
     }
     const accessToken = decryptToken(String(conn.token_encrypted));
     const provider = conn.provider as SyncProviderKind;
+    const syncGate = await evaluateExternalSyncGate(db, ctx.tenantId, {
+      isTestAdapter: Boolean(testAdapterOverride?.[provider]),
+    });
+    if (!syncGate.allowed) {
+      throw new HttpError(403, syncGate.message ?? '外部メール/予定同期は現在無効です。', syncGate.reason === 'emergency_stopped' ? 'EMERGENCY_STOPPED' : 'EXTERNAL_SYNC_DISABLED');
+    }
     const res = await getAdapter(provider).fetchDelta({
       accessToken,
       cursor: conn.sync_cursor ? String(conn.sync_cursor) : null,
@@ -684,7 +691,7 @@ export function mountExternalSync(app: Hono<AppEnv>, db: Db): void {
       const deal = (await q(
         `select id, owner_id, version from rock.deal
           where id = $1 and tenant_id = $2 and archived_at is null
-            and owner_id in (select user_id from rock.visible_users($2, $3))
+            and ${dealWritablePredicate('rock.deal', '$2', '$3')}
           for update`,
         [dealId, ctx.tenantId, ctx.userId],
       )).rows[0];
@@ -735,7 +742,7 @@ export function mountExternalSync(app: Hono<AppEnv>, db: Db): void {
         const deal = (await q(
           `select id, owner_id, version from rock.deal
             where id = $1 and tenant_id = $2 and archived_at is null
-              and owner_id in (select user_id from rock.visible_users($2, $3))`,
+              and ${dealWritablePredicate('rock.deal', '$2', '$3')}`,
           [dealId, ctx.tenantId, ctx.userId],
         )).rows[0];
         if (!deal) throw new HttpError(404, '商談が見つかりません。');
@@ -753,6 +760,23 @@ export function mountExternalSync(app: Hono<AppEnv>, db: Db): void {
 
     const accessToken = decryptToken(String(conn.token_encrypted));
     const provider = conn.provider as SyncProviderKind;
+    const syncGate = await evaluateExternalSyncGate(db, ctx.tenantId, {
+      isTestAdapter: Boolean(testAdapterOverride?.[provider]),
+    });
+    if (!syncGate.allowed) {
+      throw new HttpError(403, syncGate.message ?? '外部メール送信は現在無効です。', syncGate.reason === 'emergency_stopped' ? 'EMERGENCY_STOPPED' : 'EXTERNAL_SYNC_DISABLED');
+    }
+    // Fail-closed pre-send audit before invoking external mail API.
+    try {
+      await db.write((q) => recordAudit(q, ctx, {
+        action: 'sync.email.pre_send',
+        objectType: 'external_sync_connection',
+        objectId: connectionId,
+        detail: { provider, hasDeal: Boolean(dealId) },
+      }));
+    } catch {
+      throw new HttpError(503, '事前監査ログを記録できないためメール送信を停止しました。', 'AUDIT_WRITE_FAILED');
+    }
     const sent = await getAdapter(provider).sendEmail({
       to,
       subject,

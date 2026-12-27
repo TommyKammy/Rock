@@ -1,6 +1,6 @@
 import { type Context, type Hono } from 'hono';
 import type { Db } from '@rock/db';
-import { VISIBLE_DEALS, HttpError, type Ctx } from '../access.ts';
+import { VISIBLE_DEALS, HttpError, ownerVisiblePredicate, type Ctx } from '../access.ts';
 import { emitEvent, recordAudit, recordDenied } from '../audit.ts';
 import { check } from '../authz.ts';
 import type { AppEnv } from '../env.ts';
@@ -149,7 +149,7 @@ export function mountForecast(app: Hono<AppEnv>, db: Db): void {
            coalesce(sum(r.weighted_amount), 0)::bigint as weighted_amount
          from rock.forecast_snapshot_row r
          where r.snapshot_id = $3 and r.tenant_id = $1
-           and r.owner_id in (select user_id from rock.visible_users($1, $2))`, [ctx.tenantId, ctx.userId, snap.id])).rows[0];
+           and ${ownerVisiblePredicate('r.owner_id', '$1', '$2')}`, [ctx.tenantId, ctx.userId, snap.id])).rows[0];
       // 4) Audit and outbox carry ids/counts only, never amounts. All of this commits or rolls back together.
       await recordAudit(q, ctx, { action: SNAPSHOT_ACTION, objectType: 'forecast_snapshot', objectId: snap.id, detail: { snapshotId: snap.id, rowCount: capturedRowCount } });
       await emitEvent(q, ctx, { type: 'forecast.snapshot.captured', aggregateType: 'forecast_snapshot', aggregateId: snap.id, payload: { snapshotId: snap.id, rowCount: capturedRowCount } });
@@ -175,7 +175,7 @@ export function mountForecast(app: Hono<AppEnv>, db: Db): void {
        join rock.forecast_snapshot_row r on r.snapshot_id = s.id and r.tenant_id = s.tenant_id
        left join rock.app_user u on u.id = s.captured_by and u.tenant_id = s.tenant_id
        where s.tenant_id = $1
-         and r.owner_id in (select user_id from rock.visible_users($1, $2))
+         and ${ownerVisiblePredicate('r.owner_id', '$1', '$2')}
        group by s.id, s.captured_at, u.name, s.label
        order by s.captured_at desc, s.id desc`, [ctx.tenantId, ctx.userId])).rows);
     return c.json(rows.map((r) => shapeSnapshotHeader(amountReadable, {
@@ -199,7 +199,7 @@ export function mountForecast(app: Hono<AppEnv>, db: Db): void {
          join rock.forecast_snapshot_row r on r.snapshot_id = s.id and r.tenant_id = s.tenant_id
          left join rock.app_user u on u.id = s.captured_by and u.tenant_id = s.tenant_id
          where s.id = $3 and s.tenant_id = $1
-           and r.owner_id in (select user_id from rock.visible_users($1, $2))
+           and ${ownerVisiblePredicate('r.owner_id', '$1', '$2')}
          group by s.id, s.captured_at, u.name, s.label`, [ctx.tenantId, ctx.userId, id])).rows[0];
       if (!header) return null;
       const rows = (await q(
@@ -208,7 +208,7 @@ export function mountForecast(app: Hono<AppEnv>, db: Db): void {
          from rock.forecast_snapshot_row r
          left join rock.account a on a.id = r.account_id and a.tenant_id = r.tenant_id
          where r.snapshot_id = $3 and r.tenant_id = $1
-           and r.owner_id in (select user_id from rock.visible_users($1, $2))
+           and ${ownerVisiblePredicate('r.owner_id', '$1', '$2')}
          order by r.owner_id asc, r.close_date asc, r.deal_id asc`, [ctx.tenantId, ctx.userId, id])).rows;
       return { header, rows };
     });

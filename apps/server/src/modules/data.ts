@@ -1,6 +1,6 @@
 import type { Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
-import { HttpError, type Ctx } from '../access.ts';
+import { HttpError, ownerVisiblePredicate, visibleUserIds, type Ctx } from '../access.ts';
 import { emitEvent, extractRequestTargetIds, recordAudit, recordDenied } from '../audit.ts';
 import { check } from '../authz.ts';
 import type { AppEnv } from '../env.ts';
@@ -72,7 +72,7 @@ const normText = (s: string) => s.normalize('NFKC').trim().toLowerCase();
 
 async function loadContext(q: Q, ctx: Ctx): Promise<Context> {
   const users = (await q('select id, lower(email) as email from rock.app_user where tenant_id = $1 and active', [ctx.tenantId])).rows;
-  const visible = (await q('select user_id from rock.visible_users($1, $2)', [ctx.tenantId, ctx.userId])).rows;
+  const visible = [...await visibleUserIds(q, ctx.tenantId, ctx.userId)].map((user_id) => ({ user_id }));
   const accounts = (await q('select id, name from rock.account where tenant_id = $1 and archived_at is null', [ctx.tenantId])).rows;
   return {
     usersByEmail: new Map(users.map((u) => [String(u.email), String(u.id)])),
@@ -298,11 +298,11 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
       for (const [match, fn] of [['name', (a: any) => normText(String(a.name))], ['domain', (a: any) => websiteDomain(String(a.website ?? ''))]] as const) {
         for (const [key, list] of groupBy(accounts, fn as any)) if (list.length > 1) out.push({ entity: 'account', match, key, records: list.slice(0, 20).map((a: any) => ({ id: a.id, name: a.name, website: a.website, phone: a.phone, industry: a.industry, owner_id: a.owner_id, owner_name: a.owner_name })) });
       }
-      const contacts = (await q("select c.id, c.name, c.email, c.phone, c.account_id, a.name as account_name, c.owner_id, u.name as owner_name from rock.contact c join rock.account a on a.id = c.account_id join rock.app_user u on u.id = c.owner_id where c.tenant_id = $1 and c.archived_at is null and c.owner_id in (select user_id from rock.visible_users($1, $2)) order by c.name, c.id", [ctx.tenantId, ctx.userId])).rows;
+      const contacts = (await q(`select c.id, c.name, c.email, c.phone, c.account_id, a.name as account_name, c.owner_id, u.name as owner_name from rock.contact c join rock.account a on a.id = c.account_id join rock.app_user u on u.id = c.owner_id where c.tenant_id = $1 and c.archived_at is null and ${ownerVisiblePredicate('c.owner_id', '$1', '$2')} order by c.name, c.id`, [ctx.tenantId, ctx.userId])).rows;
       for (const [match, fn] of [['email', (r: any) => String(r.email ?? '').trim().toLowerCase() || null], ['phone', (r: any) => phoneKey(String(r.phone ?? ''))]] as const) {
         for (const [key, list] of groupBy(contacts, fn as any)) if (list.length > 1) out.push({ entity: 'contact', match, key, records: list.slice(0, 20).map((r: any) => ({ id: r.id, name: r.name, email: r.email, phone: r.phone, account_id: r.account_id, account_name: r.account_name, owner_id: r.owner_id, owner_name: r.owner_name })) });
       }
-      const leads = (await q("select l.id, l.company_name, l.contact_name, l.email, l.phone, l.status, l.owner_id, u.name as owner_name from rock.lead l join rock.app_user u on u.id = l.owner_id where l.tenant_id = $1 and l.archived_at is null and l.owner_id in (select user_id from rock.visible_users($1, $2)) order by l.company_name, l.id", [ctx.tenantId, ctx.userId])).rows;
+      const leads = (await q(`select l.id, l.company_name, l.contact_name, l.email, l.phone, l.status, l.owner_id, u.name as owner_name from rock.lead l join rock.app_user u on u.id = l.owner_id where l.tenant_id = $1 and l.archived_at is null and ${ownerVisiblePredicate('l.owner_id', '$1', '$2')} order by l.company_name, l.id`, [ctx.tenantId, ctx.userId])).rows;
       for (const [match, fn] of [
         ['email', (r: any) => String(r.email ?? '').trim().toLowerCase() || null],
         ['company_contact', (r: any) => normText(String(r.company_name)) + '\u0000' + normText(String(r.contact_name ?? ''))],
@@ -357,7 +357,7 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
       if (b.entity === 'account') {
         // Accounts are tenant-shared; any manager/admin may merge them.
         const ids = [primaryId, ...duplicateIds];
-        const rows = (await q('select id, custom from rock.account where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null and owner_id in (select user_id from rock.visible_users($1, $3)) order by id for update', [ctx.tenantId, ids, ctx.userId])).rows;
+        const rows = (await q(`select id, custom from rock.account where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null and ${ownerVisiblePredicate('owner_id', '$1', '$3')} order by id for update`, [ctx.tenantId, ids, ctx.userId])).rows;
         if (rows.length !== ids.length) throw new HttpError(404, '統合対象の取引先が見つかりません。');
         const primary = rows.find((r) => r.id === primaryId); const dups = rows.filter((r) => r.id !== primaryId);
         const custom = fillCustom(primary.custom, dups.map((d) => d.custom));
@@ -376,7 +376,7 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
         await emitEvent(q, ctx, { type: 'account.merged', aggregateType: 'account', aggregateId: primaryId, payload: merged });
       } else if (b.entity === 'contact') {
         const ids = [primaryId, ...duplicateIds];
-        const rows = (await q('select id, account_id, title, department, email, phone, mobile, custom from rock.contact where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null and owner_id in (select user_id from rock.visible_users($1, $3)) order by id for update', [ctx.tenantId, ids, ctx.userId])).rows;
+        const rows = (await q(`select id, account_id, title, department, email, phone, mobile, custom from rock.contact where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null and ${ownerVisiblePredicate('owner_id', '$1', '$3')} order by id for update`, [ctx.tenantId, ids, ctx.userId])).rows;
     if (rows.length !== ids.length) throw new HttpError(404, '統合対象の担当者が見つかりません。');
     if (rows.some((r) => r.account_id !== rows[0].account_id)) throw new HttpError(422, '同じ取引先に紐づく担当者のみ統合できます。');
         const primary = rows.find((r) => r.id === primaryId); const dups = rows.filter((r) => r.id !== primaryId);
@@ -394,7 +394,7 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
         await emitEvent(q, ctx, { type: 'contact.merged', aggregateType: 'contact', aggregateId: primaryId, payload: merged });
       } else {
         const ids = [primaryId, ...duplicateIds];
-        const rows = (await q('select id, company_name, contact_name, title, email, phone, notes, custom from rock.lead where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null and owner_id in (select user_id from rock.visible_users($1, $3)) order by id for update', [ctx.tenantId, ids, ctx.userId])).rows;
+        const rows = (await q(`select id, company_name, contact_name, title, email, phone, notes, custom from rock.lead where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null and ${ownerVisiblePredicate('owner_id', '$1', '$3')} order by id for update`, [ctx.tenantId, ids, ctx.userId])).rows;
         if (rows.length !== ids.length) throw new HttpError(404, '統合対象のリードが見つかりません。');
         const primary = rows.find((r) => r.id === primaryId); const dups = rows.filter((r) => r.id !== primaryId);
         const filled = fillText(primary, dups, ['company_name', 'contact_name', 'title', 'email', 'phone', 'notes']);

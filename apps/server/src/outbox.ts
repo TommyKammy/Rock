@@ -1,4 +1,5 @@
 import { type Db, type Q, runWithTenant } from '@rock/db';
+import { ownerVisiblePredicate } from './access.ts';
 import { createNotification } from './modules/notifications.ts';
 import { deliverWebhookDeliveries, enqueueWebhookDeliveries } from './modules/webhooks.ts';
 import { logServerError, newErrorId } from './error-response.ts';
@@ -36,7 +37,7 @@ async function notifyApprovalRequested(q: Q, tenantId: string, ev: OutboxEvent):
           ($4::boolean and r.is_admin and ($5::uuid is null or u.id <> $5::uuid))
           or (not $4::boolean and (r.is_admin or exists (select 1 from rock.sales_role c where c.parent_id = u.role_id and c.tenant_id = u.tenant_id)))
         )
-        and $3::uuid in (select user_id from rock.visible_users($1, u.id))`,
+        and ${ownerVisiblePredicate('$3::uuid', '$1', 'u.id')}`,
     [tenantId, row.requested_by, row.owner_id, isFinalStep, row.step1_decided_by ?? null],
   )).rows;
   const stepLabel = totalSteps > 1 ? `（${stepNo}/${totalSteps}段階目）` : '';

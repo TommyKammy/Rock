@@ -149,11 +149,17 @@ test('Public API v1 enforces bearer auth, scopes, Idempotency-Key replay/conflic
     await runWithTenant(TENANT, () => db.write((q) => q('update rock.app_user set role_id = $1 where id = $2 and tenant_id = $3', [origRoleId, USER.east, TENANT])));
   }
 
-  // ADR-0006 gate: disabling ROCK_MCP_ENABLED blocks /api/v1/* fail-closed with 403.
+  // Step 0 (P1-6): Public API v1 is decoupled from ROCK_MCP_ENABLED, and gated by ROCK_PUBLIC_API_ENABLED.
   process.env.ROCK_MCP_ENABLED = 'false';
+  try {
+    assert.equal((await app.request('/api/v1/deals', { headers: { authorization: `Bearer ${readOnly}` } })).status, 200);
+  } finally {
+    process.env.ROCK_MCP_ENABLED = 'true';
+  }
+  process.env.ROCK_PUBLIC_API_ENABLED = 'false';
   try {
     assert.equal((await app.request('/api/v1/deals', { headers: { authorization: `Bearer ${readOnly}` } })).status, 403);
   } finally {
-    process.env.ROCK_MCP_ENABLED = 'true';
+    delete process.env.ROCK_PUBLIC_API_ENABLED;
   }
 });

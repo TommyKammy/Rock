@@ -6,7 +6,7 @@ import ExcelJS from 'exceljs';
 import type { Hono } from 'hono';
 import type { Db } from '@rock/db';
 import type { AppEnv } from '../env.ts';
-import { HttpError, VISIBLE_DEALS } from '../access.ts';
+import { HttpError, VISIBLE_DEALS, ownerVisiblePredicate } from '../access.ts';
 import { recordAudit, throwDenied } from '../audit.ts';
 import { assertAllowed, check, dealAccessValues, projectRow, type AccessType } from '../authz.ts';
 import { oneOf } from '../validation.ts';
@@ -165,7 +165,7 @@ export function mountXlsxExport(app: Hono<AppEnv>, db: Db): void {
              from rock.contact c
              join rock.account a on a.id = c.account_id and a.tenant_id = c.tenant_id
              join rock.app_user u on u.id = c.owner_id and u.tenant_id = c.tenant_id
-            where c.tenant_id = $1 and c.archived_at is null and c.owner_id in (select user_id from rock.visible_users($1, $2))
+            where c.tenant_id = $1 and c.archived_at is null and ${ownerVisiblePredicate('c.owner_id', '$1', '$2')}
             order by a.name asc, c.name asc, c.id asc limit $3 offset $4`,
           [ctx.tenantId, ctx.userId, limitVal, offsetVal],
         )).rows;
@@ -207,7 +207,7 @@ export function mountXlsxExport(app: Hono<AppEnv>, db: Db): void {
           `select l.id, l.tenant_id, l.version, l.owner_id, l.company_name, l.contact_name, l.title, l.email, l.phone,
                   l.source, l.status, l.estimated_amount, l.notes, u.name as owner_name, l.custom
              from rock.lead l join rock.app_user u on u.id = l.owner_id and u.tenant_id = l.tenant_id
-            where l.tenant_id = $1 and l.archived_at is null and l.owner_id in (select user_id from rock.visible_users($1, $2))
+            where l.tenant_id = $1 and l.archived_at is null and ${ownerVisiblePredicate('l.owner_id', '$1', '$2')}
             order by l.touched_at desc, l.id asc limit $3 offset $4`,
           [ctx.tenantId, ctx.userId, limitVal, offsetVal],
         )).rows;

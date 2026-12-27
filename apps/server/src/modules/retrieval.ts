@@ -1,6 +1,6 @@
 import { type Context, Hono } from 'hono';
 import type { Db } from '@rock/db';
-import { type Ctx, HttpError, VISIBLE_DEALS } from '../access.ts';
+import { type Ctx, HttpError, VISIBLE_DEALS, dealReadablePredicate } from '../access.ts';
 import { check } from '../authz.ts';
 import { f2RetrievalEnabled } from '../features.ts';
 import type { AppEnv } from '../env.ts';
@@ -64,7 +64,7 @@ export async function readDealContext(db: Db, ctx: Ctx, id: string) {
       `select n.id, n.title, n.version, n.doc, n.updated_at from rock.note_document n
         where n.tenant_id = $1 and n.deal_id = $3 and n.archived_at is null
           and exists (select 1 from rock.deal d where d.id = n.deal_id and d.tenant_id = n.tenant_id and d.archived_at is null
-            and d.owner_id in (select user_id from rock.visible_users($1, $2)))
+            and ${dealReadablePredicate('d', '$1', '$2')})
         order by n.updated_at desc, n.id desc limit $4`,
       [ctx.tenantId, ctx.userId, id, MAX_DOCUMENTS + 1],
     )).rows as Row[] : [];
@@ -75,7 +75,7 @@ export async function readDealContext(db: Db, ctx: Ctx, id: string) {
       `select e.id, e.kind, e.body, e.created_at from rock.deal_event e
          join rock.deal d on d.id = e.deal_id and d.tenant_id = e.tenant_id
         where e.tenant_id = $1 and e.deal_id = $3 and e.kind = any($4::text[]) and d.archived_at is null
-          and d.owner_id in (select user_id from rock.visible_users($1, $2))
+          and ${dealReadablePredicate('d', '$1', '$2')}
         order by e.created_at desc, e.id desc limit $5`,
       [ctx.tenantId, ctx.userId, id, [...DEAL_CONTEXT_ACTIVITY_KINDS], MAX_ACTIVITIES + 1],
     )).rows as Row[];

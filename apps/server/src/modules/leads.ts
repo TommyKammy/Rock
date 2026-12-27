@@ -1,6 +1,6 @@
 import type { Context, Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
-import { type Ctx, HttpError, assertAssignable } from '../access.ts';
+import { type Ctx, HttpError, assertAssignable, ownerVisiblePredicate } from '../access.ts';
 import { emitEvent, readWithDeniedAudit, recordAudit, writeWithDeniedAudit } from '../audit.ts';
 import { assertAllowed, validatePatch } from '../authz.ts';
 import type { AppEnv } from '../env.ts';
@@ -26,7 +26,7 @@ const LEAD_SELECT = `l.id, l.company_name, l.contact_name, l.title, l.email, l.p
   l.version, l.created_at, l.updated_at, l.touched_at`;
 const LEAD_FROM = `rock.lead l
   join rock.app_user u on u.id = l.owner_id and u.tenant_id = l.tenant_id`;
-const LEAD_VISIBLE = `l.tenant_id = $1 and l.owner_id in (select user_id from rock.visible_users($1, $2))`;
+const LEAD_VISIBLE = `l.tenant_id = $1 and ${ownerVisiblePredicate('l.owner_id', '$1', '$2')}`;
 
 const CREATE_KEYS = ['companyName', 'contactName', 'title', 'email', 'phone', 'source', 'status', 'estimatedAmount', 'notes', 'ownerId', 'custom'];
 const PATCH_KEYS = ['version', ...CREATE_KEYS];
@@ -312,7 +312,7 @@ export async function convertLead(db: Db, ctx: Ctx, rawId: string, body: unknown
       const existing = await q(
         `select c.id from rock.contact c
            where c.id = $3 and c.tenant_id = $1 and c.account_id = $4 and c.archived_at is null
-             and c.owner_id in (select user_id from rock.visible_users($1, $2))`,
+             and ${ownerVisiblePredicate('c.owner_id', '$1', '$2')}`,
         [ctx.tenantId, ctx.userId, existingContactId, accountId],
       );
       if (!existing.rowCount) throw bad('その担当者は、この取引先の商談に付けられません。');

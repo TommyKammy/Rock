@@ -3,7 +3,7 @@
 import type { Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
 import type { AppEnv } from '../env.ts';
-import { HttpError, assertAdmin, VISIBLE_DEALS, type Ctx } from '../access.ts';
+import { HttpError, assertAdmin, VISIBLE_DEALS, ownerVisiblePredicate, type Ctx } from '../access.ts';
 import { emitEvent, recordAudit, recordDenied } from '../audit.ts';
 import { assertAllowed, check, dealAccessValues, projectRow, type AccessType } from '../authz.ts';
 import { readJson, requireId } from '../http.ts';
@@ -307,7 +307,7 @@ async function exportContacts(q: Q, ctx: Ctx) {
   add('mobile', readable.has('mobile'));
   add('is_primary', readable.has('is_primary'));
   add('owner_name', readable.has('owner_id'));
-  const raw = (await q(`select c.id, c.tenant_id, c.version, c.account_id, c.name, c.title, c.department, c.email, c.phone, c.mobile, c.is_primary, c.owner_id, a.name as account_name, u.name as owner_name from rock.contact c join rock.account a on a.id = c.account_id join rock.app_user u on u.id = c.owner_id where c.tenant_id = $1 and c.archived_at is null and c.owner_id in (select user_id from rock.visible_users($1, $2)) order by c.created_at, c.id`, [ctx.tenantId, ctx.userId])).rows;
+  const raw = (await q(`select c.id, c.tenant_id, c.version, c.account_id, c.name, c.title, c.department, c.email, c.phone, c.mobile, c.is_primary, c.owner_id, a.name as account_name, u.name as owner_name from rock.contact c join rock.account a on a.id = c.account_id join rock.app_user u on u.id = c.owner_id where c.tenant_id = $1 and c.archived_at is null and ${ownerVisiblePredicate('c.owner_id', '$1', '$2')} order by c.created_at, c.id`, [ctx.tenantId, ctx.userId])).rows;
   const rows = raw.map((r) => {
     const values = { id: str(r.id), account_id: str(r.account_id), name: str(r.name), title: str(r.title), department: str(r.department), email: str(r.email), phone: str(r.phone), mobile: str(r.mobile), is_primary: Boolean(r.is_primary), owner_id: str(r.owner_id) };
     const p = projectExportRow(ctx, 'Contact', r, values);
@@ -332,7 +332,7 @@ async function exportLeads(q: Q, ctx: Ctx) {
   add('estimated_amount', readable.has('estimated_amount'), true);
   add('notes', readable.has('notes'));
   add('owner_name', readable.has('owner_id'));
-  const raw = (await q(`select l.id, l.tenant_id, l.version, l.company_name, l.contact_name, l.title, l.email, l.phone, l.source, l.status, l.estimated_amount, l.notes, l.owner_id, u.name as owner_name from rock.lead l join rock.app_user u on u.id = l.owner_id where l.tenant_id = $1 and l.archived_at is null and l.owner_id in (select user_id from rock.visible_users($1, $2)) order by l.created_at, l.id`, [ctx.tenantId, ctx.userId])).rows;
+  const raw = (await q(`select l.id, l.tenant_id, l.version, l.company_name, l.contact_name, l.title, l.email, l.phone, l.source, l.status, l.estimated_amount, l.notes, l.owner_id, u.name as owner_name from rock.lead l join rock.app_user u on u.id = l.owner_id where l.tenant_id = $1 and l.archived_at is null and ${ownerVisiblePredicate('l.owner_id', '$1', '$2')} order by l.created_at, l.id`, [ctx.tenantId, ctx.userId])).rows;
   const rows = raw.map((r) => {
     const values = { id: str(r.id), company_name: str(r.company_name), contact_name: str(r.contact_name), title: str(r.title), email: str(r.email), phone: str(r.phone), source: str(r.source), status: str(r.status), estimated_amount: num(r.estimated_amount), notes: str(r.notes), owner_id: str(r.owner_id) };
     const p = projectExportRow(ctx, 'Lead', r, values);
@@ -736,7 +736,7 @@ export function mountAdmin(app: Hono<AppEnv>, db: Db): void {
         if (contactDec.fields.includes('email')) contactClauses.push('c.email ilike $3 escape \'!\'');
         if (contactDec.fields.includes('phone')) contactClauses.push('c.phone ilike $3 escape \'!\'');
         if (contactDec.fields.includes('account_id')) contactClauses.push('a.name ilike $3 escape \'!\'');
-        const contactsRaw = (await q(`select c.id, c.version, c.account_id, c.name, c.title, c.department, c.email, c.phone, c.mobile, c.is_primary, c.owner_id, a.name as account_name from rock.contact c join rock.account a on a.id = c.account_id where c.tenant_id = $1 and c.archived_at is null and c.owner_id in (select user_id from rock.visible_users($1, $2)) and (${contactClauses.join(' or ')}) order by c.name, c.id limit 20`, [ctx.tenantId, ctx.userId, pattern])).rows;
+        const contactsRaw = (await q(`select c.id, c.version, c.account_id, c.name, c.title, c.department, c.email, c.phone, c.mobile, c.is_primary, c.owner_id, a.name as account_name from rock.contact c join rock.account a on a.id = c.account_id where c.tenant_id = $1 and c.archived_at is null and ${ownerVisiblePredicate('c.owner_id', '$1', '$2')} and (${contactClauses.join(' or ')}) order by c.name, c.id limit 20`, [ctx.tenantId, ctx.userId, pattern])).rows;
         for (const r of contactsRaw) {
           const p = projectRow(ctx, 'Contact', { id: String(r.id), version: Number(r.version), tenant_id: ctx.tenantId }, { id: String(r.id), account_id: String(r.account_id), name: String(r.name), title: String(r.title ?? ''), department: String(r.department ?? ''), email: String(r.email ?? ''), phone: String(r.phone ?? ''), mobile: String(r.mobile ?? ''), is_primary: Boolean(r.is_primary), owner_id: String(r.owner_id) });
           if (!p || typeof p.name !== 'string') continue;
@@ -750,7 +750,7 @@ export function mountAdmin(app: Hono<AppEnv>, db: Db): void {
         const leadClauses = ['l.company_name ilike $3 escape \'!\''];
         if (leadDec.fields.includes('contact_name')) leadClauses.push('l.contact_name ilike $3 escape \'!\'');
         if (leadDec.fields.includes('email')) leadClauses.push('l.email ilike $3 escape \'!\'');
-        const leadsRaw = (await q(`select l.id, l.version, l.company_name, l.contact_name, l.title, l.email, l.phone, l.source, l.status, l.estimated_amount, l.notes, l.owner_id from rock.lead l where l.tenant_id = $1 and l.archived_at is null and l.owner_id in (select user_id from rock.visible_users($1, $2)) and (${leadClauses.join(' or ')}) order by l.updated_at desc, l.id limit 20`, [ctx.tenantId, ctx.userId, pattern])).rows;
+        const leadsRaw = (await q(`select l.id, l.version, l.company_name, l.contact_name, l.title, l.email, l.phone, l.source, l.status, l.estimated_amount, l.notes, l.owner_id from rock.lead l where l.tenant_id = $1 and l.archived_at is null and ${ownerVisiblePredicate('l.owner_id', '$1', '$2')} and (${leadClauses.join(' or ')}) order by l.updated_at desc, l.id limit 20`, [ctx.tenantId, ctx.userId, pattern])).rows;
         for (const r of leadsRaw) {
           const p = projectRow(ctx, 'Lead', { id: String(r.id), version: Number(r.version), tenant_id: ctx.tenantId }, { id: String(r.id), company_name: String(r.company_name), contact_name: String(r.contact_name ?? ''), title: String(r.title ?? ''), email: String(r.email ?? ''), phone: String(r.phone ?? ''), source: String(r.source), status: String(r.status), estimated_amount: Number(r.estimated_amount), notes: String(r.notes ?? ''), owner_id: String(r.owner_id) });
           if (!p || typeof p.company_name !== 'string') continue;

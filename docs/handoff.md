@@ -1,18 +1,17 @@
-# Rock 開発引き継ぎ・実装履歴（2026-12-27 時点）
+# Rock 開発引き継ぎ・実装履歴（2026-12-27 時点・Step 0）
 
-別の開発者・AIエージェントがRockの開発を引き継ぐための入口です。**実装の現況はこの文書と [docs/g2-readiness.md](g2-readiness.md)、仕様の正本は各機能のdocs/ADR** を参照してください。Vault（Obsidian）側の入口は `00_START_HERE.md`、時系列の詳細は `01_実装履歴.md` です。
+別の開発者・AIエージェントがRockの開発を引き継ぐための入口です。**実装の現況はこの文書と [docs/g2-readiness.md](g2-readiness.md)、仕様の正本は各機能のdocs/ADR** を参照してください。Vault（Obsidian）側の入口は `00_START_HERE.md`、時系列の詳細は `01_実装履歴.md`、次期計画は `04_次期開発計画_Step1-4_SURF連携方針.md` です。
 
 ## 0. いまのスナップショット
 
 | 項目 | 最新値（2026-12-27） |
 |---|---|
-| ブランチ / 実装履歴の基点 | `main` / `d6d76e3`（実装コミット `ad0560d`、直前の実装 `3019281`、docs `252d662`）。本引き継ぎ文書は `6ad3abb` で追加 |
-| CI | `ad0560d` success（run `52030189027`）、`d6d76e3` success（run `52030422097`） |
-| テスト | **全322件合格**（server 273・web 37（jsdom実DOMテスト15件を含む）・DB 12。Codexレビュー・再レビュー1〜3回目指摘修正後のローカル実測、未コミット・未push） |
-| 静的検証 | `pnpm typecheck`・`pnpm build`・`git diff --check` 成功 |
-| DB移行 | 最新は `packages/db/migrations/022_ai_external_ai_toggle.sql`（次の新規移行は023） |
-| ローカルG2-local | `http://127.0.0.1:8790`、SSO（mock-idpテナント `rock-g2-20261225`）、DB `rock_mvp_test_g2_20261225`。migration 022適用済み・最新ビルドで再起動済み |
-| 外部AI送信 | 管理者がWebUIから有効/無効を切替可能。ローカルG2はスモーク終了時点で**無効（WebUI設定）**、管理者が有効化すれば評価可能 |
+| ブランチ / 基点 | `feat/step0-foundation-hardening`（`main` **`5929ccd`** 起点、PR #14〜#21 Phase A〜D squash merge 済み） |
+| CI（直近 `main`） | `main` `5929ccd` push CI run **`52118334663`** 成功（PR #21 最終ヘッド `ad63516` run `52117450263` 成功） |
+| テスト | **全436件合格**（`packages/db` 12・`apps/web` 37［jsdom実DOMテスト15件含む］・`apps/server` 387、fail 0、skip 0。Step 0 ローカル実測） |
+| 静的検証 | `pnpm typecheck`・`pnpm build`・`git diff --check` |
+| DB移行 | 最新は **`packages/db/migrations/039_step0_foundation_hardening.sql`**（次は `040`）、`rock` スキーマ **全65テーブル（RLS有効 60 / 対象外 5）**＋`pgboss` |
+| Open Issue | **0件**（標準試行指摘 Issues #3〜#13 すべて完了・クローズ済み） |
 | 位置づけ | 合成データ専用の実験開発。**G2-localは正式G2・2a Exit・実データ利用の承認ではない** |
 
 > **重要**：実顧客データ・本番環境は未整備・未承認です。実データ投入条件（実IdP、法務・セキュリティ確認、バックアップ、PO承認等）は `docs/g2-readiness.md` と ADR-0006/0007 を参照し、この文書の「動く」を本番可否と読み替えないでください。
@@ -139,11 +138,10 @@ curl -sS -m 5 http://127.0.0.1:8790/api/healthz
 
 ### 7.1 コード・レビュー上
 
-- 外部AI送信WebUIトグル、L4/L5、並行回帰テストは独立レビュー未実施。必要ならOpus等で再レビューし、指摘を回帰テスト化する。
-- 標準試行の未解決指摘（GitHub Issues #3〜#13。非公開詳細はVaultの `Rock 引き継ぎ書 Composable Core試行の指摘（2026-12-25）.md`）：
-  - 履歴フィルタ順、dev認証と環境宣言の結合、内部エラー文の漏えい、応答への内部列混入、拒否監査の漏れ、Draflow配送状態の永続化、Webhook宛先検証、監視通知、環境名未設定時の本番検査、外部送信前監査のfail-closed、Project_Profileの陳腐化（Issue 13）等。
-  - これらは2026-12-27時点の最新mainでも未着手・未解決。着手時はGitHub Issue本文の受入基準を優先する。
-- 未実装の機能（AI提案生成・自律書込み・RAG・実ブラウザE2EのCI自動化・ストリーミング等）は 2.2 と ADR-0006/0007 の段階条件を参照。
+- **標準試行指摘 Issues #3〜#13**：PR #15〜#20 で**全件実装・レビュー通過・`main` マージ完了（Open Issue 0件）**。
+- **Phase A〜D（PR #21）**：`main` `5929ccd` でマージ完了（`pg-boss`・既定 `host` 承認・見積PDF/消費税・外部通知・保存ビュー・関係者ロール/階層・S3添付・Excel・マルチパイプライン・Public API v1・`cel-js` 自動化・Google/M365同期・商談チーム/共有ルール・セマンティック分析・AIガバナンス基盤・OTel/Pino/i18n）。
+- **Step 0（本ブランチ `feat/step0-foundation-hardening`）**：Claude Opus 5.6 独立レビュー（`APPROVE_WITH_CHANGES`）を踏まえ、SQL 可視性共通述語一本化＋`visible_users` 禁止ガード＋OpenFGA 撤去、自動化スコープ/可視性再判定/無効作成者停止/`deal_event`+監査、`/api/ai-assistant` の D3 ガバナンス統合（`endpoint_origin` 照合・`management_note` 無条件除外・失注理由/活動本文の既定除外+オプトイン+DLP・`real` モード Presidio fail-closed）、外部送信ポリシー 5 系統分離（`rock.egress_channel_policy`）、正本ドキュメント同期＋整合性自動テストを実施。
+- **次期工程（Step 1a → 2a → 1b → 2b → 2c → 3a → 3b［SURF 疎結合連携・合意後］→ 4a → 4b）**：Vault `04_次期開発計画_Step1-4_SURF連携方針.md` を参照。
 
 ### 7.2 組織・運用（コードだけでは完了しない）
 

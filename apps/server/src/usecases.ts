@@ -1,4 +1,4 @@
-import { type Ctx, HttpError, VISIBLE_DEALS, STALL_DAYS, assertAssignable, dealForUpdate } from './access.ts';
+import { type Ctx, HttpError, VISIBLE_DEALS, STALL_DAYS, assertAssignable, dealForUpdate, ownerVisiblePredicate } from './access.ts';
 import { emitEvent, readWithDeniedAudit, recordAudit, writeWithDeniedAudit } from './audit.ts';
 import { assertAllowed, capabilitiesFor, check, dealAccessValues, projectRow, validatePatch } from './authz.ts';
 import { customFieldDefs, normalizeCustomValues } from './modules/admin.ts';
@@ -64,7 +64,7 @@ export const resolveUser = (db: Db, id: string): Promise<Ctx | undefined> => db.
 export const me = (db: Db, ctx: Ctx) => db.read(async (q) => {
   const team = (await q(
     `select u.id, u.name, r.name as role from rock.app_user u join rock.sales_role r on r.id = u.role_id
-      where u.id in (select user_id from rock.visible_users($1, $2)) order by u.sort`, P(ctx))).rows;
+      where ${ownerVisiblePredicate('u.id', '$1', '$2')} order by u.sort`, P(ctx))).rows;
   return {
     user: team.find((u) => u.id === ctx.userId), team, isManager: team.length > 1, isAdmin: ctx.isAdmin ?? false,
     stallDays: Number((await q('select coalesce((select stall_days from rock.sales_process where tenant_id = $1), 14) as n', [ctx.tenantId])).rows[0].n), capabilities: capabilitiesFor(ctx),
@@ -80,7 +80,7 @@ export const getMemberProfile = (db: Db, ctx: Ctx, rawId: string) => {
       `select u.id, u.name, coalesce(u.title, '') as title, coalesce(u.email, '') as email, r.name as role
          from rock.app_user u join rock.sales_role r on r.id = u.role_id
         where u.id = $3 and u.tenant_id = $1 and u.active
-          and u.id in (select user_id from rock.visible_users($1, $2))`,
+          and ${ownerVisiblePredicate('u.id', '$1', '$2')}`,
       [ctx.tenantId, ctx.userId, rawId])).rows[0];
     if (!row) throw new HttpError(404, '担当者が見つかりません。');
     return row;
@@ -151,7 +151,7 @@ async function primaryContact(q: Q, ctx: Ctx, accountId: string, value: unknown)
   const id = uuid(value, '主な担当者');
   const r = await q(
     `select 1 from rock.contact c where c.id = $1 and c.tenant_id = $2 and c.account_id = $3 and c.archived_at is null
-       and c.owner_id in (select user_id from rock.visible_users($2, $4))`, [id, ctx.tenantId, accountId, ctx.userId]);
+       and ${ownerVisiblePredicate('c.owner_id', '$2', '$4')}`, [id, ctx.tenantId, accountId, ctx.userId]);
   if (!r.rowCount) throw bad('その担当者は、この取引先の商談に付けられません。');
   return id;
 }
@@ -304,7 +304,7 @@ export const listAccounts = (db: Db, ctx: Ctx, options: { archived?: boolean } =
   return (await q(
   `with ${VISIBLE_DEALS}
    select a.id, a.name, a.industry, a.website, a.phone, a.address, a.description, a.parent_account_id, a.owner_id, u.name as owner_name, a.version, ${archived ? 'a.archived_at,' : ''}
-     a.owner_id in (select user_id from rock.visible_users($1, $2)) as can_edit,
+     ${ownerVisiblePredicate('a.owner_id', '$1', '$2')} as can_edit,
      count(v.id) filter (where v.is_open)::int as open_count, coalesce(sum(v.amount) filter (where v.is_open), 0)::bigint as open_amount,
      count(v.id) filter (where v.is_stalled)::int as stalled_count, coalesce(sum(v.amount) filter (where v.is_stalled), 0)::bigint as stalled_amount,
      max(v.touched_at) as last_touched
@@ -343,7 +343,7 @@ export const updateAccount = (db: Db, ctx: Ctx, id: string, body: unknown) => wr
   if (!UUID.test(id)) throw new HttpError(404, '取引先が見つかりません。');
   // Acquire hierarchy advisory lock BEFORE row lock whenever parentAccountId is changing to keep lock order deadlock-free.
   if (b.parentAccountId !== undefined) await lockAccountHierarchy(q, ctx.tenantId);
-  const cur = (await q('select *, owner_id in (select user_id from rock.visible_users($1, $2)) as can_edit from rock.account where id = $3 and tenant_id = $1 and archived_at is null for update', P(ctx, id))).rows[0];
+  const cur = (await q(`select *, ${ownerVisiblePredicate('owner_id', '$1', '$2')} as can_edit from rock.account where id = $3 and tenant_id = $1 and archived_at is null for update`, P(ctx, id))).rows[0];
   if (!cur) throw new HttpError(404, '取引先が見つかりません。');
   if (!cur.can_edit) throw new HttpError(403, 'この取引先は、担当者とその上長だけが編集できます。');
   if (b.version !== cur.version) throw new HttpError(409, '古い版です。ほかの人が先に更新しました。最新の内容を読み直してください。');

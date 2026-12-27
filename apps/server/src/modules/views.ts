@@ -3,7 +3,8 @@
 import type { Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
 import type { AppEnv } from '../env.ts';
-import { type Ctx, HttpError, VISIBLE_DEALS, dealForUpdate } from '../access.ts';
+import { type Ctx, HttpError, VISIBLE_DEALS, dealForUpdate, ownerVisiblePredicate } from '../access.ts';
+import { VISIBLE_TASK } from './tasks.ts';
 import { emitEvent, recordAudit, recordDenied } from '../audit.ts';
 import { assertAllowed, check, projectRow, type AccessType } from '../authz.ts';
 import { readJson, requireId } from '../http.ts';
@@ -452,12 +453,12 @@ export function mountViews(app: Hono<AppEnv>, db: Db): void {
         idCol = 'v.id';
       } else if (objectType === 'lead') {
         fromClause = 'from rock.lead l join rock.app_user u on u.id = l.owner_id and u.tenant_id = l.tenant_id';
-        wheres.unshift('l.tenant_id = $1 and l.archived_at is null and l.owner_id in (select user_id from rock.visible_users($1, $2))');
+        wheres.unshift(`l.tenant_id = $1 and l.archived_at is null and ${ownerVisiblePredicate('l.owner_id', '$1', '$2')}`);
         selectCols = 'l.id, l.company_name, l.contact_name, l.title, l.email, l.phone, l.source, l.status, l.estimated_amount, l.notes, l.custom, l.owner_id, u.name as owner_name, l.version, l.created_at, l.updated_at, l.touched_at';
         idCol = 'l.id';
       } else if (objectType === 'contact') {
         fromClause = 'from rock.contact c join rock.account a on a.id = c.account_id and a.tenant_id = c.tenant_id join rock.app_user u on u.id = c.owner_id and u.tenant_id = c.tenant_id';
-        wheres.unshift('c.tenant_id = $1 and c.archived_at is null and c.owner_id in (select user_id from rock.visible_users($1, $2))');
+        wheres.unshift(`c.tenant_id = $1 and c.archived_at is null and ${ownerVisiblePredicate('c.owner_id', '$1', '$2')}`);
         selectCols = 'c.id, c.account_id, a.name as account_name, c.owner_id, u.name as owner_name, c.name, c.title, c.department, c.email, c.phone, c.mobile, c.is_primary, c.custom, c.version';
         idCol = 'c.id';
       } else if (objectType === 'account') {
@@ -467,11 +468,7 @@ export function mountViews(app: Hono<AppEnv>, db: Db): void {
         idCol = 'a.id';
       } else {
         fromClause = 'from rock.task t join rock.app_user au on au.id = t.assignee_id and au.tenant_id = t.tenant_id';
-        wheres.unshift(`t.tenant_id = $1 and t.archived_at is null and t.assignee_id in (select user_id from rock.visible_users($1, $2))
-          and (t.deal_id is null or exists (select 1 from rock.deal vd where vd.id = t.deal_id and vd.tenant_id = $1 and vd.archived_at is null and vd.owner_id in (select user_id from rock.visible_users($1, $2))))
-          and (t.contact_id is null or exists (select 1 from rock.contact vc where vc.id = t.contact_id and vc.tenant_id = $1 and vc.archived_at is null and vc.owner_id in (select user_id from rock.visible_users($1, $2))))
-          and (t.lead_id is null or exists (select 1 from rock.lead vl where vl.id = t.lead_id and vl.tenant_id = $1 and vl.archived_at is null and vl.owner_id in (select user_id from rock.visible_users($1, $2))))
-          and (t.account_id is null or exists (select 1 from rock.account va where va.id = t.account_id and va.tenant_id = $1 and va.archived_at is null))`);
+        wheres.unshift(VISIBLE_TASK);
         selectCols = 't.id, t.title, t.kind, t.status, t.priority, t.due_date, t.notes, t.assignee_id, au.name as assignee_name, t.deal_id, t.account_id, t.version, t.created_at, t.updated_at';
         idCol = 't.id';
       }

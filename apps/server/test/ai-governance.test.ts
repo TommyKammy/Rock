@@ -4,7 +4,15 @@ import { openDb, runWithTenant } from '@rock/db';
 import { TENANT, USER } from '@rock/db/seed';
 import { setup } from '@rock/db/setup';
 import { createApp } from '../src/app.ts';
-import { applyPresidioFindings, projectForAiPurpose, scrubPiiDeterministic } from '../src/modules/ai-governance.ts';
+import {
+  applyPresidioFindings,
+  enforceGovernedAiPreflight,
+  getQaAssistantFieldPolicy,
+  projectForAiPurpose,
+  recordGovernedAiUsage,
+  runDlpScrub,
+  scrubPiiDeterministic,
+} from '../src/modules/ai-governance.ts';
 
 const DB = 'rock_mvp_test_ai_governance';
 process.env.ROCK_DB = DB;
@@ -192,4 +200,73 @@ test('AI governance enforces approved route, purpose policy, quota 429, Presidio
   await assert.rejects(async () => {
     await runWithTenant(TENANT, () => db.app!.write((q) => q('delete from rock.ai_usage_ledger where tenant_id = $1', [TENANT])));
   });
+});
+
+test('Step 0: enforceGovernedAiPreflight matches endpoint_origin, enforces DLP fail-closed in real mode, and controls qa_assistant fields', async () => {
+  // Ensure fresh quota allowance independent of the preceding concurrency cap test.
+  assert.equal((await api(USER.director, 'POST', '/ai/governance/policies', {
+    purpose: 'qa_assistant',
+    allowedFields: ['name', 'stage'],
+    allowFreeText: false,
+    maxTokensPerReq: 500,
+    dailyUserTokenCap: 5000,
+    dailyTenantTokenCap: 50000,
+    enabled: true,
+  })).status, 201);
+  const ctx = { tenantId: TENANT, userId: USER.aoki, isAdmin: false, roles: ['rep'] };
+  // Route 'zdr-main' is approved for https://api.openai.com; mismatched origin must be rejected with 403.
+  await assert.rejects(
+    async () => runWithTenant(TENANT, () => enforceGovernedAiPreflight(db, ctx, {
+      purpose: 'qa_assistant',
+      targetUrl: 'https://evil.example.com/v1/chat/completions',
+      estimatedTokens: 10,
+    })),
+    (e: any) => e?.status === 403 && e?.code === 'AI_ROUTE_NOT_APPROVED',
+  );
+
+  // Matching origin succeeds and records usage cleanly.
+  const ok = await runWithTenant(TENANT, () => enforceGovernedAiPreflight(db, ctx, {
+    purpose: 'qa_assistant',
+    targetUrl: 'https://api.openai.com/v1/chat/completions',
+    estimatedTokens: 5,
+  }));
+  assert.equal(ok.routeKey, 'zdr-main');
+  await runWithTenant(TENANT, () => recordGovernedAiUsage(db, ctx, {
+    purpose: 'qa_assistant', routeKey: ok.routeKey, model: 'test-model', promptTokens: 3, completionTokens: 2,
+  }));
+
+  // Default qa_assistant policy excludes lost_reason and activity_body unless explicitly allow-listed with allowFreeText.
+  const defFields = await runWithTenant(TENANT, () => getQaAssistantFieldPolicy(db, TENANT));
+  assert.equal(defFields.allowLostReason, false);
+  assert.equal(defFields.allowActivityBody, false);
+
+  assert.equal((await api(USER.director, 'POST', '/ai/governance/policies', {
+    purpose: 'qa_assistant',
+    allowedFields: ['name', 'lost_reason', 'activity_body', 'management_note'],
+    allowFreeText: true,
+    maxTokensPerReq: 500,
+    dailyUserTokenCap: 5000,
+    dailyTenantTokenCap: 50000,
+    enabled: true,
+  })).status, 201);
+  const optInFields = await runWithTenant(TENANT, () => getQaAssistantFieldPolicy(db, TENANT));
+  assert.equal(optInFields.allowLostReason, true);
+  assert.equal(optInFields.allowActivityBody, true);
+
+  // Missing Presidio fails closed (503 DLP_UNAVAILABLE) when requirePresidio=true.
+  delete process.env.ROCK_PRESIDIO_URL;
+  await assert.rejects(
+    () => runDlpScrub('テスト太郎 test@example.com', { requirePresidio: true }),
+    (e: any) => e?.status === 503 && e?.code === 'DLP_UNAVAILABLE',
+  );
+
+  // Preview stream endpoint explicitly marks itself as governed-preview.
+  const conv = await api(USER.aoki, 'POST', '/ai/conversations', { purpose: 'qa_assistant', routeKey: 'zdr-main', title: 'HeaderCheck' });
+  const rawRes = await app.request(`/api/ai/conversations/${conv.body.id}/stream`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-rock-user': USER.aoki },
+    body: JSON.stringify({ prompt: 'ping' }),
+  });
+  assert.equal(rawRes.status, 200);
+  assert.equal(rawRes.headers.get('X-Rock-Ai-Mode'), 'governed-preview');
 });

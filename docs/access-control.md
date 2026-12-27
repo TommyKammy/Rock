@@ -1,6 +1,8 @@
 # Rock のアクセス制御 — 層① AccessKit 統合と Architecture_Plan/ADR-0002 との差分
 
-最終更新: 2026-12-22（JST）
+最終更新: 2026-12-27（JST・Step 0 共有SQL共通述語一本化反映）
+
+> **Step 0 追記（2026-12-27）**：層②の商談可視性は `apps/server/src/access.ts` の共通述語（`dealReadablePredicate` / `dealWritablePredicate` / `ownerVisiblePredicate` / `visibleUserIds`）へ一本化し、**OpenFGA は撤去**しました。`access.ts` 以外での `visible_users` 直書きは `apps/server/test/visibility-guard.test.ts` で禁止されます。商談の共有メンバー（`rock.deal_team_member` / `rock.sharing_rule`）は、既定で紐づく見積（原価除く）・議事録・タスク・添付・タイムライン・セマンティック集計・検索にも同じ `read` / `write` 可視性が伝播します（`management_note` 等の項目権限は引き続き層① AccessKit で遮断。承認判断は階層可視性 `ownerVisiblePredicate` のみ）。
 対象実装: `3b4c7e1`（層①導入）＋ `d3f44b4`（QA 指摘の tenant/空 patch 修正）、0.1.0 Developer Preview 取り込み時点
 関連コード: `apps/server/src/authz.ts`（AccessKit 接続）, `access.ts`, `usecases.ts`, `validation.ts`, `audit.ts`, `app.ts`, `request-auth.ts`, `modules/auth.ts`, `modules/scim.ts`, `packages/db/src/{schema.sql,seed.ts,index.ts,setup.ts}`, `vendor/README.md`, `apps/server/test/access-policy.test.ts`
 
@@ -16,7 +18,7 @@ Rock の認可は **層①（機能・項目権限）と層②（行の可視性
 |---|---|---|
 | 問い | この主体はこの action を実行できるか。この項目を読める／書けるか | この主体にこの行は見えるか。編集・所有者変更できるか |
 | 条件 | **行条件なし**の role × action × field ルールのみ | 行に依存する条件（所有者、上位ロール等）をすべてここに置く |
-| 実装 | AccessKit 0.1.0 strict/1 相当（`authz.ts`） | Rock の PostgreSQL SQL（`VISIBLE_DEALS`, `visible_users`, `assignable_users`, `dealForUpdate` 等） |
+| 実装 | AccessKit 0.1.0 strict/1 相当（`authz.ts`） | Rock の PostgreSQL SQL 共通述語（`access.ts`：`VISIBLE_DEALS`, `dealReadablePredicate`, `dealWritablePredicate`, `ownerVisiblePredicate`, `visibleUserIds`, `dealForUpdate` 等） |
 | 入力 | `Ctx`（tenantId / userId / サーバーが解決した roles）＋ resource type/action ＋ 行 id/version/tenant_id | `ctx.tenantId`, `ctx.userId`、SQL の WHERE / JOIN / FOR UPDATE |
 | 出力 | allow/deny と許可 field 一覧、`projectRow` の DTO、`validatePatch` の検証済み changes | 可視行集合。不可視行は不存在と同じ 404（商談の GET/PATCH/メモ追加） |
 | やらないこと | 所有者・部下・チーム等の行条件をルールに押し込まない | 項目の allow-list 投影は行わない（層①に委ねる） |
@@ -326,7 +328,16 @@ UI は本タスクの対象外（`apps/web` は変更していない）。
 
 ## 外部LLM等へのデータ送出との関係（ADR-0006、2026-12-24制定）
 
-2026-12-24のPO判断Bにより、外部LLM等へのデータ送出ポリシー（ADR-0006、Obsidian Vaultの `Dev/Rock/adr/ADR-0006_External_LLM_Data_Transmission.md`）を制定した。認可の観点では、AIによる外部送出を既存の二層認可＋テナントRLSの延長として扱わず、次の統制を追加で要求する。**環境ゲート（Issue #1/#2）として、環境データモード判定（未宣言・期限切れは実データ扱い）、外部送信スイッチ（既定OFF）、Rock DB永続の環境単位緊急停止、MCPの環境ゲートと拒否監査は実装済みである。一方、下記のPurpose別allow-list、カタログ外データの外部送出除外、会話履歴バインディング、送信前監査fail-closed等は方針であり、実装・受入テストは未完了である。**
+2026-12-24のPO判断Bにより、外部LLM等へのデータ送出ポリシー（ADR-0006、Obsidian Vaultの `Dev/Rock/adr/ADR-0006_External_LLM_Data_Transmission.md`）を制定した。認可の観点では、AIによる外部送出を既存の二層認可＋テナントRLSの延長として扱わず、次の統制を追加で要求する。各統制の実装・検証・受入状況は次のとおり（**実データでの外部 AI 送信は人間による受入完了まで禁止**）。
+
+| 統制項目 | 実装状況（`039` / Step 0 時点） | 機械検証 | 人間による受入 |
+|---|---|---|---|
+| 環境データモード・外部送信スイッチ・緊急停止（Issue #1/#2） | 実装済み（`data-policy.ts`、DB 永続 `ai_environment_control`、WebUI トグル） | テスト済み（`ai-external-toggle.test.ts` 等） | 未了（正式 G2/実データ承認前） |
+| 外部送信チャネル 5 系統分離（Step 0 / P1-6） | 実装済み（`AI/MCP`・`public_api`・`webhook`・`external_sync`・`surf`、`egress_channel_policy`） | テスト済み（`egress-policy.test.ts`） | 未了 |
+| 事前開示監査 fail-closed（Issue #12） | 実装済み（MCP `tools/call`・AI 各ループ・メール送信前、`503 AUDIT_WRITE_FAILED`） | テスト済み（`pre-disclosure-audit.test.ts`） | 未了 |
+| 承認済みルート `endpoint_origin` 実照合・日次クォータ・台帳（Phase D3 + Step 0） | 実装済み（`/api/ai-assistant` へ統合、追記専用 `ai_usage_ledger`） | テスト済み（`ai-governance.test.ts`、`ai-assistant.test.ts`） | 未了（ZDR 契約確認・法務/PO 受入） |
+| 上長メモ無条件除外・失注理由/活動本文の既定除外＋オプトイン＋DLP（Step 0 / P1-1） | 実装済み（`management_note` は本体・`deal_event` 履歴とも除外、`real` モードは Presidio 未設定時 `503 DLP_UNAVAILABLE`） | テスト済み（`ai-assistant.test.ts`、`pre-disclosure-audit.test.ts`、`ai-governance.test.ts`） | 未了（日本語評価セットでの検出率評価含む） |
+| 会話履歴バインディング（権限変更・参照ID集合の再検証） | 未実装（プレビュー `/api/ai/conversations/:id/stream` は `X-Rock-Ai-Mode: governed-preview` 明示） | — | 未了 |
 
 - **3層認可を取得前に適用**：テナントRLSだけでは同一テナント内の行の可視性を判定しない。外部送出するデータは取得・検索・集計の前に、テナントRLS、`visible_users`等の行可視性、AccessKitの項目投影の3層を通す。
 - **項目カタログ外データ**：議事録本文（`doc`）、活動メモ本文、カスタム項目（`custom`）はAccessKitの項目allow-listでは守れない。action権限＋行可視性＋Purpose別allow-listで制御し、段階1ではこれら自体を外部送出しない。既存の検索索引ルール（検索actionを持つ全権限プロファイルが読める項目だけを索引化）も維持する。

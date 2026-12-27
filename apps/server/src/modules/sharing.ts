@@ -1,14 +1,11 @@
-// Phase D1: Dynamic sharing (deal teams & cross-team sharing rules) with optional OpenFGA (@openfga/sdk, Apache-2.0) tuple sync.
-// PostgreSQL RLS and AccessKit field-level redaction remain strictly authoritative on every query and mutation.
-import { OpenFgaClient } from '@openfga/sdk';
+// Phase D1 / Step 0: Dynamic sharing (deal teams & cross-team sharing rules).
+// PostgreSQL RLS, SQL sharing predicates (access.ts), and AccessKit field-level redaction are the single source of truth.
 import type { Hono } from 'hono';
 import type { Db } from '@rock/db';
 import type { AppEnv } from '../env.ts';
-import { HttpError, type Ctx } from '../access.ts';
+import { HttpError, dealReadablePredicate, ownerVisiblePredicate, type Ctx } from '../access.ts';
 import { recordAudit, throwDenied } from '../audit.ts';
-import { logServerError, newErrorId } from '../error-response.ts';
 import { readJson, requireId } from '../http.ts';
-import { isProduction } from '../runtime-config.ts';
 import { bool, oneOf, only, text, uuid } from '../validation.ts';
 
 const TEAM_ROLES = ['co_owner', 'support', 'viewer'] as const;
@@ -18,66 +15,6 @@ const DEAL_NOT_FOUND = '商談が見つかりません。';
 
 function isManagerOrAdmin(ctx: Ctx): boolean {
   return Boolean(ctx.isAdmin || (ctx.roles ?? []).includes('manager'));
-}
-
-type OpenFgaLike = {
-  write: (body: { writes?: Array<{ user: string; relation: string; object: string }>; deletes?: Array<{ user: string; relation: string; object: string }> }) => Promise<unknown>;
-};
-let testOpenFgaClient: OpenFgaLike | null | undefined = undefined;
-
-/** Test seam for deterministic OpenFGA tuple reconciliation tests. */
-export function setOpenFgaClientForTest(client: OpenFgaLike | null | undefined): void {
-  if (isProduction()) throw new Error('setOpenFgaClientForTest is forbidden in production');
-  testOpenFgaClient = client;
-}
-
-function getOpenFgaClient(): OpenFgaLike | null {
-  if (testOpenFgaClient !== undefined) return testOpenFgaClient;
-  const apiUrl = process.env.ROCK_OPENFGA_API_URL?.trim();
-  const storeId = process.env.ROCK_OPENFGA_STORE_ID?.trim();
-  if (!apiUrl || !storeId) return null;
-  try {
-    const parsed = new URL(apiUrl);
-    if (isProduction() && parsed.protocol !== 'https:') return null;
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
-  } catch {
-    return null;
-  }
-  return new OpenFgaClient({
-    apiUrl,
-    storeId,
-    authorizationModelId: process.env.ROCK_OPENFGA_MODEL_ID?.trim() || undefined,
-  });
-}
-
-async function reconcileOpenFgaTuple(dealId: string, userId: string, desiredAccess: 'read' | 'write' | null): Promise<void> {
-  try {
-    const client = getOpenFgaClient();
-    if (!client) return;
-    const obj = `deal:${dealId}`;
-    const usr = `user:${userId}`;
-    const writes: Array<{ user: string; relation: string; object: string }> = [];
-    const deletes: Array<{ user: string; relation: string; object: string }> = [];
-    if (desiredAccess === 'write') {
-      writes.push({ user: usr, relation: 'editor', object: obj });
-      deletes.push({ user: usr, relation: 'viewer', object: obj });
-    } else if (desiredAccess === 'read') {
-      writes.push({ user: usr, relation: 'viewer', object: obj });
-      deletes.push({ user: usr, relation: 'editor', object: obj });
-    } else {
-      deletes.push({ user: usr, relation: 'viewer', object: obj });
-      deletes.push({ user: usr, relation: 'editor', object: obj });
-    }
-    if (writes.length) await client.write({ writes });
-    for (const del of deletes) {
-      await client.write({ deletes: [del] }).catch((e) => {
-        logServerError(newErrorId(), 'openfga.tuple.delete', e);
-      });
-    }
-  } catch (e) {
-    // OpenFGA sync is secondary to authoritative PostgreSQL RLS + deal_team_member.
-    logServerError(newErrorId(), 'openfga.tuple.reconcile', e);
-  }
 }
 
 function teamMemberDto(r: Record<string, any>, fallbackUserName?: string | null) {
@@ -116,11 +53,7 @@ export function mountSharing(app: Hono<AppEnv>, db: Db): void {
     const items = await db.read(async (q) => {
       const canSee = await q(
         `select 1 from rock.deal d where d.id = $1 and d.tenant_id = $2 and d.archived_at is null
-           and (d.owner_id in (select user_id from rock.visible_users($2, $3))
-             or exists (select 1 from rock.deal_team_member tm where tm.tenant_id = $2 and tm.deal_id = d.id and tm.user_id = $3)
-             or exists (select 1 from rock.sharing_rule sr where sr.tenant_id = $2 and sr.enabled = true
-               and (sr.target_user_id = $3 or sr.target_role_id = (select role_id from rock.app_user where id = $3 and tenant_id = $2))
-               and (sr.source_owner_id is null or sr.source_owner_id = d.owner_id)))`,
+           and ${dealReadablePredicate('d', '$2', '$3')}`,
         [dealId, ctx.tenantId, ctx.userId],
       );
       if (!canSee.rowCount) throw new HttpError(404, DEAL_NOT_FOUND);
@@ -149,7 +82,7 @@ export function mountSharing(app: Hono<AppEnv>, db: Db): void {
       const deal = (await q(
         `select id, owner_id from rock.deal
           where id = $1 and tenant_id = $2 and archived_at is null
-            and owner_id in (select user_id from rock.visible_users($2, $3))
+            and ${ownerVisiblePredicate('owner_id', '$2', '$3')}
           for update`,
         [dealId, ctx.tenantId, ctx.userId],
       )).rows[0];
@@ -170,7 +103,6 @@ export function mountSharing(app: Hono<AppEnv>, db: Db): void {
       await recordAudit(q, ctx, { action: 'deal_team.upsert', objectType: 'deal', objectId: dealId, detail: { targetUserId, role, accessLevel } });
       return teamMemberDto(row, targetUser.name);
     });
-    await reconcileOpenFgaTuple(dealId, targetUserId, accessLevel);
     return c.json(saved, 201);
   });
 
@@ -182,7 +114,7 @@ export function mountSharing(app: Hono<AppEnv>, db: Db): void {
       const deal = (await q(
         `select id from rock.deal
           where id = $1 and tenant_id = $2 and archived_at is null
-            and owner_id in (select user_id from rock.visible_users($2, $3))
+            and ${ownerVisiblePredicate('owner_id', '$2', '$3')}
           for update`,
         [dealId, ctx.tenantId, ctx.userId],
       )).rows[0];
@@ -194,7 +126,6 @@ export function mountSharing(app: Hono<AppEnv>, db: Db): void {
       if (!del.rowCount) throw new HttpError(404, 'メンバーが見つかりません。');
       await recordAudit(q, ctx, { action: 'deal_team.delete', objectType: 'deal', objectId: dealId, detail: { targetUserId } });
     });
-    await reconcileOpenFgaTuple(dealId, targetUserId, null);
     return c.json({ ok: true });
   });
 
@@ -235,7 +166,7 @@ export function mountSharing(app: Hono<AppEnv>, db: Db): void {
         const srcRow = (await q('select 1 from rock.app_user where id = $1 and tenant_id = $2', [sourceOwnerId, ctx.tenantId])).rowCount;
         if (!srcRow) throw new HttpError(422, '指定された対象元担当者が見つかりません。', 'VALIDATION_ERROR');
         if (!ctx.isAdmin) {
-          const canManageSrc = (await q('select 1 from rock.visible_users($1, $2) where user_id = $3', [ctx.tenantId, ctx.userId, sourceOwnerId])).rowCount;
+          const canManageSrc = (await q(`select 1 where ${ownerVisiblePredicate('$3::uuid', '$1', '$2')}`, [ctx.tenantId, ctx.userId, sourceOwnerId])).rowCount;
           if (!canManageSrc) throw new HttpError(403, '管理対象外の担当者の共有ルールは作成できません。', 'NO_GRANT');
         }
       }
@@ -276,7 +207,7 @@ export function mountSharing(app: Hono<AppEnv>, db: Db): void {
         if (!cur.source_owner_id) {
           throw new HttpError(403, '全社対象の共有ルールの変更は管理者権限が必要です。', 'NO_GRANT');
         }
-        const canManage = (await q('select 1 from rock.visible_users($1, $2) where user_id = $3', [ctx.tenantId, ctx.userId, cur.source_owner_id])).rowCount;
+        const canManage = (await q(`select 1 where ${ownerVisiblePredicate('$3::uuid', '$1', '$2')}`, [ctx.tenantId, ctx.userId, cur.source_owner_id])).rowCount;
         if (!canManage) throw new HttpError(403, '管理対象外の共有ルールは変更できません。', 'NO_GRANT');
       }
       const nextName = b.name === undefined ? String(cur.name) : text(b.name, 'ルール名', 80, true);
@@ -315,7 +246,7 @@ export function mountSharing(app: Hono<AppEnv>, db: Db): void {
         if (!cur.source_owner_id) {
           throw new HttpError(403, '全社対象の共有ルールの削除は管理者権限が必要です。', 'NO_GRANT');
         }
-        const canManage = (await q('select 1 from rock.visible_users($1, $2) where user_id = $3', [ctx.tenantId, ctx.userId, cur.source_owner_id])).rowCount;
+        const canManage = (await q(`select 1 where ${ownerVisiblePredicate('$3::uuid', '$1', '$2')}`, [ctx.tenantId, ctx.userId, cur.source_owner_id])).rowCount;
         if (!canManage) throw new HttpError(403, '管理対象外の共有ルールは削除できません。', 'NO_GRANT');
       }
       const r = await q('delete from rock.sharing_rule where id = $1 and tenant_id = $2 returning id, name, enabled, source_owner_id, target_user_id, target_role_id, access_level', [id, ctx.tenantId]);

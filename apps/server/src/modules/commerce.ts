@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { Decimal } from 'decimal.js';
 import type { Db, Q } from '@rock/db';
 import type { AppEnv } from '../env.ts';
-import { HttpError, dealForUpdate, type Ctx } from '../access.ts';
+import { HttpError, dealForUpdate, dealReadablePredicate, dealWritablePredicate, ownerVisiblePredicate, type Ctx } from '../access.ts';
 import { emitEvent, readWithDeniedAudit, recordAudit, recordDenied, recordDeniedIfExists, throwDenied, writeWithDeniedAudit } from '../audit.ts';
 import { assertAllowed, validatePatch } from '../authz.ts';
 import { bad, bool, integer, isUuid, oneOf, only, optionalDay, text, uuid } from '../validation.ts';
@@ -259,7 +259,7 @@ async function quoteForUpdate(q: Q, ctx: Ctx, id: string): Promise<Row> {
   const r = await q(
     `select q.* from rock.quote q join rock.deal d on d.id = q.deal_id and d.tenant_id = q.tenant_id
       where q.id = $3 and q.tenant_id = $1 and q.archived_at is null and d.archived_at is null
-        and d.owner_id in (select user_id from rock.visible_users($1, $2))
+        and ${dealWritablePredicate('d', '$1', '$2')}
       for update of q`,
     [ctx.tenantId, ctx.userId, id],
   );
@@ -319,7 +319,7 @@ async function readQuote(q: Q, ctx: Ctx, id: string): Promise<Dto> {
        from rock.quote q join rock.deal d on d.id = q.deal_id and d.tenant_id = q.tenant_id
        join rock.app_user ou on ou.id = d.owner_id join rock.app_user cu on cu.id = q.created_by
       where q.id = $3 and q.tenant_id = $1 and q.archived_at is null and d.archived_at is null
-        and d.owner_id in (select user_id from rock.visible_users($1, $2))`,
+        and ${dealReadablePredicate('d', '$1', '$2')}`,
     [ctx.tenantId, ctx.userId, id],
   )).rows[0];
   if (!row) throw new HttpError(404, '見積が見つかりません。');
@@ -499,7 +499,7 @@ export async function listQuotes(db: Db, ctx: Ctx, query: Record<string, string 
            where a.quote_id = q.id and a.tenant_id = q.tenant_id order by a.requested_at desc, a.id desc limit 1
          ) la on true
          where q.tenant_id = $1 and q.archived_at is ${archived ? 'not null' : 'null'}${archived ? '' : ' and d.archived_at is null'}
-           and d.owner_id in (select user_id from rock.visible_users($1, $2)) ${dealClause}
+           and ${dealReadablePredicate('d', '$1', '$2')} ${dealClause}
          order by ${archived ? 'q.archived_at desc, ' : ''}q.updated_at desc, q.created_at desc, q.id`, params)).rows;
     return rows.map((r) => ({
       ...quoteBaseDto(r),
@@ -762,7 +762,7 @@ export async function listApprovalDeliveries(db: Db, ctx: Ctx, query: Record<str
          join rock.quote q on q.id = dl.quote_id and q.tenant_id = dl.tenant_id
          join rock.deal d on d.id = q.deal_id and d.tenant_id = q.tenant_id
         where dl.tenant_id = $1 and q.archived_at is null and d.archived_at is null
-          and d.owner_id in (select user_id from rock.visible_users($1, $2))
+          and ${ownerVisiblePredicate('d.owner_id', '$1', '$2')}
           ${statusClause}
         order by dl.updated_at desc, dl.id desc`,
       params,
@@ -781,7 +781,7 @@ export async function retryApprovalDelivery(db: Db, ctx: Ctx, deliveryId: string
        join rock.quote q on q.id = dl.quote_id and q.tenant_id = dl.tenant_id
        join rock.deal d on d.id = q.deal_id and d.tenant_id = q.tenant_id
       where dl.id = $3 and dl.tenant_id = $1 and q.archived_at is null and d.archived_at is null
-        and d.owner_id in (select user_id from rock.visible_users($1, $2))`,
+        and ${ownerVisiblePredicate('d.owner_id', '$1', '$2')}`,
     [ctx.tenantId, ctx.userId, deliveryId],
   )).rows[0]);
   if (!visible) {
@@ -896,7 +896,7 @@ export async function restoreQuote(db: Db, ctx: Ctx, id: string, body: unknown) 
     const cur = (await q(
       `select q.*, d.archived_at as parent_deal_archived_at from rock.quote q join rock.deal d on d.id = q.deal_id and d.tenant_id = q.tenant_id
          where q.id = $3 and q.tenant_id = $1 and q.archived_at is not null
-           and d.owner_id in (select user_id from rock.visible_users($1, $2))
+           and ${dealWritablePredicate('d', '$1', '$2')}
          for update of q`,
       [ctx.tenantId, ctx.userId, id])).rows[0];
     if (!cur) throw new HttpError(404, '見積が見つかりません。');
@@ -1083,7 +1083,7 @@ export async function listApprovals(db: Db, ctx: Ctx, query: Record<string, stri
     const rows = (await q(
       `select ${APPROVAL_JOIN_SELECT} ${APPROVAL_JOIN_FROM}
         where a.tenant_id = $1 and d.archived_at is null and q.archived_at is null
-          and d.owner_id in (select user_id from rock.visible_users($1, $2))
+          and ${ownerVisiblePredicate('d.owner_id', '$1', '$2')}
           ${statusClause}
           ${isAdmin ? '' : 'and a.requested_by <> $2'}
         order by a.requested_at desc, a.id desc`, params)).rows;
@@ -1096,7 +1096,7 @@ export async function getApproval(db: Db, ctx: Ctx, id: string): Promise<Dto> {
     const row = (await q(
       `select ${APPROVAL_JOIN_SELECT} ${APPROVAL_JOIN_FROM}
         where a.id = $3 and a.tenant_id = $1 and d.archived_at is null and q.archived_at is null
-          and d.owner_id in (select user_id from rock.visible_users($1, $2))`,
+          and ${ownerVisiblePredicate('d.owner_id', '$1', '$2')}`,
       [ctx.tenantId, ctx.userId, id],
     )).rows[0];
     if (!row) throw new HttpError(404, '承認申請が見つかりません。');
@@ -1126,7 +1126,7 @@ export async function decideApproval(db: Db, ctx: Ctx, id: string, body: unknown
       if (!isManagerOrAdmin(ctx)) throw new HttpError(403, '承認・却下は上長以上の権限が必要です。', 'NOT_APPROVER');
       const visible = await q(
         `select 1 from rock.deal d where d.id = $3 and d.tenant_id = $1 and d.archived_at is null
-           and d.owner_id in (select user_id from rock.visible_users($1, $2))`,
+           and ${ownerVisiblePredicate('d.owner_id', '$1', '$2')}`,
         [ctx.tenantId, ctx.userId, quote.deal_id],
       );
       if (!visible.rowCount) throw new HttpError(403, 'この見積の承認権限がありません。', 'DEAL_NOT_VISIBLE');

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
 import type { AppEnv } from '../env.ts';
-import { type Ctx, HttpError, assertAdmin } from '../access.ts';
+import { type Ctx, HttpError, assertAdmin, visibleUserIds } from '../access.ts';
 import { emitEvent, recordAudit, recordDenied } from '../audit.ts';
 import { readJson, requireId } from '../http.ts';
 import { bool, email, only, text, uuid } from '../validation.ts';
@@ -62,7 +62,7 @@ function parseResources(v: unknown): HandoverResource[] {
 async function assertTaskLinksVisible(q: Q, ctx: Ctx, from: string, to: string, resources: HandoverResource[], includeClosed: boolean) {
   const tasks = (await q("select id, deal_id, contact_id, lead_id, account_id from rock.task where tenant_id = $1 and assignee_id = $2 and status = 'open' and archived_at is null", [ctx.tenantId, from])).rows;
   if (!tasks.length) return;
-  const visible = new Set((await q('select user_id from rock.visible_users($1, $2)', [ctx.tenantId, to])).rows.map((r) => String(r.user_id)));
+  const visible = await visibleUserIds(q, ctx.tenantId, to);
   const bad = () => new HttpError(422, '移管先が参照できないレコードに紐づく未完了タスクがあります。関連する商談・担当者・リードも一緒に移管するか、タスクの割当を外してください。');
   for (const t of tasks) {
     for (const [table, id, resource] of [['deal', t.deal_id, 'deals'], ['contact', t.contact_id, 'contacts'], ['lead', t.lead_id, 'leads']] as const) {

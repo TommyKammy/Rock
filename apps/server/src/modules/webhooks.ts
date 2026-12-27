@@ -10,6 +10,7 @@ import { readJson } from '../http.ts';
 import { only } from '../validation.ts';
 import { isLoopbackHostname, isPrivateHostname } from '../host-policy.ts';
 import { isProduction } from '../runtime-config.ts';
+import { evaluateWebhookEgressGate } from '../data-policy.ts';
 import { RedirectNotAllowedError, ResponseTooLargeError, UnsafeProviderHostError, hostAllowlistedForUrl, safeRequest } from '../ai-safe-http.ts';
 import type dns from 'node:dns';
 
@@ -85,6 +86,8 @@ export async function deliverWebhookDeliveries(db: Db, options: { limit?: number
   const tenants = (await db.read((q) => q('select id from rock.tenant order by id'))).rows.map((r) => r.id as string);
   let delivered = 0, failed = 0, pending = 0;
   for (const tenantId of tenants) {
+    const egressGate = await evaluateWebhookEgressGate(db, tenantId);
+    if (!egressGate.allowed) continue;
     let claimed: DeliveryRow[] = [];
     try {
       claimed = await runWithTenant(tenantId, () => db.write(async (q) => {

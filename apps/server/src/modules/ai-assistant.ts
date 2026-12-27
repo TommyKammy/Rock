@@ -19,6 +19,7 @@ import { only } from '../validation.ts';
 import * as uc from '../usecases.ts';
 import { listTasks } from './tasks.ts';
 import { loadAssistantRuntime, type AssistantRuntime } from './ai-gateway.ts';
+import { enforceGovernedAiPreflight, getQaAssistantFieldPolicy, recordGovernedAiUsage, runDlpScrub } from './ai-governance.ts';
 import { evaluateExternalAiGate } from '../data-policy.ts';
 import { safeRequest, UnsafeProviderHostError, ResponseTooLargeError, RedirectNotAllowedError } from '../ai-safe-http.ts';
 
@@ -173,13 +174,32 @@ async function toolGetDealDetails(db: Db, ctx: Ctx, rawArgs: unknown): Promise<T
   const dealId = typeof args.dealId === 'string' ? args.dealId.trim() : '';
   if (!dealId) invalidToolInput('dealId を指定してください。');
   const deal = await uc.getDeal(db, ctx, uc.dealId(dealId)) as Record<string, any> & { events?: any[] };
-  const recentEvents = Array.isArray(deal.events) ? deal.events.slice(0, 10) : [];
+  const fieldPolicy = await getQaAssistantFieldPolicy(db, ctx.tenantId);
+  const recentEvents = Array.isArray(deal.events)
+    ? deal.events.filter((e: any) => e?.kind !== 'management_note').slice(0, 10)
+    : [];
   const out: Record<string, unknown> = {
     deal: compactDeal(deal as Record<string, any>),
-    recentEvents: recentEvents.map((e: any) => ({ kind: e.kind, body: truncateText(e.body, 500), actor: e.actor, createdAt: e.created_at, oldValue: truncateText(e.old_value, 120), newValue: truncateText(e.new_value, 120) })),
+    recentEvents: await Promise.all(recentEvents.map(async (e: any) => {
+      const ev: Record<string, unknown> = {
+        kind: e.kind,
+        actor: e.actor,
+        createdAt: e.created_at,
+        oldValue: truncateText(e.old_value, 120),
+        newValue: truncateText(e.new_value, 120),
+      };
+      // P1-1: management_note events are filtered out above; activity body is excluded by default and allowed only under policy + DLP.
+      if (fieldPolicy.allowActivityBody && typeof e.body === 'string' && e.body) {
+        const scrubbed = await runDlpScrub(truncateText(e.body, 500), { requirePresidio: fieldPolicy.requirePresidio });
+        ev.body = scrubbed.text;
+      }
+      return ev;
+    })),
   };
-  if (typeof deal.lost_reason === 'string' && deal.lost_reason) out.lostReason = truncateText(deal.lost_reason, 500);
-  if (typeof deal.management_note === 'string' && deal.management_note) out.managementNote = truncateText(deal.management_note, 1_000);
+  if (fieldPolicy.allowLostReason && typeof deal.lost_reason === 'string' && deal.lost_reason) {
+    const scrubbed = await runDlpScrub(truncateText(deal.lost_reason, 500), { requirePresidio: fieldPolicy.requirePresidio });
+    out.lostReason = scrubbed.text;
+  }
   return {
     result: out,
     target: { kind: 'deal', objectType: 'deal', ids: collectUniqueUuids([deal.id], 1), count: 1, eventCount: recentEvents.length, filterKinds: [] },
@@ -198,14 +218,19 @@ async function toolListTasks(db: Db, ctx: Ctx, rawArgs: unknown): Promise<ToolOu
   if (query) filterKinds.push('query');
   const params: Record<string, string> = {};
   if (status) params.status = status; if (due) params.due = due; if (query) params.q = query;
-  const rows = await listTasks(db, ctx, params);
+  const [rows, fieldPolicy] = await Promise.all([listTasks(db, ctx, params), getQaAssistantFieldPolicy(db, ctx.tenantId)]);
   const selected = rows.slice(0, limit);
   const ids = collectUniqueUuids(selected.map((r: any) => r.id));
+  const tasks = await Promise.all(selected.map(async (r: any) => {
+    const item: Record<string, unknown> = { id: r.id, title: r.title, kind: r.kind, status: r.status, priority: r.priority, dueDate: r.due_date, assignee: r.assignee_name, deal: r.deal_name, account: r.account_name };
+    if (fieldPolicy.allowActivityBody && typeof r.notes === 'string' && r.notes) {
+      const scrubbed = await runDlpScrub(truncateText(r.notes, 300), { requirePresidio: fieldPolicy.requirePresidio });
+      item.notes = scrubbed.text;
+    }
+    return item;
+  }));
   return {
-    result: {
-      total: rows.length, limit,
-      tasks: selected.map((r: any) => ({ id: r.id, title: r.title, kind: r.kind, status: r.status, priority: r.priority, dueDate: r.due_date, assignee: r.assignee_name, deal: r.deal_name, account: r.account_name, notes: truncateText(r.notes, 300) })),
-    },
+    result: { total: rows.length, limit, tasks },
     target: { kind: 'task_list', objectType: 'task', ids, count: selected.length, total: rows.length, limit, filterKinds },
   };
 }
@@ -346,6 +371,79 @@ function buildAiDestination(runtime: AssistantRuntime, targetUrl: string, apiSty
   };
 }
 
+const UUID_LIKE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ISO_TS_LIKE_RE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?$/;
+
+async function scrubJsonStrings(value: unknown, requirePresidio: boolean): Promise<unknown> {
+  if (typeof value === 'string') {
+    if (!value || UUID_LIKE_RE.test(value) || ISO_TS_LIKE_RE.test(value)) return value;
+    return (await runDlpScrub(value, { requirePresidio })).text;
+  }
+  if (Array.isArray(value)) {
+    return Promise.all(value.map((item) => scrubJsonStrings(item, requirePresidio)));
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (k === 'management_note' || k === 'managementNote' || k === 'local_only' || k === 'localOnly') continue;
+      out[k] = await scrubJsonStrings(v, requirePresidio);
+    }
+    return out;
+  }
+  return value;
+}
+
+async function scrubToolOutputContent(raw: string, requirePresidio: boolean): Promise<string> {
+  try {
+    const parsed = JSON.parse(raw);
+    return JSON.stringify(await scrubJsonStrings(parsed, requirePresidio));
+  } catch {
+    return (await runDlpScrub(raw, { requirePresidio })).text;
+  }
+}
+
+const UUID_GLOBAL_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+
+async function scrubUserTextPreservingUuids(input: string, requirePresidio: boolean): Promise<string> {
+  const saved: string[] = [];
+  const placeholderText = input.replace(UUID_GLOBAL_RE, (m) => {
+    const idx = saved.length;
+    saved.push(m);
+    return `__ROCK_UUID_${idx}__`;
+  });
+  const scrubbed = (await runDlpScrub(placeholderText, { requirePresidio })).text;
+  return scrubbed.replace(/__ROCK_UUID_(\d+)__/g, (_m, i) => saved[Number(i)] ?? _m);
+}
+
+async function scrubOutboundPayload(payload: Record<string, unknown>, requirePresidio: boolean): Promise<Record<string, unknown>> {
+  const out: Record<string, unknown> = { ...payload };
+  if (Array.isArray(payload.messages)) {
+    out.messages = await Promise.all(payload.messages.map(async (m: any) => {
+      if (!m || typeof m !== 'object') return m;
+      if (m.role === 'user' && typeof m.content === 'string') {
+        return { ...m, content: await scrubUserTextPreservingUuids(m.content, requirePresidio) };
+      }
+      if (m.role === 'tool' && typeof m.content === 'string') {
+        return { ...m, content: await scrubToolOutputContent(m.content, requirePresidio) };
+      }
+      return m;
+    }));
+  }
+  if (Array.isArray(payload.input)) {
+    out.input = await Promise.all(payload.input.map(async (item: any) => {
+      if (!item || typeof item !== 'object') return item;
+      if (item.role === 'user' && typeof item.content === 'string') {
+        return { ...item, content: await scrubUserTextPreservingUuids(item.content, requirePresidio) };
+      }
+      if (item.type === 'function_call_output' && typeof item.output === 'string') {
+        return { ...item, output: await scrubToolOutputContent(item.output, requirePresidio) };
+      }
+      return item;
+    }));
+  }
+  return out;
+}
+
 async function dispatchModelRequest(params: {
   db: Db;
   ctx: Ctx;
@@ -362,6 +460,12 @@ async function dispatchModelRequest(params: {
   dispatchState: DispatchState;
   signal?: AbortSignal;
 }): Promise<Record<string, any>> {
+  const estimatedPromptTokens = Math.max(1, Math.ceil(JSON.stringify(params.payload).length / 4));
+  const preflight = await enforceGovernedAiPreflight(params.db, params.ctx, {
+    purpose: 'qa_assistant',
+    targetUrl: params.targetUrl,
+    estimatedTokens: estimatedPromptTokens,
+  });
   const destination = buildAiDestination(params.runtime, params.targetUrl, params.apiStyle);
   await recordPreDisclosureAudit(params.db, params.ctx, {
     action: 'ai_assistant.outbound_dispatch',
@@ -371,14 +475,29 @@ async function dispatchModelRequest(params: {
     target: params.target,
     purpose: params.purpose,
     destination,
-    extra: { phase: 'pre_send', requestId: params.requestId, callIndex: params.callIndex },
+    extra: { phase: 'pre_send', requestId: params.requestId, callIndex: params.callIndex, routeKey: preflight.routeKey },
     failureMessage: AUDIT_WRITE_FAILED_MESSAGES.aiAssistant,
     logContext: 'ai_assistant.pre_send_audit',
   });
   params.dispatchState.auditCommittedCount += 1;
+  const scrubbedPayload = await scrubOutboundPayload(params.payload, preflight.requirePresidio);
   if (params.signal?.aborted) throw clientAborted();
   params.dispatchState.dispatchAttemptCount += 1;
-  return gatewayRequest(params.runtime, params.targetUrl, params.payload, params.opencodeSession, params.timeoutMs, params.signal);
+  const data = await gatewayRequest(params.runtime, params.targetUrl, scrubbedPayload, params.opencodeSession, params.timeoutMs, params.signal);
+  const u = data.usage && typeof data.usage === 'object' ? data.usage : {};
+  const promptTokens = num(u.input_tokens ?? u.prompt_tokens) || estimatedPromptTokens;
+  const completionTokens = num(u.output_tokens ?? u.completion_tokens);
+  await recordGovernedAiUsage(params.db, params.ctx, {
+    purpose: 'qa_assistant',
+    routeKey: preflight.routeKey,
+    model: typeof data.model === 'string' && data.model.trim() ? data.model.trim() : params.runtime.model,
+    promptTokens,
+    completionTokens,
+    enforceQuota: preflight.policyEnforced,
+  }).catch((e) => {
+    logServerError(newErrorId(), 'ai_assistant.usage_ledger', e);
+  });
+  return data;
 }
 
 const num = (v: unknown): number => { const n = typeof v === 'number' ? v : Number(v); return Number.isFinite(n) && n >= 0 ? n : 0; };

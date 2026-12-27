@@ -1,6 +1,6 @@
 import type { Context, Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
-import { type Ctx, HttpError, dealForUpdate } from '../access.ts';
+import { type Ctx, HttpError, dealForUpdate, dealReadablePredicate, dealWritablePredicate, ownerVisiblePredicate } from '../access.ts';
 import { emitEvent, readWithDeniedAudit, recordAudit, writeWithDeniedAudit } from '../audit.ts';
 import { assertAllowed, validatePatch } from '../authz.ts';
 import type { AppEnv } from '../env.ts';
@@ -49,19 +49,25 @@ const DOC_FROM = `rock.note_document n
   join rock.app_user cu on cu.id = n.created_by and cu.tenant_id = n.tenant_id
   join rock.app_user uu on uu.id = n.updated_by and uu.tenant_id = n.tenant_id`;
 
-// Layer 2 row visibility: deal documents follow the deal owner's team visibility and
-// non-archived deal; account documents follow the account owner's team visibility.
+// Layer 2 row visibility: deal documents follow deal sharing predicates (read vs write);
+// account documents follow the account owner's team visibility.
 const DEAL_VISIBLE = `exists (
   select 1 from rock.deal d
   where d.id = n.deal_id and d.tenant_id = n.tenant_id and d.archived_at is null
-    and d.owner_id in (select user_id from rock.visible_users($1, $2))
+    and ${dealReadablePredicate('d', '$1', '$2')}
+)`;
+const DEAL_WRITABLE = `exists (
+  select 1 from rock.deal d
+  where d.id = n.deal_id and d.tenant_id = n.tenant_id and d.archived_at is null
+    and ${dealWritablePredicate('d', '$1', '$2')}
 )`;
 const ACCOUNT_VISIBLE = `exists (
   select 1 from rock.account a
   where a.id = n.account_id and a.tenant_id = n.tenant_id and a.archived_at is null
-    and a.owner_id in (select user_id from rock.visible_users($1, $2))
+    and ${ownerVisiblePredicate('a.owner_id', '$1', '$2')}
 )`;
 const DOC_VISIBLE = `(${DEAL_VISIBLE} or ${ACCOUNT_VISIBLE})`;
+const DOC_WRITABLE = `(${DEAL_WRITABLE} or ${ACCOUNT_VISIBLE})`;
 
 function toDto(row: Record<string, any>): NoteDocumentDto {
   return {
@@ -111,7 +117,7 @@ async function assertVisibleDeal(q: Q, ctx: Ctx, id: string): Promise<void> {
   const r = await q(
     `select 1 from rock.deal d
       where d.id = $3 and d.tenant_id = $1 and d.archived_at is null
-        and d.owner_id in (select user_id from rock.visible_users($1, $2))`,
+        and ${dealReadablePredicate('d', '$1', '$2')}`,
     [ctx.tenantId, ctx.userId, id],
   );
   if (!r.rowCount) throw new HttpError(404, '商談が見つかりません。');
@@ -121,7 +127,7 @@ async function assertVisibleAccount(q: Q, ctx: Ctx, id: string, lock = false): P
   const r = await q(
     `select 1 from rock.account a
       where a.id = $3 and a.tenant_id = $1 and a.archived_at is null
-        and a.owner_id in (select user_id from rock.visible_users($1, $2))${lock ? ' for share' : ''}`,
+        and ${ownerVisiblePredicate('a.owner_id', '$1', '$2')}${lock ? ' for share' : ''}`,
     [ctx.tenantId, ctx.userId, id],
   );
   if (!r.rowCount) throw new HttpError(404, '取引先が見つかりません。');
@@ -133,11 +139,11 @@ async function documentDto(q: Q, ctx: Ctx, id: string): Promise<NoteDocumentDto>
   return toDto(r.rows[0]);
 }
 
-/** Locks one visible, non-archived document for an update or archive. Invisible and missing look the same. */
+/** Locks one writable, non-archived document for an update or archive. Invisible and missing look the same. */
 async function visibleDocumentForUpdate(q: Q, ctx: Ctx, id: string): Promise<NoteDocumentRow> {
   const r = await q(
     `select n.* from rock.note_document n
-      where n.id = $3 and n.tenant_id = $1 and n.archived_at is null and ${DOC_VISIBLE}
+      where n.id = $3 and n.tenant_id = $1 and n.archived_at is null and ${DOC_WRITABLE}
       for update`,
     [ctx.tenantId, ctx.userId, id],
   );

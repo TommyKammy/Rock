@@ -5,10 +5,12 @@ import { TENANT, USER } from '@rock/db/seed';
 import { setup } from '@rock/db/setup';
 import { createApp } from '../src/app.ts';
 import { setSyncProviderForTest } from '../src/modules/external-sync.ts';
+import { enableSyntheticTestPolicy } from './helpers/data-policy-env.ts';
 
 const DB = 'rock_mvp_test_external_sync';
 process.env.ROCK_DB = DB;
 process.env.ROCK_SYNC_ENCRYPTION_KEY = 'test-sync-encryption-key-32-chars!!';
+enableSyntheticTestPolicy();
 
 let db: ReturnType<typeof openDb>;
 let app: ReturnType<typeof createApp>;

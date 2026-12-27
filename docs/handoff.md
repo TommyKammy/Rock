@@ -26,6 +26,7 @@
    - AIアシスタント／ゲートウェイ／外部送信: [docs/oss-integration.md](oss-integration.md) 第27〜32章、[docs/operations.md](operations.md) 第2章、Vault `ADR-0006_External_LLM_Data_Transmission.md`
    - 保存済み提案・人間確定（P0-3）: [docs/proposal-stage1.md](proposal-stage1.md)、Vault `ADR-0007_Saved_Proposals_and_Human_Confirmation.md`・`ADR-0007_PO判断事項.md`
    - 認証・権限: [docs/access-control.md](access-control.md)、[docs/identity.md](identity.md)
+   - データ正本・全テーブル分類: [docs/data-ownership.md](data-ownership.md)
    - 運用・バックアップ・環境変数: [docs/operations.md](operations.md)
    - 評価・試作: [docs/f1-evaluation.md](f1-evaluation.md)、[docs/first-sprint-prototypes.md](first-sprint-prototypes.md)
 5. Vaultの `00_START_HERE.md`（索引・未解決事項・秘密情報の扱い）と `01_実装履歴.md`

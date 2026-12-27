@@ -1,0 +1,168 @@
+# データ正本・所有権カタログ
+
+Rock が扱う業務データ・ID連携データ・派生データおよび全 DB テーブルの「正本（System of Record）」「受け取り元」「再生成可否」を一覧にした公開文書です。
+
+- **検証ベースライン**：commit `011b98e` / DB 移行 `022_ai_external_ai_toggle.sql`（2026-12-27 時点）
+- **スキーマ規模**：`rock` スキーマ全 **43 テーブル**（テナント RLS 有効 **38** / 対象外 **5**）
+- **前提**：Rock は合成データ限定の実験開発アプリです。この文書はデータ所有権と設計境界の整理であり、実顧客データの投入承認や本番適合を意味しません。
+
+---
+
+## 1. 業務データ種別ごとの正本一覧
+
+画面・API・CSV 取込・内部処理で作成／更新される主な業務データの一覧です。業務データの正本はすべて Rock の PostgreSQL（`rock` スキーマ）に置かれます。
+
+| 業務データ | 正本テーブル | 正本を持つアプリ / 責務 | 更新・認可の確定点 | 主な派生・公開契約 |
+|---|---|---|---|---|
+| 取引先（Account） | `rock.account` | Rock（PostgreSQL） | Use Case 内二層認可（AccessKit＋可視性）＋業務トランザクション commit | HTTP API、CSV 入出力、横断検索、MCP `list_accounts`、AI ツール |
+| 担当者（Contact） | `rock.contact` | Rock（PostgreSQL） | 同上（所有者・上長スコープ） | HTTP API、CSV 入出力、横断検索、重複統合、保持/匿名化 |
+| リード（Lead） | `rock.lead` | Rock（PostgreSQL） | 同上（1Tx 変換で取引先・担当者・商談を作成） | HTTP API、CSV 入出力、横断検索、重複統合 |
+| 商談（Deal） | `rock.deal` | Rock（PostgreSQL） | 同上（版 CAS・二層認可・`deal_event` / `outbox_event` / `audit_event` 同一Tx） | HTTP API、CSV 入出力、横断検索、予測、レポート、MCP、AI ツール |
+| 活動・変更履歴（Deal Event） | `rock.deal_event` | Rock（PostgreSQL） | 商談操作・活動投稿・タスク完了・文書作成・見積確定と同一Tx | 商談詳細履歴、TimelineKit 活動フィード、週次レビュー、レポート |
+| 商品（Product） | `rock.product` | Rock（PostgreSQL） | 管理者権限（AccessKit `Product`）＋業務Tx commit | HTTP API、見積明細作成時のスナップショット元 |
+| 営業目標（Quota） | `rock.quota` | Rock（PostgreSQL） | 上長・管理者権限（可視チーム内・金額閲覧権限）＋業務Tx commit | 月別目標・着地見込み（`GET /api/quotas`） |
+| ToDo／タスク（Task） | `rock.task` | Rock（PostgreSQL） | 可視性・担当者割当検証＋業務Tx commit（完了時は `deal_event` 追加） | HTTP API、AI ツール `list_tasks`、期限通知（outbox） |
+| 見積・明細（Quote） | `rock.quote`, `rock.quote_line` | Rock（PostgreSQL） | サーバー側再計算・定価スナップショット・版 CAS＋業務Tx commit | HTTP API、CSV 出力 |
+| 値引き承認（Quote Approval） | `rock.quote_approval` | Rock（PostgreSQL） | 承認申請・判断・内容ハッシュ・版・ポリシー版検証＋業務Tx commit（詳細は第2章） | HTTP API、Draflow への進行通知 |
+| メモ・議事録文書（Note Document） | `rock.note_document` | Rock（PostgreSQL）。本文 JSON 形式は Nobita 仕様 | 文書 ID・版・権限は Rock が管理し、商談/取引先可視性＋版 CAS で更新 | HTTP API、Nobita エディタ表示、F2 本文取得（試作） |
+| 予測スナップショット | `rock.forecast_snapshot`, `rock.forecast_snapshot_row` | Rock（PostgreSQL） | 撮影者の可視範囲を時点値として保存（再生成不可） | 予測比較・ブリッジ（閲覧時に現在の可視性・金額権限を再適用） |
+| 保存済み変更提案・適用記録 | `rock.ai_change_proposal`, `rock.ai_proposal_apply`, `rock.ai_proposal_incident_ref` | Rock（PostgreSQL） | 決定的ルールv3生成／人間修正版／原子的適用（冪等キー・CAS・監査同一Tx）。事故台帳は追記専用 | HTTP API、提案カード UI、調査・突合・パージ CLI |
+| 監査ログ（Audit Event） | `rock.audit_event` | Rock（PostgreSQL） | 追記専用（`rock_app` の UPDATE/DELETE/TRUNCATE 権限剥奪＋トリガーで全ロール拒否） | 管理者向け監査ログ API・調査/突合 CLI |
+
+---
+
+## 2. 値引き承認における Rock と Draflow の役割分担
+
+| 観点 | Rock（`rock.quote_approval` / `rock.quote`） | Draflow（プロセス内 `NodeHost` / 既定台帳 `.local/draflow/ledger.sqlite`） |
+|---|---|---|
+| 正本か | **はい（常に正本）** | いいえ（待ち合わせ・再開の進行役） |
+| 保持するもの | 承認申請・承認/却下判断・判断者・判断時刻・対象版（`content_revision`）・内容ハッシュ（`content_hash`）・ポリシー版（`policy_version`） | 承認ワークフロー実行状態、ノード遷移履歴、承認待機バインディング |
+| 見積確定の権限 | Rock が内容ハッシュ・版・ポリシー版・合計金額を再検証して確定 | なし |
+| 食い違ったとき | **Rock の `quote_approval` と見積再計算結果を正とする** | Rock 側の確定済み状態から再配送・照合する（`ROCK_APPROVAL_ENGINE=host` では Draflow 非使用） |
+
+- 承認判断は Rock の DB に確定した後に Draflow へ配送します（決定的な `eventId` による二重実行防止あり）。
+- **既知の制約（関連：Issue #7）**：現時点では Draflow への承認結果配送・キャンセル呼び出しの失敗状態は DB に永続化されていません。Rock の見積確定には影響しませんが、配送状態の DB 記録と再送管理は Issue #7 で追跡しています。
+
+---
+
+## 3. IdP / SCIM から受け取るデータと Rock で変更可能な項目
+
+Rock は **Better Auth を使用していません**。認証セッションは Rock の PostgreSQL（`rock.user_session`、トークンの SHA-256 ハッシュのみ保存）で管理し、`ROCK_AUTH_MODE=sso` では OIDC / SAML ログインと SCIM 2.0 Users / Groups を受け付けます。
+
+| テーブル / 区分 | 受け取り元（SSO / SCIM モード） | Rock 側で変更・管理する項目 | 備考 |
+|---|---|---|---|
+| `rock.user_identity` | IdP（OIDC / SAML の `issuer`, `subject`） | 初回リンク時の `user_id` / `tenant_id` 紐付け、`last_login_at` | `issuer` + `subject` が一意 |
+| `rock.app_user` | IdP / SCIM（`external_id`, `name`, `email`, `title`, `active`） | `role_id`、`sort`、`scim_role_override`（手動上書きフラグ） | `dev` 認証・非 SCIM 環境では Rock 画面/API で管理。管理者の降格や手動上書きロールの自動上書きは SCIM では行わない |
+| `rock.scim_group` | IdP / SCIM（`external_id`, `display_name`） | `role_id`（非管理者の `sales_role` への紐付け） | 同名一致によるオプトイン同期 |
+| `rock.scim_group_member` | IdP / SCIM（グループ所属メンバー） | Rock 画面からの直接編集はなし | 同期有効時は所属変化で `app_user.role_id` を再計算 |
+| `rock.sales_role` | Rock（正本・階層定義） | 名前・親子階層（`parent_id`）・`is_admin`・`sort` | 可視範囲 `visible_users` とロール判定の根拠 |
+| `rock.scim_settings` | Rock（テナント設定） | `role_sync_enabled`（既定 OFF） | 管理者が明示的に有効化 |
+| `rock.user_session` | Rock（ログイン成功時に発行） | `revoked_at`（ログアウト・ロール変更・無効化時） | 生トークンは保存せず SHA-256 ハッシュのみ |
+
+---
+
+## 4. 作り直せる派生データ vs. 過去の値を持つため作り直せないデータ
+
+| 区分 | 対象 | 理由・扱い |
+|---|---|---|
+| **作り直せるもの**（派生・都度計算・キャッシュ） | ダッシュボード集計、ライブ予測（`GET /api/forecast`）、定型レポート・週次レビュー（`GET /api/reports`, `/review`, `/priority-review`）、横断検索（`GET /api/search`）、活動フィード表示（TimelineKit 表示 DTO） | 専用テーブルは持たず、正本テーブルから閲覧時点の可視性・項目権限を適用して都度計算・合成する |
+| **作り直せるもの**（テーブル内キャッシュ列） | `rock.ai_provider_connection.models_cache` | プロバイダーのモデル一覧 API から再取得可能 |
+| **作り直せないもの**（時点値・証跡・スナップショット） | `rock.forecast_snapshot` / `rock.forecast_snapshot_row` | 撮影時点の商談金額・確度・担当者を保持するため、後から再計算しても同値にならない |
+| **作り直せないもの**（スナップショット価格・ハッシュ） | `rock.quote_line`（定価スナップショット・計算結果）、`rock.quote_approval`（申請時の `content_hash` / `content_revision` / `policy_version`） | 当時の価格表や承認ポリシーに依存するため再生成不可 |
+| **作り直せないもの**（追記専用証跡・墓標） | `rock.audit_event`、`rock.ai_change_proposal`（生成時 `base_values`・終端墓標）、`rock.ai_proposal_apply`、`rock.ai_proposal_incident_ref` | 過去の操作事実・適用根拠・事故番号の使用履歴であり、変更・再生成不可 |
+
+---
+
+## 5. 全 DB テーブル分類（全 43 テーブル）
+
+分類は Issue #13 の 4 区分（**正本** / **ほかから受け取った写し** / **作り直せるもの** / **それ以外**）に従います。  
+**作り直せるもの**に該当する独立テーブルは現時点で **0 表**です（都度計算および `models_cache` 列は第4章を参照）。
+
+### 5.1 正本（18 テーブル）
+
+| テーブル | RLS | 用途 |
+|---|---|---|
+| `rock.account` | 有効 | 取引先 |
+| `rock.contact` | 有効 | 担当者（連絡先） |
+| `rock.lead` | 有効 | リード（見込み客） |
+| `rock.deal` | 有効 | 商談 |
+| `rock.deal_event` | 有効 | 商談の活動・変更履歴 |
+| `rock.task` | 有効 | ToDo／活動タスク |
+| `rock.product` | 有効 | 商品カタログ |
+| `rock.quote` | 有効 | 見積ヘッダー |
+| `rock.quote_line` | 有効 | 見積明細（定価スナップショット含む） |
+| `rock.quote_approval` | 有効 | 値引き承認（承認の正本） |
+| `rock.note_document` | 有効 | 議事録・メモ文書（Nobita JSON） |
+| `rock.quota` | 有効 | 営業目標（月別・担当者別） |
+| `rock.forecast_snapshot` | 有効 | 予測スナップショット（ヘッダー・再生成不可） |
+| `rock.forecast_snapshot_row` | 有効 | 予測スナップショット（商談行・再生成不可） |
+| `rock.audit_event` | 有効 | 監査ログ（追記専用） |
+| `rock.ai_change_proposal` | 有効 | 保存済み変更提案・墓標（ADR-0007） |
+| `rock.ai_proposal_apply` | 有効 | 提案の原子的適用記録・冪等結果 |
+| `rock.ai_proposal_incident_ref` | 有効 | 提案機能の事故停止参照台帳（追記専用） |
+
+### 5.2 ほかから受け取った写し（4 テーブル）
+
+| テーブル | RLS | 受け取り元 / 備考 |
+|---|---|---|
+| `rock.app_user` | **対象外**（ログイン解決ディレクトリ） | SSO/SCIM 時は IdP 由来属性の写し＋Rock 側ロール/上書き管理のハイブリッド。非 SCIM/`dev` 時は Rock が正本 |
+| `rock.user_identity` | 有効 | IdP（OIDC/SAML）の `(issuer, subject)` 識別子と Rock 利用者の紐付け |
+| `rock.scim_group` | 有効 | IdP/SCIM グループの写し＋Rock `role_id` 紐付け |
+| `rock.scim_group_member` | 有効 | IdP/SCIM グループ所属関係の写し |
+
+### 5.3 作り直せるもの（0 テーブル）
+
+独立したマテリアライズドビュー・集計キャッシュ表・専用検索索引表は存在しません（第4章参照）。
+
+### 5.4 それ以外（送信予定・設定・セッション・制御・移行履歴など：21 テーブル）
+
+| テーブル | RLS | 区分・用途 |
+|---|---|---|
+| `rock.tenant` | **対象外**（ディレクトリ） | テナント定義 |
+| `rock.sales_role` | **対象外**（ログイン解決ディレクトリ） | 営業ロール階層・管理者フラグ定義 |
+| `rock.user_session` | 有効 | 認証セッション（トークンハッシュのみ） |
+| `rock.auth_transaction` | 有効 | OIDC/SAML ログイン中の一時状態（PKCE/state/nonce） |
+| `rock.saml_replay` | 有効 | SAML アサーション ID のリプレイ防止記録 |
+| `rock.api_token` | 有効 | MCP 読み取り専用 API トークン（ハッシュのみ） |
+| `rock.outbox_event` | 有効 | トランザクション送信予定キュー（通知・Webhook） |
+| `rock.notification` | 有効 | アプリ内通知（宛先利用者向け） |
+| `rock.webhook_endpoint` | 有効 | テナント別 Webhook 送信先設定 |
+| `rock.webhook_delivery` | 有効 | Webhook 配送予定・試行結果・再試行履歴 |
+| `rock.custom_field_def` | 有効 | カスタム項目定義 |
+| `rock.sales_process` | 有効 | ステージ確率・停滞日数設定 |
+| `rock.retention_policy` | 有効 | データ保持・匿名化ポリシー設定 |
+| `rock.scim_settings` | 有効 | SCIM グループ→ロール同期設定（既定 OFF） |
+| `rock.dashboard_layout` | 有効 | 利用者別ダッシュボードレイアウト設定 |
+| `rock.ai_gateway_settings` | 有効 | LiteLLM 接続設定（暗号化キー・予算） |
+| `rock.ai_provider_connection` | 有効 | AI プロバイダー接続設定（暗号化キー＋再取得可能な `models_cache` 列） |
+| `rock.ai_assistant_config` | 有効 | テナント別 AI アシスタント設定（モデル・Effort・有効化） |
+| `rock.ai_environment_control` | **対象外**（環境全体 1 行） | 環境単位の外部 AI/MCP 緊急停止・外部 AI 送信スイッチ（ADR-0006） |
+| `rock.ai_proposal_control` | 有効 | テナント別の提案機能有効/停止制御（ADR-0007） |
+| `rock.schema_migration` | **対象外**（移行管理・所有者専用） | DB 移行の適用履歴・SHA-256 チェックサム |
+
+---
+
+## 6. 未実装（計画）のデータ・外部ストア
+
+以下は設計・計画段階であり、現行リポジトリには実装されていません。
+
+- **計画**：添付ファイル本体ストア（S3 互換ストレージ等）とメタデータ管理
+- **計画**：外部監査ログ保管・検索（Retraced 等）への配送
+- **計画**：専用の全文検索索引・RAG／埋め込みベクトルストア
+- **計画**：外部カレンダー・メール連携データの取り込み
+- **計画**：見積 PDF 生成・採用見積フラグ管理
+- **計画（Issue #7）**：Draflow 承認結果の配送状態・再送キューの DB 永続化
+
+---
+
+## 7. スキーマ変更時の更新手順
+
+`packages/db/migrations/NNN_*.sql` でテーブルを追加・変更・廃止する場合は、同じ PR で以下を実施します。
+
+1. テナント境界テーブルには `tenant_isolation` RLS ポリシーを設定し、`packages/db/test/rls.test.ts` で検証する（ディレクトリ表・環境全体表・移行管理表として対象外にする場合は理由を明記）。
+2. この文書（`docs/data-ownership.md`）を更新する。
+   - 業務データなら第1章に追加。
+   - IdP/SCIM 連携項目が変わるなら第3章を更新。
+   - 派生・キャッシュや再生成不可データが変わるなら第4章を更新。
+   - 第5章の該当区分にテーブル・RLS 有無・用途を追加し、冒頭の総テーブル数・RLS 件数・検証ベースライン（最新移行ファイル）を更新。
+3. `README.md`・`docs/operations.md` のテーブル数や正本の記述に矛盾がないことを確認する。

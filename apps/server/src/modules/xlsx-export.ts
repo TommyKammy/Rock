@@ -43,9 +43,9 @@ function jstDateStamp(): string {
 
 type ColumnSpec = { key: string; header: string; width: number };
 
-function assertWithinRowLimit(count: number): void {
-  if (count > MAX_EXPORT_ROWS) {
-    throw new HttpError(422, `出力件数が上限（${MAX_EXPORT_ROWS.toLocaleString('en-US')}件）を超えています。絞り込んでから出力してください。`, 'EXPORT_TOO_LARGE');
+function assertWithinRowLimit(count: number, paged: boolean): void {
+  if (!paged && count > MAX_EXPORT_ROWS) {
+    throw new HttpError(422, `出力件数が上限（${MAX_EXPORT_ROWS.toLocaleString('en-US')}件）を超えています。page=1&pageSize=10000 のように分割出力してください。`, 'EXPORT_TOO_LARGE');
   }
 }
 
@@ -54,6 +54,15 @@ export function mountXlsxExport(app: Hono<AppEnv>, db: Db): void {
     const ctx = c.var.ctx;
     const entity = oneOf(c.req.query('entity'), ENTITIES, '出力対象') as ExportEntity;
     const meta = ENTITY_META[entity];
+    const rawPage = c.req.query('page');
+    const rawPageSize = c.req.query('pageSize');
+    const paged = rawPage !== undefined || rawPageSize !== undefined;
+    const pageNum = rawPage === undefined ? 1 : Number(rawPage);
+    const pageSizeNum = rawPageSize === undefined ? MAX_EXPORT_ROWS : Number(rawPageSize);
+    const page = Number.isInteger(pageNum) && pageNum >= 1 ? Math.min(pageNum, 1000) : 1;
+    const pageSize = Number.isInteger(pageSizeNum) && pageSizeNum >= 1 ? Math.min(pageSizeNum, MAX_EXPORT_ROWS) : MAX_EXPORT_ROWS;
+    const limitVal = paged ? pageSize : MAX_EXPORT_ROWS + 1;
+    const offsetVal = paged ? (page - 1) * pageSize : 0;
 
     try {
       assertAllowed(ctx, meta.access, 'export');
@@ -79,10 +88,10 @@ export function mountXlsxExport(app: Hono<AppEnv>, db: Db): void {
           `with ${VISIBLE_DEALS}
            select id, name, account_name, owner_name, stage, amount, close_date, next_step,
                   lost_reason, management_note, primary_contact_id, owner_id, account_id, custom, version, tenant_id
-             from v order by close_date asc, id asc limit $3`,
-          [ctx.tenantId, ctx.userId, MAX_EXPORT_ROWS + 1],
+             from v order by close_date asc, id asc limit $3 offset $4`,
+          [ctx.tenantId, ctx.userId, limitVal, offsetVal],
         )).rows;
-        assertWithinRowLimit(rawRows.length);
+        assertWithinRowLimit(rawRows.length, paged);
         const projected = rawRows.map((r) => {
           const dto = projectRow(ctx, 'Deal', { id: r.id, version: r.version, tenant_id: r.tenant_id ?? ctx.tenantId }, dealAccessValues(r));
           if (!dto) return null;
@@ -119,10 +128,10 @@ export function mountXlsxExport(app: Hono<AppEnv>, db: Db): void {
         const rawRows = (await q(
           `select a.id, a.name, a.industry, a.website, a.phone, a.address, a.description, a.owner_id, u.name as owner_name, a.custom, a.version, a.tenant_id
              from rock.account a join rock.app_user u on u.id = a.owner_id and u.tenant_id = a.tenant_id
-            where a.tenant_id = $1 and a.archived_at is null order by a.name asc, a.id asc limit $2`,
-          [ctx.tenantId, MAX_EXPORT_ROWS + 1],
+            where a.tenant_id = $1 and a.archived_at is null order by a.name asc, a.id asc limit $2 offset $3`,
+          [ctx.tenantId, limitVal, offsetVal],
         )).rows;
-        assertWithinRowLimit(rawRows.length);
+        assertWithinRowLimit(rawRows.length, paged);
         const projected = rawRows.map((r) => {
           const dto = projectRow(ctx, 'Account', { id: r.id, version: r.version, tenant_id: r.tenant_id ?? ctx.tenantId }, {
             id: String(r.id), name: String(r.name), industry: String(r.industry ?? ''), website: String(r.website ?? ''),
@@ -157,10 +166,10 @@ export function mountXlsxExport(app: Hono<AppEnv>, db: Db): void {
              join rock.account a on a.id = c.account_id and a.tenant_id = c.tenant_id
              join rock.app_user u on u.id = c.owner_id and u.tenant_id = c.tenant_id
             where c.tenant_id = $1 and c.archived_at is null and c.owner_id in (select user_id from rock.visible_users($1, $2))
-            order by a.name asc, c.name asc, c.id asc limit $3`,
-          [ctx.tenantId, ctx.userId, MAX_EXPORT_ROWS + 1],
+            order by a.name asc, c.name asc, c.id asc limit $3 offset $4`,
+          [ctx.tenantId, ctx.userId, limitVal, offsetVal],
         )).rows;
-        assertWithinRowLimit(rawRows.length);
+        assertWithinRowLimit(rawRows.length, paged);
         const projected = rawRows.map((r) => {
           const dto = projectRow(ctx, 'Contact', { id: r.id, version: r.version, tenant_id: r.tenant_id ?? ctx.tenantId }, {
             id: String(r.id), account_id: String(r.account_id), name: String(r.name),
@@ -199,10 +208,10 @@ export function mountXlsxExport(app: Hono<AppEnv>, db: Db): void {
                   l.source, l.status, l.estimated_amount, l.notes, u.name as owner_name, l.custom
              from rock.lead l join rock.app_user u on u.id = l.owner_id and u.tenant_id = l.tenant_id
             where l.tenant_id = $1 and l.archived_at is null and l.owner_id in (select user_id from rock.visible_users($1, $2))
-            order by l.touched_at desc, l.id asc limit $3`,
-          [ctx.tenantId, ctx.userId, MAX_EXPORT_ROWS + 1],
+            order by l.touched_at desc, l.id asc limit $3 offset $4`,
+          [ctx.tenantId, ctx.userId, limitVal, offsetVal],
         )).rows;
-        assertWithinRowLimit(rawRows.length);
+        assertWithinRowLimit(rawRows.length, paged);
         const projected = rawRows.map((r) => {
           const dto = projectRow(ctx, 'Lead', { id: r.id, version: r.version, tenant_id: r.tenant_id ?? ctx.tenantId }, {
             id: String(r.id), company_name: String(r.company_name), contact_name: String(r.contact_name ?? ''),
@@ -245,10 +254,10 @@ export function mountXlsxExport(app: Hono<AppEnv>, db: Db): void {
                 q.is_adopted, q.requires_approval, q.content_revision, q.created_by
            from rock.quote q join v on v.id = q.deal_id
           where q.tenant_id = $1 and q.archived_at is null
-          order by q.created_at desc, q.id desc limit $3`,
-        [ctx.tenantId, ctx.userId, MAX_EXPORT_ROWS + 1],
+          order by q.created_at desc, q.id desc limit $3 offset $4`,
+        [ctx.tenantId, ctx.userId, limitVal, offsetVal],
       )).rows;
-      assertWithinRowLimit(rawRows.length);
+      assertWithinRowLimit(rawRows.length, paged);
       const projected = rawRows.map((r) => {
         const dto = projectRow(ctx, 'Quote', { id: r.id, version: r.version, tenant_id: r.tenant_id ?? ctx.tenantId }, {
           id: String(r.id), deal_id: String(r.deal_id), quote_number: String(r.quote_number),
@@ -312,6 +321,7 @@ export function mountXlsxExport(app: Hono<AppEnv>, db: Db): void {
     summary.getRow(1).font = { bold: true };
     summary.addRow({ k: '出力対象', v: meta.label });
     summary.addRow({ k: '件数', v: rows.length });
+    if (paged) summary.addRow({ k: 'ページ', v: `${page} (pageSize=${pageSize})` });
     summary.addRow({ k: '出力日時 (JST)', v: new Date().toLocaleString('ja-JP', { timeZone: 'Asia/Tokyo' }) });
 
     const buffer = await wb.xlsx.writeBuffer();

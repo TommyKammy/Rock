@@ -65,6 +65,13 @@ test('server-side pagination, sorting, custom-field filtering, and oracle preven
   assert.equal(filtered.body.total, 1);
   assert.equal(filtered.body.items[0].id, target.id);
 
+  // Invalid calendar date rejected cleanly with 422 (not DB error).
+  const badDate = await api(USER.east, 'POST', '/views/query', {
+    objectType: 'deal',
+    filter: { combinator: 'and', rules: [{ field: 'close_date', operator: '=', value: '2027-02-31' }] },
+  });
+  assert.equal(badDate.status, 422);
+
   // Unknown field & invalid operator rejected with 422.
   const badField = await api(USER.east, 'POST', '/views/query', {
     objectType: 'deal',
@@ -148,6 +155,16 @@ test('bulk deal edit enforces visibility, lost reason, archives cleanly, and aud
   });
   assert.equal(badLost.body.updated.length, 0);
   assert.equal(badLost.body.failed.length, 1);
+
+  // Bulk update rejects stale version when caller supplies versions map.
+  const stale = await api(USER.aoki, 'POST', '/deals/bulk', {
+    ids: [aokiDeals[0].id],
+    versions: { [aokiDeals[0].id]: 99999 },
+    action: 'update',
+    patch: { nextStep: 'Should conflict' },
+  });
+  assert.equal(stale.body.updated.length, 0);
+  assert.equal(stale.body.failed[0].code, 'STALE_DEAL_VERSION');
 
   // Bulk archive removes deal from visible list and writes audit.
   const arch = await api(USER.aoki, 'POST', '/deals/bulk', {

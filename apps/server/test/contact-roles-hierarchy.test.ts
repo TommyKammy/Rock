@@ -62,6 +62,13 @@ test('deal contact roles CRUD enforces deal & contact visibility and primary uni
   assert.equal(list.find((x) => x.contactId === c1.id)?.isPrimary, false);
   assert.equal(list.find((x) => x.contactId === c2.id)?.isPrimary, true);
 
+  // Deal event body must NOT persist contact PII names (timeline visibility parity).
+  const roleEvents = (await db.read((q) => q(
+    "select body from rock.deal_event where deal_id = $1 and kind = 'contact'",
+    [deal.id],
+  ))).rows.map((r) => String(r.body));
+  assert.ok(roleEvents.every((b) => !b.includes('決裁者A') && !b.includes('推進者B')), `event leaked contact name: ${roleEvents.join(', ')}`);
+
   // Invisible contact rejected with 404; invisible deal rejected with 404.
   if (westContacts[0]) {
     assert.equal((await api(USER.aoki, 'POST', `/deals/${deal.id}/contacts`, {

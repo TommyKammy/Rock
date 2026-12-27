@@ -264,8 +264,12 @@ export function DealsTable({ owner, open, rev, me }: ViewProps) {
     if (action === 'update' && !Object.keys(patch).length) { setError('一括更新する項目を1つ以上入力してください。'); return; }
     setBulkBusy(true); setError(''); setNotice('');
     try {
+      const versions: Record<string, number> = {};
+      for (const row of rows) {
+        if (selectedIds[row.id]) versions[row.id] = row.version;
+      }
       const r = await api<{ updated: string[]; failed: { id: string; message: string }[] }>('POST', '/deals/bulk', {
-        ids: chosenIds, action, ...(action === 'update' ? { patch } : {}),
+        ids: chosenIds, versions, action, ...(action === 'update' ? { patch } : {}),
       });
       setSelectedIds({}); setBulkStage(''); setBulkCloseDate(''); setBulkNextStep(''); setBulkLostReason('');
       await loadPage();

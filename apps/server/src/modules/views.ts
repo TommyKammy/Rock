@@ -9,7 +9,7 @@ import { assertAllowed, check, projectRow, type AccessType } from '../authz.ts';
 import { readJson, requireId } from '../http.ts';
 import { logServerError, newErrorId } from '../error-response.ts';
 import { DEAL_COLS, readDealDto, updateDealInTx } from '../usecases.ts';
-import { isUuid, oneOf, only, text, uuid } from '../validation.ts';
+import { day, isUuid, oneOf, only, text, uuid } from '../validation.ts';
 import { customFieldDefs, type CustomFieldDef, type CustomObjectType } from './admin.ts';
 
 const OBJECT_TYPES = ['deal', 'lead', 'contact', 'account', 'task'] as const;
@@ -219,9 +219,7 @@ function coerceScalar(kind: FieldSpec['kind'], value: unknown): string | number 
     throw new HttpError(422, '真偽値の絞り込み値が正しくありません。', 'VALIDATION_ERROR');
   }
   if (kind === 'date') {
-    const s = String(value ?? '').trim();
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) throw new HttpError(422, '日付は YYYY-MM-DD 形式で指定してください。', 'VALIDATION_ERROR');
-    return s;
+    return day(value, '日付');
   }
   const s = String(value ?? '').trim();
   if (s.length > 200) throw new HttpError(422, '絞り込み値が長すぎます。', 'VALIDATION_ERROR');
@@ -612,10 +610,11 @@ export function mountViews(app: Hono<AppEnv>, db: Db): void {
   // Bulk deal edit (update or archive up to 100 deals with per-deal AccessKit + Layer-2 visibility + audit).
   app.post('/deals/bulk', async (c) => {
     const ctx = c.var.ctx;
-    const b = only(await readJson(c), ['ids', 'action', 'patch']);
+    const b = only(await readJson(c), ['ids', 'action', 'patch', 'versions']);
     if (!Array.isArray(b.ids) || b.ids.length === 0 || b.ids.length > 100) {
       throw new HttpError(422, '対象商談は1〜100件のUUIDで指定してください。', 'VALIDATION_ERROR');
     }
+    const versionsMap = isPlainObject(b.versions) ? b.versions as Record<string, unknown> : null;
     const action = oneOf(b.action, ['update', 'archive'] as const, '操作');
     const uniqueIds = [...new Set(b.ids.map((x) => {
       if (typeof x !== 'string' || !isUuid(x)) throw new HttpError(422, '商談IDが正しくありません。', 'VALIDATION_ERROR');
@@ -636,13 +635,17 @@ export function mountViews(app: Hono<AppEnv>, db: Db): void {
       try {
         await db.write(async (q) => {
           const cur = await dealForUpdate(q, ctx, id);
+          const expectedVersion = versionsMap && Object.prototype.hasOwnProperty.call(versionsMap, id) ? Number(versionsMap[id]) : cur.version;
+          if (expectedVersion !== cur.version) {
+            throw new HttpError(409, 'ほかの人が先に更新しました。最新の内容を読み直してください。', 'STALE_DEAL_VERSION');
+          }
           if (action === 'archive') {
             assertAllowed(ctx, 'Deal', 'archive', cur);
             await q('update rock.deal set archived_at = now(), updated_at = now(), version = version + 1 where id = $1 and tenant_id = $2', [id, ctx.tenantId]);
             await recordAudit(q, ctx, { action: 'deal.archive', objectType: 'deal', objectId: id });
             await emitEvent(q, ctx, { type: 'deal.archived', aggregateType: 'deal', aggregateId: id, payload: {} });
           } else {
-            await updateDealInTx(q, ctx, id, { version: cur.version, ...patchBody });
+            await updateDealInTx(q, ctx, id, { version: expectedVersion, ...patchBody });
           }
         });
         updated.push(id);

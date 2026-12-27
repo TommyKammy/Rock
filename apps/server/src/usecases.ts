@@ -2,7 +2,7 @@ import { type Ctx, HttpError, VISIBLE_DEALS, STALL_DAYS, assertAssignable, dealF
 import { emitEvent, readWithDeniedAudit, recordAudit, writeWithDeniedAudit } from './audit.ts';
 import { assertAllowed, capabilitiesFor, check, dealAccessValues, projectRow, validatePatch } from './authz.ts';
 import { customFieldDefs, normalizeCustomValues } from './modules/admin.ts';
-import { validateParentAccount } from './modules/relations.ts';
+import { lockAccountHierarchy, validateParentAccount } from './modules/relations.ts';
 import { amount, bad, day, oneOf, only, optionalDay, text, uuid } from './validation.ts';
 import type { Db, Q } from '@rock/db';
 
@@ -319,6 +319,8 @@ export const createAccount = (db: Db, ctx: Ctx, body: unknown) => writeWithDenie
 export const updateAccount = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'account.update', objectType: 'account', objectId: id, operation: 'update', existenceCheck: { table: 'account', id } }, async (q) => {
   const b = only(body, ['version', 'name', 'industry', 'website', 'phone', 'address', 'description', 'ownerId', 'parentAccountId', 'custom']);
   if (!UUID.test(id)) throw new HttpError(404, '取引先が見つかりません。');
+  // Acquire hierarchy advisory lock BEFORE row lock whenever parentAccountId is changing to keep lock order deadlock-free.
+  if (b.parentAccountId !== undefined) await lockAccountHierarchy(q, ctx.tenantId);
   const cur = (await q('select *, owner_id in (select user_id from rock.visible_users($1, $2)) as can_edit from rock.account where id = $3 and tenant_id = $1 and archived_at is null for update', P(ctx, id))).rows[0];
   if (!cur) throw new HttpError(404, '取引先が見つかりません。');
   if (!cur.can_edit) throw new HttpError(403, 'この取引先は、担当者とその上長だけが編集できます。');

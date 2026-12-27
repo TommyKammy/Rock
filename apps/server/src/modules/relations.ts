@@ -33,14 +33,18 @@ function contactRoleDto(r: Record<string, any>) {
 
 const MAX_HIERARCHY_DEPTH = 20;
 
-/** Validates parent_account_id belongs to same tenant, is active, within depth limit, and introduces no hierarchy cycle. */
+/** Acquires the tenant-scoped hierarchy advisory lock. Must be called BEFORE locking account rows to avoid deadlocks. */
+export async function lockAccountHierarchy(q: Q, tenantId: string): Promise<void> {
+  await q("select pg_advisory_xact_lock(hashtext('rock.account_hierarchy'), hashtext($1))", [tenantId]);
+}
+
+/** Validates parent_account_id belongs to same tenant, is active, within depth limit (incl. moved subtree), and introduces no hierarchy cycle. */
 export async function validateParentAccount(q: Q, tenantId: string, accountId: string | null, parentAccountId: string | null): Promise<void> {
   if (!parentAccountId) return;
   if (accountId && parentAccountId === accountId) {
     throw new HttpError(422, '自社を親取引先に設定できません。', 'ACCOUNT_HIERARCHY_CYCLE');
   }
-  // Serialize hierarchy mutations per tenant inside the transaction to prevent concurrent race cycles.
-  await q("select pg_advisory_xact_lock(hashtext('rock.account_hierarchy'), hashtext($1))", [tenantId]);
+  await lockAccountHierarchy(q, tenantId);
   const parent = (await q(
     'select id from rock.account where id = $1 and tenant_id = $2 and archived_at is null',
     [parentAccountId, tenantId],
@@ -48,7 +52,7 @@ export async function validateParentAccount(q: Q, tenantId: string, accountId: s
   if (!parent) {
     throw new HttpError(422, '指定された親取引先が見つかりません。', 'VALIDATION_ERROR');
   }
-  // Walk upward from parentAccountId tracking visited ids and enforcing MAX_HIERARCHY_DEPTH.
+  // Walk upward from parentAccountId tracking visited ids and computing ancestor depth.
   const ancestors = (await q(
     `with recursive anc as (
        select id, parent_account_id, 1 as depth, array[id] as path
@@ -68,7 +72,26 @@ export async function validateParentAccount(q: Q, tenantId: string, accountId: s
   if (ancestors?.has_cycle) {
     throw new HttpError(422, '取引先の親子関係が循環するため設定できません。', 'ACCOUNT_HIERARCHY_CYCLE');
   }
-  if (Number(ancestors?.max_depth ?? 0) >= MAX_HIERARCHY_DEPTH) {
+  // Include the moved node's own subtree height so moving a branch never exceeds MAX_HIERARCHY_DEPTH.
+  let subtreeHeight = 1;
+  if (accountId) {
+    const desc = (await q(
+      `with recursive sub as (
+         select id, 1 as depth, array[id] as path
+           from rock.account
+          where id = $1 and tenant_id = $2
+         union all
+         select a.id, sub.depth + 1, sub.path || a.id
+           from rock.account a
+           join sub on a.parent_account_id = sub.id
+          where a.tenant_id = $2 and sub.depth <= $3 and not (a.id = any(sub.path))
+       )
+       select coalesce(max(depth), 1)::int as height from sub`,
+      [accountId, tenantId, MAX_HIERARCHY_DEPTH],
+    )).rows[0];
+    subtreeHeight = Number(desc?.height ?? 1);
+  }
+  if (Number(ancestors?.max_depth ?? 0) + subtreeHeight > MAX_HIERARCHY_DEPTH) {
     throw new HttpError(422, `取引先の階層は最大 ${MAX_HIERARCHY_DEPTH} 段までです。`, 'ACCOUNT_HIERARCHY_TOO_DEEP');
   }
 }
@@ -122,7 +145,7 @@ export function mountRelations(app: Hono<AppEnv>, db: Db): void {
       const role = oneOf(b.role, CONTACT_ROLES, '役割');
       const isPrimary = b.isPrimary === undefined ? false : bool(b.isPrimary, '主担当');
       const note = text(b.note ?? '', 'メモ', 500, false);
-      const contact = await assertContactVisible(q, ctx, contactId);
+      await assertContactVisible(q, ctx, contactId);
 
       if (isPrimary) {
         await q('update rock.deal_contact_role set is_primary = false, updated_at = now() where tenant_id = $1 and deal_id = $2 and is_primary = true', [ctx.tenantId, dealId]);
@@ -138,10 +161,11 @@ export function mountRelations(app: Hono<AppEnv>, db: Db): void {
          returning id, deal_id, contact_id, role, is_primary, note, created_at, updated_at`,
         [ctx.tenantId, dealId, contactId, role, isPrimary, note],
       )).rows[0];
+      // Do not persist contact PII name in deal_event.body so timeline visibility matches contact visibility.
       await q(
         `insert into rock.deal_event (tenant_id, deal_id, actor_id, kind, body, new_value)
          values ($1, $2, $3, 'contact', $4, $5)`,
-        [ctx.tenantId, dealId, ctx.userId, `関係者を登録: ${contact.name} (${role})`, role],
+        [ctx.tenantId, dealId, ctx.userId, `関係者を登録 (${role})`, role],
       );
       await recordAudit(q, ctx, { action: 'deal_contact_role.upsert', objectType: 'deal', objectId: dealId, detail: { contactId, role, isPrimary } });
       await emitEvent(q, ctx, { type: 'deal.updated', aggregateType: 'deal', aggregateId: dealId, payload: { fields: ['contact_roles'] } });

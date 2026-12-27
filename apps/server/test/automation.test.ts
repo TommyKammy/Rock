@@ -326,7 +326,22 @@ test('CEL engine (@marcbachmann/cel-js) enforces compatibility corpus, fail-clos
     }),
     { ok: true, value: true },
   );
-  assert.deepEqual(evaluateCelCondition('deal.amount / 0.0 >= 1', ctx), { ok: false, errorCode: 'CEL_EVAL_ERROR' });
+  assert.deepEqual(
+    evaluateCelCondition('deal.amount / 2 > 400000', {
+      ...ctx,
+      deal: { ...ctx.deal, amount: toCelNumber(800001) },
+    }),
+    { ok: true, value: true },
+  );
+  assert.deepEqual(
+    evaluateCelCondition('deal.amount % 2 == 1', {
+      ...ctx,
+      deal: { ...ctx.deal, amount: toCelNumber(800001) },
+    }),
+    { ok: true, value: true },
+  );
+  assert.deepEqual(evaluateCelCondition('deal.amount / 0 >= 1', ctx), { ok: false, errorCode: 'CEL_EVAL_ERROR' });
+  assert.deepEqual(evaluateCelCondition('deal.amount % 0 == 0', ctx), { ok: false, errorCode: 'CEL_EVAL_ERROR' });
 
   const falseExprs = [
     'false',

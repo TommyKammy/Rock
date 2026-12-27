@@ -33,8 +33,9 @@ const celEnv = new Environment({
   },
 });
 
-// Preserve backward compatibility with legacy cel-js mixed int/double arithmetic
-// (e.g. `deal.amount * 0.9 >= 500000`) while keeping integer-only expressions exact as bigint.
+// Preserve backward compatibility with legacy cel-js numeric semantics (JS number / double,
+// including mixed int/double arithmetic, fractional division such as `deal.amount / 2 > 400000`,
+// and modulo). Division/modulo by zero throws so evaluateCelCondition fails closed with CEL_EVAL_ERROR.
 for (const [op, fn] of [
   ['+', (a: bigint | number, b: bigint | number) => Number(a) + Number(b)],
   ['-', (a: bigint | number, b: bigint | number) => Number(a) - Number(b)],
@@ -44,19 +45,27 @@ for (const [op, fn] of [
     if (denom === 0) throw new Error('division by zero');
     return Number(a) / denom;
   }],
+  ['%', (a: bigint | number, b: bigint | number) => {
+    const denom = Number(b);
+    if (denom === 0) throw new Error('modulo by zero');
+    return Number(a) % denom;
+  }],
 ] as const) {
   celEnv.registerOperator(`int ${op} double`, fn);
   celEnv.registerOperator(`double ${op} int`, fn);
 }
+celEnv.registerOperator('double % double', (a: number, b: number) => {
+  if (b === 0) throw new Error('modulo by zero');
+  return a % b;
+});
 
 /**
- * Normalizes JS safe integers to bigint so CEL integer literals (e.g. `500000`, `1`)
- * match `@marcbachmann/cel-js` v8 strict int/double typing without breaking existing rules.
+ * Keeps numeric context fields as finite JS numbers (`double` in `@marcbachmann/cel-js`)
+ * to preserve legacy `cel-js` semantics (including fractional division and mixed arithmetic).
  */
-export function toCelNumber(val: unknown): bigint | number {
+export function toCelNumber(val: unknown): number {
   const n = Number(val ?? 0);
-  if (Number.isSafeInteger(n)) return BigInt(n);
-  return n;
+  return Number.isFinite(n) ? n : 0;
 }
 
 type AutomationAction =
@@ -104,8 +113,8 @@ export function evaluateCelCondition(expr: string, ctx: Record<string, unknown>)
 }
 
 const SAMPLE_COMPAT_CTX: Record<string, unknown> = {
-  deal: { id: 'compat-deal', name: 'Sample Deal', stage: 'proposal', amount: 800000n, close_date: '2027-01-01', is_open: true },
-  quote: { id: 'compat-quote', title: 'Sample Quote', total: 1000000n },
+  deal: { id: 'compat-deal', name: 'Sample Deal', stage: 'proposal', amount: 800000, close_date: '2027-01-01', is_open: true },
+  quote: { id: 'compat-quote', title: 'Sample Quote', total: 1000000 },
   event: { type: 'deal.stage_changed', from: 'discovery', to: 'proposal' },
 };
 

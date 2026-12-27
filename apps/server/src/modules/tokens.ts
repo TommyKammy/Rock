@@ -9,6 +9,7 @@ import {
   recordAudit,
   recordDenied,
   recordPreDisclosureAudit,
+  recordUnknownAuthAttempt,
   type DisclosureTarget,
   type McpDisclosureDestination,
 } from '../audit.ts';
@@ -270,7 +271,10 @@ export function mountTokens(app: Hono<AppEnv>, db: Db): void {
       const auth = c.req.header('authorization') ?? '';
       const m = /^Bearer\s+(.+)$/i.exec(auth);
       const token = await resolveToken(db, m?.[1]);
-      if (!token) return rpcErr(401, null, -32001, '有効なAPIトークンが必要です。', 'UNAUTHORIZED');
+      if (!token) {
+        if (auth.trim().length > 0) recordUnknownAuthAttempt('mcp_bearer', c.req.method, c.req.path);
+        return rpcErr(401, null, -32001, '有効なAPIトークンが必要です。', 'UNAUTHORIZED');
+      }
       // ADR-0006 Issue #2: MCP is permitted only in an explicitly declared synthetic-only environment with ROCK_MCP_ENABLED=true, and never while the environment emergency stop is active.
       const gate = await evaluateMcpGate(db);
       if (!gate.allowed) {

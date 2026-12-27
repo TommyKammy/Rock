@@ -1,7 +1,7 @@
 import type { Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
 import { HttpError, type Ctx } from '../access.ts';
-import { emitEvent, recordAudit, recordDenied } from '../audit.ts';
+import { emitEvent, extractRequestTargetIds, recordAudit, recordDenied } from '../audit.ts';
 import { check } from '../authz.ts';
 import type { AppEnv } from '../env.ts';
 import { readJson } from '../http.ts';
@@ -305,7 +305,20 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
 
   app.post('/duplicates/merge', async (c) => {
     const ctx = c.var.ctx;
-    try { requireDataRole(ctx); } catch (e) { if (e instanceof HttpError) await recordDenied(db, ctx, 'duplicate.merge', 'duplicate', '', { reason: 'NO_GRANT' }); throw e; }
+    try { requireDataRole(ctx); } catch (e) {
+      if (e instanceof HttpError) {
+        let maybeBody: unknown;
+        try { maybeBody = await c.req.json(); } catch { maybeBody = undefined; }
+        const targetIds = extractRequestTargetIds(c, maybeBody);
+        await recordDenied(db, ctx, 'duplicate.merge', 'duplicate', targetIds[0] ?? '', {
+          reason: 'NO_GRANT',
+          operation: 'update',
+          ...(targetIds.length ? { targetIds } : {}),
+        });
+        e.denialAudited = true;
+      }
+      throw e;
+    }
     const b = only(await readJson(c), ['entity', 'primaryId', 'duplicateIds']);
     if (b.entity !== 'account' && b.entity !== 'contact' && b.entity !== 'lead') throw new HttpError(422, '統合対象は account / contact / lead のいずれかです。');
     const primaryId = uuid(b.primaryId, '統合先');

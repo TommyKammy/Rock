@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Context, Hono } from 'hono';
 import { type Db, type Q, runWithTenant } from '@rock/db';
-import { emitEvent, recordAudit, type AuditOutcome } from '../audit.ts';
+import { emitEvent, recordAudit, recordUnknownAuthAttempt, type AuditOutcome } from '../audit.ts';
 import type { AppEnv } from '../env.ts';
 import { constantTimeEqual, publicUrl } from '../request-auth.ts';
 import { ERROR_ID_HEADER, logServerError, newErrorId } from '../error-response.ts';
@@ -938,6 +938,9 @@ export function mountScim(app: Hono<AppEnv>, db: Db): void {
       const tenant = tenantId; return await runWithTenant(tenant, () => fn(c, tenant));
     } catch (e) {
       if (e instanceof ScimProblem) {
+        if (e.status === 401 && (c.req.header('authorization') ?? '').trim().length > 0) {
+          recordUnknownAuthAttempt('scim_bearer', c.req.method, c.req.path);
+        }
         return scimError(e.status, e.message, e.scimType, e.status === 401 ? { 'www-authenticate': 'Bearer' } : {}, undefined, { cause: e, context: `${c.req.method} ${c.req.path}` });
       }
       if (isUniqueViolation(e)) return scimError(409, 'Resource already exists', 'uniqueness', {}, undefined, { cause: e, context: `${c.req.method} ${c.req.path}` });

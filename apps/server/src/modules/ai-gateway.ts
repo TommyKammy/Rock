@@ -731,8 +731,10 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
     try {
       const ctx = c.var.ctx;
       if (!ctx.isAdmin) {
-        await recordDenied(db, ctx, 'ai_policy.external_ai_update', 'ai_gateway', '', { reason: 'NOT_ADMIN' });
-        throw new HttpError(403, 'この操作には管理者の権限が必要です。', 'NOT_ADMIN');
+        await recordDenied(db, ctx, 'ai_policy.external_ai_update', 'ai_gateway', '', { reason: 'NOT_ADMIN', operation: 'update' });
+        const err = new HttpError(403, 'この操作には管理者の権限が必要です。', 'NOT_ADMIN');
+        err.denialAudited = true;
+        throw err;
       }
       const rawBody = await readJson(c);
       if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {

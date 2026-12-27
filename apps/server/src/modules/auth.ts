@@ -5,7 +5,7 @@ import * as oidc from 'openid-client';
 import { SAML, ValidateInResponseTo, type CacheItem, type CacheProvider, type Profile } from '@node-saml/node-saml';
 import type { Db, Q } from '@rock/db';
 import { HttpError } from '../access.ts';
-import { emitEvent, recordAudit, type AuditOutcome } from '../audit.ts';
+import { emitAuditWriteAlert, emitEvent, recordAudit, type AuditOutcome } from '../audit.ts';
 import type { AppEnv } from '../env.ts';
 import {
   assertSameOriginOrCsrf, authTenantId, clearSessionCookie, createSession, getAuthMode, hashSessionToken,
@@ -57,11 +57,21 @@ function loginSuccessRedirect(): string {
   return '/';
 }
 
+const ALLOWED_OIDC_IDP_ERRORS = new Set([
+  'access_denied', 'invalid_request', 'unauthorized_client', 'unsupported_response_type',
+  'invalid_scope', 'server_error', 'temporarily_unavailable', 'login_required',
+  'interaction_required', 'consent_required', 'account_selection_required',
+]);
+
 async function auditAuthFailure(db: Db, tenantId: string, action: string, outcome: AuditOutcome, detail: Record<string, unknown>): Promise<void> {
   try {
-    await db.write((q) => recordAudit(q, { tenantId, userId: null }, { actorLabel: 'auth', action, objectType: 'auth', outcome, detail }));
+    await db.write((q) => recordAudit(q, { tenantId, userId: null }, {
+      actorLabel: 'auth', action, objectType: 'auth', outcome, detail: { operation: 'auth', ...detail },
+    }));
   } catch (e) {
-    logServerError(newErrorId(), 'auth.audit', e, { action, outcome });
+    const errorId = newErrorId();
+    logServerError(errorId, 'auth.audit', e, { action, outcome });
+    emitAuditWriteAlert(errorId, 'auth.audit', { action, outcome });
   }
 }
 
@@ -563,7 +573,8 @@ export function mountAuth(app: Hono<AppEnv>, db: Db): void {
     const code = c.req.query('code') ?? '';
     const idpError = c.req.query('error');
     if (idpError) {
-      await auditAuthFailure(db, tenantId, 'auth.oidc.login_failed', 'failure', { provider: 'oidc', reason: 'idp_error', errorCode: idpError.slice(0, 80) });
+      const safeErrorCode = ALLOWED_OIDC_IDP_ERRORS.has(idpError) ? idpError : 'other_idp_error';
+      await auditAuthFailure(db, tenantId, 'auth.oidc.login_failed', 'failure', { provider: 'oidc', reason: 'idp_error', errorCode: safeErrorCode });
       return authError(c, 401, 'ログインに失敗しました。', 'OIDC_LOGIN_FAILED');
     }
     if (!state || !code) {

@@ -200,7 +200,12 @@ function endpointDto(row: any) {
 
 export function mountWebhooks(app: Hono<AppEnv>, db: Db): void {
   async function requireAdmin(ctx: Ctx, action: string, objectId = ''): Promise<void> {
-    if (!ctx.isAdmin) { await recordDenied(db, ctx, action, 'webhook', objectId, { reason: 'NOT_ADMIN' }); throw new HttpError(403, 'この操作には管理者の権限が必要です。', 'NOT_ADMIN'); }
+    if (!ctx.isAdmin) {
+      await recordDenied(db, ctx, action, 'webhook', objectId, { reason: 'NOT_ADMIN', operation: action.endsWith('.list') || action.endsWith('.deliveries') ? 'read' : 'update' });
+      const err = new HttpError(403, 'この操作には管理者の権限が必要です。', 'NOT_ADMIN');
+      err.denialAudited = true;
+      throw err;
+    }
   }
   app.get('/webhooks', async (c) => {
     const ctx = c.var.ctx;

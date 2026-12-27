@@ -33,6 +33,7 @@ import { mountAuth } from './modules/auth.ts';
 import { mountScim } from './modules/scim.ts';
 import { authMiddleware } from './request-auth.ts';
 import { ERROR_ID_HEADER, defaultErrorCode, jsonError, logServerError, newErrorId } from './error-response.ts';
+import { extractRequestTargetIds, recordDenied } from './audit.ts';
 
 export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean } = {}) {
   // Every HTTP handler runs on the least-privilege app role; RLS receives the tenant from AsyncLocalStorage.
@@ -56,10 +57,29 @@ export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean }
       return jsonError(c, 413, '送信データが大きすぎます。', 'PAYLOAD_TOO_LARGE', { errorId, alreadyLogged: true });
     },
   }));
-  app.onError((e, c) => {
+  app.onError(async (e, c) => {
     if (e instanceof HttpError) {
-      const errorId = e.errorId ?? newErrorId();
       const code = e.code || defaultErrorCode(e.status);
+      if (e.status === 403 && !e.denialAudited) {
+        const ctx = c.get('ctx');
+        if (ctx?.tenantId) {
+          let parsedBody = c.get('parsedBody');
+          if (parsedBody === undefined && !c.req.raw.bodyUsed && (c.req.header('content-type') ?? '').includes('application/json')) {
+            try { parsedBody = await c.req.raw.clone().json(); } catch { parsedBody = undefined; }
+          }
+          const targetIds = extractRequestTargetIds(c, parsedBody);
+          const combined = [...new Set([...(e.denialTargetIds ?? []).map((x) => x.toLowerCase()), ...targetIds])].slice(0, 16);
+          const safePath = c.req.path.split('?')[0].slice(0, 120);
+          await recordDenied(db, ctx, `http.${c.req.method.toLowerCase()}_denied`, 'http_request', combined[0] ?? '', {
+            reason: code,
+            operation: c.req.method === 'GET' || c.req.method === 'HEAD' ? 'read' : c.req.method === 'DELETE' ? 'delete' : 'update',
+            route: safePath,
+            ...(combined.length ? { targetIds: combined } : {}),
+          });
+          e.denialAudited = true;
+        }
+      }
+      const errorId = e.errorId ?? newErrorId();
       const alreadyLogged = Boolean(e.errorId);
       return jsonError(c, e.status, e.message, code, { errorId, cause: e, alreadyLogged, preserveMessage: true });
     }
@@ -68,7 +88,13 @@ export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean }
     return jsonError(c, 500, 'サーバーで問題が起きました。もう一度お試しください。', 'INTERNAL_ERROR', { errorId, alreadyLogged: true });
   });
   app.notFound((c) => jsonError(c, 404, '見つかりません。', 'NOT_FOUND'));
-  const json = async (c: Context) => { try { return await c.req.json(); } catch { throw new HttpError(400, '入力を読み取れません。'); } };
+  const json = async (c: Context<AppEnv>) => {
+    try {
+      const body = await c.req.json();
+      c.set('parsedBody', body);
+      return body;
+    } catch { throw new HttpError(400, '入力を読み取れません。'); }
+  };
 
   // Unauthenticated liveness/readiness probe for a reverse proxy or orchestrator. No tenant data is returned.
   app.get('/healthz', async (c) => {

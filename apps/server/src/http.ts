@@ -3,7 +3,11 @@ import { HttpError } from './access.ts';
 
 /** Reads a JSON request body, turning malformed input into a clean 400. */
 export async function readJson(c: Context): Promise<unknown> {
-  try { return await c.req.json(); } catch { throw new HttpError(400, '入力を読み取れません。'); }
+  try {
+    const body = await c.req.json();
+    c.set('parsedBody', body);
+    return body;
+  } catch { throw new HttpError(400, '入力を読み取れません。'); }
 }
 
 /** Rejects a malformed UUID with 404, keeping invisible and missing records indistinguishable. */

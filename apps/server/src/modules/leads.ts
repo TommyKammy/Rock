@@ -1,7 +1,7 @@
 import type { Context, Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
 import { type Ctx, HttpError, assertAssignable } from '../access.ts';
-import { emitEvent, recordAudit, writeWithDeniedAudit } from '../audit.ts';
+import { emitEvent, readWithDeniedAudit, recordAudit, writeWithDeniedAudit } from '../audit.ts';
 import { assertAllowed, validatePatch } from '../authz.ts';
 import type { AppEnv } from '../env.ts';
 import { readJson, requireId } from '../http.ts';
@@ -100,7 +100,11 @@ export const listLeads = (db: Db, ctx: Ctx, filters: LeadFilters = {}) => db.rea
 
 export const getLead = (db: Db, ctx: Ctx, rawId: string) => {
   const id = requireId(rawId, NOT_FOUND);
-  return db.read((q) => readLead(q, ctx, id));
+  return readWithDeniedAudit(
+    db, ctx,
+    { action: 'lead.read', objectType: 'lead', objectId: id, operation: 'read', existenceCheck: { table: 'lead', id } },
+    () => db.read((q) => readLead(q, ctx, id)),
+  );
 };
 
 // ---- create / update / archive
@@ -138,7 +142,7 @@ export async function createLead(db: Db, ctx: Ctx, body: unknown): Promise<Recor
 
 export async function updateLead(db: Db, ctx: Ctx, rawId: string, body: unknown): Promise<Record<string, any>> {
   const id = requireId(rawId, NOT_FOUND);
-  return writeWithDeniedAudit(db, ctx, { action: 'lead.update', objectType: 'lead', objectId: id }, async (q) => {
+  return writeWithDeniedAudit(db, ctx, { action: 'lead.update', objectType: 'lead', objectId: id, operation: 'update', existenceCheck: { table: 'lead', id } }, async (q) => {
     const b = only(body, PATCH_KEYS);
     const cur = await leadForUpdate(q, ctx, id);
     if (b.version !== cur.version) throw new HttpError(409, CONFLICT);
@@ -192,7 +196,7 @@ export async function updateLead(db: Db, ctx: Ctx, rawId: string, body: unknown)
 
 export async function archiveLead(db: Db, ctx: Ctx, rawId: string, body: unknown): Promise<Record<string, any>> {
   const id = requireId(rawId, NOT_FOUND);
-  return writeWithDeniedAudit(db, ctx, { action: 'lead.archive', objectType: 'lead', objectId: id }, async (q) => {
+  return writeWithDeniedAudit(db, ctx, { action: 'lead.archive', objectType: 'lead', objectId: id, operation: 'delete', existenceCheck: { table: 'lead', id } }, async (q) => {
     const b = only(body, ['version']);
     const cur = await leadForUpdate(q, ctx, id);
     if (b.version !== cur.version) throw new HttpError(409, CONFLICT);
@@ -265,7 +269,7 @@ export type ConvertResult = { status: 200 | 201; body: Record<string, any> };
 
 export async function convertLead(db: Db, ctx: Ctx, rawId: string, body: unknown): Promise<ConvertResult> {
   const id = requireId(rawId, NOT_FOUND);
-  return writeWithDeniedAudit(db, ctx, { action: 'lead.convert', objectType: 'lead', objectId: id }, async (q) => {
+  return writeWithDeniedAudit(db, ctx, { action: 'lead.convert', objectType: 'lead', objectId: id, operation: 'update', existenceCheck: { table: 'lead', id } }, async (q) => {
     const raw = body ?? {};
     const b = only(raw, CONVERT_KEYS);
     const cur = await leadForUpdate(q, ctx, id);

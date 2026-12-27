@@ -126,7 +126,7 @@ Rock は **Better Auth を使用していません**。認証セッションは 
 | `rock.user_session` | 有効 | 認証セッション（トークンハッシュのみ） |
 | `rock.auth_transaction` | 有効 | OIDC/SAML ログイン中の一時状態（PKCE/state/nonce） |
 | `rock.saml_replay` | 有効 | SAML アサーション ID のリプレイ防止記録 |
-| `rock.api_token` | 有効 | MCP 読み取り専用 API トークン（ハッシュのみ） |
+| `rock.api_token` | 有効 | MCP / Public API v1 Bearer トークン（`mcp:read` / `api:read` / `api:write`、ハッシュのみ） |
 | `rock.outbox_event` | 有効 | トランザクション送信予定キュー（通知・Webhook） |
 | `rock.notification` | 有効 | アプリ内通知（宛先利用者向け） |
 | `rock.notification_preference` | 有効 | 利用者別の外部通知設定（メール / Slack / 通知種別、既定 OFF） |

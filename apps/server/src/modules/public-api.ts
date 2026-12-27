@@ -7,7 +7,8 @@ import { rateLimiter } from 'hono-rate-limiter';
 import { type Db, runWithTenant } from '@rock/db';
 import type { AppEnv } from '../env.ts';
 import { type Ctx, HttpError } from '../access.ts';
-import { recordUnknownAuthAttempt } from '../audit.ts';
+import { recordAudit, recordUnknownAuthAttempt } from '../audit.ts';
+import { evaluateMcpGate } from '../data-policy.ts';
 import { readJson } from '../http.ts';
 import { sha256Hex } from '../request-auth.ts';
 import { createAccount, createDeal, dealId, getDeal, listAccounts, listDeals, updateDeal } from '../usecases.ts';
@@ -116,26 +117,55 @@ async function withIdempotency(
   const method = c.req.method.toUpperCase();
   const path = c.req.path;
 
-  const existing = await db.read(async (q) => (await q(
-    `select request_hash, status_code, response_json
-       from rock.api_idempotency_key
-      where tenant_id = $1 and token_id = $2 and method = $3 and path = $4 and key_hash = $5 and expires_at > now()`,
-    [ctx.tenantId, ctx.tokenId, method, path, keyHash],
-  )).rows[0]);
+  // Atomic reservation: delete expired entry if any, then attempt INSERT with status_code=0 (in-progress).
+  // Exactly one concurrent caller wins the INSERT; all others either replay the finished response or receive 409.
+  const reserved = await db.write(async (q) => {
+    await q(
+      `delete from rock.api_idempotency_key
+        where tenant_id = $1 and token_id = $2 and method = $3 and path = $4 and key_hash = $5 and expires_at <= now()`,
+      [ctx.tenantId, ctx.tokenId, method, path, keyHash],
+    );
+    const ins = await q(
+      `insert into rock.api_idempotency_key (tenant_id, token_id, method, path, key_hash, request_hash, status_code, response_json, expires_at)
+       values ($1, $2, $3, $4, $5, $6, 0, '{}'::jsonb, now() + interval '24 hours')
+       on conflict (tenant_id, token_id, method, path, key_hash) do nothing
+       returning id`,
+      [ctx.tenantId, ctx.tokenId, method, path, keyHash, requestHash],
+    );
+    if (ins.rowCount && ins.rows[0]?.id) {
+      return { won: true as const, id: String(ins.rows[0].id) };
+    }
+    const existing = (await q(
+      `select request_hash, status_code, response_json
+         from rock.api_idempotency_key
+        where tenant_id = $1 and token_id = $2 and method = $3 and path = $4 and key_hash = $5`,
+      [ctx.tenantId, ctx.tokenId, method, path, keyHash],
+    )).rows[0];
+    return { won: false as const, existing };
+  });
 
-  if (existing) {
-    if (existing.request_hash !== requestHash) {
+  if (!reserved.won) {
+    const ex = reserved.existing;
+    if (!ex || Number(ex.status_code) === 0) {
+      throw new HttpError(409, '同じ Idempotency-Key の処理が進行中です。', 'IDEMPOTENCY_IN_PROGRESS');
+    }
+    if (ex.request_hash !== requestHash) {
       throw new HttpError(409, '同じ Idempotency-Key が異なるリクエスト内容で使用されています。', 'IDEMPOTENCY_KEY_CONFLICT');
     }
-    return c.json(existing.response_json, existing.status_code as 200 | 201);
+    return c.json(ex.response_json, ex.status_code as 200 | 201);
   }
 
-  const data = await exec();
+  let data: unknown;
+  try {
+    data = await exec();
+  } catch (e) {
+    // Release reservation so the client can safely retry after fixing the error.
+    await db.write((q) => q('delete from rock.api_idempotency_key where id = $1 and tenant_id = $2', [reserved.id, ctx.tenantId])).catch(() => undefined);
+    throw e;
+  }
   await db.write((q) => q(
-    `insert into rock.api_idempotency_key (tenant_id, token_id, method, path, key_hash, request_hash, status_code, response_json, expires_at)
-     values ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, now() + interval '24 hours')
-     on conflict (tenant_id, token_id, method, path, key_hash) do nothing`,
-    [ctx.tenantId, ctx.tokenId, method, path, keyHash, requestHash, statusOnCreate, JSON.stringify(data)],
+    `update rock.api_idempotency_key set status_code = $3, response_json = $4::jsonb where id = $1 and tenant_id = $2`,
+    [reserved.id, ctx.tenantId, statusOnCreate, JSON.stringify(data)],
   ));
   return c.json(data, statusOnCreate);
 }
@@ -147,9 +177,13 @@ export function mountPublicApi(app: Hono<AppEnv>, db: Db): void {
   v1.get('/openapi.json', (c) => c.json(OPENAPI_DOC));
   v1.get('/docs', Scalar({ url: '/api/v1/openapi.json', theme: 'default' }));
 
-  // Scoped bearer authentication middleware for all /api/v1/* CRM endpoints.
+  // ADR-0006 runtime egress gate + scoped bearer authentication for all /api/v1/* CRM endpoints.
   v1.use('*', async (c, next) => {
     if (c.req.path.endsWith('/openapi.json') || c.req.path.endsWith('/docs')) return next();
+    const gate = await evaluateMcpGate(db);
+    if (!gate.allowed) {
+      throw new HttpError(403, gate.message ?? '外部 API は現在無効です。', gate.reason ?? 'EXTERNAL_API_DISABLED');
+    }
     const raw = bearerFrom(c);
     const tokenCtx = await resolveApiToken(db, raw);
     if (!tokenCtx) {
@@ -161,6 +195,13 @@ export function mountPublicApi(app: Hono<AppEnv>, db: Db): void {
     if (!tokenCtx.scopes.includes(requiredScope)) {
       throw new HttpError(403, `この操作にはスコープ ${requiredScope} が必要です。`, 'NO_GRANT');
     }
+    // Fail-closed pre-disclosure audit before serving/returning CRM payloads via Public API.
+    await runWithTenant(tokenCtx.tenantId, () => db.write((q) => recordAudit(q, tokenCtx, {
+      action: 'public_api.request',
+      objectType: 'public_api',
+      objectId: tokenCtx.tokenId,
+      detail: { method: c.req.method, path: c.req.path.slice(0, 120), scope: requiredScope },
+    })));
     c.set('ctx', tokenCtx);
     return runWithTenant(tokenCtx.tenantId, () => next());
   });

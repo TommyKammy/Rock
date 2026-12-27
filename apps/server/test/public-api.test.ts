@@ -9,7 +9,12 @@ import { sha256Hex } from '../src/request-auth.ts';
 
 const DB = 'rock_mvp_test_public_api';
 process.env.ROCK_DB = DB;
-process.env.ROCK_PUBLIC_API_RATE_LIMIT_PER_MIN = '5';
+process.env.ROCK_PUBLIC_API_RATE_LIMIT_PER_MIN = '10';
+process.env.ROCK_DATA_MODE = 'synthetic-only';
+process.env.ROCK_SYNTHETIC_ONLY_APPROVER = 'test-po';
+process.env.ROCK_SYNTHETIC_ONLY_PURPOSE = 'public-api-test';
+process.env.ROCK_SYNTHETIC_ONLY_EXPIRES_AT = '2099-01-01T00:00:00Z';
+process.env.ROCK_MCP_ENABLED = 'true';
 
 let db: ReturnType<typeof openDb>;
 let app: ReturnType<typeof createApp>;
@@ -50,7 +55,11 @@ test('Public API v1 enforces bearer auth, scopes, Idempotency-Key replay/conflic
   assert.equal((await app.request('/api/v1/deals')).status, 401);
 
   const readOnly = await issueToken(USER.east, ['api:read']);
+  const mcpOnly = await issueToken(USER.east, ['mcp:read']);
   const rw = await issueToken(USER.east, ['api:read', 'api:write']);
+
+  // MCP-only token must be rejected on Public API v1.
+  assert.equal((await app.request('/api/v1/deals', { headers: { authorization: `Bearer ${mcpOnly}` } })).status, 403);
 
   const list = await app.request('/api/v1/deals', { headers: { authorization: `Bearer ${readOnly}` } });
   assert.equal(list.status, 200);
@@ -91,11 +100,31 @@ test('Public API v1 enforces bearer auth, scopes, Idempotency-Key replay/conflic
   assert.equal(conflict.status, 409);
   assert.equal((await conflict.json() as any).code, 'IDEMPOTENCY_KEY_CONFLICT');
 
-  // Rate limit kicks in after configured per-minute limit (5).
+  // Expired idempotency key can be reused cleanly.
+  await runWithTenant(TENANT, () => db.write((q) => q(
+    "update rock.api_idempotency_key set expires_at = now() - interval '1 minute' where tenant_id = $1",
+    [TENANT],
+  )));
+  const reused = await app.request('/api/v1/accounts', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${rw}`, 'content-type': 'application/json', 'idempotency-key': 'idem-key-1' },
+    body: JSON.stringify({ name: 'API Reused After Expiry', industry: 'IT' }),
+  });
+  assert.equal(reused.status, 201);
+
+  // Rate limit kicks in after configured per-minute limit (10).
   let hit429 = false;
-  for (let i = 0; i < 6; i += 1) {
+  for (let i = 0; i < 12; i += 1) {
     const r = await app.request('/api/v1/deals', { headers: { authorization: `Bearer ${rw}` } });
     if (r.status === 429) { hit429 = true; break; }
   }
   assert.equal(hit429, true, 'expected 429 RATE_LIMIT_EXCEEDED');
+
+  // ADR-0006 gate: disabling ROCK_MCP_ENABLED blocks /api/v1/* fail-closed with 403.
+  process.env.ROCK_MCP_ENABLED = 'false';
+  try {
+    assert.equal((await app.request('/api/v1/deals', { headers: { authorization: `Bearer ${readOnly}` } })).status, 403);
+  } finally {
+    process.env.ROCK_MCP_ENABLED = 'true';
+  }
 });

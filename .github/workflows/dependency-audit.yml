@@ -1,0 +1,23 @@
+name: Dependency Audit
+
+on:
+  schedule:
+    # Daily at 00:00 UTC (09:00 JST) to catch newly disclosed advisories and expired waivers.
+    - cron: '0 0 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@v5
+      - run: mise exec -- pnpm install --frozen-lockfile
+      - name: Dependency vulnerability & vendor audit
+        run: mise exec -- pnpm audit:deps

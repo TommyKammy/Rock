@@ -50,6 +50,8 @@ jobs:
       - name: Install Japanese font for quote PDF tests
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-ipafont-gothic
       - run: mise exec -- pnpm install --frozen-lockfile
+      - name: Dependency vulnerability & vendor audit
+        run: mise exec -- pnpm audit:deps
       - run: mise exec -- pnpm typecheck
       # All apps/server/test/*.test.ts, including real OIDC/SAML flows and SCIM conformance against mock-idp.
       - run: mise exec -- pnpm test

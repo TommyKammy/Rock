@@ -14,7 +14,8 @@
     "db:migrate": "pnpm --filter @rock/db migrate",
     "ai:local": "node apps/server/src/litellm-local.ts",
     "eval:f1": "node apps/server/src/evaluation/f1-cli.ts",
-    "monitor": "pnpm --filter @rock/server monitor"
+    "monitor": "pnpm --filter @rock/server monitor",
+    "audit:deps": "node scripts/audit-deps.mjs"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

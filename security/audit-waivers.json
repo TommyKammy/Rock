@@ -1,0 +1,7 @@
+{
+  "policy": {
+    "criticalMaxDays": 7,
+    "highMaxDays": 30
+  },
+  "waivers": []
+}

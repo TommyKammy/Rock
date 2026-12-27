@@ -428,8 +428,10 @@ async function assertApprovedRoute(db: Db, tenantId: string, routeKey: string): 
     const purpose = conv.purpose as AiPurpose;
     const routeKey = String(conv.route_key);
     await assertApprovedRoute(db, ctx.tenantId, routeKey);
-    const estTokens = estimateTokens(prompt);
-    const policy = await checkQuota(db, ctx, purpose, estTokens);
+    const estPromptTokens = estimateTokens(prompt);
+    const estCompletionTokens = estimateTokens(`[governed:${purpose}] ${prompt}`);
+    const estTotalTokens = estPromptTokens + estCompletionTokens;
+    const policy = await checkQuota(db, ctx, purpose, estTotalTokens);
     if (!policy.allowFreeText) {
       throw new HttpError(403, `この用途（${purpose}）では自由記述の送信が許可されていません。`, 'AI_FREE_TEXT_NOT_ALLOWED');
     }
@@ -440,7 +442,7 @@ async function assertApprovedRoute(db: Db, tenantId: string, routeKey: string): 
         action: 'ai_conversation.stream',
         objectType: 'ai_conversation',
         objectId: id,
-        detail: { purpose, routeKey, estimatedTokens: estTokens },
+        detail: { purpose, routeKey, estimatedTokens: estTotalTokens },
       }));
     } catch {
       throw new HttpError(503, '事前監査ログを記録できないため送信を停止しました。', 'AUDIT_WRITE_FAILED');
@@ -451,6 +453,7 @@ async function assertApprovedRoute(db: Db, tenantId: string, routeKey: string): 
 
     const replyText = `[governed:${purpose}] ${dlp.text}`;
     const completionTokens = estimateTokens(replyText);
+    await checkQuota(db, ctx, purpose, promptTokens + completionTokens);
     await db.write(async (q) => {
       await q(
         `insert into rock.ai_message (tenant_id, conversation_id, role, content_redacted, token_count)

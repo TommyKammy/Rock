@@ -241,7 +241,7 @@ export async function evaluateAutomationRules(
         } else if (action.type === 'update_deal_next_step' && dealRow) {
           // Strict allowlist: automation may update ONLY next_step (never owner_id, management_note, or amount).
           const upd = await q(
-            `update rock.deal set next_step = $2, updated_at = now(), touched_at = now()
+            `update rock.deal set next_step = $2, version = version + 1, updated_at = now(), touched_at = now()
               where id = $1 and tenant_id = $3 and archived_at is null and next_step is distinct from $2`,
             [dealRow.id, action.nextStep, tenantId],
           );

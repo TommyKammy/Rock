@@ -16,7 +16,8 @@ import { bool, oneOf, only, text, uuid } from '../validation.ts';
 export type SyncProviderKind = 'google' | 'microsoft';
 export type SyncCursorState = {
   mail?: string | null;
-  mailPageToken?: string | null;
+  mailHistoryPageToken?: string | null;
+  mailBaselinePageToken?: string | null;
   calendar?: string | null;
   calendarPageToken?: string | null;
 };
@@ -125,7 +126,8 @@ function parseCursorState(raw: string | null | undefined): SyncCursorState {
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       return {
         mail: typeof parsed.mail === 'string' ? parsed.mail : null,
-        mailPageToken: typeof parsed.mailPageToken === 'string' ? parsed.mailPageToken : null,
+        mailHistoryPageToken: typeof parsed.mailHistoryPageToken === 'string' ? parsed.mailHistoryPageToken : null,
+        mailBaselinePageToken: typeof parsed.mailBaselinePageToken === 'string' ? parsed.mailBaselinePageToken : null,
         calendar: typeof parsed.calendar === 'string' ? parsed.calendar : null,
         calendarPageToken: typeof parsed.calendarPageToken === 'string' ? parsed.calendarPageToken : null,
       };
@@ -139,7 +141,8 @@ function parseCursorState(raw: string | null | undefined): SyncCursorState {
 function serializeCursorState(state: SyncCursorState): string | null {
   const out: SyncCursorState = {};
   if (state.mail) out.mail = state.mail;
-  if (state.mailPageToken) out.mailPageToken = state.mailPageToken;
+  if (state.mailHistoryPageToken) out.mailHistoryPageToken = state.mailHistoryPageToken;
+  if (state.mailBaselinePageToken) out.mailBaselinePageToken = state.mailBaselinePageToken;
   if (state.calendar) out.calendar = state.calendar;
   if (state.calendarPageToken) out.calendarPageToken = state.calendarPageToken;
   return Object.keys(out).length ? JSON.stringify(out) : null;
@@ -171,8 +174,8 @@ const googleAdapter: SyncProviderAdapter = {
     let latestHistoryId: string | null = state.mail ?? null;
     let mailComplete = false;
 
-    if (state.mail && !state.mailPageToken) {
-      let pageToken: string | undefined;
+    if (state.mail && !state.mailBaselinePageToken) {
+      let pageToken: string | undefined = state.mailHistoryPageToken ?? undefined;
       try {
         for (let page = 0; page < MAX_SYNC_PAGES; page += 1) {
           const hist = await gmail.users.history.list({
@@ -194,23 +197,24 @@ const googleAdapter: SyncProviderAdapter = {
           pageToken = hist.data.nextPageToken ?? undefined;
           if (!pageToken) {
             mailComplete = true;
-            nextState.mailPageToken = null;
+            nextState.mailHistoryPageToken = null;
             break;
           }
         }
         if (!mailComplete && pageToken) {
-          nextState.mailPageToken = pageToken;
+          nextState.mailHistoryPageToken = pageToken;
         }
       } catch (e: any) {
         // Gmail returns 404 when historyId is too old; fall back to fresh baseline listing.
         if (Number(e?.code ?? e?.response?.status) !== 404) throw e;
         nextState.mail = null;
-        nextState.mailPageToken = null;
+        nextState.mailHistoryPageToken = null;
+        nextState.mailBaselinePageToken = null;
       }
     }
 
-    if (!state.mail || !nextState.mail || state.mailPageToken) {
-      let pageToken: string | undefined = state.mailPageToken ?? undefined;
+    if (!state.mail || !nextState.mail || state.mailBaselinePageToken) {
+      let pageToken: string | undefined = state.mailBaselinePageToken ?? undefined;
       if (!state.mail || !nextState.mail) {
         const profile = await gmail.users.getProfile({ userId: 'me' });
         if (profile.data.historyId) latestHistoryId = String(profile.data.historyId);
@@ -223,12 +227,12 @@ const googleAdapter: SyncProviderAdapter = {
         pageToken = msgList.data.nextPageToken ?? undefined;
         if (!pageToken) {
           mailComplete = true;
-          nextState.mailPageToken = null;
+          nextState.mailBaselinePageToken = null;
           break;
         }
       }
       if (!mailComplete && pageToken) {
-        nextState.mailPageToken = pageToken;
+        nextState.mailBaselinePageToken = pageToken;
       }
     }
 
@@ -646,7 +650,7 @@ export function mountExternalSync(app: Hono<AppEnv>, db: Db): void {
 
     const saved = await db.write(async (q) => {
       const act = (await q(
-        'select id, kind, subject, snippet, provider, recorded_deal_id from rock.synced_activity where id = $1 and tenant_id = $2 and user_id = $3 for update',
+        'select id, kind, subject, snippet, provider, occurred_at, recorded_deal_id from rock.synced_activity where id = $1 and tenant_id = $2 and user_id = $3 for update',
         [id, ctx.tenantId, ctx.userId],
       )).rows[0];
       if (!act) throw new HttpError(404, ACT_NOT_FOUND);
@@ -671,7 +675,14 @@ export function mountExternalSync(app: Hono<AppEnv>, db: Db): void {
          returning id`,
         [ctx.tenantId, dealId, ctx.userId, evKind, body],
       )).rows[0];
-      await q('update rock.deal set touched_at = now(), updated_at = now() where id = $1 and tenant_id = $2', [dealId, ctx.tenantId]);
+      await q(
+        `update rock.deal
+            set touched_at = now(),
+                updated_at = now(),
+                last_contact_at = greatest(coalesce(last_contact_at, '-infinity'::timestamptz), least(now(), $3::timestamptz))
+          where id = $1 and tenant_id = $2`,
+        [dealId, ctx.tenantId, act.occurred_at],
+      );
       const updated = (await q(
         `update rock.synced_activity
             set recorded_deal_id = $2, recorded_event_id = $3, recorded_at = now()
@@ -735,7 +746,14 @@ export function mountExternalSync(app: Hono<AppEnv>, db: Db): void {
              values ($1, $2, $3, 'email', $4)`,
             [ctx.tenantId, dealId, ctx.userId, `送信メール: ${subject}`.slice(0, 500)],
           );
-          await q('update rock.deal set touched_at = now(), updated_at = now() where id = $1 and tenant_id = $2', [dealId, ctx.tenantId]);
+          await q(
+            `update rock.deal
+                set touched_at = now(),
+                    updated_at = now(),
+                    last_contact_at = greatest(coalesce(last_contact_at, '-infinity'::timestamptz), now())
+              where id = $1 and tenant_id = $2`,
+            [dealId, ctx.tenantId],
+          );
         }
         await recordAudit(q, ctx, { action: 'sync.email.send', objectType: 'external_sync_connection', objectId: connectionId, detail: { provider, dealId, hasMessageId: Boolean(sent.messageId) } });
       });

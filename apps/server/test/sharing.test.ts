@@ -4,6 +4,7 @@ import { openDb } from '@rock/db';
 import { USER } from '@rock/db/seed';
 import { setup } from '@rock/db/setup';
 import { createApp } from '../src/app.ts';
+import { setAttachmentStorageForTest } from '../src/modules/attachments.ts';
 import { setOpenFgaClientForTest } from '../src/modules/sharing.ts';
 
 const DB = 'rock_mvp_test_sharing';
@@ -19,6 +20,7 @@ before(async () => {
 });
 
 after(async () => {
+  setAttachmentStorageForTest(undefined);
   setOpenFgaClientForTest(undefined);
   await db.close();
 });
@@ -54,12 +56,41 @@ test('deal team grants read/write cross-team access while preserving AccessKit f
   assert.equal(readShared.status, 200);
   assert.equal('management_note' in readShared.body, false);
 
-  // Read-only member CANNOT edit the deal or escalate team membership.
+  // Read-only member CANNOT edit the deal, escalate team membership, or upload attachments.
+  const attStore = new Map<string, Uint8Array>();
+  setAttachmentStorageForTest({
+    backend: 's3',
+    put: async (key, body) => { attStore.set(key, new Uint8Array(body)); },
+    get: async (key) => { const v = attStore.get(key); if (!v) throw new Error('missing'); return v; },
+    del: async (key) => { attStore.delete(key); },
+  });
   assert.equal((await api(USER.aoki, 'PATCH', `/deals/${hayaseDeal.id}`, { version: readShared.body.version, nextStep: 'No' })).status, 404);
   assert.equal((await api(USER.aoki, 'POST', `/deals/${hayaseDeal.id}/team`, { userId: USER.aoki, role: 'co_owner', accessLevel: 'write' })).status, 404);
+  assert.equal((await api(USER.aoki, 'GET', `/attachments?objectType=deal&objectId=${hayaseDeal.id}`)).status, 200);
+  const uploadFormRo = new FormData();
+  uploadFormRo.append('objectType', 'deal');
+  uploadFormRo.append('objectId', hayaseDeal.id);
+  uploadFormRo.append('file', new Blob(['hello'], { type: 'text/plain' }), 'ro.txt');
+  const roUpload = await app.request('/api/attachments', {
+    method: 'POST',
+    headers: { 'x-rock-user': USER.aoki },
+    body: uploadFormRo,
+  });
+  assert.equal(roUpload.status, 404);
 
-  // Promote aoki to write -> PATCH succeeds.
+  // Promote aoki to write -> PATCH and attachment upload both succeed.
   assert.equal((await api(USER.west, 'POST', `/deals/${hayaseDeal.id}/team`, { userId: USER.aoki, role: 'co_owner', accessLevel: 'write' })).status, 201);
+  const uploadFormRw = new FormData();
+  uploadFormRw.append('objectType', 'deal');
+  uploadFormRw.append('objectId', hayaseDeal.id);
+  uploadFormRw.append('file', new Blob(['hello rw'], { type: 'text/plain' }), 'rw.txt');
+  const rwUpload = await app.request('/api/attachments', {
+    method: 'POST',
+    headers: { 'x-rock-user': USER.aoki },
+    body: uploadFormRw,
+  });
+  assert.equal(rwUpload.status, 201);
+  setAttachmentStorageForTest(undefined);
   const patched = await api(USER.aoki, 'PATCH', `/deals/${hayaseDeal.id}`, { version: readShared.body.version, nextStep: '共同対応中' });
   assert.equal(patched.status, 200);
   assert.equal(patched.body.next_step, '共同対応中');

@@ -98,6 +98,17 @@ test('pipelines enforce manager/admin RBAC, configure stages, and enforce Exit C
   assert.equal(ok.status, 200);
   assert.equal(ok.body.stage, 'proposal');
 
+  // Pipeline stage probability (55% on 'proposal') applies to deal scoring in semantic reports.
+  const weightedRes = await api(USER.east, 'POST', '/reports/semantic/query', {
+    cube: 'deals',
+    query: {
+      measures: ['deals.weighted_amount'],
+      filters: [{ member: 'deals.amount', operator: 'equals', values: ['250000'] }, { member: 'deals.stage', operator: 'equals', values: ['proposal'] }],
+    },
+  });
+  assert.equal(weightedRes.status, 200);
+  assert.equal(weightedRes.body.data[0]['deals.weighted_amount'], 137500);
+
   // Legacy deals (pipeline_id = NULL) remain unaffected.
   const legacyDeal = (await api(USER.east, 'GET', '/deals')).body.find((d: any) => d.id !== deal.id && d.is_open);
   if (legacyDeal) {

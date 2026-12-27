@@ -202,12 +202,23 @@ test('external sync encrypts tokens, enforces opt-in & user isolation, syncs ide
   if (invisibleDeal) {
     assert.equal((await api(USER.aoki, 'POST', `/sync/activities/${mailAct.id}/record`, { dealId: invisibleDeal.id })).status, 404);
   }
+  // Reset contact clock on deal to verify synced activity recording and send-email both advance last_contact_at.
+  await runWithTenant(TENANT, () => db.write((q) => q(
+    'update rock.deal set last_contact_at = null where id = $1 and tenant_id = $2',
+    [aokiDeal.id, TENANT],
+  )));
   const rec = await api(USER.aoki, 'POST', `/sync/activities/${mailAct.id}/record`, { dealId: aokiDeal.id });
   assert.equal(rec.status, 200);
   assert.equal(rec.body.recordedDealId, aokiDeal.id);
+  const afterRecDeal = (await api(USER.aoki, 'GET', `/deals/${aokiDeal.id}`)).body;
+  assert.ok(afterRecDeal.last_contact_at);
   assert.equal((await api(USER.aoki, 'POST', `/sync/activities/${mailAct.id}/record`, { dealId: aokiDeal.id })).status, 409);
 
-  // Template email send succeeds and attaches sanitized deal_event.
+  // Template email send succeeds, attaches sanitized deal_event, and advances last_contact_at.
+  await runWithTenant(TENANT, () => db.write((q) => q(
+    'update rock.deal set last_contact_at = null where id = $1 and tenant_id = $2',
+    [aokiDeal.id, TENANT],
+  )));
   const send = await api(USER.aoki, 'POST', '/sync/send-email', {
     connectionId: conn.body.id,
     to: 'buyer@example.com',
@@ -218,6 +229,8 @@ test('external sync encrypts tokens, enforces opt-in & user isolation, syncs ide
   assert.equal(send.status, 200);
   assert.equal(send.body.messageId, 'gmail-sent-1');
   assert.equal(sentEmails.length, 1);
+  const afterSendDeal = (await api(USER.aoki, 'GET', `/deals/${aokiDeal.id}`)).body;
+  assert.ok(afterSendDeal.last_contact_at);
 
   // Delete connection removes activities via cascade.
   assert.equal((await api(USER.aoki, 'DELETE', `/sync/connections/${conn.body.id}`)).status, 200);

@@ -24,6 +24,14 @@ export class HttpError extends Error {
 export const STALL_DAYS = 14;
 export const OPEN = `('contact', 'discovery', 'proposal', 'negotiation')`;
 
+export const WRITABLE_DEAL_PREDICATE = `(
+  d.owner_id in (select user_id from rock.visible_users($1, $2))
+  or exists (select 1 from rock.deal_team_member tm where tm.tenant_id = $1 and tm.deal_id = d.id and tm.user_id = $2 and tm.access_level = 'write')
+  or exists (select 1 from rock.sharing_rule sr where sr.tenant_id = $1 and sr.enabled = true and sr.access_level = 'write'
+    and (sr.target_user_id = $2 or sr.target_role_id = (select role_id from rock.app_user where id = $2 and tenant_id = $1))
+    and (sr.source_owner_id is null or sr.source_owner_id = d.owner_id))
+)`;
+
 /** CTE `v`: exactly the deals this user may see. $1 = tenant, $2 = user. Lists, totals and details all start from it. */
 export const VISIBLE_DEALS = `cfg as (
   select coalesce(p.stall_days, 14) as stall_days,
@@ -42,14 +50,15 @@ export const VISIBLE_DEALS = `cfg as (
     -- Stall is measured from the last customer-facing contact, falling back to creation when there has been none.
     -- Record edits (manager notes, amount/date changes, internal comments) update touched_at but never last_contact_at.
     greatest(0, extract(day from now() - coalesce(d.last_contact_at, d.created_at)))::int as quiet_days,
-    (d.stage in ${OPEN} and coalesce(d.last_contact_at, d.created_at) < now() - make_interval(days => cfg.stall_days)) as is_stalled,
+    (d.stage in ${OPEN} and coalesce(d.last_contact_at, d.created_at) < now() - make_interval(days => coalesce(ps.stall_days, cfg.stall_days))) as is_stalled,
     (d.stage in ${OPEN} and d.close_date < current_date) as is_overdue
     ,(d.stage in ${OPEN} and d.next_step_due_date is not null and d.next_step_due_date < current_date) as is_next_step_overdue,
-    -- Configured stage probability for this tenant (won=100, lost=0 fixed).
-    (case d.stage when 'contact' then cfg.p_contact when 'discovery' then cfg.p_discovery when 'proposal' then cfg.p_proposal when 'negotiation' then cfg.p_negotiation when 'won' then 100 when 'lost' then 0 else 0 end)::int as probability
+    -- Configured pipeline stage probability when set, otherwise tenant-wide stage probability (won=100, lost=0 fixed).
+    coalesce(ps.probability, case d.stage when 'contact' then cfg.p_contact when 'discovery' then cfg.p_discovery when 'proposal' then cfg.p_proposal when 'negotiation' then cfg.p_negotiation when 'won' then 100 when 'lost' then 0 else 0 end)::int as probability
   from rock.deal d
   join rock.account a on a.id = d.account_id
   join rock.app_user u on u.id = d.owner_id
+  left join rock.pipeline_stage ps on ps.tenant_id = d.tenant_id and ps.pipeline_id = d.pipeline_id and ps.key = d.stage
   cross join cfg
   where d.tenant_id = $1 and d.archived_at is null and (
     d.owner_id in (select user_id from rock.visible_users($1, $2))
@@ -62,13 +71,9 @@ export const VISIBLE_DEALS = `cfg as (
 /** Locks and returns a deal for writing. Invisible and missing deals give the same 404. */
 export async function dealForUpdate(q: Q, ctx: Ctx, id: string) {
   const r = await q(
-    `select d.* from rock.deal d where d.id = $3 and d.tenant_id = $1 and d.archived_at is null and (
-       d.owner_id in (select user_id from rock.visible_users($1, $2))
-       or exists (select 1 from rock.deal_team_member tm where tm.tenant_id = $1 and tm.deal_id = d.id and tm.user_id = $2 and tm.access_level = 'write')
-       or exists (select 1 from rock.sharing_rule sr where sr.tenant_id = $1 and sr.enabled = true and sr.access_level = 'write'
-         and (sr.target_user_id = $2 or sr.target_role_id = (select role_id from rock.app_user where id = $2 and tenant_id = $1))
-         and (sr.source_owner_id is null or sr.source_owner_id = d.owner_id))
-     ) for update`, [ctx.tenantId, ctx.userId, id]);
+    `select d.* from rock.deal d where d.id = $3 and d.tenant_id = $1 and d.archived_at is null and ${WRITABLE_DEAL_PREDICATE} for update`,
+    [ctx.tenantId, ctx.userId, id],
+  );
   if (!r.rows[0]) throw new HttpError(404, '商談が見つかりません。');
   return r.rows[0];
 }

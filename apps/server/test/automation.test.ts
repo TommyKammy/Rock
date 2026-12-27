@@ -73,6 +73,7 @@ test('automation rules validate CEL, enforce RBAC, execute safe actions via outb
   assert.ok(tasks.some((t) => t.title === '役員同行を打診' && t.deal_id === deal.id));
   const refreshedDeal = (await api(USER.east, 'GET', `/deals/${deal.id}`)).body;
   assert.equal(refreshedDeal.next_step, '自動化設定: 初回MTG調整');
+  assert.equal(refreshedDeal.version, deal.version + 1);
 
   // Replaying the EXACT same outbox_event row (processed_at = null) must NOT duplicate task.
   const dealCreatedEv = (await runWithTenant(TENANT, () => db.read((q) => q(

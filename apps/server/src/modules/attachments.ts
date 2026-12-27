@@ -10,7 +10,7 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import type { Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
 import type { AppEnv } from '../env.ts';
-import { type Ctx, HttpError, VISIBLE_DEALS } from '../access.ts';
+import { type Ctx, HttpError, VISIBLE_DEALS, WRITABLE_DEAL_PREDICATE } from '../access.ts';
 import { recordAudit } from '../audit.ts';
 import { assertAllowed } from '../authz.ts';
 import { logServerError, newErrorId } from '../error-response.ts';
@@ -186,7 +186,9 @@ async function assertParentAccess(q: Q, ctx: Ctx, objectType: AttachmentObjectTy
   const op = mode === 'read' ? 'read' : 'update';
   if (objectType === 'deal') {
     assertAllowed(ctx, 'Deal', op);
-    const r = await q(`with ${VISIBLE_DEALS} select id from v where id = $3`, [ctx.tenantId, ctx.userId, objectId]);
+    const r = mode === 'write'
+      ? await q(`select d.id from rock.deal d where d.id = $3 and d.tenant_id = $1 and d.archived_at is null and ${WRITABLE_DEAL_PREDICATE}`, [ctx.tenantId, ctx.userId, objectId])
+      : await q(`with ${VISIBLE_DEALS} select id from v where id = $3`, [ctx.tenantId, ctx.userId, objectId]);
     if (!r.rows[0]) throw new HttpError(404, PARENT_NOT_FOUND);
     return;
   }
@@ -211,12 +213,18 @@ async function assertParentAccess(q: Q, ctx: Ctx, objectType: AttachmentObjectTy
   }
   // quote
   assertAllowed(ctx, 'Quote', op);
-  const r = await q(
-    `with ${VISIBLE_DEALS}
-     select q.id from rock.quote q join v on v.id = q.deal_id
-      where q.id = $3 and q.tenant_id = $1 and q.archived_at is null`,
-    [ctx.tenantId, ctx.userId, objectId],
-  );
+  const r = mode === 'write'
+    ? await q(
+      `select q.id from rock.quote q join rock.deal d on d.id = q.deal_id and d.tenant_id = q.tenant_id
+        where q.id = $3 and q.tenant_id = $1 and q.archived_at is null and d.archived_at is null and ${WRITABLE_DEAL_PREDICATE}`,
+      [ctx.tenantId, ctx.userId, objectId],
+    )
+    : await q(
+      `with ${VISIBLE_DEALS}
+       select q.id from rock.quote q join v on v.id = q.deal_id
+        where q.id = $3 and q.tenant_id = $1 and q.archived_at is null`,
+      [ctx.tenantId, ctx.userId, objectId],
+    );
   if (!r.rows[0]) throw new HttpError(404, PARENT_NOT_FOUND);
 }
 

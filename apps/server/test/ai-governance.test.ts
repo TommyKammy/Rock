@@ -119,6 +119,32 @@ test('AI governance enforces approved route, purpose policy, quota 429, Presidio
   assert.equal(conv.status, 201);
   assert.equal((await api(USER.east, 'GET', `/ai/conversations/${conv.body.id}/messages`)).status, 404);
 
+  // Stream endpoint rejects when prompt alone fits remaining daily cap but prompt + completion exceeds it.
+  assert.equal((await api(USER.director, 'POST', '/ai/governance/policies', {
+    purpose: 'qa_assistant',
+    allowedFields: ['name', 'stage'],
+    allowFreeText: true,
+    maxTokensPerReq: 100,
+    dailyUserTokenCap: 15,
+    dailyTenantTokenCap: 500,
+    enabled: true,
+  })).status, 201);
+  // 20-char prompt = 5 tokens (fits 15), reply "[governed:qa_assistant] " + prompt = 44 chars = 11 tokens -> total 16 > 15.
+  const tightStream = await api(USER.aoki, 'POST', `/ai/conversations/${conv.body.id}/stream`, { prompt: 'a'.repeat(20) });
+  assert.equal(tightStream.status, 429);
+  assert.equal(tightStream.body.code, 'AI_QUOTA_EXCEEDED');
+
+  // Restore higher cap and confirm stream succeeds.
+  assert.equal((await api(USER.director, 'POST', '/ai/governance/policies', {
+    purpose: 'qa_assistant',
+    allowedFields: ['name', 'stage', 'management_note'],
+    allowFreeText: true,
+    maxTokensPerReq: 50,
+    dailyUserTokenCap: 100,
+    dailyTenantTokenCap: 500,
+    enabled: true,
+  })).status, 201);
+
   // Stream endpoint scrubs PII, writes messages + append-only ledger.
   const stream = await api(USER.aoki, 'POST', `/ai/conversations/${conv.body.id}/stream`, { prompt: 'mail me at foo@bar.com' });
   assert.equal(stream.status, 200);

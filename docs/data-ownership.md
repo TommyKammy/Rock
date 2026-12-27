@@ -51,8 +51,8 @@ Rock は **Better Auth を使用していません**。認証セッションは 
 
 | テーブル / 区分 | 受け取り元（SSO / SCIM モード） | Rock 側で変更・管理する項目 | 備考 |
 |---|---|---|---|
-| `rock.user_identity` | IdP（OIDC / SAML の `issuer`, `subject`） | 初回リンク時の `user_id` / `tenant_id` 紐付け、`last_login_at` | `issuer` + `subject` が一意 |
-| `rock.app_user` | IdP / SCIM（`external_id`, `name`, `email`, `title`, `active`） | `role_id`、`sort`、`scim_role_override`（手動上書きフラグ） | `dev` 認証・非 SCIM 環境では Rock 画面/API で管理。管理者の降格や手動上書きロールの自動上書きは SCIM では行わない |
+| `rock.user_identity` | IdP（OIDC / SAML の `provider`, `issuer`, `subject`） | 初回リンク時の `user_id` / `tenant_id` 紐付け、`last_login_at` | `(provider, issuer, subject)` が一意（`(user_id, provider, issuer)` も一意） |
+| `rock.app_user` | IdP / SCIM（`external_id`, `user_name`, `name`, `email`, `title`, `active`） | 管理者画面/API から `name`, `title`, `active`, `role_id` を編集可能（`sort` は初期登録/DB 管理）。手動ロール変更時は `scim_role_override=true`（`scim_role_synced=false`）に更新 | `name`, `title`, `active` は SCIM と Rock の共有属性で、SCIM 更新（PUT/PATCH）は `name`, `email`, `title`, `active`, `external_id`, `user_name` を上書きし得る（管理者の無効化は SCIM が拒否）。`scim_role_synced` は現在ロールが SCIM 同期由来か、`scim_role_override` は手動変更で SCIM 同期から保護中かを示す。`dev` 認証・非 SCIM 環境では Rock が正本 |
 | `rock.scim_group` | IdP / SCIM（`external_id`, `display_name`） | `role_id`（非管理者の `sales_role` への紐付け） | 同名一致によるオプトイン同期 |
 | `rock.scim_group_member` | IdP / SCIM（グループ所属メンバー） | Rock 画面からの直接編集はなし | 同期有効時は所属変化で `app_user.role_id` を再計算 |
 | `rock.sales_role` | Rock（正本・階層定義） | 名前・親子階層（`parent_id`）・`is_admin`・`sort` | 可視範囲 `visible_users` とロール判定の根拠 |
@@ -63,13 +63,15 @@ Rock は **Better Auth を使用していません**。認証セッションは 
 
 ## 4. 作り直せる派生データ vs. 過去の値を持つため作り直せないデータ
 
-| 区分 | 対象 | 理由・扱い |
-|---|---|---|
-| **作り直せるもの**（派生・都度計算・キャッシュ） | ダッシュボード集計、ライブ予測（`GET /api/forecast`）、定型レポート・週次レビュー（`GET /api/reports`, `/review`, `/priority-review`）、横断検索（`GET /api/search`）、活動フィード表示（TimelineKit 表示 DTO） | 専用テーブルは持たず、正本テーブルから閲覧時点の可視性・項目権限を適用して都度計算・合成する |
-| **作り直せるもの**（テーブル内キャッシュ列） | `rock.ai_provider_connection.models_cache` | プロバイダーのモデル一覧 API から再取得可能 |
-| **作り直せないもの**（時点値・証跡・スナップショット） | `rock.forecast_snapshot` / `rock.forecast_snapshot_row` | 撮影時点の商談金額・確度・担当者を保持するため、後から再計算しても同値にならない |
-| **作り直せないもの**（スナップショット価格・ハッシュ） | `rock.quote_line`（定価スナップショット・計算結果）、`rock.quote_approval`（申請時の `content_hash` / `content_revision` / `policy_version`） | 当時の価格表や承認ポリシーに依存するため再生成不可 |
-| **作り直せないもの**（追記専用証跡・墓標） | `rock.audit_event`、`rock.ai_change_proposal`（生成時 `base_values`・終端墓標）、`rock.ai_proposal_apply`、`rock.ai_proposal_incident_ref` | 過去の操作事実・適用根拠・事故番号の使用履歴であり、変更・再生成不可 |
+| 区分 | 対象 | 再生成 | 保持・変更 / 理由 |
+|---|---|---|---|
+| **作り直せるもの**（派生・都度計算・キャッシュ） | ダッシュボード集計、ライブ予測（`GET /api/forecast`）、定型レポート・週次レビュー（`GET /api/reports`, `/review`, `/priority-review`）、横断検索（`GET /api/search`）、活動フィード表示（TimelineKit 表示 DTO） | 可 | 専用テーブルは持たず、正本テーブルから閲覧時点の可視性・項目権限を適用して都度計算・合成する |
+| **作り直せるもの**（テーブル内キャッシュ列） | `rock.ai_provider_connection.models_cache` | 可 | プロバイダーのモデル一覧 API から再取得可能 |
+| **作り直せないもの**（時点値・スナップショット） | `rock.forecast_snapshot` / `rock.forecast_snapshot_row` | 不可 | 撮影時点の商談金額・確度・担当者を保持するため、後から再計算しても同値にならない |
+| **作り直せないもの**（スナップショット価格・ハッシュ） | `rock.quote_line`（定価スナップショット・計算結果）、`rock.quote_approval`（申請時の `content_hash` / `content_revision` / `policy_version`） | 不可 | 当時の価格表や承認ポリシーに依存するため再生成不可 |
+| **作り直せないもの**（提案生成時 payload） | `rock.ai_change_proposal` の `base_values` / `proposed_values` / `evidence` | 不可 | **保持期限後にパージ（NULL 化）可能**（`payload_purged_at` を記録） |
+| **作り直せないもの**（終端墓標・適用記録） | `rock.ai_change_proposal` の終端状態・墓標列、`rock.ai_proposal_apply` | 不可 | payload 消去後も保持。適用記録は冪等キー・結果の根拠 |
+| **作り直せないもの**（追記専用証跡・台帳） | `rock.audit_event`、`rock.ai_proposal_incident_ref` | 不可 | **追記専用**（変更・削除不可） |
 
 ---
 
@@ -105,8 +107,8 @@ Rock は **Better Auth を使用していません**。認証セッションは 
 
 | テーブル | RLS | 受け取り元 / 備考 |
 |---|---|---|
-| `rock.app_user` | **対象外**（ログイン解決ディレクトリ） | SSO/SCIM 時は IdP 由来属性の写し＋Rock 側ロール/上書き管理のハイブリッド。非 SCIM/`dev` 時は Rock が正本 |
-| `rock.user_identity` | 有効 | IdP（OIDC/SAML）の `(issuer, subject)` 識別子と Rock 利用者の紐付け |
+| `rock.app_user` | **対象外**（ログイン解決ディレクトリ） | SSO/SCIM 時は IdP 由来属性（`external_id`, `user_name`, `name`, `email`, `title`, `active`）の写しと、Rock 管理画面から編集可能な項目（`name`, `title`, `active`, `role_id`）が混在。SCIM 再同期で共有属性が上書きされ得る（管理者の無効化は拒否）。`scim_role_synced` / `scim_role_override` でロール同期状態を管理。非 SCIM/`dev` 時は Rock が正本 |
+| `rock.user_identity` | 有効 | IdP（OIDC/SAML）の `(provider, issuer, subject)` 識別子と Rock 利用者の紐付け |
 | `rock.scim_group` | 有効 | IdP/SCIM グループの写し＋Rock `role_id` 紐付け |
 | `rock.scim_group_member` | 有効 | IdP/SCIM グループ所属関係の写し |
 

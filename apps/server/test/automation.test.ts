@@ -74,10 +74,54 @@ test('automation rules validate CEL, enforce RBAC, execute safe actions via outb
   const refreshedDeal = (await api(USER.east, 'GET', `/deals/${deal.id}`)).body;
   assert.equal(refreshedDeal.next_step, '自動化設定: 初回MTG調整');
 
-  // Re-dispatching outbox must NOT duplicate task.
+  // Replaying the EXACT same outbox_event row (processed_at = null) must NOT duplicate task.
+  const dealCreatedEv = (await runWithTenant(TENANT, () => db.read((q) => q(
+    "select id from rock.outbox_event where tenant_id = $1 and event_type = 'deal.created' and aggregate_id = $2 order by id desc limit 1",
+    [TENANT, deal.id],
+  )))).rows[0];
+  assert.ok(dealCreatedEv?.id);
+  await runWithTenant(TENANT, () => db.write((q) => q(
+    'update rock.outbox_event set processed_at = null where tenant_id = $1 and id = $2',
+    [TENANT, dealCreatedEv.id],
+  )));
   await dispatchOutbox(db.app!);
   const tasksAfter = (await api(USER.east, 'GET', '/tasks')).body.filter((t: any) => t.title === '役員同行を打診' && t.deal_id === deal.id);
   assert.equal(tasksAfter.length, 1);
+
+  // Updating deal with identical next_step via automation must NOT emit redundant follow-up deal.updated events.
+  const nextStepCountBefore = (await runWithTenant(TENANT, () => db.read((q) => q(
+    "select count(*)::int as n from rock.outbox_event where tenant_id = $1 and aggregate_id = $2 and event_type = 'deal.updated' and payload ? '_automationDepth'",
+    [TENANT, deal.id],
+  )))).rows[0].n;
+  assert.equal(nextStepCountBefore, 1);
+  const dupDealEv = await runWithTenant(TENANT, () => db.write((q) => q(
+    `insert into rock.outbox_event (tenant_id, event_type, aggregate_type, aggregate_id, payload)
+     values ($1, 'deal.created', 'deal', $2, '{}'::jsonb) returning id`,
+    [TENANT, deal.id],
+  )));
+  await dispatchOutbox(db.app!);
+  const nextStepCountAfter = (await runWithTenant(TENANT, () => db.read((q) => q(
+    "select count(*)::int as n from rock.outbox_event where tenant_id = $1 and aggregate_id = $2 and event_type = 'deal.updated' and payload ? '_automationDepth'",
+    [TENANT, deal.id],
+  )))).rows[0].n;
+  assert.equal(nextStepCountAfter, 1);
+  assert.ok(dupDealEv.rows[0]?.id);
+
+  // Non-boolean CEL rule records CEL_NON_BOOLEAN and does not abort sibling rule execution.
+  const nonBoolRule = await api(USER.east, 'POST', '/automation/rules', {
+    name: '非Boolean式',
+    triggerEvent: 'quote.approval_requested',
+    conditionCel: 'deal.amount + 1',
+    actions: [{ type: 'create_task', title: 'Should Not Run', priority: 'low', dueDays: 1 }],
+  });
+  assert.equal(nonBoolRule.status, 201);
+  const quoteRule = await api(USER.east, 'POST', '/automation/rules', {
+    name: '見積承認依頼タスク',
+    triggerEvent: 'quote.approval_requested',
+    conditionCel: 'quote.total >= 1000000 && deal.is_open == true',
+    actions: [{ type: 'create_task', title: '見積承認フォロー', priority: 'high', dueDays: 1 }],
+  });
+  assert.equal(quoteRule.status, 201);
 
   // Deep recursion event (_automationDepth >= 2) must be skipped.
   const deepRes = await runWithTenant(TENANT, () => db.write((q) => q(
@@ -93,7 +137,7 @@ test('automation rules validate CEL, enforce RBAC, execute safe actions via outb
   assert.equal(deepRuns, 0);
 });
 
-test('high-value quote requires 2-step approval with four-eyes separation of duties', async () => {
+test('high-value quote requires 2-step approval with independent admin and four-eyes checks', async () => {
   const deal = (await api(USER.aoki, 'GET', '/deals')).body.find((d: any) => d.is_open);
   const prod = (await api(USER.director, 'POST', '/products', {
     code: 'AUTO-ENT-1', name: 'Enterprise Suite', unitPrice: 2_000_000, unit: '式',
@@ -106,18 +150,44 @@ test('high-value quote requires 2-step approval with four-eyes separation of dut
   const sub = await api(USER.aoki, 'POST', `/quotes/${quote.id}/submit`, { version: quote.version });
   assert.equal(sub.status, 200);
   const approvalId = sub.body.latest_approval.id;
+  assert.equal(sub.body.latest_approval.step_no, 1);
+  assert.equal(sub.body.latest_approval.total_steps, 2);
+
+  // Dispatch outbox -> quote.approval_requested triggers non-boolean rule (failed safely) + valid quote rule (matched!).
+  await dispatchOutbox(db.app!);
+  const runs = (await api(USER.east, 'GET', '/automation/runs')).body.items as any[];
+  assert.ok(runs.some((r) => r.status === 'failed' && r.errorCode === 'CEL_NON_BOOLEAN'));
+  const quoteTasks = (await api(USER.aoki, 'GET', '/tasks')).body as any[];
+  assert.ok(quoteTasks.some((t) => t.title === '見積承認フォロー' && t.deal_id === deal.id));
 
   // Step 1: manager (east) approves -> advances to step 2, still pending.
   const step1 = await api(USER.east, 'POST', `/approvals/${approvalId}/decide`, { decision: 'approved', note: '1st ok' });
   assert.equal(step1.status, 200);
   assert.equal(step1.body.status, 'pending');
+  assert.equal(step1.body.step_no, 2);
+  assert.equal(step1.body.total_steps, 2);
 
-  // Same approver (east, non-admin) cannot approve step 2.
-  const step2Bad = await api(USER.east, 'POST', `/approvals/${approvalId}/decide`, { decision: 'approved', note: 'try again' });
-  assert.equal(step2Bad.status, 403);
+  // Non-admin (east) cannot approve step 2 (role check).
+  const step2Role = await api(USER.east, 'POST', `/approvals/${approvalId}/decide`, { decision: 'approved', note: 'try again' });
+  assert.equal(step2Role.status, 403);
+  assert.equal(step2Role.body.code, 'ADMIN_REQUIRED_FOR_FINAL_STEP');
 
   // Different admin (director) approves step 2 -> approved!
   const step2Ok = await api(USER.director, 'POST', `/approvals/${approvalId}/decide`, { decision: 'approved', note: 'final ok' });
   assert.equal(step2Ok.status, 200);
   assert.equal(step2Ok.body.status, 'approved');
+
+  // Separate four-eyes check: same admin (director) approves step 1 -> CANNOT approve step 2 (SEPARATION_OF_DUTIES).
+  const quote2 = (await api(USER.aoki, 'POST', '/quotes', {
+    dealId: deal.id, title: '高額見積2', validUntil: '2027-12-31',
+    lines: [{ productId: prod.id, quantity: 1, discountPercent: 20 }],
+  })).body;
+  const sub2 = await api(USER.aoki, 'POST', `/quotes/${quote2.id}/submit`, { version: quote2.version });
+  const approval2Id = sub2.body.latest_approval.id;
+  const dirStep1 = await api(USER.director, 'POST', `/approvals/${approval2Id}/decide`, { decision: 'approved', note: 'dir 1st' });
+  assert.equal(dirStep1.status, 200);
+  assert.equal(dirStep1.body.step_no, 2);
+  const dirStep2 = await api(USER.director, 'POST', `/approvals/${approval2Id}/decide`, { decision: 'approved', note: 'dir 2nd' });
+  assert.equal(dirStep2.status, 403);
+  assert.equal(dirStep2.body.code, 'SEPARATION_OF_DUTIES');
 });

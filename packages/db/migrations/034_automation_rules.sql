@@ -4,7 +4,7 @@ CREATE TABLE IF NOT EXISTS rock.automation_rule (
   tenant_id uuid NOT NULL REFERENCES rock.tenant (id),
   name text NOT NULL,
   enabled boolean NOT NULL DEFAULT true,
-  trigger_event text NOT NULL CHECK (trigger_event IN ('deal.created', 'deal.stage_changed', 'deal.updated', 'quote.submitted')),
+  trigger_event text NOT NULL CHECK (trigger_event IN ('deal.created', 'deal.stage_changed', 'deal.updated', 'quote.approval_requested')),
   condition_cel text NOT NULL DEFAULT 'true',
   actions_json jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(actions_json) = 'array'),
   created_by uuid NOT NULL REFERENCES rock.app_user (id),

@@ -11,7 +11,7 @@ import { readJson, requireId } from '../http.ts';
 import { bool, oneOf, only, text } from '../validation.ts';
 import { createNotification } from './notifications.ts';
 
-export const TRIGGER_EVENTS = ['deal.created', 'deal.stage_changed', 'deal.updated', 'quote.submitted'] as const;
+export const TRIGGER_EVENTS = ['deal.created', 'deal.stage_changed', 'deal.updated', 'quote.approval_requested'] as const;
 const MAX_CEL_LEN = 500;
 const MAX_ACTIONS = 5;
 const MAX_RULES_PER_EVENT = 20;
@@ -134,6 +134,7 @@ export async function evaluateAutomationRules(
   if (!rules.length) return 0;
 
   let dealCtx: Record<string, unknown> | null = null;
+  let quoteCtx: Record<string, unknown> | null = null;
   let dealRow: { id: string; owner_id: string; name: string } | null = null;
   if (ev.aggregate_type === 'deal' && ev.aggregate_id) {
     const d = (await q(
@@ -151,10 +152,36 @@ export async function evaluateAutomationRules(
         is_open: ['contact', 'discovery', 'proposal', 'negotiation'].includes(String(d.stage)),
       };
     }
+  } else if (ev.aggregate_type === 'quote' && ev.aggregate_id) {
+    const qr = (await q(
+      `select qt.id as quote_id, qt.title as quote_title, qt.total as quote_total,
+              d.id, d.name, d.stage, d.amount, d.close_date, d.owner_id
+         from rock.quote qt
+         join rock.deal d on d.id = qt.deal_id and d.tenant_id = qt.tenant_id
+        where qt.id = $1 and qt.tenant_id = $2 and qt.archived_at is null and d.archived_at is null`,
+      [ev.aggregate_id, tenantId],
+    )).rows[0];
+    if (qr) {
+      quoteCtx = {
+        id: String(qr.quote_id),
+        title: String(qr.quote_title ?? ''),
+        total: Number(qr.quote_total ?? 0),
+      };
+      dealRow = { id: String(qr.id), owner_id: String(qr.owner_id), name: String(qr.name) };
+      dealCtx = {
+        id: String(qr.id),
+        name: String(qr.name),
+        stage: String(qr.stage),
+        amount: Number(qr.amount ?? 0),
+        close_date: String(qr.close_date ?? ''),
+        is_open: ['contact', 'discovery', 'proposal', 'negotiation'].includes(String(qr.stage)),
+      };
+    }
   }
 
   const celCtx = {
     deal: dealCtx ?? {},
+    quote: quoteCtx ?? {},
     event: {
       type: ev.event_type,
       from: String(ev.payload?.from ?? ''),
@@ -174,9 +201,21 @@ export async function evaluateAutomationRules(
     if (!claim.rowCount || !claim.rows[0]?.id) continue;
     const runId = String(claim.rows[0].id);
 
+    await q('savepoint auto_rule');
     try {
-      const matched = Boolean(evaluate(String(rule.condition_cel), celCtx));
-      if (!matched) continue;
+      const evaluated = evaluate(String(rule.condition_cel), celCtx);
+      if (typeof evaluated !== 'boolean') {
+        await q('release savepoint auto_rule');
+        await q(
+          "update rock.automation_run set status = 'failed', error_code = 'CEL_NON_BOOLEAN' where id = $1 and tenant_id = $2",
+          [runId, tenantId],
+        );
+        continue;
+      }
+      if (!evaluated) {
+        await q('release savepoint auto_rule');
+        continue;
+      }
 
       const actions = Array.isArray(rule.actions_json) ? (rule.actions_json as AutomationAction[]) : [];
       let actionCount = 0;
@@ -201,24 +240,30 @@ export async function evaluateAutomationRules(
           actionCount += 1;
         } else if (action.type === 'update_deal_next_step' && dealRow) {
           // Strict allowlist: automation may update ONLY next_step (never owner_id, management_note, or amount).
-          await q(
-            'update rock.deal set next_step = $2, updated_at = now(), touched_at = now() where id = $1 and tenant_id = $3 and archived_at is null',
+          const upd = await q(
+            `update rock.deal set next_step = $2, updated_at = now(), touched_at = now()
+              where id = $1 and tenant_id = $3 and archived_at is null and next_step is distinct from $2`,
             [dealRow.id, action.nextStep, tenantId],
           );
-          await q(
-            `insert into rock.outbox_event (tenant_id, event_type, aggregate_type, aggregate_id, payload)
-             values ($1, 'deal.updated', 'deal', $2, $3::jsonb)`,
-            [tenantId, dealRow.id, JSON.stringify({ fields: ['next_step'], _automationDepth: depth + 1 })],
-          );
-          actionCount += 1;
+          if (upd.rowCount) {
+            await q(
+              `insert into rock.outbox_event (tenant_id, event_type, aggregate_type, aggregate_id, payload)
+               values ($1, 'deal.updated', 'deal', $2, $3::jsonb)`,
+              [tenantId, dealRow.id, JSON.stringify({ fields: ['next_step'], _automationDepth: depth + 1 })],
+            );
+            actionCount += 1;
+          }
         }
       }
       await q(
         "update rock.automation_run set status = 'matched', actions_executed = $2 where id = $1 and tenant_id = $3",
         [runId, actionCount, tenantId],
       );
+      await q('release savepoint auto_rule');
       executedRules += 1;
     } catch {
+      await q('rollback to savepoint auto_rule');
+      await q('release savepoint auto_rule');
       await q(
         "update rock.automation_run set status = 'failed', error_code = 'RULE_EXECUTION_FAILED' where id = $1 and tenant_id = $2",
         [runId, tenantId],

@@ -273,7 +273,7 @@ const QUOTE_SELECT_COLS = `q.id, q.deal_id, q.quote_number, q.title, q.status, q
   q.requires_approval, q.content_revision, q.version,
   q.confirmed_by, q.confirmed_at, q.created_by, q.created_at, q.updated_at, q.archived_at`;
 const APPROVAL_SELECT_COLS = `a.id, a.quote_id, a.content_revision, a.content_hash, a.policy_version, a.engine, a.run_id,
-  a.status, a.requested_by, a.requested_at, a.decided_by, a.decided_at, a.decision_note, a.updated_at`;
+  a.status, a.step_no, a.total_steps, a.requested_by, a.requested_at, a.decided_by, a.decided_at, a.decision_note, a.updated_at`;
 
 function quoteLineDto(row: Row): Dto {
   return {
@@ -289,7 +289,8 @@ function quoteApprovalSummaryDto(row: Row): Dto {
   return {
     id: row.id, quote_id: row.quote_id, content_revision: Number(row.content_revision),
     content_hash: row.content_hash, policy_version: row.policy_version, engine: row.engine, run_id: row.run_id ?? null,
-    status: row.status, requested_by: row.requested_by, requested_by_name: row.requested_by_name ?? null,
+    status: row.status, step_no: Number(row.step_no ?? 1), total_steps: Number(row.total_steps ?? 1),
+    requested_by: row.requested_by, requested_by_name: row.requested_by_name ?? null,
     requested_at: row.requested_at, decided_by: row.decided_by ?? null, decided_by_name: row.decided_by_name ?? null,
     decided_at: row.decided_at ?? null, decision_note: row.decision_note ?? '', updated_at: row.updated_at,
   };
@@ -1022,7 +1023,8 @@ function approvalDto(row: Row): Dto {
   return {
     id: row.id, quote_id: row.quote_id, content_revision: Number(row.content_revision),
     content_hash: row.content_hash, policy_version: row.policy_version, engine: row.engine, run_id: row.run_id ?? null,
-    status: row.status, requested_by: row.requested_by, requester_name: row.requester_name ?? null,
+    status: row.status, step_no: Number(row.step_no ?? 1), total_steps: Number(row.total_steps ?? 1),
+    requested_by: row.requested_by, requester_name: row.requester_name ?? null,
     requested_at: row.requested_at, decided_by: row.decided_by ?? null, decider_name: row.decider_name ?? null,
     decided_at: row.decided_at ?? null, decision_note: row.decision_note ?? '', updated_at: row.updated_at,
     quote_number: row.quote_number, quote_title: row.quote_title, quote_status: row.quote_status,

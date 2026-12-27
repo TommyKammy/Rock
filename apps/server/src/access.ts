@@ -51,13 +51,24 @@ export const VISIBLE_DEALS = `cfg as (
   join rock.account a on a.id = d.account_id
   join rock.app_user u on u.id = d.owner_id
   cross join cfg
-  where d.tenant_id = $1 and d.archived_at is null and d.owner_id in (select user_id from rock.visible_users($1, $2)))`;
+  where d.tenant_id = $1 and d.archived_at is null and (
+    d.owner_id in (select user_id from rock.visible_users($1, $2))
+    or exists (select 1 from rock.deal_team_member tm where tm.tenant_id = $1 and tm.deal_id = d.id and tm.user_id = $2)
+    or exists (select 1 from rock.sharing_rule sr where sr.tenant_id = $1 and sr.enabled = true
+      and (sr.target_user_id = $2 or sr.target_role_id = (select role_id from rock.app_user where id = $2 and tenant_id = $1))
+      and (sr.source_owner_id is null or sr.source_owner_id = d.owner_id))
+  ))`;
 
 /** Locks and returns a deal for writing. Invisible and missing deals give the same 404. */
 export async function dealForUpdate(q: Q, ctx: Ctx, id: string) {
   const r = await q(
-    `select d.* from rock.deal d where d.id = $3 and d.tenant_id = $1 and d.archived_at is null
-       and d.owner_id in (select user_id from rock.visible_users($1, $2)) for update`, [ctx.tenantId, ctx.userId, id]);
+    `select d.* from rock.deal d where d.id = $3 and d.tenant_id = $1 and d.archived_at is null and (
+       d.owner_id in (select user_id from rock.visible_users($1, $2))
+       or exists (select 1 from rock.deal_team_member tm where tm.tenant_id = $1 and tm.deal_id = d.id and tm.user_id = $2 and tm.access_level = 'write')
+       or exists (select 1 from rock.sharing_rule sr where sr.tenant_id = $1 and sr.enabled = true and sr.access_level = 'write'
+         and (sr.target_user_id = $2 or sr.target_role_id = (select role_id from rock.app_user where id = $2 and tenant_id = $1))
+         and (sr.source_owner_id is null or sr.source_owner_id = d.owner_id))
+     ) for update`, [ctx.tenantId, ctx.userId, id]);
   if (!r.rows[0]) throw new HttpError(404, '商談が見つかりません。');
   return r.rows[0];
 }

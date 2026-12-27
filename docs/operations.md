@@ -183,6 +183,7 @@ ROCK_RESTORE_FORCE=1 ./scripts/restore.sh .local/backups/rock_mvp-YYYYMMDDTHHMMS
 
 ### 6.1 構成（Rock 本体停止時の検知）
 
+- **位置づけ**：外部監視 CLI（`pnpm monitor`）は任意で使える見本です。本番の監視と通知には、導入組織が選ぶ外部の監視ツールを使い、`GET /api/healthz` と `GET /api/ops/monitor` を読み取ります。
 - 外部監視 CLI（`apps/server/src/monitor-cli.ts`、`pnpm monitor`）は Rock HTTP サーバーとは**別プロセス・別ホスト**（cron / systemd timer / 外部スケジューラ）で実行します。
 - Rock 本体が停止・応答不能・DB 切断になっても、`GET /api/healthz` 失敗を検知して `service_down` 通知を送信できます。
 - 稼働中は続けて `GET /api/ops/monitor`（`ROCK_MONITOR_TOKEN` Bearer 認証必須）から**数値集計のみ**を取得し、エラー増加と配送滞留を判定します。

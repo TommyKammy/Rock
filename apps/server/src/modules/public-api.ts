@@ -18,40 +18,81 @@ import { createTask, listTasks } from './tasks.ts';
 const TOKEN_RE = /^rock_pat_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.([A-Za-z0-9_-]{32,})$/i;
 type ApiTokenCtx = Ctx & { tokenId: string; scopes: string[] };
 
+const UUID_SCHEMA = { type: 'string', format: 'uuid' };
+const IDEMPOTENCY_PARAM = {
+  name: 'Idempotency-Key',
+  in: 'header',
+  required: false,
+  description: 'Optional idempotency key (max 128 chars). Replies are cached atomically for 24h replay window; expired keys are purged lazily on reuse.',
+  schema: { type: 'string', maxLength: 128 },
+};
+
 const OPENAPI_DOC = {
   openapi: '3.1.0',
   info: {
     title: 'Rock CRM Public API',
     version: '1.0.0',
-    description: 'Scoped bearer-token REST API (api:read / api:write) with AccessKit RBAC, tenant RLS, rate limiting, and Idempotency-Key support.',
+    description: 'Scoped bearer-token REST API (api:read / api:write) with AccessKit RBAC, tenant RLS, rate limiting, and atomic Idempotency-Key support.',
   },
   servers: [{ url: '/api/v1' }],
   components: {
     securitySchemes: {
       bearerAuth: { type: 'http', scheme: 'bearer', bearerFormat: 'rock_pat' },
     },
+    schemas: {
+      GenericObject: { type: 'object', additionalProperties: true },
+    },
   },
   security: [{ bearerAuth: [] }],
   paths: {
     '/deals': {
       get: { summary: 'List visible deals', responses: { '200': { description: 'Deal array' } } },
-      post: { summary: 'Create a deal (supports Idempotency-Key)', responses: { '201': { description: 'Created deal' } } },
+      post: {
+        summary: 'Create a deal',
+        parameters: [IDEMPOTENCY_PARAM],
+        requestBody: { required: true, content: { 'application/json': { schema: { $ref: '#/components/schemas/GenericObject' } } } },
+        responses: { '201': { description: 'Created deal' }, '409': { description: 'Idempotency conflict' }, '429': { description: 'Rate limit exceeded' } },
+      },
     },
     '/deals/{id}': {
-      get: { summary: 'Get visible deal detail', responses: { '200': { description: 'Deal detail' }, '404': { description: 'Not found' } } },
-      patch: { summary: 'Update visible deal (supports Idempotency-Key)', responses: { '200': { description: 'Updated deal' } } },
+      get: {
+        summary: 'Get visible deal detail',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: UUID_SCHEMA }],
+        responses: { '200': { description: 'Deal detail' }, '404': { description: 'Not found' } },
+      },
+      patch: {
+        summary: 'Update visible deal',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: UUID_SCHEMA }, IDEMPOTENCY_PARAM],
+        requestBody: { required: true, content: { 'application/json': { schema: { $ref: '#/components/schemas/GenericObject' } } } },
+        responses: { '200': { description: 'Updated deal' }, '409': { description: 'Version or idempotency conflict' } },
+      },
     },
     '/accounts': {
       get: { summary: 'List tenant accounts', responses: { '200': { description: 'Account array' } } },
-      post: { summary: 'Create an account (supports Idempotency-Key)', responses: { '201': { description: 'Created account' } } },
+      post: {
+        summary: 'Create an account',
+        parameters: [IDEMPOTENCY_PARAM],
+        requestBody: { required: true, content: { 'application/json': { schema: { $ref: '#/components/schemas/GenericObject' } } } },
+        responses: { '201': { description: 'Created account' } },
+      },
     },
     '/contacts': {
       get: { summary: 'List visible contacts', responses: { '200': { description: 'Contact array' } } },
-      post: { summary: 'Create a contact (supports Idempotency-Key)', responses: { '201': { description: 'Created contact' } } },
+      post: {
+        summary: 'Create a contact',
+        parameters: [IDEMPOTENCY_PARAM],
+        requestBody: { required: true, content: { 'application/json': { schema: { $ref: '#/components/schemas/GenericObject' } } } },
+        responses: { '201': { description: 'Created contact' } },
+      },
     },
     '/tasks': {
       get: { summary: 'List visible tasks', responses: { '200': { description: 'Task array' } } },
-      post: { summary: 'Create a task (supports Idempotency-Key)', responses: { '201': { description: 'Created task' } } },
+      post: {
+        summary: 'Create a task',
+        parameters: [IDEMPOTENCY_PARAM],
+        requestBody: { required: true, content: { 'application/json': { schema: { $ref: '#/components/schemas/GenericObject' } } } },
+        responses: { '201': { description: 'Created task' } },
+      },
     },
   },
 };
@@ -102,11 +143,11 @@ async function withIdempotency(
   ctx: ApiTokenCtx,
   body: unknown,
   statusOnCreate: 200 | 201,
-  exec: () => Promise<unknown>,
+  exec: (txDb: Db) => Promise<unknown>,
 ) {
   const rawKey = (c.req.header('idempotency-key') ?? '').trim();
   if (!rawKey) {
-    const data = await exec();
+    const data = await exec(db);
     return c.json(data, statusOnCreate);
   }
   if (rawKey.length > 128) {
@@ -117,9 +158,8 @@ async function withIdempotency(
   const method = c.req.method.toUpperCase();
   const path = c.req.path;
 
-  // Atomic reservation: delete expired entry if any, then attempt INSERT with status_code=0 (in-progress).
-  // Exactly one concurrent caller wins the INSERT; all others either replay the finished response or receive 409.
-  const reserved = await db.write(async (q) => {
+  // Single-transaction atomic idempotency: reservation, business mutation, and stored response commit or roll back together.
+  const outcome = await db.write(async (q) => {
     await q(
       `delete from rock.api_idempotency_key
         where tenant_id = $1 and token_id = $2 and method = $3 and path = $4 and key_hash = $5 and expires_at <= now()`,
@@ -132,20 +172,33 @@ async function withIdempotency(
        returning id`,
       [ctx.tenantId, ctx.tokenId, method, path, keyHash, requestHash],
     );
-    if (ins.rowCount && ins.rows[0]?.id) {
-      return { won: true as const, id: String(ins.rows[0].id) };
+    if (!ins.rowCount || !ins.rows[0]?.id) {
+      const existing = (await q(
+        `select request_hash, status_code, response_json
+           from rock.api_idempotency_key
+          where tenant_id = $1 and token_id = $2 and method = $3 and path = $4 and key_hash = $5`,
+        [ctx.tenantId, ctx.tokenId, method, path, keyHash],
+      )).rows[0];
+      return { replayed: true as const, existing };
     }
-    const existing = (await q(
-      `select request_hash, status_code, response_json
-         from rock.api_idempotency_key
-        where tenant_id = $1 and token_id = $2 and method = $3 and path = $4 and key_hash = $5`,
-      [ctx.tenantId, ctx.tokenId, method, path, keyHash],
-    )).rows[0];
-    return { won: false as const, existing };
+    const idemId = String(ins.rows[0].id);
+    // Run the usecase inside this SAME DB transaction; any thrown error rolls back both mutation and reservation.
+    const txDb: Db = {
+      ...db,
+      read: (fn) => fn(q),
+      write: (fn) => fn(q),
+      app: undefined,
+    };
+    const data = await exec(txDb);
+    await q(
+      `update rock.api_idempotency_key set status_code = $3, response_json = $4::jsonb where id = $1 and tenant_id = $2`,
+      [idemId, ctx.tenantId, statusOnCreate, JSON.stringify(data)],
+    );
+    return { replayed: false as const, data };
   });
 
-  if (!reserved.won) {
-    const ex = reserved.existing;
+  if (outcome.replayed) {
+    const ex = outcome.existing;
     if (!ex || Number(ex.status_code) === 0) {
       throw new HttpError(409, '同じ Idempotency-Key の処理が進行中です。', 'IDEMPOTENCY_IN_PROGRESS');
     }
@@ -154,20 +207,7 @@ async function withIdempotency(
     }
     return c.json(ex.response_json, ex.status_code as 200 | 201);
   }
-
-  let data: unknown;
-  try {
-    data = await exec();
-  } catch (e) {
-    // Release reservation so the client can safely retry after fixing the error.
-    await db.write((q) => q('delete from rock.api_idempotency_key where id = $1 and tenant_id = $2', [reserved.id, ctx.tenantId])).catch(() => undefined);
-    throw e;
-  }
-  await db.write((q) => q(
-    `update rock.api_idempotency_key set status_code = $3, response_json = $4::jsonb where id = $1 and tenant_id = $2`,
-    [reserved.id, ctx.tenantId, statusOnCreate, JSON.stringify(data)],
-  ));
-  return c.json(data, statusOnCreate);
+  return c.json(outcome.data, statusOnCreate);
 }
 
 export function mountPublicApi(app: Hono<AppEnv>, db: Db): void {
@@ -225,31 +265,31 @@ export function mountPublicApi(app: Hono<AppEnv>, db: Db): void {
   v1.get('/deals', async (c) => c.json(await listDeals(db, c.var.ctx)));
   v1.post('/deals', async (c) => {
     const body = await readJson(c);
-    return withIdempotency(db, c, c.var.ctx as ApiTokenCtx, body, 201, () => createDeal(db, c.var.ctx, body));
+    return withIdempotency(db, c, c.var.ctx as ApiTokenCtx, body, 201, (txDb) => createDeal(txDb, c.var.ctx, body));
   });
   v1.get('/deals/:id', async (c) => c.json(await getDeal(db, c.var.ctx, dealId(c.req.param('id')))));
   v1.patch('/deals/:id', async (c) => {
     const id = dealId(c.req.param('id'));
     const body = await readJson(c);
-    return withIdempotency(db, c, c.var.ctx as ApiTokenCtx, body, 200, () => updateDeal(db, c.var.ctx, id, body));
+    return withIdempotency(db, c, c.var.ctx as ApiTokenCtx, body, 200, (txDb) => updateDeal(txDb, c.var.ctx, id, body));
   });
 
   v1.get('/accounts', async (c) => c.json(await listAccounts(db, c.var.ctx)));
   v1.post('/accounts', async (c) => {
     const body = await readJson(c);
-    return withIdempotency(db, c, c.var.ctx as ApiTokenCtx, body, 201, () => createAccount(db, c.var.ctx, body));
+    return withIdempotency(db, c, c.var.ctx as ApiTokenCtx, body, 201, (txDb) => createAccount(txDb, c.var.ctx, body));
   });
 
   v1.get('/contacts', async (c) => c.json(await listContacts(db, c.var.ctx, { accountId: c.req.query('accountId'), q: c.req.query('q') })));
   v1.post('/contacts', async (c) => {
     const body = await readJson(c);
-    return withIdempotency(db, c, c.var.ctx as ApiTokenCtx, body, 201, () => createContact(db, c.var.ctx, body));
+    return withIdempotency(db, c, c.var.ctx as ApiTokenCtx, body, 201, (txDb) => createContact(txDb, c.var.ctx, body));
   });
 
   v1.get('/tasks', async (c) => c.json(await listTasks(db, c.var.ctx)));
   v1.post('/tasks', async (c) => {
     const body = await readJson(c);
-    return withIdempotency(db, c, c.var.ctx as ApiTokenCtx, body, 201, () => createTask(db, c.var.ctx, body));
+    return withIdempotency(db, c, c.var.ctx as ApiTokenCtx, body, 201, (txDb) => createTask(txDb, c.var.ctx, body));
   });
 
   app.route('/v1', v1);

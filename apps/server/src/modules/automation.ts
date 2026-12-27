@@ -11,7 +11,7 @@ import { readJson, requireId } from '../http.ts';
 import { bool, oneOf, only, text } from '../validation.ts';
 import { createNotification } from './notifications.ts';
 
-export const TRIGGER_EVENTS = ['deal.created', 'deal.stage_changed', 'deal.updated', 'quote.approval_requested'] as const;
+export const TRIGGER_EVENTS = ['deal.created', 'deal.stage_changed', 'opportunity.closed_won', 'deal.updated', 'quote.approval_requested'] as const;
 const MAX_CEL_LEN = 500;
 const MAX_ACTIONS = 5;
 const MAX_RULES_PER_EVENT = 20;
@@ -311,6 +311,15 @@ export function mountAutomation(app: Hono<AppEnv>, db: Db): void {
     const actions = validateActions(b.actions);
 
     const saved = await db.write(async (q) => {
+      if (enabled) {
+        const cnt = (await q(
+          'select count(*)::int as n from rock.automation_rule where tenant_id = $1 and trigger_event = $2 and enabled = true',
+          [ctx.tenantId, triggerEvent],
+        )).rows[0]?.n ?? 0;
+        if (cnt >= MAX_RULES_PER_EVENT) {
+          throw new HttpError(422, `同一トリガーの有効な自動化ルールは最大${MAX_RULES_PER_EVENT}件までです。`, 'RULE_LIMIT_EXCEEDED');
+        }
+      }
       const inserted = (await q(
         `insert into rock.automation_rule (tenant_id, name, enabled, trigger_event, condition_cel, actions_json, created_by, updated_by)
          values ($1, $2, $3, $4, $5, $6::jsonb, $7, $7)
@@ -339,6 +348,15 @@ export function mountAutomation(app: Hono<AppEnv>, db: Db): void {
       const nextTrigger = b.triggerEvent === undefined ? cur.trigger_event : oneOf(b.triggerEvent, TRIGGER_EVENTS, 'トリガーイベント');
       const nextCel = b.conditionCel === undefined ? cur.condition_cel : validateCelExpression(b.conditionCel);
       const nextActions = b.actions === undefined ? cur.actions_json : validateActions(b.actions);
+      if (nextEnabled && (!cur.enabled || nextTrigger !== cur.trigger_event)) {
+        const cnt = (await q(
+          'select count(*)::int as n from rock.automation_rule where tenant_id = $1 and trigger_event = $2 and enabled = true and id <> $3',
+          [ctx.tenantId, nextTrigger, id],
+        )).rows[0]?.n ?? 0;
+        if (cnt >= MAX_RULES_PER_EVENT) {
+          throw new HttpError(422, `同一トリガーの有効な自動化ルールは最大${MAX_RULES_PER_EVENT}件までです。`, 'RULE_LIMIT_EXCEEDED');
+        }
+      }
       const updated = (await q(
         `update rock.automation_rule
             set name = $2, enabled = $3, trigger_event = $4, condition_cel = $5, actions_json = $6::jsonb, updated_by = $7, updated_at = now()

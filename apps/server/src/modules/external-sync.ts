@@ -16,7 +16,9 @@ import { bool, oneOf, only, text, uuid } from '../validation.ts';
 export type SyncProviderKind = 'google' | 'microsoft';
 export type SyncCursorState = {
   mail?: string | null;
+  mailPageToken?: string | null;
   calendar?: string | null;
+  calendarPageToken?: string | null;
 };
 export type SyncActivityItem = {
   externalId: string;
@@ -123,7 +125,9 @@ function parseCursorState(raw: string | null | undefined): SyncCursorState {
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       return {
         mail: typeof parsed.mail === 'string' ? parsed.mail : null,
+        mailPageToken: typeof parsed.mailPageToken === 'string' ? parsed.mailPageToken : null,
         calendar: typeof parsed.calendar === 'string' ? parsed.calendar : null,
+        calendarPageToken: typeof parsed.calendarPageToken === 'string' ? parsed.calendarPageToken : null,
       };
     }
   } catch {
@@ -135,7 +139,9 @@ function parseCursorState(raw: string | null | undefined): SyncCursorState {
 function serializeCursorState(state: SyncCursorState): string | null {
   const out: SyncCursorState = {};
   if (state.mail) out.mail = state.mail;
+  if (state.mailPageToken) out.mailPageToken = state.mailPageToken;
   if (state.calendar) out.calendar = state.calendar;
+  if (state.calendarPageToken) out.calendarPageToken = state.calendarPageToken;
   return Object.keys(out).length ? JSON.stringify(out) : null;
 }
 
@@ -165,7 +171,7 @@ const googleAdapter: SyncProviderAdapter = {
     let latestHistoryId: string | null = state.mail ?? null;
     let mailComplete = false;
 
-    if (state.mail) {
+    if (state.mail && !state.mailPageToken) {
       let pageToken: string | undefined;
       try {
         for (let page = 0; page < MAX_SYNC_PAGES; page += 1) {
@@ -188,24 +194,42 @@ const googleAdapter: SyncProviderAdapter = {
           pageToken = hist.data.nextPageToken ?? undefined;
           if (!pageToken) {
             mailComplete = true;
+            nextState.mailPageToken = null;
             break;
           }
+        }
+        if (!mailComplete && pageToken) {
+          nextState.mailPageToken = pageToken;
         }
       } catch (e: any) {
         // Gmail returns 404 when historyId is too old; fall back to fresh baseline listing.
         if (Number(e?.code ?? e?.response?.status) !== 404) throw e;
         nextState.mail = null;
+        nextState.mailPageToken = null;
       }
     }
 
-    if (!state.mail || !nextState.mail) {
-      const profile = await gmail.users.getProfile({ userId: 'me' });
-      const msgList = await gmail.users.messages.list({ userId: 'me', maxResults: 50 });
-      for (const m of msgList.data.messages ?? []) {
-        if (m.id) msgIds.add(m.id);
+    if (!state.mail || !nextState.mail || state.mailPageToken) {
+      let pageToken: string | undefined = state.mailPageToken ?? undefined;
+      if (!state.mail || !nextState.mail) {
+        const profile = await gmail.users.getProfile({ userId: 'me' });
+        if (profile.data.historyId) latestHistoryId = String(profile.data.historyId);
       }
-      if (profile.data.historyId) latestHistoryId = String(profile.data.historyId);
-      mailComplete = true;
+      for (let page = 0; page < MAX_SYNC_PAGES; page += 1) {
+        const msgList = await gmail.users.messages.list({ userId: 'me', maxResults: 50, pageToken });
+        for (const m of msgList.data.messages ?? []) {
+          if (m.id) msgIds.add(m.id);
+        }
+        pageToken = msgList.data.nextPageToken ?? undefined;
+        if (!pageToken) {
+          mailComplete = true;
+          nextState.mailPageToken = null;
+          break;
+        }
+      }
+      if (!mailComplete && pageToken) {
+        nextState.mailPageToken = pageToken;
+      }
     }
 
     for (const id of msgIds) {
@@ -229,9 +253,9 @@ const googleAdapter: SyncProviderAdapter = {
     }
     if (mailComplete && latestHistoryId) nextState.mail = latestHistoryId;
 
-    // 2. Calendar: independent syncToken cursor with full nextPageToken iteration.
+    // 2. Calendar: independent syncToken cursor with resumable nextPageToken iteration.
     const cal = google.calendar({ version: 'v3', auth });
-    let calPageToken: string | undefined;
+    let calPageToken: string | undefined = state.calendarPageToken ?? undefined;
     let nextSyncToken: string | null = null;
     for (let page = 0; page < MAX_SYNC_PAGES; page += 1) {
       const evList = await cal.events.list({
@@ -260,13 +284,18 @@ const googleAdapter: SyncProviderAdapter = {
       }
       if (evList.data.nextSyncToken) {
         nextSyncToken = evList.data.nextSyncToken;
+        nextState.calendarPageToken = null;
         break;
       }
       calPageToken = evList.data.nextPageToken ?? undefined;
-      if (!calPageToken) break;
+      if (!calPageToken) {
+        nextState.calendarPageToken = null;
+        break;
+      }
     }
-    // Only advance calendar syncToken when the full page series returned nextSyncToken.
+    // Persist continuation pageToken if capped mid-stream; advance syncToken only on completion.
     if (nextSyncToken) nextState.calendar = nextSyncToken;
+    else if (calPageToken) nextState.calendarPageToken = calPageToken;
 
     return { items, nextCursor: serializeCursorState(nextState) };
   },

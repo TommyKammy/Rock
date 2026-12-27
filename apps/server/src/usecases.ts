@@ -14,7 +14,7 @@ export const dealId = (v: string) => { if (!UUID.test(v)) throw new HttpError(40
 
 const P = (ctx: Ctx, ...rest: unknown[]) => [ctx.tenantId, ctx.userId, ...rest];
 export const DEAL_COLS = `id, name, account_id, account_name, owner_id, owner_name, stage, amount, close_date, next_step, next_step_due_date,
-  primary_contact_id, lost_reason, management_note, custom, stage_since, touched_at, last_contact_at,
+  primary_contact_id, lost_reason, management_note, custom, pipeline_id, stage_since, touched_at, last_contact_at,
   version, is_open, is_stalled, is_overdue, is_next_step_overdue, quiet_days`;
 
 /** Layer-1 projection of a deal row: fields the caller's roles may not read disappear from the DTO. */
@@ -25,6 +25,7 @@ export function readDealDto(ctx: Ctx, row: Record<string, any>): Record<string, 
     account_name: row.account_name,
     owner_name: row.owner_name,
     next_step_due_date: row.next_step_due_date ?? null,
+    pipeline_id: row.pipeline_id ?? null,
     custom: row.custom ?? {},
     stage_since: row.stage_since,
     touched_at: row.touched_at,
@@ -169,9 +170,13 @@ export const createDeal = (db: Db, ctx: Ctx, body: unknown) => writeWithDeniedAu
   }
   const accountId = uuid(b.accountId, '取引先');
   const ownerId = b.ownerId === undefined ? ctx.userId : uuid(b.ownerId, '担当者');
-  const pipelineId = b.pipelineId === undefined || b.pipelineId === null || b.pipelineId === '' ? null : uuid(b.pipelineId, 'パイプライン');
+  let pipelineId = b.pipelineId === undefined || b.pipelineId === null || b.pipelineId === '' ? null : uuid(b.pipelineId, 'パイプライン');
   if (pipelineId && !(await q('select 1 from rock.pipeline where id = $1 and tenant_id = $2 and archived_at is null', [pipelineId, ctx.tenantId])).rowCount) {
     throw bad('指定されたパイプラインが見つかりません。');
+  }
+  if (!pipelineId) {
+    const defPipeline = (await q('select id from rock.pipeline where tenant_id = $1 and is_default = true and archived_at is null order by created_at asc limit 1', [ctx.tenantId])).rows[0];
+    if (defPipeline?.id) pipelineId = String(defPipeline.id);
   }
   const stage = oneOf(b.stage ?? 'contact', STAGES, 'ステージ');
   const lostReason = text(b.lostReason ?? '', '失注理由', 500, false);

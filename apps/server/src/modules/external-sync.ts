@@ -263,49 +263,67 @@ const googleAdapter: SyncProviderAdapter = {
     }
     if (mailComplete && latestHistoryId) nextState.mail = latestHistoryId;
 
-    // 2. Calendar: independent syncToken cursor with resumable nextPageToken iteration.
+    // 2. Calendar: independent syncToken cursor with resumable nextPageToken iteration and HTTP 410 full-sync recovery.
     const cal = google.calendar({ version: 'v3', auth });
-    let calPageToken: string | undefined = state.calendarPageToken ?? undefined;
-    let nextSyncToken: string | null = null;
-    for (let page = 0; page < MAX_SYNC_PAGES; page += 1) {
-      const evList = await cal.events.list({
-        calendarId: 'primary',
-        maxResults: 50,
-        singleEvents: true,
-        syncToken: state.calendar ?? undefined,
-        pageToken: calPageToken,
-      });
-      for (const ev of evList.data.items ?? []) {
-        if (!ev.id) continue;
-        if (ev.status === 'cancelled') {
-          items.push({ externalId: `gcal:${ev.id}`, kind: 'calendar', subject: '', snippet: '', participants: [], occurredAt: new Date().toISOString(), deleted: true });
-          continue;
-        }
-        const when = ev.start?.dateTime ?? ev.start?.date;
-        const parsedWhen = when && !Number.isNaN(Date.parse(when)) ? new Date(when).toISOString() : new Date().toISOString();
-        items.push({
-          externalId: `gcal:${ev.id}`,
-          kind: 'calendar',
-          subject: String(ev.summary ?? '').slice(0, MAX_SUBJECT_LEN),
-          snippet: String(ev.description ?? '').slice(0, 1000),
-          participants: (ev.attendees ?? []).map((a) => String(a.email ?? '')).filter(Boolean).slice(0, 20),
-          occurredAt: parsedWhen,
+    const runCalendarSync = async (syncToken: string | undefined, startPageToken: string | undefined) => {
+      const calItems: SyncActivityItem[] = [];
+      let pageTok: string | undefined = startPageToken;
+      let nextTok: string | null = null;
+      for (let page = 0; page < MAX_SYNC_PAGES; page += 1) {
+        const evList = await cal.events.list({
+          calendarId: 'primary',
+          maxResults: 50,
+          singleEvents: true,
+          syncToken,
+          pageToken: pageTok,
         });
+        for (const ev of evList.data.items ?? []) {
+          if (!ev.id) continue;
+          if (ev.status === 'cancelled') {
+            calItems.push({ externalId: `gcal:${ev.id}`, kind: 'calendar', subject: '', snippet: '', participants: [], occurredAt: new Date().toISOString(), deleted: true });
+            continue;
+          }
+          const when = ev.start?.dateTime ?? ev.start?.date;
+          const parsedWhen = when && !Number.isNaN(Date.parse(when)) ? new Date(when).toISOString() : new Date().toISOString();
+          calItems.push({
+            externalId: `gcal:${ev.id}`,
+            kind: 'calendar',
+            subject: String(ev.summary ?? '').slice(0, MAX_SUBJECT_LEN),
+            snippet: String(ev.description ?? '').slice(0, 1000),
+            participants: (ev.attendees ?? []).map((a) => String(a.email ?? '')).filter(Boolean).slice(0, 20),
+            occurredAt: parsedWhen,
+          });
+        }
+        if (evList.data.nextSyncToken) {
+          nextTok = evList.data.nextSyncToken;
+          pageTok = undefined;
+          break;
+        }
+        pageTok = evList.data.nextPageToken ?? undefined;
+        if (!pageTok) break;
       }
-      if (evList.data.nextSyncToken) {
-        nextSyncToken = evList.data.nextSyncToken;
-        nextState.calendarPageToken = null;
-        break;
-      }
-      calPageToken = evList.data.nextPageToken ?? undefined;
-      if (!calPageToken) {
-        nextState.calendarPageToken = null;
-        break;
-      }
+      return { calItems, nextTok, remainingPageToken: pageTok ?? null };
+    };
+
+    let calResult: { calItems: SyncActivityItem[]; nextTok: string | null; remainingPageToken: string | null };
+    try {
+      calResult = await runCalendarSync(state.calendar ?? undefined, state.calendarPageToken ?? undefined);
+    } catch (e: any) {
+      // Google Calendar returns 410 Gone when a syncToken expires or ACL changes; restart baseline cleanly.
+      if (!state.calendar || Number(e?.code ?? e?.response?.status) !== 410) throw e;
+      nextState.calendar = null;
+      nextState.calendarPageToken = null;
+      calResult = await runCalendarSync(undefined, undefined);
     }
-    // Persist continuation pageToken if capped mid-stream; advance syncToken only on completion.
-    if (nextSyncToken) nextState.calendar = nextSyncToken;
-    else if (calPageToken) nextState.calendarPageToken = calPageToken;
+    items.push(...calResult.calItems);
+    if (calResult.nextTok) {
+      nextState.calendar = calResult.nextTok;
+      nextState.calendarPageToken = null;
+    } else if (calResult.remainingPageToken) {
+      nextState.calendarPageToken = calResult.remainingPageToken;
+    } else {
+      nextState.calendarPageToken = null;
+    }
 
     return { items, nextCursor: serializeCursorState(nextState) };
   },

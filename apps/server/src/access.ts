@@ -24,6 +24,14 @@ export class HttpError extends Error {
 export const STALL_DAYS = 14;
 export const OPEN = `('contact', 'discovery', 'proposal', 'negotiation')`;
 
+export const READABLE_DEAL_PREDICATE = `(
+  d.owner_id in (select user_id from rock.visible_users($1, $2))
+  or exists (select 1 from rock.deal_team_member tm where tm.tenant_id = $1 and tm.deal_id = d.id and tm.user_id = $2)
+  or exists (select 1 from rock.sharing_rule sr where sr.tenant_id = $1 and sr.enabled = true
+    and (sr.target_user_id = $2 or sr.target_role_id = (select role_id from rock.app_user where id = $2 and tenant_id = $1))
+    and (sr.source_owner_id is null or sr.source_owner_id = d.owner_id))
+)`;
+
 export const WRITABLE_DEAL_PREDICATE = `(
   d.owner_id in (select user_id from rock.visible_users($1, $2))
   or exists (select 1 from rock.deal_team_member tm where tm.tenant_id = $1 and tm.deal_id = d.id and tm.user_id = $2 and tm.access_level = 'write')
@@ -60,13 +68,7 @@ export const VISIBLE_DEALS = `cfg as (
   join rock.app_user u on u.id = d.owner_id
   left join rock.pipeline_stage ps on ps.tenant_id = d.tenant_id and ps.pipeline_id = d.pipeline_id and ps.key = d.stage
   cross join cfg
-  where d.tenant_id = $1 and d.archived_at is null and (
-    d.owner_id in (select user_id from rock.visible_users($1, $2))
-    or exists (select 1 from rock.deal_team_member tm where tm.tenant_id = $1 and tm.deal_id = d.id and tm.user_id = $2)
-    or exists (select 1 from rock.sharing_rule sr where sr.tenant_id = $1 and sr.enabled = true
-      and (sr.target_user_id = $2 or sr.target_role_id = (select role_id from rock.app_user where id = $2 and tenant_id = $1))
-      and (sr.source_owner_id is null or sr.source_owner_id = d.owner_id))
-  ))`;
+  where d.tenant_id = $1 and d.archived_at is null and ${READABLE_DEAL_PREDICATE})`;
 
 /** Locks and returns a deal for writing. Invisible and missing deals give the same 404. */
 export async function dealForUpdate(q: Q, ctx: Ctx, id: string) {

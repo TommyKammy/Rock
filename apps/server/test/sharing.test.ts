@@ -51,10 +51,11 @@ test('deal team grants read/write cross-team access while preserving AccessKit f
   });
   assert.equal(added.status, 201);
 
-  // aoki can now GET the deal, but management_note remains redacted (AccessKit rep policy).
+  // aoki can now GET the deal and its timeline, while management_note remains redacted (AccessKit rep policy).
   const readShared = await api(USER.aoki, 'GET', `/deals/${hayaseDeal.id}`);
   assert.equal(readShared.status, 200);
   assert.equal('management_note' in readShared.body, false);
+  assert.equal((await api(USER.aoki, 'GET', `/deals/${hayaseDeal.id}/timeline`)).status, 200);
 
   // Read-only member CANNOT edit the deal, escalate team membership, or upload attachments.
   const attStore = new Map<string, Uint8Array>();

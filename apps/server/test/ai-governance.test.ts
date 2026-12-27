@@ -4,7 +4,7 @@ import { openDb, runWithTenant } from '@rock/db';
 import { TENANT, USER } from '@rock/db/seed';
 import { setup } from '@rock/db/setup';
 import { createApp } from '../src/app.ts';
-import { projectForAiPurpose, scrubPiiDeterministic } from '../src/modules/ai-governance.ts';
+import { applyPresidioFindings, projectForAiPurpose, scrubPiiDeterministic } from '../src/modules/ai-governance.ts';
 
 const DB = 'rock_mvp_test_ai_governance';
 process.env.ROCK_DB = DB;
@@ -59,6 +59,21 @@ test('deterministic DLP masks PII and purpose projection always strips forbidden
     ['name', 'amount', 'meta', 'management_note', 'local_only'],
   );
   assert.deepEqual(projected, { name: 'Deal A', amount: 1000, meta: { note: 'contact [EMAIL_REDACTED]' } });
+
+  // Overlapping and identical-start contained Presidio spans merge cleanly without leaking suffixes.
+  const contained = applyPresidioFindings('SECRET-VALUE ok', [
+    { start: 0, end: 6, entity_type: 'SECRET' },
+    { start: 0, end: 12, entity_type: 'SECRET' },
+  ]);
+  assert.equal(contained.text, '[SECRET_REDACTED] ok');
+  assert.equal(contained.redactions, 1);
+
+  const overlapped = applyPresidioFindings('xxABCDEFGHIJyy', [
+    { start: 2, end: 8, entity_type: 'PERSON' },
+    { start: 5, end: 12, entity_type: 'ID' },
+  ]);
+  assert.equal(overlapped.text, 'xx[PII_REDACTED]yy');
+  assert.equal(overlapped.redactions, 1);
 });
 
 test('AI governance enforces approved route, purpose policy, quota 429, Presidio fail-closed 503, append-only ledger, and conversation isolation', async () => {

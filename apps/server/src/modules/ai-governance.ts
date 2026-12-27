@@ -39,6 +39,44 @@ export function scrubPiiDeterministic(input: string): { text: string; redactions
   return { text: out, redactions };
 }
 
+export function applyPresidioFindings(
+  inputText: string,
+  findings: unknown,
+): { text: string; redactions: number } {
+  if (!Array.isArray(findings)) throw new Error('Presidio invalid payload');
+  const rawSpans = findings.map((f) => {
+    if (
+      typeof f !== 'object' || f === null
+      || typeof (f as any).start !== 'number' || !Number.isInteger((f as any).start)
+      || typeof (f as any).end !== 'number' || !Number.isInteger((f as any).end)
+      || (f as any).start < 0 || (f as any).end <= (f as any).start || (f as any).end > inputText.length
+    ) {
+      throw new Error('Presidio invalid finding span');
+    }
+    const entityType = String((f as any).entity_type ?? 'PII').replace(/[^A-Z0-9_]/gi, '').slice(0, 24) || 'PII';
+    return { start: (f as any).start as number, end: (f as any).end as number, entityType };
+  }).sort((a, b) => a.start - b.start || b.end - a.end);
+
+  // Merge overlapping or contained intervals so replacements never shift original indices or leak suffixes.
+  const merged: Array<{ start: number; end: number; entityType: string }> = [];
+  for (const sp of rawSpans) {
+    const prev = merged[merged.length - 1];
+    if (prev && sp.start <= prev.end) {
+      prev.end = Math.max(prev.end, sp.end);
+      if (prev.entityType !== sp.entityType) prev.entityType = 'PII';
+    } else {
+      merged.push({ ...sp });
+    }
+  }
+
+  let redacted = inputText;
+  for (let i = merged.length - 1; i >= 0; i -= 1) {
+    const sp = merged[i]!;
+    redacted = redacted.slice(0, sp.start) + `[${sp.entityType}_REDACTED]` + redacted.slice(sp.end);
+  }
+  return { text: redacted, redactions: merged.length };
+}
+
 /**
  * Runs deterministic DLP scrubbing plus optional Microsoft Presidio Analyzer/Anonymizer.
  * Fail-closed: if ROCK_PRESIDIO_URL is set and Presidio fails or returns non-2xx, throws 503 DLP_UNAVAILABLE.
@@ -65,27 +103,9 @@ export async function runDlpScrub(input: string): Promise<{ text: string; redact
     if (res.status < 200 || res.status >= 300) {
       throw new Error(`Presidio HTTP ${res.status}`);
     }
-    const findings = JSON.parse(res.body) as Array<{ start?: number; end?: number; entity_type?: string }>;
-    if (!Array.isArray(findings)) throw new Error('Presidio invalid payload');
-    const spans = findings.map((f) => {
-      if (
-        typeof f !== 'object' || f === null
-        || typeof f.start !== 'number' || !Number.isInteger(f.start)
-        || typeof f.end !== 'number' || !Number.isInteger(f.end)
-        || f.start < 0 || f.end <= f.start || f.end > det.text.length
-      ) {
-        throw new Error('Presidio invalid finding span');
-      }
-      return f as { start: number; end: number; entity_type?: string };
-    }).sort((a, b) => b.start - a.start);
-    let redacted = det.text;
-    let count = det.redactions;
-    for (const sp of spans) {
-      const tag = `[${String(sp.entity_type ?? 'PII').replace(/[^A-Z0-9_]/gi, '').slice(0, 24)}_REDACTED]`;
-      redacted = redacted.slice(0, sp.start) + tag + redacted.slice(sp.end);
-      count += 1;
-    }
-    return { text: redacted, redactions: count, engine: 'presidio' };
+    const findings = JSON.parse(res.body);
+    const applied = applyPresidioFindings(det.text, findings);
+    return { text: applied.text, redactions: det.redactions + applied.redactions, engine: 'presidio' };
   } catch {
     throw new HttpError(503, 'DLP サービス（Presidio）に接続できないため送信を停止しました。', 'DLP_UNAVAILABLE');
   }

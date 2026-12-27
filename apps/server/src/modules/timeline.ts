@@ -29,7 +29,7 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
-import { HttpError, dealForUpdate, type Ctx } from '../access.ts';
+import { HttpError, READABLE_DEAL_PREDICATE, dealForUpdate, type Ctx } from '../access.ts';
 import { emitEvent, recordAudit, writeWithDeniedAudit } from '../audit.ts';
 import { assertAllowed, check } from '../authz.ts';
 import type { AppEnv } from '../env.ts';
@@ -350,7 +350,7 @@ async function loadReadableDeal(q: Q, ctx: Ctx, id: string): Promise<{ deal: Dea
   const row = (await q(
     `select d.id, d.version, d.tenant_id from rock.deal d
       where d.id = $3 and d.tenant_id = $1 and d.archived_at is null
-        and d.owner_id in (select user_id from rock.visible_users($1, $2))`,
+        and ${READABLE_DEAL_PREDICATE}`,
     [ctx.tenantId, ctx.userId, id],
   )).rows[0] as DealRow | undefined;
   if (!row) throw new HttpError(404, ERR_NOT_FOUND);

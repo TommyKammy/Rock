@@ -130,6 +130,7 @@ export function DealsTable({ owner, open, rev, me }: ViewProps) {
     };
   }, [loadPage]);
   useEffect(() => { setSelectedIds({}); }, [page, text, owner, tab, appliedFilter, sortIdx]);
+  useEffect(() => { setPage(1); }, [owner]);
   useEffect(() => {
     if (!ownerDetail) return;
     let alive = true;

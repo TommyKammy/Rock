@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -8,7 +9,7 @@ import { TENANT, USER } from '@rock/db/seed';
 import { setup } from '@rock/db/setup';
 import { createApp } from '../src/app.ts';
 import {
-  draflowRunSnapshot, executeDraflowDelivery, setDraflowDeliveryHookForTest, startDraflowApproval, stopDraflowHost,
+  classifyDraflowSendOutcome, draflowRunSnapshot, executeDraflowDelivery, setDraflowDeliveryHookForTest, startDraflowApproval, stopDraflowHost,
 } from '../src/draflow.ts';
 
 const ledgerDir = mkdtempSync(join(tmpdir(), 'rock-draflow-delivery-test-'));
@@ -291,6 +292,16 @@ test('P1-01: production outcome classification never marks ignored decision or f
   } finally {
     setDraflowDeliveryHookForTest(undefined);
   }
+
+  // 3. Explicit conflict / false cancel must NEVER become 'delivered' even if reconciliation query returns 'delivered'.
+  const conflictRes = await classifyDraflowSendOutcome('decision', { status: 'ignored', reason: 'decision_conflict' }, async () => 'delivered');
+  assert.deepEqual(conflictRes, { status: 'unknown', code: 'DRAFLOW_DELIVERY_UNKNOWN' });
+  const cancelFalseRes = await classifyDraflowSendOutcome('cancel', { canceled: false }, async () => 'delivered');
+  assert.deepEqual(cancelFalseRes, { status: 'pending', code: 'DRAFLOW_CANCEL_FAILED' });
+  const resumedRes = await classifyDraflowSendOutcome('decision', { status: 'resumed' }, async () => 'not_delivered');
+  assert.deepEqual(resumedRes, { status: 'delivered', code: null });
+  const canceledTrueRes = await classifyDraflowSendOutcome('cancel', { canceled: true }, async () => 'not_delivered');
+  assert.deepEqual(canceledTrueRes, { status: 'delivered', code: null });
 });
 
 test('P2-03: withdrawing a pending_dispatch approval before run_id persists still records cancel intent and cancels late-accepted run', async () => {
@@ -360,5 +371,32 @@ test('P2-02: POST /approvals/deliveries/:id/retry audits existing invisible/cros
   assert.equal(auditsInvisible[0].action, 'quote.approval_delivery_retry');
   assert.equal(auditsInvisible[0].detail.targetScope, 'same_tenant');
   assert.equal(auditsMissing.length, 0);
+
+  // Cross-tenant (other_tenant) delivery row must return identical 404 and log targetScope='other_tenant'.
+  const t2 = '00000000-0000-4000-8000-0000000000c2';
+  const t2Role = randomUUID();
+  const t2User = randomUUID();
+  const t2Account = randomUUID();
+  const t2Deal = randomUUID();
+  const t2Quote = randomUUID();
+  const t2Approval = randomUUID();
+  const t2Delivery = randomUUID();
+  await db.write(async (q) => {
+    await q("insert into rock.tenant (id, name) values ($1, 'T2 Delivery Tenant')", [t2]);
+    await q("insert into rock.sales_role (id, tenant_id, name, is_admin, sort) values ($1, $2, 'T2 Admin', true, 0)", [t2Role, t2]);
+    await q("insert into rock.app_user (id, tenant_id, name, email, role_id, active, sort) values ($1, $2, 'T2 User', 't2-deliv@example.test', $3, true, 0)", [t2User, t2, t2Role]);
+    await q("insert into rock.account (id, tenant_id, owner_id, name) values ($1, $2, $3, 'T2 Acct')", [t2Account, t2, t2User]);
+    await q("insert into rock.deal (id, tenant_id, account_id, owner_id, name, stage, amount, close_date) values ($1, $2, $3, $4, 'T2 Deal', 'discovery', 100000, '2027-06-01')", [t2Deal, t2, t2Account, t2User]);
+    await q("insert into rock.quote (id, tenant_id, deal_id, quote_number, title, status, created_by) values ($1, $2, $3, 'Q-T2-DELIV', 'T2 Quote', 'approved', $4)", [t2Quote, t2, t2Deal, t2User]);
+    await q("insert into rock.quote_approval (id, tenant_id, quote_id, content_revision, content_hash, policy_version, engine, status, requested_by) values ($1, $2, $3, 1, repeat('b', 64), 'v1', 'draflow', 'approved', $4)", [t2Approval, t2, t2Quote, t2User]);
+    await q("insert into rock.quote_approval_delivery (id, tenant_id, approval_id, quote_id, kind, decision, event_id, status) values ($1, $2, $3, $4, 'decision', 'approved', $5, 'pending')", [t2Delivery, t2, t2Approval, t2Quote, `t2-ev:${t2Approval}`]);
+  });
+  const rCross = await call(USER.west, 'POST', `/approvals/deliveries/${t2Delivery}/retry`);
+  assert.equal(rCross.status, 404);
+  assert.equal(rCross.body.error, rMissing.body.error);
+  const auditsCross = (await db.read((q) => q("select outcome, action, detail from rock.audit_event where object_id = $1 and outcome = 'denied'", [t2Delivery]))).rows;
+  assert.equal(auditsCross.length, 1);
+  assert.equal(auditsCross[0].action, 'quote.approval_delivery_retry');
+  assert.equal(auditsCross[0].detail.targetScope, 'other_tenant');
   assert.ok(quote.id);
 });

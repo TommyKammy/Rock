@@ -247,9 +247,9 @@ export async function classifyDraflowSendOutcome(
     if (st === 'resumed' || st === 'duplicate' || st === 'held') {
       return { status: 'delivered', code: null };
     }
+    // An explicit 'ignored' (e.g. decision_conflict / request_mismatch) must NEVER be converted to 'delivered'
+    // by a transition-only ledger query: hold it as 'unknown' for operator investigation.
     if (st === 'ignored') {
-      const reconciled = await query();
-      if (reconciled === 'delivered') return { status: 'delivered', code: null };
       return { status: 'unknown', code: 'DRAFLOW_DELIVERY_UNKNOWN' };
     }
     const reconciled = await query();
@@ -257,9 +257,12 @@ export async function classifyDraflowSendOutcome(
     if (reconciled === 'unknown') return { status: 'unknown', code: 'DRAFLOW_DELIVERY_UNKNOWN' };
     return { status: 'pending', code: 'DRAFLOW_DELIVERY_FAILED' };
   }
-  // cancel
+  // cancel: only explicit canceled === true confirms delivery; explicit false stays 'pending' (never 'delivered').
   if (rec?.canceled === true) {
     return { status: 'delivered', code: null };
+  }
+  if (rec?.canceled === false) {
+    return { status: 'pending', code: 'DRAFLOW_CANCEL_FAILED' };
   }
   const reconciled = await query();
   if (reconciled === 'delivered') return { status: 'delivered', code: null };

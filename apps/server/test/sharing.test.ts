@@ -4,6 +4,7 @@ import { openDb } from '@rock/db';
 import { USER } from '@rock/db/seed';
 import { setup } from '@rock/db/setup';
 import { createApp } from '../src/app.ts';
+import { setOpenFgaClientForTest } from '../src/modules/sharing.ts';
 
 const DB = 'rock_mvp_test_sharing';
 process.env.ROCK_DB = DB;
@@ -18,6 +19,7 @@ before(async () => {
 });
 
 after(async () => {
+  setOpenFgaClientForTest(undefined);
   await db.close();
 });
 
@@ -90,4 +92,41 @@ test('sharing rules require manager/admin RBAC and grant/revoke cross-team visib
   // Disable rule -> immediately hidden again.
   assert.equal((await api(USER.director, 'PATCH', `/sharing-rules/${rule.body.id}`, { enabled: false })).status, 200);
   assert.equal((await api(USER.aoki, 'GET', `/deals/${saegusaDeal.id}`)).status, 404);
+});
+
+test('OpenFGA tuple reconciliation cleans stale relations and never causes post-commit 500 on SDK errors', async () => {
+  const ops: Array<{ kind: 'write' | 'delete'; relation: string }> = [];
+  setOpenFgaClientForTest({
+    async write(body) {
+      for (const w of body.writes ?? []) ops.push({ kind: 'write', relation: w.relation });
+      for (const d of body.deletes ?? []) ops.push({ kind: 'delete', relation: d.relation });
+    },
+  });
+  const westDeals = (await api(USER.west, 'GET', '/deals')).body as any[];
+  const deal = westDeals.find((d) => d.owner_id === USER.hayase && d.is_open);
+  assert.ok(deal);
+
+  // read -> writes viewer, deletes editor.
+  assert.equal((await api(USER.west, 'POST', `/deals/${deal.id}/team`, { userId: USER.aoki, role: 'support', accessLevel: 'read' })).status, 201);
+  assert.deepEqual(ops, [{ kind: 'write', relation: 'viewer' }, { kind: 'delete', relation: 'editor' }]);
+
+  // promote to write -> writes editor, deletes viewer.
+  ops.length = 0;
+  assert.equal((await api(USER.west, 'POST', `/deals/${deal.id}/team`, { userId: USER.aoki, role: 'co_owner', accessLevel: 'write' })).status, 201);
+  assert.deepEqual(ops, [{ kind: 'write', relation: 'editor' }, { kind: 'delete', relation: 'viewer' }]);
+
+  // delete -> removes both viewer and editor.
+  ops.length = 0;
+  assert.equal((await api(USER.west, 'DELETE', `/deals/${deal.id}/team/${USER.aoki}`)).status, 200);
+  assert.deepEqual(ops, [{ kind: 'delete', relation: 'viewer' }, { kind: 'delete', relation: 'editor' }]);
+
+  // SDK failure after DB commit does NOT turn API response into HTTP 500.
+  setOpenFgaClientForTest({
+    async write() {
+      throw new Error('OpenFGA unreachable');
+    },
+  });
+  assert.equal((await api(USER.west, 'POST', `/deals/${deal.id}/team`, { userId: USER.aoki, role: 'viewer', accessLevel: 'read' })).status, 201);
+  assert.equal((await api(USER.west, 'DELETE', `/deals/${deal.id}/team/${USER.aoki}`)).status, 200);
+  setOpenFgaClientForTest(undefined);
 });

@@ -20,7 +20,19 @@ function isManagerOrAdmin(ctx: Ctx): boolean {
   return Boolean(ctx.isAdmin || (ctx.roles ?? []).includes('manager'));
 }
 
-function getOpenFgaClient(): OpenFgaClient | null {
+type OpenFgaLike = {
+  write: (body: { writes?: Array<{ user: string; relation: string; object: string }>; deletes?: Array<{ user: string; relation: string; object: string }> }) => Promise<unknown>;
+};
+let testOpenFgaClient: OpenFgaLike | null | undefined = undefined;
+
+/** Test seam for deterministic OpenFGA tuple reconciliation tests. */
+export function setOpenFgaClientForTest(client: OpenFgaLike | null | undefined): void {
+  if (isProduction()) throw new Error('setOpenFgaClientForTest is forbidden in production');
+  testOpenFgaClient = client;
+}
+
+function getOpenFgaClient(): OpenFgaLike | null {
+  if (testOpenFgaClient !== undefined) return testOpenFgaClient;
   const apiUrl = process.env.ROCK_OPENFGA_API_URL?.trim();
   const storeId = process.env.ROCK_OPENFGA_STORE_ID?.trim();
   if (!apiUrl || !storeId) return null;
@@ -38,17 +50,31 @@ function getOpenFgaClient(): OpenFgaClient | null {
   });
 }
 
-async function syncOpenFgaTuple(op: 'write' | 'delete', dealId: string, userId: string, accessLevel: string): Promise<void> {
-  const client = getOpenFgaClient();
-  if (!client) return;
-  const relation = accessLevel === 'write' ? 'editor' : 'viewer';
-  const tuple = { user: `user:${userId}`, relation, object: `deal:${dealId}` };
+async function reconcileOpenFgaTuple(dealId: string, userId: string, desiredAccess: 'read' | 'write' | null): Promise<void> {
   try {
-    if (op === 'write') await client.write({ writes: [tuple] });
-    else await client.write({ deletes: [tuple] });
+    const client = getOpenFgaClient();
+    if (!client) return;
+    const obj = `deal:${dealId}`;
+    const usr = `user:${userId}`;
+    const writes: Array<{ user: string; relation: string; object: string }> = [];
+    const deletes: Array<{ user: string; relation: string; object: string }> = [];
+    if (desiredAccess === 'write') {
+      writes.push({ user: usr, relation: 'editor', object: obj });
+      deletes.push({ user: usr, relation: 'viewer', object: obj });
+    } else if (desiredAccess === 'read') {
+      writes.push({ user: usr, relation: 'viewer', object: obj });
+      deletes.push({ user: usr, relation: 'editor', object: obj });
+    } else {
+      deletes.push({ user: usr, relation: 'viewer', object: obj });
+      deletes.push({ user: usr, relation: 'editor', object: obj });
+    }
+    if (writes.length) await client.write({ writes });
+    for (const del of deletes) {
+      await client.write({ deletes: [del] }).catch(() => undefined);
+    }
   } catch (e) {
     // OpenFGA sync is secondary to authoritative PostgreSQL RLS + deal_team_member.
-    logServerError(newErrorId(), `openfga.tuple.${op}`, e);
+    logServerError(newErrorId(), 'openfga.tuple.reconcile', e);
   }
 }
 
@@ -142,7 +168,7 @@ export function mountSharing(app: Hono<AppEnv>, db: Db): void {
       await recordAudit(q, ctx, { action: 'deal_team.upsert', objectType: 'deal', objectId: dealId, detail: { targetUserId, role, accessLevel } });
       return teamMemberDto(row, targetUser.name);
     });
-    await syncOpenFgaTuple('write', dealId, targetUserId, accessLevel);
+    await reconcileOpenFgaTuple(dealId, targetUserId, accessLevel);
     return c.json(saved, 201);
   });
 
@@ -150,7 +176,7 @@ export function mountSharing(app: Hono<AppEnv>, db: Db): void {
     const ctx = c.var.ctx;
     const dealId = requireId(c.req.param('id'), DEAL_NOT_FOUND);
     const targetUserId = requireId(c.req.param('userId'), 'メンバーが見つかりません。');
-    const deletedLevel = await db.write(async (q) => {
+    await db.write(async (q) => {
       const deal = (await q(
         `select id from rock.deal
           where id = $1 and tenant_id = $2 and archived_at is null
@@ -160,14 +186,13 @@ export function mountSharing(app: Hono<AppEnv>, db: Db): void {
       )).rows[0];
       if (!deal) throw new HttpError(404, DEAL_NOT_FOUND);
       const del = await q(
-        'delete from rock.deal_team_member where tenant_id = $1 and deal_id = $2 and user_id = $3 returning access_level',
+        'delete from rock.deal_team_member where tenant_id = $1 and deal_id = $2 and user_id = $3 returning id',
         [ctx.tenantId, dealId, targetUserId],
       );
       if (!del.rowCount) throw new HttpError(404, 'メンバーが見つかりません。');
       await recordAudit(q, ctx, { action: 'deal_team.delete', objectType: 'deal', objectId: dealId, detail: { targetUserId } });
-      return String(del.rows[0].access_level);
     });
-    await syncOpenFgaTuple('delete', dealId, targetUserId, deletedLevel);
+    await reconcileOpenFgaTuple(dealId, targetUserId, null);
     return c.json({ ok: true });
   });
 
@@ -216,7 +241,12 @@ export function mountSharing(app: Hono<AppEnv>, db: Db): void {
          returning id, name, enabled, source_owner_id, target_user_id, target_role_id, access_level, created_by, created_at, updated_at`,
         [ctx.tenantId, name, enabled, sourceOwnerId, targetUserId, targetRoleId, accessLevel, ctx.userId],
       )).rows[0];
-      await recordAudit(q, ctx, { action: 'sharing_rule.create', objectType: 'sharing_rule', objectId: inserted.id, detail: { name, enabled, accessLevel } });
+      await recordAudit(q, ctx, {
+        action: 'sharing_rule.create',
+        objectType: 'sharing_rule',
+        objectId: inserted.id,
+        detail: { name, enabled, sourceOwnerId, targetUserId, targetRoleId, accessLevel },
+      });
       return sharingRuleDto(inserted);
     });
     return c.json(saved, 201);
@@ -230,7 +260,7 @@ export function mountSharing(app: Hono<AppEnv>, db: Db): void {
     }
     const b = only(await readJson(c), ['name', 'enabled', 'accessLevel']);
     const saved = await db.write(async (q) => {
-      const cur = (await q('select id, name, enabled, access_level from rock.sharing_rule where id = $1 and tenant_id = $2 for update', [id, ctx.tenantId])).rows[0];
+      const cur = (await q('select id, name, enabled, source_owner_id, target_user_id, target_role_id, access_level from rock.sharing_rule where id = $1 and tenant_id = $2 for update', [id, ctx.tenantId])).rows[0];
       if (!cur) throw new HttpError(404, RULE_NOT_FOUND);
       const nextName = b.name === undefined ? String(cur.name) : text(b.name, 'ルール名', 80, true);
       const nextEnabled = b.enabled === undefined ? Boolean(cur.enabled) : bool(b.enabled, '有効');
@@ -241,7 +271,15 @@ export function mountSharing(app: Hono<AppEnv>, db: Db): void {
           returning id, name, enabled, source_owner_id, target_user_id, target_role_id, access_level, created_by, created_at, updated_at`,
         [id, nextName, nextEnabled, nextAccess, ctx.tenantId],
       )).rows[0];
-      await recordAudit(q, ctx, { action: 'sharing_rule.update', objectType: 'sharing_rule', objectId: id, detail: { enabled: nextEnabled, accessLevel: nextAccess } });
+      await recordAudit(q, ctx, {
+        action: 'sharing_rule.update',
+        objectType: 'sharing_rule',
+        objectId: id,
+        detail: {
+          before: { name: String(cur.name), enabled: Boolean(cur.enabled), accessLevel: String(cur.access_level) },
+          after: { name: nextName, enabled: nextEnabled, accessLevel: nextAccess },
+        },
+      });
       return sharingRuleDto(updated);
     });
     return c.json(saved);
@@ -254,9 +292,24 @@ export function mountSharing(app: Hono<AppEnv>, db: Db): void {
       await throwDenied(db, ctx, { action: 'sharing_rule.delete', objectType: 'sharing_rule', objectId: id, detail: { reason: 'NO_GRANT' } }, new HttpError(403, '共有ルールの削除は上長以上の権限が必要です。', 'NO_GRANT'));
     }
     await db.write(async (q) => {
-      const r = await q('delete from rock.sharing_rule where id = $1 and tenant_id = $2 returning id', [id, ctx.tenantId]);
+      const r = await q('delete from rock.sharing_rule where id = $1 and tenant_id = $2 returning id, name, enabled, source_owner_id, target_user_id, target_role_id, access_level', [id, ctx.tenantId]);
       if (!r.rowCount) throw new HttpError(404, RULE_NOT_FOUND);
-      await recordAudit(q, ctx, { action: 'sharing_rule.delete', objectType: 'sharing_rule', objectId: id });
+      const prev = r.rows[0];
+      await recordAudit(q, ctx, {
+        action: 'sharing_rule.delete',
+        objectType: 'sharing_rule',
+        objectId: id,
+        detail: {
+          before: {
+            name: String(prev.name),
+            enabled: Boolean(prev.enabled),
+            sourceOwnerId: prev.source_owner_id ?? null,
+            targetUserId: prev.target_user_id ?? null,
+            targetRoleId: prev.target_role_id ?? null,
+            accessLevel: String(prev.access_level),
+          },
+        },
+      });
     });
     return c.json({ ok: true });
   });

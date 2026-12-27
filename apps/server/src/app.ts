@@ -33,6 +33,7 @@ import { mountAuth } from './modules/auth.ts';
 import { mountScim } from './modules/scim.ts';
 import { mountOpsMonitor } from './modules/ops-monitor.ts';
 import { mountViews } from './modules/views.ts';
+import { mountRelations } from './modules/relations.ts';
 import { authMiddleware } from './request-auth.ts';
 import { ERROR_ID_HEADER, defaultErrorCode, jsonError, logServerError, newErrorId } from './error-response.ts';
 import { extractRequestTargetIds, recordDenied } from './audit.ts';
@@ -161,5 +162,6 @@ export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean }
   mountRetrieval(app, db);
   mountProposals(app, db);
   mountViews(app, db);
+  mountRelations(app, db);
   return app;
 }

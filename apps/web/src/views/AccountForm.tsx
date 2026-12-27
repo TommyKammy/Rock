@@ -6,10 +6,12 @@ import { NobitaTextInput } from '@/ui/NobitaField';
 
 export function AccountForm({ account, onClose, onSaved }: { account: Account | null; onClose: () => void; onSaved: (name: string, id: string) => void }) {
   const { data: defs } = useData<CustomDef[]>('/custom-fields?objectType=account');
+  const { data: allAccounts } = useData<Account[]>('/accounts');
   const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
   const submit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault(); e.stopPropagation(); const f = e.currentTarget; if (!formOk(f)) return;
-    const v = new FormData(f); const body: Record<string, unknown> = { name: v.get('name'), industry: v.get('industry'), website: v.get('website'), phone: v.get('phone'), address: v.get('address'), description: v.get('description') };
+    const v = new FormData(f); const parentVal = String(v.get('parentAccountId') ?? '').trim();
+    const body: Record<string, unknown> = { name: v.get('name'), industry: v.get('industry'), website: v.get('website'), phone: v.get('phone'), address: v.get('address'), description: v.get('description'), parentAccountId: parentVal || null };
     const custom = customFromForm(defs, v); if (custom !== undefined) body.custom = custom;
     setBusy(true); setError('');
     try { const r = await (account ? api<{ id: string; name: string }>('PATCH', `/accounts/${account.id}`, { ...body, version: account.version }) : api<{ id: string; name: string }>('POST', '/accounts', body)); onSaved(r.name, r.id); }
@@ -26,6 +28,7 @@ export function AccountForm({ account, onClose, onSaved }: { account: Account | 
           <Field label="Webサイト（任意）">{(p) => <input {...p} name="website" maxLength={300} defaultValue={account?.website} placeholder="https://example.example" className={inputClass} />}</Field>
           <Field label="電話番号（任意）">{(p) => <input {...p} name="phone" maxLength={40} defaultValue={account?.phone} placeholder="03-0000-0000" className={inputClass} />}</Field>
           <div className="sm:col-span-2"><Field label="所在地（任意）">{(p) => <input {...p} name="address" maxLength={300} defaultValue={account?.address} className={inputClass} />}</Field></div>
+          <div className="sm:col-span-2"><Field label="親取引先（任意）">{(p) => <select {...p} name="parentAccountId" defaultValue={account?.parent_account_id ?? ''} className={inputClass}><option value="">なし（ルート取引先）</option>{(allAccounts ?? []).filter((x) => x.id !== account?.id).map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}</select>}</Field></div>
           <div className="sm:col-span-2"><Field label="説明（任意）">{(p) => <NobitaTextInput {...p} name="description" maxLength={4000} defaultValue={account?.description} placeholder="取引先の説明" minHeight="76px" />}</Field></div>
           <CustomFields defs={defs} current={account?.custom} />
         </div>

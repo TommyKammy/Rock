@@ -1,7 +1,7 @@
 import type { Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
 import { HttpError, type Ctx } from '../access.ts';
-import { emitEvent, recordAudit, recordDenied } from '../audit.ts';
+import { emitEvent, extractRequestTargetIds, recordAudit, recordDenied } from '../audit.ts';
 import { check } from '../authz.ts';
 import type { AppEnv } from '../env.ts';
 import { readJson } from '../http.ts';
@@ -227,7 +227,13 @@ const IMPORTERS: Record<string, Importer> = {
 function makeImportRoute(db: Db, importer: Importer) {
   return async function handler(c: any) {
     const ctx = c.var.ctx as Ctx;
-    try { requireDataRole(ctx); } catch (e) { if (e instanceof HttpError) await recordDenied(db, ctx, importer.auditAction, importer.objectType, '', { reason: e.code ?? 'NO_GRANT' }); throw e; }
+    try { requireDataRole(ctx); } catch (e) {
+      if (e instanceof HttpError) {
+        await recordDenied(db, ctx, importer.auditAction, importer.objectType, '', { reason: e.code ?? 'NO_GRANT' });
+        e.denialAudited = true;
+      }
+      throw e;
+    }
     const b = only(await readJson(c), ['csv', 'dryRun']);
     if (typeof b.csv !== 'string') throw new HttpError(422, 'CSVデータを入力してください。');
     if (b.dryRun !== undefined && typeof b.dryRun !== 'boolean') throw new HttpError(422, 'dryRunは true か false で指定してください。');
@@ -279,7 +285,13 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
 
   app.get('/duplicates', async (c) => {
     const ctx = c.var.ctx;
-    try { requireDataRole(ctx); } catch (e) { if (e instanceof HttpError) await recordDenied(db, ctx, 'duplicate.list', 'duplicate', '', { reason: 'NO_GRANT' }); throw e; }
+    try { requireDataRole(ctx); } catch (e) {
+      if (e instanceof HttpError) {
+        await recordDenied(db, ctx, 'duplicate.list', 'duplicate', '', { reason: 'NO_GRANT' });
+        e.denialAudited = true;
+      }
+      throw e;
+    }
     const groups = await db.read(async (q) => {
       const out: { entity: 'account' | 'contact' | 'lead'; match: string; key: string; records: any[] }[] = [];
       const accounts = (await q('select a.id, a.name, a.website, a.phone, a.industry, a.owner_id, u.name as owner_name from rock.account a join rock.app_user u on u.id = a.owner_id where a.tenant_id = $1 and a.archived_at is null order by a.name, a.id', [ctx.tenantId])).rows;
@@ -305,7 +317,20 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
 
   app.post('/duplicates/merge', async (c) => {
     const ctx = c.var.ctx;
-    try { requireDataRole(ctx); } catch (e) { if (e instanceof HttpError) await recordDenied(db, ctx, 'duplicate.merge', 'duplicate', '', { reason: 'NO_GRANT' }); throw e; }
+    try { requireDataRole(ctx); } catch (e) {
+      if (e instanceof HttpError) {
+        let maybeBody: unknown;
+        try { maybeBody = await c.req.json(); } catch { maybeBody = undefined; }
+        const targetIds = extractRequestTargetIds(c, maybeBody);
+        await recordDenied(db, ctx, 'duplicate.merge', 'duplicate', targetIds[0] ?? '', {
+          reason: 'NO_GRANT',
+          operation: 'update',
+          ...(targetIds.length ? { targetIds } : {}),
+        });
+        e.denialAudited = true;
+      }
+      throw e;
+    }
     const b = only(await readJson(c), ['entity', 'primaryId', 'duplicateIds']);
     if (b.entity !== 'account' && b.entity !== 'contact' && b.entity !== 'lead') throw new HttpError(422, '統合対象は account / contact / lead のいずれかです。');
     const primaryId = uuid(b.primaryId, '統合先');

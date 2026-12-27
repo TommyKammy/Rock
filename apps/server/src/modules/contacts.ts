@@ -2,7 +2,7 @@ import type { Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
 import type { AppEnv } from '../env.ts';
 import { OPEN, type Ctx, HttpError, VISIBLE_DEALS, assertAssignable } from '../access.ts';
-import { emitEvent, recordAudit, writeWithDeniedAudit } from '../audit.ts';
+import { emitEvent, readWithDeniedAudit, recordAudit, writeWithDeniedAudit } from '../audit.ts';
 import { assertAllowed, projectRow, validatePatch } from '../authz.ts';
 import { readJson, requireId } from '../http.ts';
 import { bad, bool, email, only, text, uuid } from '../validation.ts';
@@ -111,9 +111,13 @@ export const listContacts = (db: Db, ctx: Ctx, filter: { accountId?: string | nu
   return rows.map((row) => contactDto(ctx, row));
 });
 
-export const getContact = (db: Db, ctx: Ctx, id: string) => db.read((q) => readContact(q, ctx, id));
+export const getContact = (db: Db, ctx: Ctx, id: string) => readWithDeniedAudit(
+  db, ctx,
+  { action: 'contact.read', objectType: 'contact', objectId: id, operation: 'read', existenceCheck: { table: 'contact', id } },
+  () => db.read((q) => readContact(q, ctx, id)),
+);
 
-export const createContact = (db: Db, ctx: Ctx, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'contact.create', objectType: 'contact' }, async (q) => {
+export const createContact = (db: Db, ctx: Ctx, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'contact.create', objectType: 'contact', operation: 'create' }, async (q) => {
   const b = only(body, ['name', 'accountId', 'title', 'department', 'email', 'phone', 'mobile', 'isPrimary', 'ownerId', 'custom']);
   const allowed = new Set(assertAllowed(ctx, 'Contact', 'create'));
   for (const [apiKey, dbKey] of Object.entries(CONTACT_CREATE_API_TO_DB)) {
@@ -141,7 +145,7 @@ export const createContact = (db: Db, ctx: Ctx, body: unknown) => writeWithDenie
   return readContact(q, ctx, id);
 });
 
-export const updateContact = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'contact.update', objectType: 'contact', objectId: id }, async (q) => {
+export const updateContact = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'contact.update', objectType: 'contact', objectId: id, operation: 'update', existenceCheck: { table: 'contact', id } }, async (q) => {
   const cur = await contactForUpdate(q, ctx, id);
   const b = only(body, ['version', 'name', 'title', 'department', 'email', 'phone', 'mobile', 'isPrimary', 'ownerId', 'custom']);
   if (b.version !== cur.version) throw new HttpError(409, STALE_VERSION);
@@ -183,7 +187,7 @@ export const updateContact = (db: Db, ctx: Ctx, id: string, body: unknown) => wr
   return readContact(q, ctx, id);
 });
 
-export const archiveContact = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'contact.archive', objectType: 'contact', objectId: id }, async (q) => {
+export const archiveContact = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'contact.archive', objectType: 'contact', objectId: id, operation: 'delete', existenceCheck: { table: 'contact', id } }, async (q) => {
   const cur = await contactForUpdate(q, ctx, id);
   const b = only(body, ['version']);
   if (b.version !== cur.version) throw new HttpError(409, STALE_VERSION);
@@ -198,7 +202,10 @@ export const archiveContact = (db: Db, ctx: Ctx, id: string, body: unknown) => w
 
 // ---- account detail and archive (PATCH /accounts/:id stays in usecases.ts)
 
-export const getAccountDetail = (db: Db, ctx: Ctx, id: string) => db.read(async (q) => {
+export const getAccountDetail = (db: Db, ctx: Ctx, id: string) => readWithDeniedAudit(
+  db, ctx,
+  { action: 'account.read', objectType: 'account', objectId: id, operation: 'read', existenceCheck: { table: 'account', id } },
+  () => db.read(async (q) => {
   const row = (await q(
     `with ${VISIBLE_DEALS}
      select a.id, a.name, a.industry, a.website, a.phone, a.address, a.description, a.custom,
@@ -226,7 +233,8 @@ export const getAccountDetail = (db: Db, ctx: Ctx, id: string) => db.read(async 
     open_count: Number(row.open_count), open_amount: Number(row.open_amount), stalled_count: Number(row.stalled_count),
     contacts,
   };
-});
+  }),
+);
 
 export const archiveAccount = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'account.archive', objectType: 'account', objectId: id }, async (q) => {
   const cur = (await q(

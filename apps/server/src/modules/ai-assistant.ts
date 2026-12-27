@@ -20,7 +20,7 @@ import * as uc from '../usecases.ts';
 import { listTasks } from './tasks.ts';
 import { loadAssistantRuntime, type AssistantRuntime } from './ai-gateway.ts';
 import { evaluateExternalAiGate } from '../data-policy.ts';
-import { safeRequest, UnsafeProviderHostError, ResponseTooLargeError } from '../ai-safe-http.ts';
+import { safeRequest, UnsafeProviderHostError, ResponseTooLargeError, RedirectNotAllowedError } from '../ai-safe-http.ts';
 
 // Rock's read-only AI assistant uses a tenant's LiteLLM gateway (Plan A). The browser never sees the gateway
 // admin key or Rock's dedicated virtual key. Every tool runs inside the authenticated user's RLS context and is
@@ -289,10 +289,11 @@ async function gatewayRequest(runtime: AssistantRuntime, url: string, payload: R
   if (opencodeSession) headers['x-opencode-session'] = opencodeSession;
   let response: { status: number; body: string };
   try {
-    response = await safeRequest(url, { method: 'POST', headers, body: JSON.stringify(payload), timeoutMs, maxBytes: MAX_REMOTE_BYTES, ...(signal ? { signal } : {}) });
+    response = await safeRequest(url, { method: 'POST', headers, body: JSON.stringify(payload), timeoutMs, maxBytes: MAX_REMOTE_BYTES, policy: { rejectRedirects: true }, ...(signal ? { signal } : {}) });
   } catch (e) {
     if (signal?.aborted) throw clientAborted();
     if (e instanceof UnsafeProviderHostError) throw new HttpError(503, 'AIプロバイダー／ゲートウェイの接続先ホストが許可されていません。管理者に接続設定の確認を依頼してください。');
+    if (e instanceof RedirectNotAllowedError) throw new HttpError(502, 'AIプロバイダー／ゲートウェイがリダイレクトを返しました。接続先URLを確認してください。');
     if (e instanceof ResponseTooLargeError) throw new HttpError(502, 'AIプロバイダー／ゲートウェイの応答が大きすぎます。');
     if ((e as { name?: string }).name === 'AbortError') throw new HttpError(504, 'AIの応答がタイムアウトしました。しばらくしてから再度お試しください。');
     throw new HttpError(503, 'AIプロバイダー／ゲートウェイに接続できませんでした。管理者に接続設定の確認を依頼してください。');

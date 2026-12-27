@@ -852,7 +852,7 @@ test('archive: hides the task from every operation with the same 404 as a missin
     assert.equal((await call(USER.aoki, 'POST', '/tasks/' + t.id + '/archive', body)).status, 422, JSON.stringify(body));
   }
   assert.deepEqual(await get(USER.aoki, '/tasks/' + t.id), t);
-  assert.equal(await count("select count(*)::int as n from rock.audit_event where action = 'task.archive' and object_id = $1", [t.id]), 0);
+  assert.equal(await count("select count(*)::int as n from rock.audit_event where action = 'task.archive' and object_id = $1 and outcome = 'success'", [t.id]), 0);
   assert.equal(await count("select count(*)::int as n from rock.outbox_event where event_type = 'task.archived' and aggregate_id = $1", [t.id]), 0);
 
   const r = await call(USER.aoki, 'POST', '/tasks/' + t.id + '/archive', { version: t.version });
@@ -879,7 +879,7 @@ test('archive: hides the task from every operation with the same 404 as a missin
   assert.deepEqual(await one('select version, touched_at, updated_at from rock.deal where id = $1', [FX.dealA]), dealBefore);
   assert.equal(await count('select count(*)::int as n from rock.deal_event where deal_id = $1', [FX.dealA]), eventsBefore);
   // audit + outbox
-  const audits = await rows("select action, object_type, object_id, outcome, actor_id from rock.audit_event where action = 'task.archive' and object_id = $1", [t.id]);
+  const audits = await rows("select action, object_type, object_id, outcome, actor_id from rock.audit_event where action = 'task.archive' and object_id = $1 and outcome = 'success'", [t.id]);
   assert.equal(audits.length, 1);
   assert.deepEqual([audits[0].action, audits[0].object_type, audits[0].object_id, audits[0].outcome, audits[0].actor_id], ['task.archive', 'task', t.id, 'success', USER.aoki]);
   const out = await one("select event_type, aggregate_type, aggregate_id, tenant_id from rock.outbox_event where event_type = 'task.archived' and aggregate_id = $1", [t.id]);

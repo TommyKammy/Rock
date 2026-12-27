@@ -6,6 +6,7 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import { isLoopbackHostname, normalizeHost } from './host-policy.ts';
+import { isProduction } from './runtime-config.ts';
 
 export class UnsafeProviderHostError extends Error {
   readonly code = 'unsafe_provider_host';
@@ -14,6 +15,15 @@ export class UnsafeProviderHostError extends Error {
 export class ResponseTooLargeError extends Error {
   readonly code = 'response_too_large';
   constructor() { super('response_too_large'); this.name = 'ResponseTooLargeError'; }
+}
+export class RedirectNotAllowedError extends Error {
+  readonly code = 'redirect_not_allowed';
+  readonly status: number;
+  constructor(status: number) {
+    super(`redirect_not_allowed:${status}`);
+    this.name = 'RedirectNotAllowedError';
+    this.status = status;
+  }
 }
 
 /** True only for globally routable unicast addresses. Rejects loopback, private, link-local, CGNAT, multicast and reserved ranges. */
@@ -52,20 +62,34 @@ export function isPublicAddress(address: string): boolean {
   return false;
 }
 
+export function hostAllowlistedForUrl(parsed: URL, allowedHosts: readonly string[]): boolean {
+  const host = parsed.host.toLowerCase();
+  const hostname = parsed.hostname.toLowerCase();
+  const bare = normalizeHost(hostname);
+  return allowedHosts.some((entry) => {
+    const clean = entry.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+    if (!clean) return false;
+    return clean === host || clean === hostname || clean === bare;
+  });
+}
+
 export function gatewayHostAllowlistedForUrl(parsed: URL): boolean {
   const hosts = (process.env.ROCK_AI_ALLOWED_HOSTS ?? '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
-  const host = parsed.host.toLowerCase(); const hostname = parsed.hostname.toLowerCase(); const bare = normalizeHost(hostname);
-  return hosts.some((entry) => { const clean = entry.replace(/^\[|\]$/g, ''); return clean === host || clean === hostname || clean === bare; });
+  return hostAllowlistedForUrl(parsed, hosts);
 }
 
-function isExplicitlyAllowedUrl(parsed: URL): boolean {
-  if (gatewayHostAllowlistedForUrl(parsed)) return true;
-  // Explicit loopback targets are permitted by the URL policy (development/local gateways). Hostnames resolving to loopback are NOT allowed.
-  return isLoopbackHostname(parsed.hostname);
-}
+export type SafeRequestPolicy = {
+  /** Override allowed hosts (defaults to ROCK_AI_ALLOWED_HOSTS). */
+  allowedHosts?: readonly string[];
+  /** Permit explicit loopback literals without an allowlist entry (defaults to !isProduction()). */
+  allowExplicitLoopback?: boolean;
+  /** Destroy and reject 3xx responses immediately with RedirectNotAllowedError. */
+  rejectRedirects?: boolean;
+};
 
 export type SafeRequestOptions = {
-  method?: string; headers?: Record<string, string>; body?: string; timeoutMs: number; maxBytes: number; signal?: AbortSignal;
+  method?: string; headers?: Record<string, string>; body?: string | Buffer; timeoutMs: number; maxBytes: number; signal?: AbortSignal;
+  policy?: SafeRequestPolicy;
   /** Test seam only: override DNS lookup. Production calls use dns.lookup. */
   lookupImpl?: typeof dns.lookup;
 };
@@ -77,13 +101,17 @@ export function safeRequest(urlString: string, options: SafeRequestOptions): Pro
     try { parsed = new URL(urlString); } catch { reject(new Error('invalid_url')); return; }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') { reject(new Error('invalid_protocol')); return; }
     const host = normalizeHost(parsed.hostname);
-    const explicit = isExplicitlyAllowedUrl(parsed);
+    const allowExplicitLoopback = options.policy?.allowExplicitLoopback ?? !isProduction();
+    const allowlisted = options.policy?.allowedHosts !== undefined
+      ? hostAllowlistedForUrl(parsed, options.policy.allowedHosts)
+      : gatewayHostAllowlistedForUrl(parsed);
+    const explicit = allowlisted || (allowExplicitLoopback && isLoopbackHostname(parsed.hostname));
     if (net.isIP(host) && !explicit && !isPublicAddress(host)) { reject(new UnsafeProviderHostError()); return; }
-    if (host === 'localhost' && !explicit) { reject(new UnsafeProviderHostError()); return; }
+    if ((host === 'localhost' || host.endsWith('.localhost')) && !explicit) { reject(new UnsafeProviderHostError()); return; }
     const lookupImpl = options.lookupImpl ?? dns.lookup;
     const guardedLookup = (hostname: string, lookupOptions: any, callback: (err: NodeJS.ErrnoException | null, address?: any, family?: any) => void) => {
       const normalized = normalizeHost(hostname);
-      if (explicit || isLoopbackHostname(normalized)) {
+      if (explicit || (allowExplicitLoopback && isLoopbackHostname(normalized))) {
         lookupImpl(hostname, lookupOptions as any, callback as any);
         return;
       }
@@ -104,6 +132,12 @@ export function safeRequest(urlString: string, options: SafeRequestOptions): Pro
     try {
       req = transport.request(parsed, { method: options.method ?? 'GET', headers: options.headers, lookup: guardedLookup as any }, (res) => {
         const chunks: Buffer[] = []; let total = 0; const status = res.statusCode ?? 0;
+        if (options.policy?.rejectRedirects && status >= 300 && status < 400) {
+          fail(new RedirectNotAllowedError(status));
+          res.destroy();
+          req.destroy();
+          return;
+        }
         res.on('data', (chunk: Buffer | string) => {
           if (settled) return;
           const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk); total += buf.length;

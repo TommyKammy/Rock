@@ -1,7 +1,7 @@
 import type { Context, Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
 import { type Ctx, HttpError, dealForUpdate } from '../access.ts';
-import { emitEvent, recordAudit, writeWithDeniedAudit } from '../audit.ts';
+import { emitEvent, readWithDeniedAudit, recordAudit, writeWithDeniedAudit } from '../audit.ts';
 import { assertAllowed, validatePatch } from '../authz.ts';
 import type { AppEnv } from '../env.ts';
 import { readJson, requireId } from '../http.ts';
@@ -177,16 +177,20 @@ async function listAccountDocuments(db: Db, ctx: Ctx, rawId: string): Promise<No
 
 async function getDocument(db: Db, ctx: Ctx, rawId: string): Promise<NoteDocumentDto> {
   const id = documentId(rawId);
-  return db.read(async (q) => {
-    const row = (await q(
-      `select n.id, n.version from rock.note_document n
-        where n.id = $3 and n.tenant_id = $1 and n.archived_at is null and ${DOC_VISIBLE}`,
-      [ctx.tenantId, ctx.userId, id],
-    )).rows[0] as { id: string; version: number } | undefined;
-    if (!row) throw new HttpError(404, '文書が見つかりません。');
-    assertAllowed(ctx, 'NoteDocument', 'read', row);
-    return documentDto(q, ctx, id);
-  });
+  return readWithDeniedAudit(
+    db, ctx,
+    { action: 'document.read', objectType: 'note_document', objectId: id, operation: 'read', existenceCheck: { table: 'note_document', id } },
+    () => db.read(async (q) => {
+      const row = (await q(
+        `select n.id, n.version from rock.note_document n
+          where n.id = $3 and n.tenant_id = $1 and n.archived_at is null and ${DOC_VISIBLE}`,
+        [ctx.tenantId, ctx.userId, id],
+      )).rows[0] as { id: string; version: number } | undefined;
+      if (!row) throw new HttpError(404, '文書が見つかりません。');
+      assertAllowed(ctx, 'NoteDocument', 'read', row);
+      return documentDto(q, ctx, id);
+    }),
+  );
 }
 
 async function addDealDocumentEvent(q: Q, ctx: Ctx, dealId: string, title: string, verb: '作成' | '更新'): Promise<void> {
@@ -239,7 +243,7 @@ async function createAccountDocument(db: Db, ctx: Ctx, rawId: string, body: unkn
 
 async function updateDocument(db: Db, ctx: Ctx, rawId: string, body: unknown): Promise<NoteDocumentDto> {
   const id = documentId(rawId);
-  return writeWithDeniedAudit(db, ctx, { action: 'document.update', objectType: 'document', objectId: id }, async (q) => {
+  return writeWithDeniedAudit(db, ctx, { action: 'document.update', objectType: 'document', objectId: id, operation: 'update', existenceCheck: { table: 'note_document', id } }, async (q) => {
     const b = only(body, ['version', 'title', 'doc']);
     const cur = await visibleDocumentForUpdate(q, ctx, id);
     assertAllowed(ctx, 'NoteDocument', 'update', cur);
@@ -276,7 +280,7 @@ async function updateDocument(db: Db, ctx: Ctx, rawId: string, body: unknown): P
 
 async function archiveDocument(db: Db, ctx: Ctx, rawId: string, body: unknown): Promise<NoteDocumentDto> {
   const id = documentId(rawId);
-  return writeWithDeniedAudit(db, ctx, { action: 'document.archive', objectType: 'document', objectId: id }, async (q) => {
+  return writeWithDeniedAudit(db, ctx, { action: 'document.archive', objectType: 'document', objectId: id, operation: 'delete', existenceCheck: { table: 'note_document', id } }, async (q) => {
     const b = only(body, ['version']);
     const cur = await visibleDocumentForUpdate(q, ctx, id);
     assertAllowed(ctx, 'NoteDocument', 'archive', cur);

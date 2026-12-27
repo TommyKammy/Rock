@@ -6,7 +6,7 @@ import { type Ctx, HttpError, assertAdmin } from '../access.ts';
 import { recordAudit, recordDenied, type AuditEntry } from '../audit.ts';
 import { readJson } from '../http.ts';
 import { isUuid, only } from '../validation.ts';
-import { safeRequest, UnsafeProviderHostError, ResponseTooLargeError } from '../ai-safe-http.ts';
+import { safeRequest, UnsafeProviderHostError, ResponseTooLargeError, RedirectNotAllowedError } from '../ai-safe-http.ts';
 import { defaultErrorCode, jsonError, logServerError, newErrorId } from '../error-response.ts';
 import { isProduction } from '../runtime-config.ts';
 import { evaluateExternalAiGate, readAiPolicyStatus, setEmergencyStop, setExternalAiEnabled } from '../data-policy.ts';
@@ -130,7 +130,9 @@ function parseOptionalPositiveInt(raw: unknown, label: string, max: number): num
 async function requireAdmin(db: Db, ctx: Ctx, action: string): Promise<void> {
   if (ctx.isAdmin) return;
   await recordDenied(db, ctx, action, 'ai_gateway', '', { reason: 'NOT_ADMIN' });
-  assertAdmin(ctx);
+  const err = new HttpError(403, 'この操作には管理者の権限が必要です。', 'NOT_ADMIN');
+  err.denialAudited = true;
+  throw err;
 }
 
 function settingsView(row: SettingsRow) {
@@ -256,9 +258,10 @@ async function providerFetchModels(provider: ProviderKind, rawBaseUrl: unknown, 
   const endpoints = providerEndpoints(provider, rawBaseUrl);
   let response: { status: number; body: string };
   try {
-    response = await safeRequest(endpoints.modelsUrl, { method: 'GET', headers: { authorization: 'Bearer ' + apiKey, accept: 'application/json', 'user-agent': 'Rock-CRM-AI/0.1' }, timeoutMs: providerTimeoutMs(), maxBytes: 2_000_000 });
+    response = await safeRequest(endpoints.modelsUrl, { method: 'GET', headers: { authorization: 'Bearer ' + apiKey, accept: 'application/json', 'user-agent': 'Rock-CRM-AI/0.1' }, timeoutMs: providerTimeoutMs(), maxBytes: 2_000_000, policy: { rejectRedirects: true } });
   } catch (e) {
     if (e instanceof UnsafeProviderHostError) throw new HttpError(422, 'プロバイダーの接続先ホストが許可されていません。パブリックなホスト、または ROCK_AI_ALLOWED_HOSTS で許可されたホストを指定してください。');
+    if (e instanceof RedirectNotAllowedError) throw new HttpError(502, 'プロバイダーがリダイレクトを返しました。接続先URLを確認してください。');
     if (e instanceof ResponseTooLargeError) throw new HttpError(502, 'プロバイダーの応答が大きすぎます。');
     if ((e as { name?: string }).name === 'AbortError') throw new HttpError(504, 'プロバイダーのモデル一覧取得がタイムアウトしました。しばらくしてから再度お試しください。');
     throw new HttpError(503, 'プロバイダーに接続できませんでした。接続先URLとネットワークを確認してください。');
@@ -403,9 +406,11 @@ async function remoteFetch<T = unknown>(config: GatewayConfig, method: string, p
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       timeoutMs: remoteTimeoutMs(),
       maxBytes: MAX_REMOTE_BYTES,
+      policy: { rejectRedirects: true },
     });
   } catch (e) {
     if (e instanceof UnsafeProviderHostError) throw new HttpError(503, 'LiteLLMの接続先ホストが許可されていません。パブリックなホストか、ROCK_AI_ALLOWED_HOSTS に許可したホストを指定してください。');
+    if (e instanceof RedirectNotAllowedError) throw new HttpError(502, 'LiteLLMがリダイレクトを返しました。接続先URLを確認してください。');
     if (e instanceof ResponseTooLargeError) throw new HttpError(502, 'LiteLLMの応答が大きすぎます。');
     if ((e as { name?: string }).name === 'AbortError') throw new HttpError(504, 'LiteLLMへの接続がタイムアウトしました。');
     throw new HttpError(503, 'LiteLLMに接続できませんでした。接続先URLとネットワークを確認してください。');
@@ -728,8 +733,10 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
     try {
       const ctx = c.var.ctx;
       if (!ctx.isAdmin) {
-        await recordDenied(db, ctx, 'ai_policy.external_ai_update', 'ai_gateway', '', { reason: 'NOT_ADMIN' });
-        throw new HttpError(403, 'この操作には管理者の権限が必要です。', 'NOT_ADMIN');
+        await recordDenied(db, ctx, 'ai_policy.external_ai_update', 'ai_gateway', '', { reason: 'NOT_ADMIN', operation: 'update' });
+        const err = new HttpError(403, 'この操作には管理者の権限が必要です。', 'NOT_ADMIN');
+        err.denialAudited = true;
+        throw err;
       }
       const rawBody = await readJson(c);
       if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {

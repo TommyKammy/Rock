@@ -4,7 +4,7 @@ import { getCookie, setCookie } from 'hono/cookie';
 import { type Db, type Q, runWithTenant } from '@rock/db';
 import { TENANT } from '@rock/db/seed';
 import { type Ctx, HttpError } from './access.ts';
-import { recordAudit } from './audit.ts';
+import { recordAudit, recordUnknownAuthAttempt } from './audit.ts';
 import { logServerError, newErrorId } from './error-response.ts';
 import type { AppEnv } from './env.ts';
 import { resolveUser } from './usecases.ts';
@@ -197,15 +197,22 @@ export function authMiddleware(db: Db, opts: { enforceDevRuntimeGate?: boolean }
       const id = c.req.header('x-rock-user');
       // app_user / sales_role are directory tables outside RLS; resolveUser runs before the tenant is known.
       const ctx = isUuid(id) ? await resolveUser(db, id) : undefined;
-      if (!ctx) throw new HttpError(401, '利用者を選んでください。');
+      if (!ctx) {
+        if (id && id.trim().length > 0) recordUnknownAuthAttempt('dev_header', c.req.method, c.req.path);
+        throw new HttpError(401, '利用者を選んでください。');
+      }
       c.set('ctx', ctx);
       await runWithTenant(ctx.tenantId, next);
       return;
     }
 
     // SSO is single-tenant; the session lookup itself runs inside that tenant so user_session is protected by RLS.
-    const ctx = await runWithTenant(authTenantId(), () => resolveSession(db, readSessionToken(c)));
-    if (!ctx) throw new HttpError(401, 'ログインしてください。');
+    const rawSessionToken = readSessionToken(c);
+    const ctx = await runWithTenant(authTenantId(), () => resolveSession(db, rawSessionToken));
+    if (!ctx) {
+      if (rawSessionToken && rawSessionToken.length > 0) recordUnknownAuthAttempt('cookie', c.req.method, c.req.path);
+      throw new HttpError(401, 'ログインしてください。');
+    }
     await runWithTenant(ctx.tenantId, async () => {
       if (isUnsafeMethod(c.req.method)) {
         try { assertSameOriginOrCsrf(c); } catch (err) {

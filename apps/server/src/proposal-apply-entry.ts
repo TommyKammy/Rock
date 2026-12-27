@@ -15,7 +15,9 @@ async function denyApply(db: Db, c: Context<AppEnv>, status: number, code: strin
   const rawId = c.req.param('id');
   const objectId = rawId && isUuid(rawId) ? rawId.toLowerCase() : '';
   await recordDenied(db, ctx, 'ai_proposal.apply', 'ai_proposal', objectId, { reason: code });
-  throw new HttpError(status, message, code);
+  const err = new HttpError(status, message, code);
+  err.denialAudited = true;
+  throw err;
 }
 
 /**

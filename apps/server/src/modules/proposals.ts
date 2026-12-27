@@ -134,7 +134,9 @@ export async function availability(db: Db, ctx: Ctx) {
 async function requireAdmin(db: Db, ctx: Ctx, action: string): Promise<void> {
   if (ctx.isAdmin) return;
   await recordDenied(db, ctx, action, 'ai_proposal_control', ctx.tenantId, { reason: 'NOT_ADMIN' });
-  throw new HttpError(403, 'この操作には管理者の権限が必要です。', 'NOT_ADMIN');
+  const err = new HttpError(403, 'この操作には管理者の権限が必要です。', 'NOT_ADMIN');
+  err.denialAudited = true;
+  throw err;
 }
 
 export async function readControl(db: Db, ctx: Ctx) {
@@ -367,7 +369,10 @@ async function auditProposalDenial<T>(db: Db, ctx: Ctx, meta: { action: string; 
     return await fn();
   } catch (e) {
     const code = e instanceof HttpError ? e.code : undefined;
-    if (code && PROPOSAL_DENIAL_CODES.has(code)) await recordDenied(db, ctx, meta.action, meta.objectType, meta.objectId, { reason: code });
+    if (code && PROPOSAL_DENIAL_CODES.has(code)) {
+      await recordDenied(db, ctx, meta.action, meta.objectType, meta.objectId, { reason: code });
+      if (e instanceof HttpError) e.denialAudited = true;
+    }
     throw e;
   }
 }

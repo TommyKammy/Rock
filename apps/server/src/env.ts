@@ -1,2 +1,2 @@
 import type { Ctx } from './access.ts';
-export type AppEnv = { Variables: { ctx: Ctx } };
+export type AppEnv = { Variables: { ctx: Ctx; parsedBody?: unknown } };

@@ -208,12 +208,14 @@ test('作成: 必須・既定値・入力検証・ownerId権限と拒否監査',
   const afterDenied = await counts();
   assert.deepEqual([afterDenied.leads, afterDenied.outbox], [beforeDenied.leads, beforeDenied.outbox]);
   assert.equal(afterDenied.audits, beforeDenied.audits + 2);
-  const denied = await auditRows('lead.create', 'denied');
+  const denied = (await auditRows('lead.create', 'denied')).filter((a) => a.detail.reason === 'FIELD_NOT_ALLOWED');
   assert.equal(denied.length, 2);
   for (const a of denied) {
     assert.deepEqual([a.actor_id, a.object_type, a.detail.reason], [USER.aoki, 'lead', 'FIELD_NOT_ALLOWED']);
     assert.equal((await outboxRows('lead.created', a.object_id)).length, 0);
   }
+  const notAssignable = (await auditRows('lead.create', 'denied')).filter((a) => a.detail.reason === 'NOT_ASSIGNABLE');
+  assert.equal(notAssignable.length, 3);
   assert.equal((await rows("select count(*)::int as n from rock.lead where company_name like 'T3拒否されるリード%'"))[0].n, 0);
 
   // invalid create input never stores a row.
@@ -457,7 +459,8 @@ test('不可視リードは不存在と同一404（GET/PATCH/convert/archive）�
   assert.equal(sideways.body.code, 'NOT_FOUND');
   assert.match(String(sideways.body.errorId), /^err_[0-9a-f]{16}$/);
   const after = await counts();
-  assert.deepEqual([after.leads, after.accounts, after.contacts, after.deals, after.deal_events, after.audits, after.outbox], [before.leads, before.accounts, before.contacts, before.deals, before.deal_events, before.audits, before.outbox]);
+  assert.deepEqual([after.leads, after.accounts, after.contacts, after.deals, after.deal_events, after.outbox], [before.leads, before.accounts, before.contacts, before.deals, before.deal_events, before.outbox]);
+  assert.equal(after.audits, before.audits + 6, '6 unauthorized attempts on existing invisible lead record denied audits');
   const intact = await get(USER.fujino, `/leads/${theirs.id}`);
   assert.deepEqual([intact.status, intact.version, intact.notes, intact.owner_id, intact.converted_at], ['new', theirs.version, theirs.notes, USER.fujino, null]);
   assert.deepEqual(intact, theirs);
@@ -613,7 +616,13 @@ test('コンバート応答は現在の項目権限と可視範囲を適用す�
   assert.equal(hiddenReplay.status, 404);
   assert.equal(hiddenReplay.body.error, '商談が見つかりません。');
   assert.equal(JSON.stringify(hiddenReplay.body).includes(secret), false);
-  assert.deepEqual(await counts(), before, 'a refused replay writes nothing');
+  const afterHidden = await counts();
+  assert.deepEqual(
+    { ...afterHidden, audits: before.audits },
+    before,
+    'a refused replay writes no business records',
+  );
+  assert.equal(afterHidden.audits, before.audits + 1, 'refused replay on existing lead records a denied audit');
   // The manager who can still see the new owner keeps the idempotent link response.
   const stillVisible = await call(USER.east, 'POST', `/leads/${lead.id}/convert`, {});
   assert.equal(stillVisible.status, 200);

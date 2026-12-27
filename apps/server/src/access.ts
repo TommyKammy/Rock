@@ -13,6 +13,10 @@ export class HttpError extends Error {
   code?: string;
   /** Optional correlation ID when the caller already logged the underlying failure. */
   errorId?: string;
+  /** Internal marker preventing duplicate denial audit writes across layered helpers and app.onError. */
+  denialAudited?: boolean;
+  /** Validated UUIDs associated with a denied operation (never raw user text). */
+  denialTargetIds?: string[];
   constructor(status: number, message: string, code?: string, errorId?: string) {
     super(message); this.status = status; this.code = code; this.errorId = errorId;
   }
@@ -61,7 +65,11 @@ export async function dealForUpdate(q: Q, ctx: Ctx, id: string) {
 /** Deals may only be given to people the caller can see (themselves or below). */
 export async function assertAssignable(q: Q, ctx: Ctx, ownerId: string) {
   const r = await q('select 1 from rock.assignable_users($1, $2) where user_id = $3', [ctx.tenantId, ctx.userId, ownerId]);
-  if (!r.rowCount) throw new HttpError(422, 'その人を担当者にすることはできません。');
+  if (!r.rowCount) {
+    const err = new HttpError(422, 'その人を担当者にすることはできません。', 'NOT_ASSIGNABLE');
+    err.denialTargetIds = [ownerId];
+    throw err;
+  }
 }
 
 /** True when userId is the caller or someone in a role below them (same tenant). */
@@ -74,5 +82,5 @@ export async function canAssignUser(q: Q, ctx: Ctx, userId: string): Promise<boo
 }
 
 export function assertAdmin(ctx: Ctx) {
-  if (!ctx.isAdmin) throw new HttpError(403, 'この操作には管理者の権限が必要です。');
+  if (!ctx.isAdmin) throw new HttpError(403, 'この操作には管理者の権限が必要です。', 'NOT_ADMIN');
 }

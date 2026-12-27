@@ -59,7 +59,12 @@ export async function syncUserRolesFromScimGroups(q: Q, tenantId: string, userId
 
 export function mountScimSettings(app: Hono<AppEnv>, db: Db): void {
   async function requireAdmin(ctx: { isAdmin?: boolean; tenantId: string; userId: string }, action: string): Promise<void> {
-    if (!ctx.isAdmin) { await recordDenied(db, ctx as any, action, 'scim_settings', '', { reason: 'NOT_ADMIN' }); throw new HttpError(403, 'この操作には管理者の権限が必要です。', 'NOT_ADMIN'); }
+    if (!ctx.isAdmin) {
+      await recordDenied(db, ctx as any, action, 'scim_settings', '', { reason: 'NOT_ADMIN', operation: action.endsWith('.get') ? 'read' : 'update' });
+      const err = new HttpError(403, 'この操作には管理者の権限が必要です。', 'NOT_ADMIN');
+      err.denialAudited = true;
+      throw err;
+    }
   }
   async function view(q: Q, tenantId: string) {
     const row = (await q('select s.role_sync_enabled, s.updated_at, s.updated_by, u.name as updated_by_name from rock.scim_settings s left join rock.app_user u on u.id = s.updated_by where s.tenant_id = $1', [tenantId])).rows[0];

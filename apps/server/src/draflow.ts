@@ -75,6 +75,9 @@ function buildApprovalPort(getDb: () => Db): ApprovalPort {
           return { status: 'existing', requestId: row.id };
         }
         if (row.status === 'approved' || row.status === 'rejected') return { status: 'existing', requestId: row.id };
+        if (row.status === 'superseded' && !row.run_id) {
+          await q('update rock.quote_approval set run_id = $2, updated_at = now() where id = $1', [row.id, request.runId]);
+        }
         return { status: 'rejected', reason: `approval is ${row.status}` };
       });
     },
@@ -153,11 +156,422 @@ export async function startDraflowApproval(db: Db, tenantId: string, approval: A
     { key: `rock-quote-approval:${approval.id}`, items: [{ json: { operationId: approval.id, quoteId: approval.quote_id } }] },
     { keepKey: true },
   );
-  await db.write((q) => q(
-    "update rock.quote_approval set run_id = coalesce(run_id, $2), updated_at = now() where id = $1 and tenant_id = $3 and status in ('pending_dispatch','pending')",
-    [approval.id, runId, tenantId],
-  ));
+  const lateCancelDeliveryId = await db.write(async (q) => {
+    const upd = (await q(
+      `update rock.quote_approval
+          set run_id = coalesce(run_id, $2), updated_at = now()
+        where id = $1 and tenant_id = $3 and status in ('pending_dispatch', 'pending', 'superseded')
+        returning status, quote_id, run_id`,
+      [approval.id, runId, tenantId],
+    )).rows[0] as { status: string; quote_id: string; run_id: string | null } | undefined;
+    if (upd?.status === 'superseded') {
+      const deliv = (await q(
+        `insert into rock.quote_approval_delivery (tenant_id, approval_id, quote_id, kind, decision, run_id, event_id, status)
+         values ($1, $2, $3, 'cancel', null, $4, $5, 'pending')
+         on conflict (approval_id, kind) do update
+           set run_id = coalesce(rock.quote_approval_delivery.run_id, excluded.run_id),
+               updated_at = now()
+         returning id`,
+        [tenantId, approval.id, upd.quote_id, upd.run_id ?? runId, `rock-quote-approval-cancel:${approval.id}`],
+      )).rows[0];
+      return deliv ? String(deliv.id) : null;
+    }
+    return null;
+  });
+  if (lateCancelDeliveryId) {
+    await executeDraflowDelivery(db, tenantId, lateCancelDeliveryId);
+  }
   return { runId };
+}
+
+export type ApprovalDeliveryRow = {
+  id: string;
+  tenant_id: string;
+  approval_id: string;
+  quote_id: string;
+  kind: 'decision' | 'cancel';
+  decision: 'approved' | 'rejected' | null;
+  run_id: string | null;
+  event_id: string;
+  status: 'pending' | 'delivered' | 'unknown';
+  attempt_seq: number;
+  attempts: number;
+  last_attempt_at: Date | string | null;
+  delivered_at: Date | string | null;
+  last_error_code: string | null;
+  last_error_id: string | null;
+  created_at: Date | string;
+  updated_at: Date | string;
+};
+
+export type DraflowDeliveryResult = {
+  id?: string;
+  status?: 'pending' | 'delivered' | 'unknown';
+  attempts?: number;
+  delivered: boolean;
+  outcome?: unknown;
+  error?: string;
+  code?: string;
+  errorId?: string;
+};
+
+export type DraflowDeliveryHook = (
+  delivery: ApprovalDeliveryRow,
+  attemptSeq: number,
+  defaults: {
+    send: () => Promise<{ outcome: unknown }>;
+    query: () => Promise<'delivered' | 'not_delivered' | 'unknown'>;
+  },
+) => Promise<{ status?: 'delivered' | 'pending' | 'unknown'; sendOutcome?: unknown; outcome?: unknown; error?: unknown }>;
+
+let deliveryHookForTest: DraflowDeliveryHook | undefined;
+
+/** Test seam only: intercept Draflow send/reconciliation to simulate timeouts, post-apply disconnects, and races. */
+export function setDraflowDeliveryHookForTest(hook: DraflowDeliveryHook | undefined): void {
+  deliveryHookForTest = hook;
+}
+
+/**
+ * Classifies the resolved return value of Draflow's acceptApprovalDecision() or cancel().
+ * Explicit 'ignored' (e.g. decision_conflict / request_mismatch) holds as 'unknown' with
+ * code 'DRAFLOW_DECISION_CONFLICT' without querying transitions; explicit canceled === false
+ * holds as 'pending' with code 'DRAFLOW_CANCEL_FAILED' without querying transitions.
+ */
+export async function classifyDraflowSendOutcome(
+  kind: 'decision' | 'cancel',
+  outcome: unknown,
+  query: () => Promise<'delivered' | 'not_delivered' | 'unknown'>,
+): Promise<{ status: 'delivered' | 'pending' | 'unknown'; code: string | null }> {
+  const rec = (outcome && typeof outcome === 'object') ? outcome as Record<string, unknown> : null;
+  if (kind === 'decision') {
+    const st = rec?.status;
+    if (st === 'resumed' || st === 'duplicate' || st === 'held') {
+      return { status: 'delivered', code: null };
+    }
+    // An explicit 'ignored' (e.g. decision_conflict / request_mismatch) must NEVER be converted to 'delivered'
+    // by a transition-only ledger query: persist DRAFLOW_DECISION_CONFLICT for operator investigation.
+    if (st === 'ignored') {
+      return { status: 'unknown', code: 'DRAFLOW_DECISION_CONFLICT' };
+    }
+    const reconciled = await query();
+    if (reconciled === 'delivered') return { status: 'delivered', code: null };
+    if (reconciled === 'unknown') return { status: 'unknown', code: 'DRAFLOW_DELIVERY_UNKNOWN' };
+    return { status: 'pending', code: 'DRAFLOW_DELIVERY_FAILED' };
+  }
+  // cancel: only explicit canceled === true confirms delivery; explicit false stays 'pending' (never 'delivered').
+  if (rec?.canceled === true) {
+    return { status: 'delivered', code: null };
+  }
+  if (rec?.canceled === false) {
+    return { status: 'pending', code: 'DRAFLOW_CANCEL_FAILED' };
+  }
+  const reconciled = await query();
+  if (reconciled === 'delivered') return { status: 'delivered', code: null };
+  if (reconciled === 'unknown') return { status: 'unknown', code: 'DRAFLOW_DELIVERY_UNKNOWN' };
+  return { status: 'pending', code: 'DRAFLOW_CANCEL_FAILED' };
+}
+
+const DELIVERY_SELECT_COLS = `id, tenant_id, approval_id, quote_id, kind, decision, run_id, event_id,
+  status, attempt_seq, attempts, last_attempt_at, delivered_at, last_error_code, last_error_id,
+  created_at, updated_at`;
+
+/** True when a delivery failure may have happened after Draflow already applied the change. */
+export function isAmbiguousDeliveryError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: string; code?: string; message?: string };
+  if (e.name === 'TimeoutError' || e.name === 'AbortError') return true;
+  if (typeof e.code === 'string' && ['ETIMEDOUT', 'ECONNRESET', 'EPIPE', 'EAI_AGAIN', 'ERR_STREAM_PREMATURE_CLOSE'].includes(e.code)) return true;
+  const msg = typeof e.message === 'string' ? e.message : '';
+  return /\b(timeout|timed out|socket hang up|econnreset|disconnected?|ambiguous|unknown outcome)\b/i.test(msg);
+}
+
+/** Queries Draflow's local ledger to reconcile whether a decision or cancel was already applied. */
+export async function queryDraflowDeliveryStatus(
+  db: Db,
+  tenantId: string,
+  delivery: Pick<ApprovalDeliveryRow, 'kind' | 'decision' | 'run_id'>,
+): Promise<'delivered' | 'not_delivered' | 'unknown'> {
+  if (!delivery.run_id) return 'not_delivered';
+  try {
+    const svc = ensureDraflowHost(db, tenantId);
+    const receipt = svc.host.receipt(delivery.run_id);
+    if (!receipt) return 'not_delivered';
+    if (delivery.kind === 'cancel') {
+      if (receipt.state === 'finished' && receipt.outcome === 'canceled') return 'delivered';
+      const binding = svc.host.approvalBinding(delivery.run_id) as { cancelState?: string | null } | undefined;
+      if (binding?.cancelState === 'requested' || binding?.cancelState === 'confirmed') return 'delivered';
+      return 'not_delivered';
+    }
+    const transitions = svc.host.transitions(delivery.run_id).map((t: any) => String(t.reason));
+    if (delivery.decision && transitions.includes(`approval:${delivery.decision}`)) return 'delivered';
+    if (receipt.state === 'waiting') return 'not_delivered';
+    if (receipt.state === 'finished' && receipt.outcome === 'success') return 'unknown';
+    return 'not_delivered';
+  } catch (e) {
+    logServerError(newErrorId(), 'draflow.query_delivery', e, { runId: delivery.run_id, kind: delivery.kind });
+    return 'unknown';
+  }
+}
+
+/**
+ * Executes one persisted Draflow delivery attempt using a three-phase pattern:
+ * 1) Short TX #1 claims the row and bumps attempt_seq/attempts (committed immediately).
+ * 2) Draflow call / reconciliation runs OUTSIDE any Rock DB transaction.
+ * 3) Short TX #2 CAS-updates status only if still not 'delivered' AND attempt_seq matches,
+ *    never demoting 'unknown' back to 'pending'.
+ */
+export async function executeDraflowDelivery(db: Db, tenantId: string, deliveryId: string): Promise<DraflowDeliveryResult> {
+  type Claim = {
+    row: ApprovalDeliveryRow;
+    attemptSeq: number;
+    decidedAt: Date | string;
+    approvalStatus: string;
+    approvalEngine: string;
+  };
+  const claimed = await db.write(async (q): Promise<{ alreadyDelivered: true; row: ApprovalDeliveryRow } | { missing: true } | Claim> => {
+    const cur = (await q(
+      `select ${DELIVERY_SELECT_COLS} from rock.quote_approval_delivery where id = $1 and tenant_id = $2 for update`,
+      [deliveryId, tenantId],
+    )).rows[0] as ApprovalDeliveryRow | undefined;
+    if (!cur) return { missing: true };
+    if (cur.status === 'delivered') return { alreadyDelivered: true, row: cur };
+    const approval = (await q(
+      'select status, engine, run_id, decided_at, updated_at from rock.quote_approval where id = $1 and tenant_id = $2',
+      [cur.approval_id, tenantId],
+    )).rows[0] as { status: string; engine: string; run_id: string | null; decided_at: Date | string | null; updated_at: Date | string } | undefined;
+    const runId = cur.run_id ?? approval?.run_id ?? null;
+    const bumped = (await q(
+      `update rock.quote_approval_delivery
+          set attempt_seq = attempt_seq + 1,
+              attempts = attempts + 1,
+              run_id = coalesce(run_id, $3),
+              last_attempt_at = now(),
+              updated_at = now()
+        where id = $1 and tenant_id = $2
+        returning ${DELIVERY_SELECT_COLS}`,
+      [deliveryId, tenantId, runId],
+    )).rows[0] as ApprovalDeliveryRow;
+    return {
+      row: bumped,
+      attemptSeq: Number(bumped.attempt_seq),
+      decidedAt: approval?.decided_at ?? approval?.updated_at ?? bumped.created_at,
+      approvalStatus: approval?.status ?? '',
+      approvalEngine: approval?.engine ?? '',
+    };
+  });
+
+  if ('missing' in claimed) {
+    return { delivered: false, code: 'DRAFLOW_INVALID_APPROVAL', error: 'Draflowへの配送記録が見つかりません。' };
+  }
+  if ('alreadyDelivered' in claimed) {
+    return {
+      id: claimed.row.id,
+      status: 'delivered',
+      attempts: Number(claimed.row.attempts),
+      delivered: true,
+      outcome: { status: 'already_delivered' },
+    };
+  }
+
+  const { row, attemptSeq, decidedAt, approvalEngine } = claimed;
+  if (row.kind === 'decision' && approvalEngine !== 'draflow') {
+    return { id: row.id, status: row.status, attempts: Number(row.attempts), delivered: false, code: 'DRAFLOW_INVALID_APPROVAL', error: 'Draflowへの配送対象として無効な承認状態です。' };
+  }
+
+  const doSend = async (): Promise<{ outcome: unknown }> => {
+    const svc = ensureDraflowHost(db, tenantId);
+    if (row.kind === 'cancel') {
+      if (!row.run_id) return { outcome: { status: 'no_run' } };
+      const changed = svc.host.cancel(row.run_id);
+      return { outcome: { canceled: Boolean(changed) } };
+    }
+    const outcome = svc.host.acceptApprovalDecision({
+      organization: tenantId,
+      eventId: row.event_id,
+      decision: {
+        requestId: row.approval_id,
+        operationId: row.approval_id,
+        approvalStepId: DRAFLOW_APPROVAL_STEP_ID,
+        occurrence: 1,
+        result: row.decision as 'approved' | 'rejected',
+        decidedAt: toMs(decidedAt),
+        recordRef: approvalRecordRef(row.approval_id),
+      },
+    });
+    return { outcome };
+  };
+  const doQuery = () => queryDraflowDeliveryStatus(db, tenantId, row);
+
+  let nextStatus: 'pending' | 'delivered' | 'unknown' = 'pending';
+  let outcome: unknown;
+  let errorCode: string | null = null;
+  let errorId: string | null = null;
+  let publicError: string | undefined;
+
+  if (deliveryHookForTest) {
+    try {
+      const hookResult = await deliveryHookForTest(row, attemptSeq, { send: doSend, query: doQuery });
+      if (hookResult.status === undefined) {
+        const classified = await classifyDraflowSendOutcome(row.kind, hookResult.sendOutcome, doQuery);
+        nextStatus = classified.status;
+        outcome = hookResult.sendOutcome;
+        if (nextStatus !== 'delivered') {
+          errorId = newErrorId();
+          errorCode = classified.code ?? (nextStatus === 'unknown' ? 'DRAFLOW_DELIVERY_UNKNOWN' : (row.kind === 'cancel' ? 'DRAFLOW_CANCEL_FAILED' : 'DRAFLOW_DELIVERY_FAILED'));
+          publicError = errorCode === 'DRAFLOW_DECISION_CONFLICT'
+            ? 'Draflow側の決定内容と一致しないため自動配送を停止しました。状態を確認してください。'
+            : nextStatus === 'unknown'
+              ? 'Draflowへの配送結果を確認できませんでした。状態確認後に再試行してください。'
+              : (row.kind === 'cancel' ? 'Draflowの承認実行の取消に失敗しました。' : 'Draflowへの承認結果の配送に失敗しました。');
+          logServerError(errorId, row.kind === 'cancel' ? 'draflow.cancel_run' : 'draflow.deliver_decision', hookResult.error ?? errorCode, { deliveryId: row.id, approvalId: row.approval_id, status: nextStatus });
+        }
+      } else {
+        nextStatus = hookResult.status;
+        outcome = hookResult.outcome;
+        if (nextStatus !== 'delivered') {
+          errorId = newErrorId();
+          errorCode = nextStatus === 'unknown'
+            ? 'DRAFLOW_DELIVERY_UNKNOWN'
+            : (row.kind === 'cancel' ? 'DRAFLOW_CANCEL_FAILED' : 'DRAFLOW_DELIVERY_FAILED');
+          publicError = nextStatus === 'unknown'
+            ? 'Draflowへの配送結果を確認できませんでした。状態確認後に再試行してください。'
+            : (row.kind === 'cancel' ? 'Draflowの承認実行の取消に失敗しました。' : 'Draflowへの承認結果の配送に失敗しました。');
+          logServerError(errorId, row.kind === 'cancel' ? 'draflow.cancel_run' : 'draflow.deliver_decision', hookResult.error ?? errorCode, { deliveryId: row.id, approvalId: row.approval_id, status: nextStatus });
+        }
+      }
+    } catch (e) {
+      const ambiguous = isAmbiguousDeliveryError(e);
+      if (ambiguous) {
+        const reconciled = await doQuery();
+        if (reconciled === 'delivered') {
+          nextStatus = 'delivered';
+          outcome = { status: 'reconciled' };
+        } else {
+          nextStatus = 'unknown';
+          errorId = newErrorId();
+          errorCode = 'DRAFLOW_DELIVERY_UNKNOWN';
+          publicError = 'Draflowへの配送結果を確認できませんでした。状態確認後に再試行してください。';
+          logServerError(errorId, 'draflow.deliver_decision', e, { deliveryId: row.id, approvalId: row.approval_id, ambiguous: true });
+        }
+      } else {
+        nextStatus = 'pending';
+        errorId = newErrorId();
+        errorCode = row.kind === 'cancel' ? 'DRAFLOW_CANCEL_FAILED' : 'DRAFLOW_DELIVERY_FAILED';
+        publicError = row.kind === 'cancel' ? 'Draflowの承認実行の取消に失敗しました。' : 'Draflowへの承認結果の配送に失敗しました。';
+        logServerError(errorId, row.kind === 'cancel' ? 'draflow.cancel_run' : 'draflow.deliver_decision', e, { deliveryId: row.id, approvalId: row.approval_id });
+      }
+    }
+  } else {
+    // Explicit decision conflicts persisted as DRAFLOW_DECISION_CONFLICT must NEVER be auto-promoted to
+    // 'delivered' on retry via a transition-only ledger query; hold for operator investigation.
+    if (row.status === 'unknown' && row.last_error_code === 'DRAFLOW_DECISION_CONFLICT') {
+      nextStatus = 'unknown';
+      errorId = row.last_error_id ?? newErrorId();
+      errorCode = 'DRAFLOW_DECISION_CONFLICT';
+      publicError = 'Draflow側の決定内容と一致しないため自動配送を停止しました。状態を確認してください。';
+    } else if (row.status === 'unknown') {
+      // Normal path: if previously unknown due to an ambiguous error, reconcile first before resending.
+      const reconciled = await doQuery();
+      if (reconciled === 'delivered') {
+        nextStatus = 'delivered';
+        outcome = { status: 'reconciled' };
+      } else if (reconciled === 'unknown') {
+        nextStatus = 'unknown';
+        errorId = newErrorId();
+        errorCode = 'DRAFLOW_DELIVERY_UNKNOWN';
+        publicError = 'Draflowへの配送結果を確認できませんでした。状態確認後に再試行してください。';
+      }
+    } else if (row.status === 'pending' && row.kind === 'cancel' && row.run_id) {
+      // If a previous cancel succeeded in Draflow before Rock persisted 'delivered', cancel() now
+      // returns false; reconcile pending cancel rows against the ledger before resending.
+      const reconciled = await doQuery();
+      if (reconciled === 'delivered') {
+        nextStatus = 'delivered';
+        outcome = { status: 'reconciled' };
+      }
+    }
+    if (nextStatus !== 'delivered' && !(row.status === 'unknown' && (errorCode === 'DRAFLOW_DELIVERY_UNKNOWN' || errorCode === 'DRAFLOW_DECISION_CONFLICT'))) {
+      try {
+        const sent = await doSend();
+        const classified = await classifyDraflowSendOutcome(row.kind, sent.outcome, doQuery);
+        nextStatus = classified.status;
+        outcome = sent.outcome;
+        if (nextStatus !== 'delivered') {
+          errorId = newErrorId();
+          errorCode = classified.code ?? (nextStatus === 'unknown' ? 'DRAFLOW_DELIVERY_UNKNOWN' : (row.kind === 'cancel' ? 'DRAFLOW_CANCEL_FAILED' : 'DRAFLOW_DELIVERY_FAILED'));
+          publicError = errorCode === 'DRAFLOW_DECISION_CONFLICT'
+            ? 'Draflow側の決定内容と一致しないため自動配送を停止しました。状態を確認してください。'
+            : nextStatus === 'unknown'
+              ? 'Draflowへの配送結果を確認できませんでした。状態確認後に再試行してください。'
+              : (row.kind === 'cancel' ? 'Draflowの承認実行の取消に失敗しました。' : 'Draflowへの承認結果の配送に失敗しました。');
+          logServerError(errorId, row.kind === 'cancel' ? 'draflow.cancel_run' : 'draflow.deliver_decision', errorCode, { deliveryId: row.id, approvalId: row.approval_id, status: nextStatus, outcome: sent.outcome });
+        }
+      } catch (e) {
+        const ambiguous = isAmbiguousDeliveryError(e);
+        if (ambiguous) {
+          const reconciled = await doQuery();
+          if (reconciled === 'delivered') {
+            nextStatus = 'delivered';
+            outcome = { status: 'reconciled' };
+          } else {
+            nextStatus = 'unknown';
+            errorId = newErrorId();
+            errorCode = 'DRAFLOW_DELIVERY_UNKNOWN';
+            publicError = 'Draflowへの配送結果を確認できませんでした。状態確認後に再試行してください。';
+            logServerError(errorId, row.kind === 'cancel' ? 'draflow.cancel_run' : 'draflow.deliver_decision', e, { deliveryId: row.id, approvalId: row.approval_id, ambiguous: true });
+          }
+        } else {
+          nextStatus = 'pending';
+          errorId = newErrorId();
+          errorCode = row.kind === 'cancel' ? 'DRAFLOW_CANCEL_FAILED' : 'DRAFLOW_DELIVERY_FAILED';
+          publicError = row.kind === 'cancel' ? 'Draflowの承認実行の取消に失敗しました。' : 'Draflowへの承認結果の配送に失敗しました。';
+          logServerError(errorId, row.kind === 'cancel' ? 'draflow.cancel_run' : 'draflow.deliver_decision', e, { deliveryId: row.id, approvalId: row.approval_id });
+        }
+      }
+    }
+  }
+
+  // Short TX #2: CAS update that never overwrites 'delivered', never demotes 'unknown' to 'pending', and rejects stale attempt_seq.
+  const persisted = await db.write(async (q) => {
+    const upd = await q(
+      `update rock.quote_approval_delivery
+          set status = case
+                when $2 = 'delivered' then 'delivered'
+                when $2 = 'unknown' then 'unknown'
+                when status = 'unknown' then 'unknown'
+                else 'pending'
+              end,
+              delivered_at = case when $2 = 'delivered' then now() else delivered_at end,
+              last_error_code = case when $2 = 'delivered' then null else $4 end,
+              last_error_id = case when $2 = 'delivered' then null else $5 end,
+              updated_at = now()
+        where id = $1 and tenant_id = $6 and status <> 'delivered' and attempt_seq = $3
+        returning id, status, attempts, delivered_at, last_error_code, last_error_id`,
+      [row.id, nextStatus, attemptSeq, errorCode, errorId, tenantId],
+    );
+    if (upd.rows[0]) return upd.rows[0] as { id: string; status: 'pending' | 'delivered' | 'unknown'; attempts: number; last_error_code: string | null; last_error_id: string | null };
+    return (await q(
+      'select id, status, attempts, last_error_code, last_error_id from rock.quote_approval_delivery where id = $1 and tenant_id = $2',
+      [row.id, tenantId],
+    )).rows[0] as { id: string; status: 'pending' | 'delivered' | 'unknown'; attempts: number; last_error_code: string | null; last_error_id: string | null };
+  });
+
+  if (persisted.status === 'delivered') {
+    return { id: persisted.id, status: 'delivered', attempts: Number(persisted.attempts), delivered: true, outcome };
+  }
+  return {
+    id: persisted.id,
+    status: persisted.status,
+    attempts: Number(persisted.attempts),
+    delivered: false,
+    code: persisted.last_error_code ?? errorCode ?? (persisted.status === 'unknown' ? 'DRAFLOW_DELIVERY_UNKNOWN' : 'DRAFLOW_DELIVERY_FAILED'),
+    error: publicError ?? (persisted.last_error_code === 'DRAFLOW_DECISION_CONFLICT'
+      ? 'Draflow側の決定内容と一致しないため自動配送を停止しました。状態を確認してください。'
+      : persisted.status === 'unknown'
+      ? 'Draflowへの配送結果を確認できませんでした。状態確認後に再試行してください。'
+      : (row.kind === 'cancel' ? 'Draflowの承認実行の取消に失敗しました。' : 'Draflowへの承認結果の配送に失敗しました。')),
+    errorId: persisted.last_error_id ?? errorId ?? undefined,
+  };
 }
 
 /** Delivers Rock's committed approval decision to Draflow's trusted host API. Never used as business authority. */

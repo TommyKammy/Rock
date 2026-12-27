@@ -3,7 +3,7 @@ import type { Db, Q } from '@rock/db';
 import type { AppEnv } from '../env.ts';
 import { type Ctx, HttpError, assertAssignable } from '../access.ts';
 import { assertAllowed, validatePatch } from '../authz.ts';
-import { emitEvent, recordAudit, writeWithDeniedAudit } from '../audit.ts';
+import { emitEvent, readWithDeniedAudit, recordAudit, writeWithDeniedAudit } from '../audit.ts';
 import { day, isUuid, oneOf, only, optionalDay, optionalUuid, text, uuid } from '../validation.ts';
 import { readJson } from '../http.ts';
 
@@ -160,7 +160,11 @@ export const listTasks = (db: Db, ctx: Ctx, query: TaskQuery = {}) => db.read(as
   return rows.map((row) => taskDto(row, archived));
 });
 
-export const getTask = (db: Db, ctx: Ctx, id: string) => db.read((q) => readTask(q, ctx, id));
+export const getTask = (db: Db, ctx: Ctx, id: string) => readWithDeniedAudit(
+  db, ctx,
+  { action: 'task.read', objectType: 'task', objectId: id, operation: 'read', existenceCheck: { table: 'task', id } },
+  () => db.read((q) => readTask(q, ctx, id)),
+);
 
 // ---- create
 const CREATE_API_TO_DB: Record<string, string> = {
@@ -214,7 +218,7 @@ const NULLABLE_COLUMNS = new Set<string>(['due_date', 'deal_id', 'account_id', '
 const asLink = (v: unknown) => (v === null || v === undefined ? null : String(v));
 const toLinks = (row: Record<string, any>): TaskLinks => ({ dealId: asLink(row.deal_id), accountId: asLink(row.account_id), contactId: asLink(row.contact_id), leadId: asLink(row.lead_id) });
 
-export const updateTask = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'task.update', objectType: 'task', objectId: id }, async (q) => {
+export const updateTask = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'task.update', objectType: 'task', objectId: id, operation: 'update', existenceCheck: { table: 'task', id } }, async (q) => {
   if (!isUuid(id)) throw new HttpError(404, TASK_NOT_FOUND);
   // status, completed_at and every other unknown key are refused here (422), so completion only goes through /complete.
   const b = only(body, PATCH_KEYS);
@@ -264,7 +268,7 @@ export const updateTask = (db: Db, ctx: Ctx, id: string, body: unknown) => write
 // ---- complete
 const DEAL_EVENT_KIND: Record<string, string> = { todo: 'task', call: 'call', meeting: 'meeting', email: 'email' };
 
-export const completeTask = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'task.complete', objectType: 'task', objectId: id }, async (q) => {
+export const completeTask = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'task.complete', objectType: 'task', objectId: id, operation: 'update', existenceCheck: { table: 'task', id } }, async (q) => {
   if (!isUuid(id)) throw new HttpError(404, TASK_NOT_FOUND);
   const b = only(body, ['version']);
   const cur = await lockVisibleTask(q, ctx, id);
@@ -302,7 +306,7 @@ export const completeTask = (db: Db, ctx: Ctx, id: string, body: unknown) => wri
 });
 
 // ---- archive
-export const archiveTask = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'task.archive', objectType: 'task', objectId: id }, async (q) => {
+export const archiveTask = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'task.archive', objectType: 'task', objectId: id, operation: 'delete', existenceCheck: { table: 'task', id } }, async (q) => {
   if (!isUuid(id)) throw new HttpError(404, TASK_NOT_FOUND);
   const b = only(body, ['version']);
   const cur = await lockVisibleTask(q, ctx, id);

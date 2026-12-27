@@ -1,5 +1,5 @@
 import { type Ctx, HttpError, VISIBLE_DEALS, STALL_DAYS, assertAssignable, dealForUpdate } from './access.ts';
-import { emitEvent, recordAudit, writeWithDeniedAudit } from './audit.ts';
+import { emitEvent, readWithDeniedAudit, recordAudit, writeWithDeniedAudit } from './audit.ts';
 import { assertAllowed, capabilitiesFor, check, dealAccessValues, projectRow, validatePatch } from './authz.ts';
 import { customFieldDefs, normalizeCustomValues } from './modules/admin.ts';
 import { amount, bad, day, oneOf, only, optionalDay, text, uuid } from './validation.ts';
@@ -72,7 +72,7 @@ export const me = (db: Db, ctx: Ctx) => db.read(async (q) => {
 /** Read-only sales member profile scoped to the caller's visible_users. Admin/SCIM/session fields are never exposed here. */
 export const getMemberProfile = (db: Db, ctx: Ctx, rawId: string) => {
   if (!UUID.test(rawId)) throw new HttpError(404, '担当者が見つかりません。');
-  return db.read(async (q) => {
+  return readWithDeniedAudit(db, ctx, { action: 'member.read', objectType: 'app_user', objectId: rawId, operation: 'read', existenceCheck: { table: 'app_user', id: rawId } }, () => db.read(async (q) => {
     const row = (await q(
       `select u.id, u.name, coalesce(u.title, '') as title, coalesce(u.email, '') as email, r.name as role
          from rock.app_user u join rock.sales_role r on r.id = u.role_id
@@ -81,7 +81,7 @@ export const getMemberProfile = (db: Db, ctx: Ctx, rawId: string) => {
       [ctx.tenantId, ctx.userId, rawId])).rows[0];
     if (!row) throw new HttpError(404, '担当者が見つかりません。');
     return row;
-  });
+  }));
 };
 
 export const listDeals = (db: Db, ctx: Ctx) => db.read(async (q) => (await q(
@@ -134,7 +134,11 @@ export async function readDeal(q: Q, ctx: Ctx, id: string) {
       }));
   return { ...deal, events };
 }
-export const getDeal = (db: Db, ctx: Ctx, id: string) => db.read((q) => readDeal(q, ctx, id));
+export const getDeal = (db: Db, ctx: Ctx, id: string) => readWithDeniedAudit(
+  db, ctx,
+  { action: 'deal.read', objectType: 'deal', objectId: id, operation: 'read', existenceCheck: { table: 'deal', id } },
+  () => db.read((q) => readDeal(q, ctx, id)),
+);
 
 const addEvent = (q: Q, ctx: Ctx, deal: string, kind: string, body: string, a: string | null = null, b: string | null = null) => q(
   'insert into rock.deal_event (tenant_id, deal_id, actor_id, kind, body, old_value, new_value) values ($1, $3, $2, $4, $5, $6, $7)', P(ctx, deal, kind, body, a, b));
@@ -154,7 +158,7 @@ const DEAL_API_TO_DB: Record<string, string> = {
   ownerId: 'owner_id', primaryContactId: 'primary_contact_id', lostReason: 'lost_reason', managementNote: 'management_note',
 };
 
-export const createDeal = (db: Db, ctx: Ctx, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'deal.create', objectType: 'deal' }, async (q) => {
+export const createDeal = (db: Db, ctx: Ctx, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'deal.create', objectType: 'deal', operation: 'create' }, async (q) => {
   const b = only(body, ['name', 'accountId', 'amount', 'closeDate', 'stage', 'ownerId', 'nextStep', 'nextStepDueDate', 'primaryContactId', 'lostReason', 'managementNote', 'custom']);
   const fields = assertAllowed(ctx, 'Deal', 'create');
   const allowed = new Set(fields);
@@ -250,9 +254,9 @@ export async function updateDealInTx(q: Q, ctx: Ctx, id: string, body: unknown) 
   return readDeal(q, ctx, id);
 }
 
-export const updateDeal = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'deal.update', objectType: 'deal', objectId: id }, (q) => updateDealInTx(q, ctx, id, body));
+export const updateDeal = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'deal.update', objectType: 'deal', objectId: id, operation: 'update', existenceCheck: { table: 'deal', id } }, (q) => updateDealInTx(q, ctx, id, body));
 
-export const addNote = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'activity.logged', objectType: 'deal', objectId: id }, async (q) => {
+export const addNote = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'activity.logged', objectType: 'deal', objectId: id, operation: 'update', existenceCheck: { table: 'deal', id } }, async (q) => {
   const b = only(body, ['kind', 'body']);
   const kind = oneOf(b.kind, NOTE_KINDS, '種類'); const t = text(b.body, 'メモ', 2000);
   const cur = await dealForUpdate(q, ctx, id);
@@ -309,7 +313,7 @@ export const createAccount = (db: Db, ctx: Ctx, body: unknown) => writeWithDenie
   return row;
 });
 
-export const updateAccount = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'account.update', objectType: 'account', objectId: id }, async (q) => {
+export const updateAccount = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'account.update', objectType: 'account', objectId: id, operation: 'update', existenceCheck: { table: 'account', id } }, async (q) => {
   const b = only(body, ['version', 'name', 'industry', 'website', 'phone', 'address', 'description', 'ownerId', 'custom']);
   if (!UUID.test(id)) throw new HttpError(404, '取引先が見つかりません。');
   const cur = (await q('select *, owner_id in (select user_id from rock.visible_users($1, $2)) as can_edit from rock.account where id = $3 and tenant_id = $1 and archived_at is null for update', P(ctx, id))).rows[0];

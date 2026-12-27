@@ -10,6 +10,8 @@ import { readJson } from '../http.ts';
 import { only } from '../validation.ts';
 import { isLoopbackHostname, isPrivateHostname } from '../host-policy.ts';
 import { isProduction } from '../runtime-config.ts';
+import { RedirectNotAllowedError, ResponseTooLargeError, UnsafeProviderHostError, hostAllowlistedForUrl, safeRequest } from '../ai-safe-http.ts';
+import type dns from 'node:dns';
 
 // Outbound webhooks: admin-managed per-tenant endpoints, HMAC-signed deliveries, retries and logs.
 // Deliveries are enqueued transactionally when the internal outbox event is processed, then sent by the worker.
@@ -22,7 +24,12 @@ export const WEBHOOK_EVENTS = [
 ] as const;
 const MAX_ATTEMPTS = 8;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-/** Validates a webhook destination. HTTPS is required except loopback HTTP in non-production; private hosts are refused in production. */
+/** Allowlist of internal/private hosts permitted for webhook delivery (ROCK_WEBHOOK_ALLOWED_HOSTS). */
+export function webhookAllowedHosts(): string[] {
+  return (process.env.ROCK_WEBHOOK_ALLOWED_HOSTS ?? '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
+}
+
+/** Validates a webhook destination. HTTPS is required except loopback HTTP in non-production; private hosts are refused in all environments unless explicitly allowlisted (or loopback in non-production). */
 export function validateWebhookUrl(raw: unknown): string {
   if (typeof raw !== 'string') throw new HttpError(422, 'URLを入力してください。');
   const value = raw.trim();
@@ -32,8 +39,11 @@ export function validateWebhookUrl(raw: unknown): string {
   if (u.protocol !== 'https:' && u.protocol !== 'http:') throw new HttpError(422, 'WebhookのURLは https:// で指定してください（ローカル開発の http://127.0.0.1 / localhost は除く）。');
   if (u.username || u.password) throw new HttpError(422, 'URLに認証情報を含めることはできません。');
   if (!u.hostname) throw new HttpError(422, 'URLの形式が正しくありません。');
-  if (u.protocol === 'http:' && !isLoopbackHostname(u.hostname)) throw new HttpError(422, 'WebhookのURLは https:// で指定してください（ローカル開発の http://127.0.0.1 / localhost は除く）。');
-  if (isProduction() && isPrivateHostname(u.hostname)) throw new HttpError(422, 'このホストにはWebhookを送信できません。');
+  const allowLoopback = !isProduction() && isLoopbackHostname(u.hostname);
+  if (u.protocol === 'http:' && !allowLoopback) throw new HttpError(422, 'WebhookのURLは https:// で指定してください（ローカル開発の http://127.0.0.1 / localhost は除く）。');
+  if (isPrivateHostname(u.hostname) && !allowLoopback && !hostAllowlistedForUrl(u, webhookAllowedHosts())) {
+    throw new HttpError(422, 'このホストにはWebhookを送信できません。');
+  }
   u.hash = '';
   return u.toString();
 }
@@ -70,7 +80,7 @@ export async function enqueueWebhookDeliveries(q: Q, tenantId: string, ev: { eve
 }
 
 /** Sends due webhook deliveries across tenants. Claiming, network I/O and outcome recording use separate short transactions. */
-export async function deliverWebhookDeliveries(db: Db, options: { limit?: number } = {}): Promise<{ delivered: number; failed: number; pending: number }> {
+export async function deliverWebhookDeliveries(db: Db, options: { limit?: number; lookupImpl?: typeof dns.lookup } = {}): Promise<{ delivered: number; failed: number; pending: number }> {
   const limit = Math.min(Math.max(Math.trunc(options.limit ?? 50), 1), 200);
   const tenants = (await db.read((q) => q('select id from rock.tenant order by id'))).rows.map((r) => r.id as string);
   let delivered = 0, failed = 0, pending = 0;
@@ -91,16 +101,19 @@ export async function deliverWebhookDeliveries(db: Db, options: { limit?: number
     for (const row of claimed) {
       const attempt = row.attempts + 1;
       const body = JSON.stringify({ id: Number(row.id), type: row.event_type, createdAt: row.created_at, attempt, data: row.payload });
-      let responseStatus: number | null = null; let error: string | null = null;
+      let responseStatus: number | null = null; let error: string | null = null; let permanentBlock = false;
       try {
         const url = validateWebhookUrl(row.url);
-        const res = await fetch(url, {
-          method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(5000),
-          headers: { 'Content-Type': 'application/json', 'User-Agent': 'Rock-Webhook/1.0', 'X-Rock-Delivery-Id': String(row.id), 'X-Rock-Event-Type': row.event_type, 'X-Rock-Attempt': String(attempt), 'X-Rock-Signature': sign(row.secret, body) },
+        const res = await safeRequest(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(body)), 'User-Agent': 'Rock-Webhook/1.0', 'X-Rock-Delivery-Id': String(row.id), 'X-Rock-Event-Type': row.event_type, 'X-Rock-Attempt': String(attempt), 'X-Rock-Signature': sign(row.secret, body) },
           body,
+          timeoutMs: 5000,
+          maxBytes: 256 * 1024,
+          policy: { allowedHosts: webhookAllowedHosts(), allowExplicitLoopback: !isProduction(), rejectRedirects: true },
+          ...(options.lookupImpl ? { lookupImpl: options.lookupImpl } : {}),
         });
         responseStatus = res.status;
-        await res.body?.cancel().catch(() => undefined);
         if (res.status < 200 || res.status >= 300) {
           const errorId = newErrorId();
           logServerError(errorId, 'webhook.deliver', `HTTP ${res.status}`, { deliveryId: row.id, attempt, responseStatus: res.status });
@@ -108,11 +121,24 @@ export async function deliverWebhookDeliveries(db: Db, options: { limit?: number
         }
       } catch (e) {
         const errorId = newErrorId();
-        const isTimeout = e instanceof Error && e.name === 'TimeoutError';
-        logServerError(errorId, 'webhook.deliver', e, { deliveryId: row.id, attempt, reason: isTimeout ? 'timeout' : 'network_error' });
-        error = isTimeout
-          ? `配信がタイムアウトしました（WEBHOOK_TIMEOUT / ${errorId}）`
-          : `配信に失敗しました（WEBHOOK_DELIVERY_FAILED / ${errorId}）`;
+        if (e instanceof UnsafeProviderHostError || e instanceof HttpError) {
+          permanentBlock = true;
+          logServerError(errorId, 'webhook.deliver', e, { deliveryId: row.id, attempt, reason: 'destination_blocked' });
+          error = `配信先が許可されていません（WEBHOOK_DESTINATION_BLOCKED / ${errorId}）`;
+        } else if (e instanceof RedirectNotAllowedError) {
+          responseStatus = e.status;
+          logServerError(errorId, 'webhook.deliver', e, { deliveryId: row.id, attempt, reason: 'redirect_rejected', responseStatus: e.status });
+          error = `配信先のリダイレクトは拒否されました（WEBHOOK_REDIRECT_REJECTED HTTP ${e.status} / ${errorId}）`;
+        } else if (e instanceof ResponseTooLargeError) {
+          logServerError(errorId, 'webhook.deliver', e, { deliveryId: row.id, attempt, reason: 'response_too_large' });
+          error = `配信先の応答が大きすぎます（WEBHOOK_RESPONSE_TOO_LARGE / ${errorId}）`;
+        } else {
+          const isTimeout = e instanceof Error && (e.name === 'TimeoutError' || e.name === 'AbortError');
+          logServerError(errorId, 'webhook.deliver', e, { deliveryId: row.id, attempt, reason: isTimeout ? 'timeout' : 'network_error' });
+          error = isTimeout
+            ? `配信がタイムアウトしました（WEBHOOK_TIMEOUT / ${errorId}）`
+            : `配信に失敗しました（WEBHOOK_DELIVERY_FAILED / ${errorId}）`;
+        }
       }
       try {
         await runWithTenant(tenantId, () => db.write(async (q) => {
@@ -120,7 +146,7 @@ export async function deliverWebhookDeliveries(db: Db, options: { limit?: number
             const r = await q("update rock.webhook_delivery set status = 'delivered', attempts = $2, response_status = $3, last_error = null, delivered_at = now(), next_attempt_at = null, claimed_at = null where id = $1 and tenant_id = $4 and status = 'processing'", [row.id, attempt, responseStatus, tenantId]);
             if (r.rowCount) delivered += 1;
           } else {
-            const permanent = attempt >= MAX_ATTEMPTS;
+            const permanent = permanentBlock || attempt >= MAX_ATTEMPTS;
             const backoff = Math.min(21600, 60 * 2 ** Math.min(attempt - 1, 9));
             await q("update rock.webhook_delivery set status = $2, attempts = $3, response_status = $4, last_error = $5, next_attempt_at = case when $2 = 'failed' then null else now() + make_interval(secs => $6::int) end, claimed_at = null where id = $1 and tenant_id = $7 and status = 'processing'",
               [row.id, permanent ? 'failed' : 'pending', attempt, responseStatus, error.slice(0, 500), backoff, tenantId]);
@@ -133,7 +159,7 @@ export async function deliverWebhookDeliveries(db: Db, options: { limit?: number
   return { delivered, failed, pending };
 }
 
-const FIXED_WEBHOOK_LAST_ERROR_RE = /^配信(?:に失敗しました|がタイムアウトしました|先がエラー応答を返しました)（[A-Z0-9_]+(?: HTTP \d{3})? \/ err_[0-9a-f]{16}）$/;
+const FIXED_WEBHOOK_LAST_ERROR_RE = /^配信(?:に失敗しました|がタイムアウトしました|先がエラー応答を返しました|先が許可されていません|先のリダイレクトは拒否されました|先の応答が大きすぎます)（[A-Z0-9_]+(?: HTTP \d{3})? \/ err_[0-9a-f]{16}）$/;
 function sanitizeWebhookLastError(raw: unknown): string | null {
   if (raw === null || raw === undefined) return null;
   if (typeof raw === 'string' && FIXED_WEBHOOK_LAST_ERROR_RE.test(raw)) return raw;
@@ -174,7 +200,12 @@ function endpointDto(row: any) {
 
 export function mountWebhooks(app: Hono<AppEnv>, db: Db): void {
   async function requireAdmin(ctx: Ctx, action: string, objectId = ''): Promise<void> {
-    if (!ctx.isAdmin) { await recordDenied(db, ctx, action, 'webhook', objectId, { reason: 'NOT_ADMIN' }); throw new HttpError(403, 'この操作には管理者の権限が必要です。', 'NOT_ADMIN'); }
+    if (!ctx.isAdmin) {
+      await recordDenied(db, ctx, action, 'webhook', objectId, { reason: 'NOT_ADMIN', operation: action.endsWith('.list') || action.endsWith('.deliveries') ? 'read' : 'update' });
+      const err = new HttpError(403, 'この操作には管理者の権限が必要です。', 'NOT_ADMIN');
+      err.denialAudited = true;
+      throw err;
+    }
   }
   app.get('/webhooks', async (c) => {
     const ctx = c.var.ctx;

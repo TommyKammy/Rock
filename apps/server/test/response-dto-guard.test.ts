@@ -14,7 +14,7 @@ import { clearTestPolicyEnv, enableSyntheticTestPolicy } from './helpers/data-po
 const DB = 'rock_mvp_test_dto_guard';
 const EXTRA_COL = 'internal_extra_col';
 const EXTRA_VAL = 'SECRET_EXTRA_COL';
-const EXTRA_TABLES = ['quote', 'quote_approval', 'product', 'deal', 'account', 'contact', 'lead', 'task', 'notification'] as const;
+const EXTRA_TABLES = ['quote', 'quote_approval', 'quote_approval_delivery', 'product', 'deal', 'account', 'contact', 'lead', 'task', 'notification'] as const;
 
 const ENV_KEYS = [
   'ROCK_DB',
@@ -88,6 +88,7 @@ const QUOTE_DETAIL_KEYS = [...QUOTE_BASE_KEYS, 'deal_stage', 'lines', 'approvals
 const APPROVAL_KEYS = ['id', 'quote_id', 'content_revision', 'content_hash', 'policy_version', 'engine', 'run_id', 'status', 'requested_by', 'requester_name', 'requested_at', 'decided_by', 'decider_name', 'decided_at', 'decision_note', 'updated_at', 'quote_number', 'quote_title', 'quote_status', 'subtotal', 'discount_total', 'total', 'requires_approval', 'valid_until', 'deal_id', 'quote_content_revision', 'quote_version', 'deal_name', 'deal_owner_id', 'deal_stage', 'deal_owner_name', 'line_count', 'effective_discount_bp', 'threshold_bp'] as const;
 const APPROVAL_DETAIL_KEYS = [...APPROVAL_KEYS, 'lines'] as const;
 const APPROVAL_DECIDE_KEYS = [...APPROVAL_DETAIL_KEYS, 'draflow_delivery'] as const;
+const APPROVAL_DELIVERY_KEYS = ['id', 'approval_id', 'quote_id', 'quote_number', 'quote_title', 'deal_id', 'deal_name', 'kind', 'decision', 'run_id', 'event_id', 'status', 'attempt_seq', 'attempts', 'last_attempt_at', 'delivered_at', 'last_error_code', 'last_error_id', 'created_at', 'updated_at'] as const;
 const DEAL_KEYS = ['id', 'version', 'account_id', 'account_name', 'name', 'stage', 'amount', 'close_date', 'next_step', 'next_step_due_date', 'owner_id', 'owner_name', 'primary_contact_id', 'lost_reason', 'custom', 'stage_since', 'touched_at', 'last_contact_at', 'is_open', 'quiet_days', 'is_stalled', 'is_overdue', 'is_next_step_overdue'] as const;
 const ACCOUNT_KEYS = ['id', 'name', 'industry', 'website', 'phone', 'address', 'description', 'custom', 'owner_id', 'owner_name', 'version', 'created_at', 'updated_at', 'can_edit', 'open_count', 'open_amount', 'stalled_count', 'contacts'] as const;
 const NOTIFICATION_KEYS = ['id', 'kind', 'title', 'body', 'link_type', 'link_id', 'read_at', 'created_at'] as const;
@@ -321,6 +322,18 @@ test('live API, export, MCP, webhook, and proposal replay responses match exact 
   assertCleanPayload('POST /api/approvals/:id/decide', decided.text, decided.json);
   assertExactKeys('POST /api/approvals/:id/decide', decided.json, APPROVAL_DECIDE_KEYS);
   assertExactKeys('POST /api/approvals/:id/decide.lines[0]', decided.json.lines[0], QUOTE_LINE_KEYS);
+
+  // Delivery list DTO check (seed one delivery row so projection executes even under host engine)
+  await db.write((q) => q(
+    `insert into rock.quote_approval_delivery (tenant_id, approval_id, quote_id, kind, decision, event_id, status)
+     values ($1, $2, $3, 'decision', 'approved', $4, 'pending') on conflict (approval_id, kind) do nothing`,
+    [TENANT, approvalItem.id, createdQuote.json.id, `dto-guard:${approvalItem.id}`],
+  ));
+  const deliveriesRes = await req(USER.director, 'GET', '/api/approvals/deliveries?status=all');
+  assert.equal(deliveriesRes.status, 200, deliveriesRes.text);
+  assert.ok(Array.isArray(deliveriesRes.json) && deliveriesRes.json.length > 0);
+  assertCleanPayload('GET /api/approvals/deliveries', deliveriesRes.text, deliveriesRes.json);
+  assertExactKeys('GET /api/approvals/deliveries[0]', deliveriesRes.json[0], APPROVAL_DELIVERY_KEYS);
 
   // 5. Exports (CSV exact headers & clean body)
   const expectedHeaders: Record<string, string> = {

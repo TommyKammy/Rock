@@ -30,6 +30,7 @@ export type StartJobRunnerOptions = {
   notificationLimit?: number;
   supervise?: boolean;
   scheduleTicks?: boolean;
+  stopTimeoutMs?: number;
 };
 
 /**
@@ -48,7 +49,7 @@ export async function startJobRunner(db: Db, options: StartJobRunnerOptions = {}
     schema: ROCK_JOB_SCHEMA,
     migrate: false,
     createSchema: false,
-    supervise: options.supervise ?? false,
+    supervise: options.supervise ?? true,
     schedule: false,
     persistQueueStats: false,
     max: 4,
@@ -113,7 +114,7 @@ export async function startJobRunner(db: Db, options: StartJobRunnerOptions = {}
       clearInterval(timer);
       timer = null;
     }
-    await boss.stop({ graceful: true, timeout: 10_000 });
+    await boss.stop({ graceful: true, timeout: options.stopTimeoutMs ?? 30_000 });
   };
 
   return { boss, enqueue, stop };

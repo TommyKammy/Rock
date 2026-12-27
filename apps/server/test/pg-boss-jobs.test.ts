@@ -64,12 +64,24 @@ test('startJobRunner runs under rock_app (migrate=false), executes outbox/notifi
   const runner = await startJobRunner(db.app!, {
     connectionString: appDbUrl(DB),
     scheduleTicks: false,
-    supervise: false,
+    supervise: true,
   });
   try {
-    // Verify DDL is impossible under the runtime role.
+    // Verify DDL and privileged pgboss management operations are denied under rock_app.
     await assert.rejects(
       () => db.app!.write((q) => q(`create table "${ROCK_JOB_SCHEMA}".should_fail (id int)`)),
+      (err: any) => err?.code === '42501',
+    );
+    await assert.rejects(
+      () => db.app!.write((q) => q(`update "${ROCK_JOB_SCHEMA}".version set version = version`)),
+      (err: any) => err?.code === '42501',
+    );
+    await assert.rejects(
+      () => db.app!.write((q) => q(`delete from "${ROCK_JOB_SCHEMA}".queue where name = 'rock.outbox.dispatch'`)),
+      (err: any) => err?.code === '42501',
+    );
+    await assert.rejects(
+      () => db.app!.write((q) => q(`select "${ROCK_JOB_SCHEMA}".create_queue('evil.queue', '{}'::jsonb)`)),
       (err: any) => err?.code === '42501',
     );
 
@@ -92,6 +104,24 @@ test('startJobRunner runs under rock_app (migrate=false), executes outbox/notifi
       ))).rows[0].n;
       return processed === 1 && notif === 1 && notificationCalls >= 1;
     }, 'pg-boss outbox + chained notification delivery');
+
+    // Verify supervisor running under rock_app recovers an expired active job so exclusive singletonKey never deadlocks.
+    await runner.boss.pauseQueue('rock.webhook.deliver');
+    const stuckId = await runner.enqueue('rock.webhook.deliver', { limit: 1 }, { singletonKey: 'rock.webhook.deliver', expireInSeconds: 1, retryLimit: 0 });
+    assert.ok(stuckId);
+    await db.write((q) => q(
+      `update "${ROCK_JOB_SCHEMA}".job_common set state = 'active', started_on = now() - interval '10 seconds' where id = $1`,
+      [stuckId],
+    ));
+    await runner.boss.supervise('rock.webhook.deliver');
+    const recoveredState = (await db.read((q) => q(
+      `select state from "${ROCK_JOB_SCHEMA}".job_common where id = $1`,
+      [stuckId],
+    ))).rows[0]?.state;
+    assert.equal(recoveredState, 'failed', 'supervisor should expire stuck active job under rock_app');
+    const nextAfterRecovery = await runner.enqueue('rock.webhook.deliver', { limit: 1 }, { singletonKey: 'rock.webhook.deliver' });
+    assert.ok(nextAfterRecovery, 'new job with same singletonKey must succeed after supervisor expires stuck job');
+    await runner.boss.resumeQueue('rock.webhook.deliver');
   } finally {
     await runner.stop();
   }

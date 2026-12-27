@@ -57,8 +57,13 @@ for (const s of ['SIGINT', 'SIGTERM'] as const) {
     if (shuttingDown) return;
     shuttingDown = true;
     void (async () => {
+      // Stop accepting new HTTP requests and wait for in-flight requests first, then drain worker, then close DB.
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 10_000);
+        timer.unref?.();
+        server.close(() => { clearTimeout(timer); resolve(); });
+      });
       await stopWorker().catch((err) => logServerError(newErrorId(), 'shutdown.worker', err));
-      server.close();
       await db.close().catch(() => undefined);
       process.exit(0);
     })();

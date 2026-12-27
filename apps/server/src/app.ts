@@ -34,7 +34,7 @@ import { mountScim } from './modules/scim.ts';
 import { authMiddleware } from './request-auth.ts';
 import { ERROR_ID_HEADER, defaultErrorCode, jsonError, logServerError, newErrorId } from './error-response.ts';
 
-export function createApp(ownerDb: Db) {
+export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean } = {}) {
   // Every HTTP handler runs on the least-privilege app role; RLS receives the tenant from AsyncLocalStorage.
   const db: Db = ownerDb.app ?? ownerDb;
   const app = new Hono<AppEnv>().basePath('/api');
@@ -82,7 +82,7 @@ export function createApp(ownerDb: Db) {
   });
 
   // dev: the existing x-rock-user picker. sso: opaque session cookie only (x-rock-user ignored).
-  app.use(authMiddleware(db));
+  app.use(authMiddleware(db, opts));
   mountAuth(app, db);
   mountScim(app, db);
   app.get('/users', async (c) => c.json((await uc.listUsers(db, c.get('ctx'))).map((u) => ({ id: u.id, name: u.name, role: u.role }))));

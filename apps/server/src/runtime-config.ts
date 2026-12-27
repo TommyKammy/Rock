@@ -178,8 +178,37 @@ function hasRowSecurityOverride(text: string): boolean {
   return /\brow_security\b/i.test(text);
 }
 
+/**
+ * Checks the Issue #8 prerequisites for dev login (`ROCK_AUTH_MODE=dev`):
+ * - Valid, unexpired synthetic-only declaration (`ROCK_DATA_MODE=synthetic-only` + approver + purpose + expiry).
+ * - Loopback-only bind host (`ROCK_HOST`, default `127.0.0.1`) and loopback-only `ROCK_PUBLIC_URL` when configured.
+ */
+export function validateDevAuthConfig(env: RuntimeEnv = process.env, now: Date = new Date()): string[] {
+  const errors: string[] = [];
+  const policy = resolveDataPolicy(env, now);
+  if (policy.effectiveMode !== 'synthetic-only') {
+    errors.push('仮ログイン（ROCK_AUTH_MODE=dev）を使うには、有効な合成データ専用宣言（ROCK_DATA_MODE=synthetic-only と承認者・用途・有効期限内の期限）が必要です。');
+  }
+  const host = env.ROCK_HOST?.trim() || '127.0.0.1';
+  if (!isLoopbackHostname(host)) {
+    errors.push('仮ログイン（ROCK_AUTH_MODE=dev）は手元の環境（ROCK_HOST=127.0.0.1 / localhost / ::1）でのみ使用できます。ほかのPCから接続できる設定では起動しません。');
+  }
+  const publicRaw = env.ROCK_PUBLIC_URL?.trim();
+  if (publicRaw) {
+    try {
+      const u = new URL(publicRaw);
+      if (!isLoopbackHostname(u.hostname)) {
+        errors.push('仮ログイン（ROCK_AUTH_MODE=dev）では ROCK_PUBLIC_URL も手元のループバック（127.0.0.1 / localhost / ::1）に限ります。');
+      }
+    } catch {
+      errors.push('ROCK_PUBLIC_URL が URL として正しくありません。');
+    }
+  }
+  return errors;
+}
+
 /** Returns Japanese error messages; an empty array means the process may start. */
-export function validateRuntimeConfig(env: RuntimeEnv = process.env): string[] {
+export function validateRuntimeConfig(env: RuntimeEnv = process.env, now: Date = new Date()): string[] {
   const { mode: runtimeMode, errors } = resolveRuntimeEnv(env);
   const authMode = (env.ROCK_AUTH_MODE ?? '').trim().toLowerCase() || 'dev';
   if (!['dev', 'sso'].includes(authMode)) {
@@ -187,7 +216,7 @@ export function validateRuntimeConfig(env: RuntimeEnv = process.env): string[] {
   }
 
   // ADR-0006: invalid/expired synthetic-only declarations and unsafe switch combinations are startup errors in every environment.
-  const policy = resolveDataPolicy(env);
+  const policy = resolveDataPolicy(env, now);
   errors.push(...policy.errors);
 
   // Validate session TTL format when provided.
@@ -223,7 +252,10 @@ export function validateRuntimeConfig(env: RuntimeEnv = process.env): string[] {
     if (policy.effectiveMode !== 'synthetic-only') errors.push('ROCK_P0_3_APPLY_ENABLED=true には有効な合成データ専用宣言（ROCK_DATA_MODE=synthetic-only と承認者・用途・有効期限内の期限）が必要です。');
   }
 
-  if (runtimeMode !== 'production') return errors;
+  if (runtimeMode !== 'production') {
+    if (authMode === 'dev') errors.push(...validateDevAuthConfig(env, now));
+    return errors;
+  }
 
   // --- Production-mode checks (also enforced when ROCK_ENV / NODE_ENV are unset or invalid) ---
   if (authMode !== 'sso') {

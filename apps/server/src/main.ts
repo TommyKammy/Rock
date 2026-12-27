@@ -33,7 +33,7 @@ try {
   process.exit(1);
 }
 const root = new Hono();
-root.route('/', createApp(db));
+root.route('/', createApp(db, { enforceDevRuntimeGate: true }));
 root.all('/api/*', (c) => jsonError(c, 404, '見つかりません。', 'NOT_FOUND')); // never answer an API path with the page
 root.use('*', serveStatic({ root: web }));
 root.get('*', serveStatic({ root: web, path: 'index.html' }));

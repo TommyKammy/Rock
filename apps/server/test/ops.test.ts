@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
 import { openDb } from '@rock/db';
+import { TENANT, USER } from '@rock/db/seed';
 import { setup } from '@rock/db/setup';
 import { createApp } from '../src/app.ts';
 import {
@@ -10,6 +11,7 @@ import {
   isProduction,
   isTestIdpUrl,
   resolveRuntimeEnv,
+  validateDevAuthConfig,
   validateRuntimeConfig,
   verifyRuntimeDbRole,
   type RuntimeEnv,
@@ -51,9 +53,17 @@ test('runtime env resolution fails closed when unset or unknown; explicit dev/te
   assert.match(badNode.errors.join('\n'), /NODE_ENV/);
 });
 
+const validLocalSynthetic = (): RuntimeEnv => ({
+  ROCK_DATA_MODE: 'synthetic-only',
+  ROCK_SYNTHETIC_ONLY_APPROVER: 'local-dev-owner',
+  ROCK_SYNTHETIC_ONLY_PURPOSE: 'local-synthetic-testing',
+  ROCK_SYNTHETIC_ONLY_EXPIRES_AT: '2099-12-31T23:59:59Z',
+});
+
 test('runtime config: unset env runs full production checks; unknown env fails; valid prod passes', () => {
-  assert.deepEqual(validateRuntimeConfig({ ROCK_ENV: 'development' }), []);
-  assert.deepEqual(validateRuntimeConfig({ ROCK_ENV: 'test' }), []);
+  assert.deepEqual(validateRuntimeConfig({ ROCK_ENV: 'development', ...validLocalSynthetic() }), []);
+  assert.deepEqual(validateRuntimeConfig({ ROCK_ENV: 'test', ...validLocalSynthetic() }), []);
+  assert.deepEqual(validateRuntimeConfig({ ROCK_ENV: 'development', ROCK_AUTH_MODE: 'sso' }), []);
   assert.deepEqual(validateRuntimeConfig(validProduction()), []);
   assert.match(validateRuntimeConfig({ ROCK_ENV: 'staging' }).join('\n'), /ROCK_ENV/);
   assert.match(validateRuntimeConfig({ NODE_ENV: 'staging' }).join('\n'), /NODE_ENV/);
@@ -168,10 +178,98 @@ test('WP4/D10/D35/D41: apply flag requires SSO, proposal flag, legacy OFF and a 
     assert.ok(errors.length > 0, JSON.stringify(patch) + ' must block apply startup');
   }
   for (const value of ['TRUE', '1', 'true ', undefined]) {
-    assert.deepEqual(validateRuntimeConfig({ ROCK_ENV: 'development', ROCK_P0_3_APPLY_ENABLED: value }), [], String(value));
+    assert.deepEqual(validateRuntimeConfig({ ROCK_ENV: 'development', ROCK_P0_3_APPLY_ENABLED: value, ...validLocalSynthetic() }), [], String(value));
   }
   assert.match(validateRuntimeConfig({ ...validProduction(), ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED: 'true' }).join('\n'), /ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED/);
-  assert.deepEqual(validateRuntimeConfig({ ROCK_ENV: 'development', ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED: 'true' }), []);
+  assert.deepEqual(validateRuntimeConfig({ ROCK_ENV: 'development', ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED: 'true', ...validLocalSynthetic() }), []);
+});
+
+test('Issue #8: dev login requires BOTH valid synthetic-only declaration AND loopback-only host/URL', () => {
+  const baseDev: RuntimeEnv = { ROCK_ENV: 'development', ROCK_AUTH_MODE: 'dev', ...validLocalSynthetic() };
+  assert.deepEqual(validateRuntimeConfig(baseDev), []);
+  for (const host of ['127.0.0.1', 'localhost', '::1']) {
+    assert.deepEqual(validateRuntimeConfig({ ...baseDev, ROCK_HOST: host, ROCK_PUBLIC_URL: `http://${host === '::1' ? '[::1]' : host}:8790` }), [], host);
+  }
+  // Missing, real, invalid, or expired declaration blocks dev login.
+  for (const [label, patch] of [
+    ['missing declaration', { ROCK_DATA_MODE: undefined, ROCK_SYNTHETIC_ONLY_APPROVER: undefined, ROCK_SYNTHETIC_ONLY_PURPOSE: undefined, ROCK_SYNTHETIC_ONLY_EXPIRES_AT: undefined }],
+    ['real mode', { ROCK_DATA_MODE: 'real' }],
+    ['missing approver', { ROCK_SYNTHETIC_ONLY_APPROVER: '' }],
+    ['expired declaration', { ROCK_SYNTHETIC_ONLY_EXPIRES_AT: '2020-01-01T00:00:00Z' }],
+  ] as [string, Partial<RuntimeEnv>][]) {
+    const errors = validateRuntimeConfig({ ...baseDev, ...patch });
+    assert.ok(errors.length > 0, `${label} must block dev login`);
+    assert.ok(validateDevAuthConfig({ ...baseDev, ...patch }).length > 0, `${label} must fail runtime dev gate`);
+  }
+  // Non-loopback ROCK_HOST or ROCK_PUBLIC_URL blocks dev login even with a valid declaration.
+  for (const host of ['0.0.0.0', '::', '192.168.1.10', 'rock.example.jp']) {
+    const errors = validateRuntimeConfig({ ...baseDev, ROCK_HOST: host });
+    assert.ok(errors.some((e) => e.includes('ROCK_HOST')), `ROCK_HOST=${host} must block dev login`);
+  }
+  for (const pub of ['https://rock.example.jp', 'http://192.168.1.10:8790', 'http://0.0.0.0:8790']) {
+    const errors = validateRuntimeConfig({ ...baseDev, ROCK_PUBLIC_URL: pub });
+    assert.ok(errors.some((e) => e.includes('ROCK_PUBLIC_URL')), `ROCK_PUBLIC_URL=${pub} must block dev login`);
+  }
+
+  // Real entrypoint refuses dev login without synthetic declaration or with non-loopback ROCK_HOST.
+  const serverDir = fileURLToPath(new URL('../', import.meta.url));
+  const noDecl = spawnSync(process.execPath, ['src/main.ts'], {
+    cwd: serverDir, encoding: 'utf8', timeout: 10000,
+    env: { PATH: process.env.PATH, ROCK_ENV: 'development', ROCK_AUTH_MODE: 'dev', PORT: '0' },
+  });
+  assert.equal(noDecl.status, 1, noDecl.stderr);
+  assert.match(noDecl.stderr, /合成データ専用宣言/);
+
+  const wideHost = spawnSync(process.execPath, ['src/main.ts'], {
+    cwd: serverDir, encoding: 'utf8', timeout: 10000,
+    env: { PATH: process.env.PATH, ROCK_ENV: 'development', ROCK_AUTH_MODE: 'dev', ROCK_HOST: '0.0.0.0', PORT: '0', ...validLocalSynthetic() },
+  });
+  assert.equal(wideHost.status, 1, wideHost.stderr);
+  assert.match(wideHost.stderr, /ROCK_HOST/);
+});
+
+test('Issue #8 runtime gate blocks expired declaration mid-run and ignores spoofed tenant/role headers', async () => {
+  const keys = ['ROCK_ENV', 'ROCK_AUTH_MODE', 'ROCK_HOST', 'ROCK_PUBLIC_URL', 'ROCK_DATA_MODE', 'ROCK_SYNTHETIC_ONLY_APPROVER', 'ROCK_SYNTHETIC_ONLY_PURPOSE', 'ROCK_SYNTHETIC_ONLY_EXPIRES_AT'] as const;
+  const saved = new Map(keys.map((k) => [k, process.env[k]]));
+  const gatedApp = createApp(db, { enforceDevRuntimeGate: true });
+  try {
+    process.env.ROCK_ENV = 'development';
+    process.env.ROCK_AUTH_MODE = 'dev';
+    process.env.ROCK_HOST = '127.0.0.1';
+    delete process.env.ROCK_PUBLIC_URL;
+    process.env.ROCK_DATA_MODE = 'synthetic-only';
+    process.env.ROCK_SYNTHETIC_ONLY_APPROVER = 'local-dev-owner';
+    process.env.ROCK_SYNTHETIC_ONLY_PURPOSE = 'runtime-dev-gate-test';
+    process.env.ROCK_SYNTHETIC_ONLY_EXPIRES_AT = '2099-12-31T23:59:59Z';
+
+    // Valid synthetic + loopback works, and spoofed tenant/admin/role headers are ignored (DB decides).
+    const okRes = await gatedApp.request('/api/me', {
+      headers: {
+        'x-rock-user': USER.aoki,
+        'x-rock-tenant': '99999999-9999-4999-8999-999999999999',
+        'x-rock-admin': 'true',
+        'x-rock-role': 'admin',
+      },
+    });
+    assert.equal(okRes.status, 200);
+    const me = await okRes.json() as any;
+    assert.equal(me.user.id, USER.aoki);
+    assert.equal(me.isAdmin, false, 'server must ignore spoofed admin header');
+    assert.equal(TENANT.length, 36);
+
+    // Expiring the declaration immediately disables dev login at runtime (403 DEV_AUTH_DISABLED).
+    process.env.ROCK_SYNTHETIC_ONLY_EXPIRES_AT = '2020-01-01T00:00:00Z';
+    const expiredRes = await gatedApp.request('/api/me', { headers: { 'x-rock-user': USER.aoki } });
+    assert.equal(expiredRes.status, 403);
+    const expiredBody = await expiredRes.json() as any;
+    assert.equal(expiredBody.code, 'DEV_AUTH_DISABLED');
+  } finally {
+    for (const k of keys) {
+      const v = saved.get(k);
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
 });
 
 test('verifyRuntimeDbRole accepts least-privilege rock_app and rejects superuser, BYPASSRLS, admin member, table owner, and owner member', async () => {

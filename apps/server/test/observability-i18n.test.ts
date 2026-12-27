@@ -33,7 +33,10 @@ test('Pino logger redacts sensitive fields and credentials from JSON output', ()
   });
   const testLogger = createRedactedLogger(dest);
   testLogger.info({
+    email: 'root@example.com',
+    management_note: 'root memo',
     req: { headers: { authorization: 'Bearer top-secret-token', cookie: 'sid=super-secret' } },
+    deep: { nested: { access_token: 'oauth-acc', refresh_token: 'oauth-ref' } },
     payload: {
       token: 'tok-123',
       accessToken: 'acc-456',
@@ -47,11 +50,13 @@ test('Pino logger redacts sensitive fields and credentials from JSON output', ()
   }, 'audit log');
 
   const raw = chunks.join('');
-  for (const needle of ['top-secret-token', 'super-secret', 'tok-123', 'acc-456', 'key-789', 'sec-000', 'pw-xyz', 'confidential memo', 'alice@example.com']) {
+  for (const needle of ['root@example.com', 'root memo', 'oauth-acc', 'oauth-ref', 'top-secret-token', 'super-secret', 'tok-123', 'acc-456', 'key-789', 'sec-000', 'pw-xyz', 'confidential memo', 'alice@example.com']) {
     assert.ok(!raw.includes(needle), `Expected redacted output not to contain ${needle}`);
   }
   const parsed = JSON.parse(raw.trim());
   assert.equal(parsed.payload.safe, 'visible');
+  assert.equal(parsed.email, '[REDACTED]');
+  assert.equal(parsed.deep.nested.access_token, '[REDACTED]');
   assert.equal(parsed.req.headers.authorization, '[REDACTED]');
   assert.equal(parsed.payload.management_note, '[REDACTED]');
 });
@@ -92,6 +97,13 @@ test('i18next endpoint resolves ja default, en query, Accept-Language, and falls
   const enH = await enHeader.json() as any;
   assert.equal(enH.locale, 'en');
   assert.equal(enH.messages['nav.deals'], 'Deals');
+
+  const weightedRes = await app.request('/api/i18n/messages', {
+    headers: { 'accept-language': 'en;q=0, ja;q=0.8' },
+  });
+  const w = await weightedRes.json() as any;
+  assert.equal(w.locale, 'ja');
+  assert.equal(weightedRes.headers.get('vary'), 'Accept-Language');
 
   const unknownRes = await app.request('/api/i18n/messages?lang=fr');
   const fb = await unknownRes.json() as any;

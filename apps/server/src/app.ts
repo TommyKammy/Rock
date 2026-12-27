@@ -70,13 +70,13 @@ export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean }
   };
   const jsonBodyLimit = bodyLimit({ maxSize: 1024 * 1024, onError: onBodyTooLarge });
   const uploadBodyLimit = bodyLimit({ maxSize: 21 * 1024 * 1024, onError: onBodyTooLarge });
-  app.use(async (c, next) => {
+  const bodyLimitMiddleware = async (c: Context<AppEnv>, next: () => Promise<void>) => {
     if (c.req.method === 'POST' && c.req.path === '/api/attachments') {
       return uploadBodyLimit(c, next);
     }
     return jsonBodyLimit(c, next);
-  });
-  // Record HTTP 5xx responses, OpenTelemetry spans, and sliding-window latency metrics (Issue #10 / Phase D4).
+  };
+  // Observability runs BEFORE body limits so early 413 responses still carry X-Rock-Trace-Id and latency metrics.
   app.use(async (c, next) => {
     const start = performance.now();
     await withHttpSpan(c.req.method, c.req.path, async (traceId) => {
@@ -88,6 +88,7 @@ export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean }
       if (c.res.status >= 500) recordHttp5xx(c.res.status);
     }
   });
+  app.use(bodyLimitMiddleware);
   app.onError(async (e, c) => {
     if (e instanceof HttpError) {
       const code = e.code || defaultErrorCode(e.status);

@@ -79,6 +79,14 @@ test('sharing rules require manager/admin RBAC and grant/revoke cross-team visib
     name: 'Rep Rule', sourceOwnerId: USER.saegusa, targetUserId: USER.aoki, accessLevel: 'read',
   })).status, 403);
 
+  // Non-admin manager cannot create global rule or rule for out-of-scope owner (west team).
+  assert.equal((await api(USER.east, 'POST', '/sharing-rules', {
+    name: 'Global Rule', targetUserId: USER.aoki, accessLevel: 'read',
+  })).status, 403);
+  assert.equal((await api(USER.east, 'POST', '/sharing-rules', {
+    name: 'Cross-Manager Rule', sourceOwnerId: USER.saegusa, targetUserId: USER.aoki, accessLevel: 'read',
+  })).status, 403);
+
   // Initially hidden.
   assert.equal((await api(USER.aoki, 'GET', `/deals/${saegusaDeal.id}`)).status, 404);
 

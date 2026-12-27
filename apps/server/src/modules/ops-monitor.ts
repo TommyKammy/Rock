@@ -144,7 +144,7 @@ export function mountOpsMonitor(app: Hono<AppEnv>, db: Db): void {
         stalePendingCount: outboxStalePending,
         oldestPendingAgeSeconds: outboxOldestPendingAge,
       },
-      latency: getHttpLatencySnapshot(),
+      latency: getHttpLatencySnapshot(errors.windowSeconds),
     });
   });
 }

@@ -67,15 +67,22 @@ export async function runDlpScrub(input: string): Promise<{ text: string; redact
     }
     const findings = JSON.parse(res.body) as Array<{ start?: number; end?: number; entity_type?: string }>;
     if (!Array.isArray(findings)) throw new Error('Presidio invalid payload');
-    // Apply spans in reverse offset order so indices remain valid.
+    const spans = findings.map((f) => {
+      if (
+        typeof f !== 'object' || f === null
+        || typeof f.start !== 'number' || !Number.isInteger(f.start)
+        || typeof f.end !== 'number' || !Number.isInteger(f.end)
+        || f.start < 0 || f.end <= f.start || f.end > det.text.length
+      ) {
+        throw new Error('Presidio invalid finding span');
+      }
+      return f as { start: number; end: number; entity_type?: string };
+    }).sort((a, b) => b.start - a.start);
     let redacted = det.text;
     let count = det.redactions;
-    const spans = findings
-      .filter((f) => typeof f.start === 'number' && typeof f.end === 'number' && f.start >= 0 && f.end > f.start && f.end <= redacted.length)
-      .sort((a, b) => (b.start ?? 0) - (a.start ?? 0));
     for (const sp of spans) {
       const tag = `[${String(sp.entity_type ?? 'PII').replace(/[^A-Z0-9_]/gi, '').slice(0, 24)}_REDACTED]`;
-      redacted = redacted.slice(0, sp.start!) + tag + redacted.slice(sp.end!);
+      redacted = redacted.slice(0, sp.start) + tag + redacted.slice(sp.end);
       count += 1;
     }
     return { text: redacted, redactions: count, engine: 'presidio' };
@@ -84,7 +91,21 @@ export async function runDlpScrub(input: string): Promise<{ text: string; redact
   }
 }
 
-/** Projects a structured record onto a Purpose allow-list, unconditionally stripping forbidden/local-only keys. */
+function sanitizeNestedValue(value: unknown): unknown {
+  if (typeof value === 'string') return scrubPiiDeterministic(value).text;
+  if (Array.isArray(value)) return value.map((item) => sanitizeNestedValue(item));
+  if (typeof value === 'object' && value !== null) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (FORBIDDEN_FIELDS.has(k)) continue;
+      out[k] = sanitizeNestedValue(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+/** Projects a structured record onto a Purpose allow-list, recursively stripping forbidden/local-only keys & masking PII. */
 export function projectForAiPurpose(
   payload: Record<string, unknown>,
   allowedFields: readonly string[],
@@ -93,7 +114,7 @@ export function projectForAiPurpose(
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(payload)) {
     if (FORBIDDEN_FIELDS.has(k) || !allow.has(k)) continue;
-    out[k] = typeof v === 'string' ? scrubPiiDeterministic(v).text : v;
+    out[k] = sanitizeNestedValue(v);
   }
   return out;
 }
@@ -293,6 +314,16 @@ export function mountAiGovernance(app: Hono<AppEnv>, db: Db): void {
     return c.json(saved, 201);
   });
 
+async function assertApprovedRoute(db: Db, tenantId: string, routeKey: string): Promise<void> {
+  const route = await db.read(async (q) => (await q(
+    'select id, endpoint_origin, zdr_attested, enabled, expires_at from rock.ai_approved_route where tenant_id = $1 and route_key = $2',
+    [tenantId, routeKey],
+  )).rows[0]);
+  if (!route || !route.enabled || !route.zdr_attested || Date.parse(String(route.expires_at)) <= Date.now()) {
+    throw new HttpError(403, '承認済みの有効な AI ルートではありません。', 'AI_ROUTE_NOT_APPROVED');
+  }
+}
+
   // Preflight check combining ADR-0006 runtime gate, approved route, purpose allow-list, quota, and DLP.
   app.post('/ai/governance/preflight', async (c) => {
     const ctx = c.var.ctx;
@@ -304,13 +335,7 @@ export function mountAiGovernance(app: Hono<AppEnv>, db: Db): void {
     if (!gate.allowed) {
       throw new HttpError(403, gate.message ?? '外部 AI 送信は無効です。', gate.reason ?? 'EXTERNAL_AI_DISABLED');
     }
-    const route = await db.read(async (q) => (await q(
-      'select id, endpoint_origin, zdr_attested, enabled, expires_at from rock.ai_approved_route where tenant_id = $1 and route_key = $2',
-      [ctx.tenantId, routeKey],
-    )).rows[0]);
-    if (!route || !route.enabled || !route.zdr_attested || Date.parse(String(route.expires_at)) <= Date.now()) {
-      throw new HttpError(403, '承認済みの有効な AI ルートではありません。', 'AI_ROUTE_NOT_APPROVED');
-    }
+    await assertApprovedRoute(db, ctx.tenantId, routeKey);
     const rawFree = typeof b.freeText === 'string' ? b.freeText : '';
     const rawPayload = (typeof b.payload === 'object' && b.payload !== null && !Array.isArray(b.payload))
       ? (b.payload as Record<string, unknown>)
@@ -402,21 +427,27 @@ export function mountAiGovernance(app: Hono<AppEnv>, db: Db): void {
 
     const purpose = conv.purpose as AiPurpose;
     const routeKey = String(conv.route_key);
-    const dlp = await runDlpScrub(prompt);
-    const promptTokens = estimateTokens(dlp.text);
-    await checkQuota(db, ctx, purpose, promptTokens);
+    await assertApprovedRoute(db, ctx.tenantId, routeKey);
+    const estTokens = estimateTokens(prompt);
+    const policy = await checkQuota(db, ctx, purpose, estTokens);
+    if (!policy.allowFreeText) {
+      throw new HttpError(403, `この用途（${purpose}）では自由記述の送信が許可されていません。`, 'AI_FREE_TEXT_NOT_ALLOWED');
+    }
 
-    // Fail-closed pre-disclosure audit in its own transaction before emitting any response stream.
+    // Fail-closed pre-disclosure audit in its own transaction before ANY external DLP/AI call or stream output.
     try {
       await db.write((q) => recordAudit(q, ctx, {
         action: 'ai_conversation.stream',
         objectType: 'ai_conversation',
         objectId: id,
-        detail: { purpose, routeKey, promptTokens, dlpEngine: dlp.engine, dlpRedactions: dlp.redactions },
+        detail: { purpose, routeKey, estimatedTokens: estTokens },
       }));
     } catch {
       throw new HttpError(503, '事前監査ログを記録できないため送信を停止しました。', 'AUDIT_WRITE_FAILED');
     }
+
+    const dlp = await runDlpScrub(prompt);
+    const promptTokens = estimateTokens(dlp.text);
 
     const replyText = `[governed:${purpose}] ${dlp.text}`;
     const completionTokens = estimateTokens(replyText);

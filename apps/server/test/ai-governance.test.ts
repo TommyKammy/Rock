@@ -48,10 +48,17 @@ test('deterministic DLP masks PII and purpose projection always strips forbidden
   assert.equal(scrubbed.redactions, 3);
 
   const projected = projectForAiPurpose(
-    { name: 'Deal A', amount: 1000, management_note: 'top secret', local_only: 'never send', extra: 'drop' },
-    ['name', 'amount', 'management_note', 'local_only'],
+    {
+      name: 'Deal A',
+      amount: 1000,
+      meta: { note: 'contact a@b.com', management_note: 'nested secret', local_only: 'nested local' },
+      management_note: 'top secret',
+      local_only: 'never send',
+      extra: 'drop',
+    },
+    ['name', 'amount', 'meta', 'management_note', 'local_only'],
   );
-  assert.deepEqual(projected, { name: 'Deal A', amount: 1000 });
+  assert.deepEqual(projected, { name: 'Deal A', amount: 1000, meta: { note: 'contact [EMAIL_REDACTED]' } });
 });
 
 test('AI governance enforces approved route, purpose policy, quota 429, Presidio fail-closed 503, append-only ledger, and conversation isolation', async () => {

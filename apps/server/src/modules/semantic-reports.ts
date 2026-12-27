@@ -10,6 +10,7 @@ import { recordAudit, throwDenied } from '../audit.ts';
 import { check } from '../authz.ts';
 import { readJson, requireId } from '../http.ts';
 import { oneOf, only, text } from '../validation.ts';
+import { VISIBLE_TASK } from './tasks.ts';
 
 const CUBES = ['deals', 'quotes', 'tasks', 'activities'] as const;
 type CubeName = (typeof CUBES)[number];
@@ -220,7 +221,7 @@ async function runSemanticQuery(db: Db, ctx: Ctx, nq: NormalizedQuery) {
     cte = `with ${VISIBLE_DEALS} `;
     baseSql = 'from rock.quote qt join v on v.id = qt.deal_id where qt.tenant_id = $1 and qt.archived_at is null';
   } else if (nq.cube === 'tasks') {
-    baseSql = `from rock.task t where t.tenant_id = $1 and t.assignee_id in (select user_id from rock.visible_users($1, $2))`;
+    baseSql = `from rock.task t where ${VISIBLE_TASK}`;
   } else {
     cte = `with ${VISIBLE_DEALS} `;
     baseSql = "from rock.deal_event e join v on v.id = e.deal_id where e.tenant_id = $1 and e.kind <> 'management_note'";

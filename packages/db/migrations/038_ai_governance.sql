@@ -57,6 +57,10 @@ DROP TRIGGER IF EXISTS trg_ai_usage_ledger_immutable ON rock.ai_usage_ledger;
 CREATE TRIGGER trg_ai_usage_ledger_immutable
   BEFORE UPDATE OR DELETE ON rock.ai_usage_ledger
   FOR EACH ROW EXECUTE FUNCTION rock.ai_usage_ledger_immutable();
+DROP TRIGGER IF EXISTS trg_ai_usage_ledger_no_truncate ON rock.ai_usage_ledger;
+CREATE TRIGGER trg_ai_usage_ledger_no_truncate
+  BEFORE TRUNCATE ON rock.ai_usage_ledger
+  FOR EACH STATEMENT EXECUTE FUNCTION rock.ai_usage_ledger_immutable();
 
 CREATE TABLE IF NOT EXISTS rock.ai_conversation (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),

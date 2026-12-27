@@ -70,7 +70,9 @@ async function reconcileOpenFgaTuple(dealId: string, userId: string, desiredAcce
     }
     if (writes.length) await client.write({ writes });
     for (const del of deletes) {
-      await client.write({ deletes: [del] }).catch(() => undefined);
+      await client.write({ deletes: [del] }).catch((e) => {
+        logServerError(newErrorId(), 'openfga.tuple.delete', e);
+      });
     }
   } catch (e) {
     // OpenFGA sync is secondary to authoritative PostgreSQL RLS + deal_team_member.
@@ -224,10 +226,18 @@ export function mountSharing(app: Hono<AppEnv>, db: Db): void {
       throw new HttpError(422, 'targetUserId または targetRoleId のいずれかを指定してください。', 'VALIDATION_ERROR');
     }
     const accessLevel = oneOf(b.accessLevel ?? 'read', ACCESS_LEVELS, 'アクセス権');
+    if (!ctx.isAdmin && !sourceOwnerId) {
+      await throwDenied(db, ctx, { action: 'sharing_rule.create', objectType: 'sharing_rule', detail: { reason: 'ADMIN_REQUIRED_FOR_GLOBAL_RULE' } }, new HttpError(403, '全社対象の共有ルール作成は管理者権限が必要です。', 'NO_GRANT'));
+    }
 
     const saved = await db.write(async (q) => {
-      if (sourceOwnerId && !(await q('select 1 from rock.app_user where id = $1 and tenant_id = $2', [sourceOwnerId, ctx.tenantId])).rowCount) {
-        throw new HttpError(422, '指定された対象元担当者が見つかりません。', 'VALIDATION_ERROR');
+      if (sourceOwnerId) {
+        const srcRow = (await q('select 1 from rock.app_user where id = $1 and tenant_id = $2', [sourceOwnerId, ctx.tenantId])).rowCount;
+        if (!srcRow) throw new HttpError(422, '指定された対象元担当者が見つかりません。', 'VALIDATION_ERROR');
+        if (!ctx.isAdmin) {
+          const canManageSrc = (await q('select 1 from rock.visible_users($1, $2) where user_id = $3', [ctx.tenantId, ctx.userId, sourceOwnerId])).rowCount;
+          if (!canManageSrc) throw new HttpError(403, '管理対象外の担当者の共有ルールは作成できません。', 'NO_GRANT');
+        }
       }
       if (targetUserId && !(await q('select 1 from rock.app_user where id = $1 and tenant_id = $2 and active = true', [targetUserId, ctx.tenantId])).rowCount) {
         throw new HttpError(422, '指定された共有先利用者が見つからないか無効です。', 'VALIDATION_ERROR');
@@ -262,6 +272,13 @@ export function mountSharing(app: Hono<AppEnv>, db: Db): void {
     const saved = await db.write(async (q) => {
       const cur = (await q('select id, name, enabled, source_owner_id, target_user_id, target_role_id, access_level from rock.sharing_rule where id = $1 and tenant_id = $2 for update', [id, ctx.tenantId])).rows[0];
       if (!cur) throw new HttpError(404, RULE_NOT_FOUND);
+      if (!ctx.isAdmin) {
+        if (!cur.source_owner_id) {
+          throw new HttpError(403, '全社対象の共有ルールの変更は管理者権限が必要です。', 'NO_GRANT');
+        }
+        const canManage = (await q('select 1 from rock.visible_users($1, $2) where user_id = $3', [ctx.tenantId, ctx.userId, cur.source_owner_id])).rowCount;
+        if (!canManage) throw new HttpError(403, '管理対象外の共有ルールは変更できません。', 'NO_GRANT');
+      }
       const nextName = b.name === undefined ? String(cur.name) : text(b.name, 'ルール名', 80, true);
       const nextEnabled = b.enabled === undefined ? Boolean(cur.enabled) : bool(b.enabled, '有効');
       const nextAccess = b.accessLevel === undefined ? String(cur.access_level) : oneOf(b.accessLevel, ACCESS_LEVELS, 'アクセス権');
@@ -292,6 +309,15 @@ export function mountSharing(app: Hono<AppEnv>, db: Db): void {
       await throwDenied(db, ctx, { action: 'sharing_rule.delete', objectType: 'sharing_rule', objectId: id, detail: { reason: 'NO_GRANT' } }, new HttpError(403, '共有ルールの削除は上長以上の権限が必要です。', 'NO_GRANT'));
     }
     await db.write(async (q) => {
+      const cur = (await q('select id, name, enabled, source_owner_id, target_user_id, target_role_id, access_level from rock.sharing_rule where id = $1 and tenant_id = $2 for update', [id, ctx.tenantId])).rows[0];
+      if (!cur) throw new HttpError(404, RULE_NOT_FOUND);
+      if (!ctx.isAdmin) {
+        if (!cur.source_owner_id) {
+          throw new HttpError(403, '全社対象の共有ルールの削除は管理者権限が必要です。', 'NO_GRANT');
+        }
+        const canManage = (await q('select 1 from rock.visible_users($1, $2) where user_id = $3', [ctx.tenantId, ctx.userId, cur.source_owner_id])).rowCount;
+        if (!canManage) throw new HttpError(403, '管理対象外の共有ルールは削除できません。', 'NO_GRANT');
+      }
       const r = await q('delete from rock.sharing_rule where id = $1 and tenant_id = $2 returning id, name, enabled, source_owner_id, target_user_id, target_role_id, access_level', [id, ctx.tenantId]);
       if (!r.rowCount) throw new HttpError(404, RULE_NOT_FOUND);
       const prev = r.rows[0];

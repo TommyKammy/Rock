@@ -73,9 +73,22 @@ export function resolveLocale(queryLang?: string | null, acceptLanguage?: string
   if (q === 'ja' || q.startsWith('ja-')) return 'ja';
   const accept = (acceptLanguage ?? '').trim().toLowerCase();
   if (accept) {
-    const first = accept.split(',')[0]?.split(';')[0]?.trim() ?? '';
-    if (first === 'en' || first.startsWith('en-')) return 'en';
-    if (first === 'ja' || first.startsWith('ja-')) return 'ja';
+    const candidates = accept.split(',').map((part) => {
+      const [tagRaw, ...params] = part.split(';').map((s) => s.trim());
+      const tag = tagRaw ?? '';
+      let weight = 1;
+      for (const p of params) {
+        if (p.startsWith('q=')) {
+          const parsed = Number(p.slice(2));
+          weight = Number.isFinite(parsed) && parsed >= 0 && parsed <= 1 ? parsed : 0;
+        }
+      }
+      return { tag, weight };
+    }).filter((c) => c.weight > 0).sort((a, b) => b.weight - a.weight);
+    for (const c of candidates) {
+      if (c.tag === 'en' || c.tag.startsWith('en-')) return 'en';
+      if (c.tag === 'ja' || c.tag.startsWith('ja-')) return 'ja';
+    }
   }
   return 'ja';
 }
@@ -92,6 +105,7 @@ export function getMessages(locale: SupportedLocale): Record<string, string> {
 export function mountI18n(app: Hono<AppEnv>): void {
   app.get('/i18n/messages', (c) => {
     const locale = resolveLocale(c.req.query('lang'), c.req.header('accept-language'));
+    c.header('Vary', 'Accept-Language');
     return c.json({ locale, messages: getMessages(locale) });
   });
 }

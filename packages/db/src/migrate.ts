@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import pg from 'pg';
 import { APP_ROLE, appPassword, dbUrl } from './index.ts';
+import { ensurePgBossSchema } from './pgboss-setup.ts';
 
 type Client = pg.Client | pg.PoolClient;
 export type MigrationResult = { applied: string[]; versions: string[] };
@@ -103,17 +104,19 @@ export async function applyMigrations(name = process.env.ROCK_DB ?? 'rock_mvp'):
   if (!DB_NAME_RE.test(name)) throw new Error(`refusing to manage database ${name}`);
   const client = new pg.Client({ connectionString: dbUrl(name), options: '-c timezone=Asia/Tokyo' });
   await client.connect();
+  let result: MigrationResult;
   try {
     await client.query('begin');
-    const result = await migrateInTransaction(client);
+    result = await migrateInTransaction(client);
     await client.query('commit');
-    return result;
   } catch (e) {
     await client.query('rollback').catch(() => undefined);
     throw e;
   } finally {
     await client.end();
   }
+  await ensurePgBossSchema(name);
+  return result;
 }
 
 if (import.meta.main) {

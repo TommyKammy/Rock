@@ -6,6 +6,7 @@ import { Hono } from 'hono';
 import { createApp } from './app.ts';
 import { validateRuntimeConfig, verifyRuntimeDbRole } from './runtime-config.ts';
 import { startOutboxWorker } from './outbox.ts';
+import { startJobRunner } from './jobs.ts';
 import { jsonError, logServerError, newErrorId } from './error-response.ts';
 
 // Fail before opening a listener or database pool when environment/secrets are missing or insecure.
@@ -40,6 +41,26 @@ root.get('*', serveStatic({ root: web, path: 'index.html' }));
 const port = Number(process.env.PORT ?? 8790);
 const hostname = process.env.ROCK_HOST?.trim() || '127.0.0.1';
 const server = serve({ fetch: root.fetch, hostname, port }, () => console.log(`Rock listening on http://${hostname}:${port}`));
-// In-process outbox worker: notification delivery/due reminders. It uses the same least-privilege app role and RLS.
-const stopOutbox = startOutboxWorker(db, { intervalMs: Number(process.env.ROCK_OUTBOX_INTERVAL_MS ?? 15000) || 15000 });
-for (const s of ['SIGINT', 'SIGTERM'] as const) process.on(s, () => { stopOutbox(); server.close(); void db.close().then(() => process.exit(0)); });
+// Background worker: pg-boss (MIT) by default under least-privilege rock_app; ROCK_JOB_RUNNER=interval falls back to in-process polling.
+const workerIntervalMs = Number(process.env.ROCK_OUTBOX_INTERVAL_MS ?? 15000) || 15000;
+let stopWorker: () => Promise<void>;
+if ((process.env.ROCK_JOB_RUNNER ?? '').trim().toLowerCase() === 'interval') {
+  const stopInterval = startOutboxWorker(db, { intervalMs: workerIntervalMs });
+  stopWorker = async () => { stopInterval(); };
+} else {
+  const runner = await startJobRunner(db, { intervalMs: workerIntervalMs });
+  stopWorker = () => runner.stop();
+}
+let shuttingDown = false;
+for (const s of ['SIGINT', 'SIGTERM'] as const) {
+  process.on(s, () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    void (async () => {
+      await stopWorker().catch((err) => logServerError(newErrorId(), 'shutdown.worker', err));
+      server.close();
+      await db.close().catch(() => undefined);
+      process.exit(0);
+    })();
+  });
+}

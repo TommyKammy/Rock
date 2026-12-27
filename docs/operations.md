@@ -58,6 +58,7 @@ Rock を「1顧客1環境」の独立クラウド環境で限定パイロット�
 | `ROCK_AI_PROVIDER_TIMEOUT_MS` | 任意。AIプロバイダー接続の登録・更新・再確認時のモデル一覧取得タイムアウト（ミリ秒、1,000〜60,000、既定15,000）。チャット呼び出しは Effort別の既定値または `ROCK_AI_ASSISTANT_TIMEOUT_MS` を使用 |
 | `ROCK_OIDC_*` または `ROCK_SAML_*` | いずれか一方以上。設定項目は [docs/identity.md](</Users/jp.infra/Dev/Rock/docs/identity.md>) を参照 |
 | `ROCK_HOST` / `PORT` | 例: `0.0.0.0` / `8790`。TLS終端プロキシの背後に置き、DBポートは公開しない |
+| `ROCK_JOB_RUNNER` | 任意・既定 `pg-boss`（MIT、`pgboss` スキーマを所有者移行で作成し、実行時は `rock_app` で `migrate: false` 接続）。`interval` を指定すると従来のインプロセス定期ポーリングへフォールバック |
 | `ROCK_SCIM_TOKENS` など | SCIM を使う場合のみ。必要最小限のトークンとロールを設定 |
 
 - **ADR-0006 環境ゲート（Issue #1/#2、2026-12-24実装）**：環境は `ROCK_DATA_MODE` と合成データ専用宣言（承認者・用途・有効期限）で判定します。宣言が未設定・不正・期限切れの環境は実データ環境として扱い、`ROCK_EXTERNAL_AI_ENABLED` と `ROCK_MCP_ENABLED` は既定OFFです。AIアシスタントのモデル呼び出しは初回だけでなく各ループの直前にRockのゲートを確認し、外部AI送信が無効（WebUI設定または環境既定値OFF）・緊急停止中・実データ環境ではLiteLLM経由を含めて送信しません。外部AI送信は管理者がWebUIのAIゲートウェイ画面から有効/無効を切り替えられます（合成データ専用宣言が有効で緊急停止中でない環境でのみ有効化可能）。MCPは有効な合成データ専用宣言と `ROCK_MCP_ENABLED=true` の両方が揃い、緊急停止中でないときだけトークン発行と `/api/mcp` を許可します。

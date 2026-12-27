@@ -1,0 +1,120 @@
+// Durable background job runner backed by pg-boss (MIT) on PostgreSQL (ADR-0004).
+// Connects strictly via the least-privilege app role (rock_app) with migrate=false and createSchema=false.
+// Schema creation and queue registration happen only in owner-only db:setup / db:migrate (packages/db/src/pgboss-setup.ts).
+import { type Db, appDbUrl } from '@rock/db';
+import { ROCK_JOB_SCHEMA, type RockJobQueue } from '@rock/db/pgboss-setup';
+import { PgBoss, type SendOptions } from 'pg-boss';
+import { logServerError, newErrorId } from './error-response.ts';
+import { deliverWebhookDeliveries } from './modules/webhooks.ts';
+import { dispatchOutbox } from './outbox.ts';
+
+export type NotificationJobHandler = (db: Db, limit: number) => Promise<unknown>;
+let notificationJobHandler: NotificationJobHandler = async () => ({ processed: 0 });
+
+/** Registers the external notification delivery handler invoked by rock.notification.send jobs (wired in Phase A4). */
+export function registerNotificationJobHandler(handler: NotificationJobHandler): void {
+  notificationJobHandler = handler;
+}
+
+export type JobRunner = {
+  boss: PgBoss;
+  enqueue: (queue: RockJobQueue, data?: Record<string, unknown>, options?: SendOptions) => Promise<string | null>;
+  stop: () => Promise<void>;
+};
+
+export type StartJobRunnerOptions = {
+  connectionString?: string;
+  intervalMs?: number;
+  outboxLimit?: number;
+  webhookLimit?: number;
+  notificationLimit?: number;
+  supervise?: boolean;
+  scheduleTicks?: boolean;
+};
+
+/**
+ * Starts the pg-boss worker runner under rock_app.
+ * Uses singletonKey on periodic enqueue ticks so multi-instance deployments do not pile up duplicate work.
+ */
+export async function startJobRunner(db: Db, options: StartJobRunnerOptions = {}): Promise<JobRunner> {
+  const connectionString = options.connectionString ?? appDbUrl(process.env.ROCK_DB ?? 'rock_mvp');
+  const intervalMs = Math.max(1000, options.intervalMs ?? 15_000);
+  const outboxLimit = Math.min(Math.max(Math.trunc(options.outboxLimit ?? 100), 1), 500);
+  const webhookLimit = Math.min(Math.max(Math.trunc(options.webhookLimit ?? 50), 1), 200);
+  const notificationLimit = Math.min(Math.max(Math.trunc(options.notificationLimit ?? 50), 1), 200);
+
+  const boss = new PgBoss({
+    connectionString,
+    schema: ROCK_JOB_SCHEMA,
+    migrate: false,
+    createSchema: false,
+    supervise: options.supervise ?? false,
+    schedule: false,
+    persistQueueStats: false,
+    max: 4,
+  });
+  boss.on('error', (err) => {
+    logServerError(newErrorId(), 'pgboss.runtime', err);
+  });
+
+  await boss.start();
+
+  const enqueue = (queue: RockJobQueue, data: Record<string, unknown> = {}, sendOpts?: SendOptions) =>
+    boss.send(queue, data, sendOpts);
+
+  await boss.work('rock.outbox.dispatch', { batchSize: 1 }, async (jobs) => {
+    for (const job of jobs) {
+      const payload = (job.data ?? {}) as { limit?: number };
+      const limit = Number.isInteger(payload.limit) && payload.limit! >= 1 ? Math.min(payload.limit!, 500) : outboxLimit;
+      await dispatchOutbox(db, { limit });
+      // Chain webhook delivery and external notification delivery immediately after outbox claims new rows.
+      await boss.send('rock.webhook.deliver', { limit: webhookLimit }, { singletonKey: 'rock.webhook.deliver' }).catch((e) => {
+        logServerError(newErrorId(), 'pgboss.enqueue_webhook', e);
+      });
+      await boss.send('rock.notification.send', { limit: notificationLimit }, { singletonKey: 'rock.notification.send' }).catch((e) => {
+        logServerError(newErrorId(), 'pgboss.enqueue_notification', e);
+      });
+    }
+  });
+
+  await boss.work('rock.webhook.deliver', { batchSize: 1 }, async (jobs) => {
+    for (const job of jobs) {
+      const payload = (job.data ?? {}) as { limit?: number };
+      const limit = Number.isInteger(payload.limit) && payload.limit! >= 1 ? Math.min(payload.limit!, 200) : webhookLimit;
+      await deliverWebhookDeliveries(db, { limit });
+    }
+  });
+
+  await boss.work('rock.notification.send', { batchSize: 1 }, async (jobs) => {
+    for (const job of jobs) {
+      const payload = (job.data ?? {}) as { limit?: number };
+      const limit = Number.isInteger(payload.limit) && payload.limit! >= 1 ? Math.min(payload.limit!, 200) : notificationLimit;
+      await notificationJobHandler(db, limit);
+    }
+  });
+
+  let timer: NodeJS.Timeout | null = null;
+  if (options.scheduleTicks !== false) {
+    const tick = () => {
+      void boss.send('rock.outbox.dispatch', { limit: outboxLimit }, { singletonKey: 'rock.outbox.dispatch' }).catch((e) => {
+        logServerError(newErrorId(), 'pgboss.tick_outbox', e);
+      });
+    };
+    tick();
+    timer = setInterval(tick, intervalMs);
+    timer.unref?.();
+  }
+
+  let stopped = false;
+  const stop = async () => {
+    if (stopped) return;
+    stopped = true;
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+    await boss.stop({ graceful: true, timeout: 10_000 });
+  };
+
+  return { boss, enqueue, stop };
+}

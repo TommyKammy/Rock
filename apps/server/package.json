@@ -24,6 +24,7 @@
     "@rock/db": "workspace:*",
     "@sinclair/typebox": "0.34.52",
     "hono": "^5.0.4",
-    "openid-client": "6.9.1"
+    "openid-client": "6.9.1",
+    "pg-boss": "^12.43.0"
   }
 }

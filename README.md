@@ -52,8 +52,9 @@ node apps/server/src/main.ts
 
 ### 値引き承認エンジン
 
-- `ROCK_APPROVAL_ENGINE=draflow`（既定）：[Draflow](https://github.com/TommyKammy/Draflow) v0.1.0 の NodeHost をプロセス内で実行。台帳は `ROCK_DRAFLOW_LEDGER`（既定 `.local/draflow/ledger.sqlite`）。Draflow が停止しても見積は削除されず、`pending_dispatch` として再試行できます。
-- `ROCK_APPROVAL_ENGINE=host`：組み込みの簡易エンジン（テスト・障害時の比較用）。
+- `ROCK_APPROVAL_ENGINE=host`（既定）：組み込みの承認エンジン（新規申請の既定。`rock.quote_approval` が常に正本）。
+- `ROCK_APPROVAL_ENGINE=draflow`（オプトイン）：[Draflow](https://github.com/TommyKammy/Draflow) v0.1.0 の NodeHost をプロセス内で実行。台帳は `ROCK_DRAFLOW_LEDGER`（既定 `.local/draflow/ledger.sqlite`）。Draflow が停止しても見積は削除されず、`pending_dispatch` として再試行できます。
+- 既存の承認申請は保存済みの `engine` に従って判断・取消・再配送・確定します。管理者限定の `GET /api/approvals/engine-status` で未完了 Draflow 申請・未配送件数を確認できます。
 - 値引き閾値：`ROCK_DISCOUNT_APPROVAL_THRESHOLD_BP`（既定 `1000` = 10%）。承認の正本は常に Rock の `quote_approval` で、確定時に内容ハッシュ・版・ポリシー版を再検証します。
 
 ### AIゲートウェイ（プロバイダー接続／LiteLLM／ローカル互換API）

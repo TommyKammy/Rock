@@ -32,7 +32,10 @@ export const VISIBLE_DEALS = `cfg as (
   from (select 1) _
   left join rock.sales_process p on p.tenant_id = $1
 ), v as (
-  select d.*, a.name as account_name, u.name as owner_name,
+  select d.id, d.tenant_id, d.account_id, d.name, d.stage, d.amount, d.close_date, d.next_step, d.owner_id,
+    d.primary_contact_id, d.lost_reason, d.management_note, d.custom, d.stage_since, d.touched_at, d.version,
+    d.created_at, d.updated_at, d.archived_at, d.last_contact_at, d.next_step_due_date,
+    a.name as account_name, u.name as owner_name,
     (d.stage in ${OPEN}) as is_open,
     -- Stall is measured from the last customer-facing contact, falling back to creation when there has been none.
     -- Record edits (manager notes, amount/date changes, internal comments) update touched_at but never last_contact_at.

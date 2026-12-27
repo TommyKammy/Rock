@@ -125,7 +125,13 @@ export function mountTokens(app: Hono<AppEnv>, db: Db): void {
     const items = await db.read(async (q) => (await q(
       `select t.id, t.name, t.user_id, u.name as user_name, t.token_prefix, t.scopes, t.expires_at, t.revoked_at, t.last_used_at, t.created_at, cu.name as created_by_name
          from rock.api_token t join rock.app_user u on u.id = t.user_id and u.tenant_id = t.tenant_id left join rock.app_user cu on cu.id = t.created_by and cu.tenant_id = t.tenant_id
-        where t.tenant_id = $1 order by t.created_at desc, t.id desc limit 200`, [ctx.tenantId])).rows.map((r) => ({ ...r, expired: new Date(r.expires_at).getTime() <= Date.now(), active: !r.revoked_at && new Date(r.expires_at).getTime() > Date.now() })));
+        where t.tenant_id = $1 order by t.created_at desc, t.id desc limit 200`, [ctx.tenantId])).rows.map((r) => ({
+      id: r.id, name: r.name, user_id: r.user_id, user_name: r.user_name, token_prefix: r.token_prefix,
+      scopes: r.scopes, expires_at: r.expires_at, revoked_at: r.revoked_at, last_used_at: r.last_used_at,
+      created_at: r.created_at, created_by_name: r.created_by_name,
+      expired: new Date(r.expires_at).getTime() <= Date.now(),
+      active: !r.revoked_at && new Date(r.expires_at).getTime() > Date.now(),
+    })));
     const gate = await evaluateMcpGate(db);
     return c.json({ items, mcp: { available: gate.allowed, reason: gate.reason, message: gate.message } });
   });
@@ -148,7 +154,7 @@ export function mountTokens(app: Hono<AppEnv>, db: Db): void {
       if (!target) throw new HttpError(422, '有効な利用者を指定してください。');
       const r = (await q('insert into rock.api_token (tenant_id, user_id, name, token_hash, token_prefix, scopes, expires_at, created_by) values ($1,$2,$3,$4,$5,$6::jsonb, now() + make_interval(days => $7::int), $8) returning id, name, user_id, token_prefix, scopes, expires_at, created_at', [ctx.tenantId, userId, name, hash, prefix, JSON.stringify(['mcp:read']), days, ctx.userId])).rows[0];
       await recordAudit(q, ctx, { action: 'api_token.create', objectType: 'api_token', objectId: r.id, detail: { name, userId, expiresInDays: days, scopes: ['mcp:read'] } });
-      return { ...r, userId };
+      return { id: r.id, name: r.name, user_id: r.user_id, token_prefix: r.token_prefix, scopes: r.scopes, expires_at: r.expires_at, created_at: r.created_at, userId };
     });
     // The raw token is returned exactly once; only its SHA-256 hash is stored.
     return c.json({ id: row.id, name: row.name, user_id: userId, token_prefix: prefix, scopes: ['mcp:read'], expires_at: row.expires_at, created_at: row.created_at, token: raw }, 201);

@@ -20,7 +20,8 @@ const SNAPSHOT_ACTION = 'forecast.snapshot';
  * so the exact bigint form of Math.round is floor((amount * probability + 50) / 100).
  */
 const SCORED_CTE = `scored as (
-  select v.*, (((v.amount * v.probability) + 50) / 100)::bigint as weighted_amount
+  select v.id, v.owner_id, v.owner_name, v.stage, v.amount, v.close_date, v.is_open, v.probability,
+    (((v.amount * v.probability) + 50) / 100)::bigint as weighted_amount
   from v
 )`;
 

@@ -17,10 +17,23 @@ export const DEAL_COLS = `id, name, account_id, account_name, owner_id, owner_na
 
 /** Layer-1 projection of a deal row: fields the caller's roles may not read disappear from the DTO. */
 function readDealDto(ctx: Ctx, row: Record<string, any>): Record<string, any> {
-  const dto = projectRow(ctx, 'Deal', { ...row, tenant_id: row.tenant_id ?? ctx.tenantId } as { id: string; version: number; tenant_id: string }, dealAccessValues(row));
+  const dto = projectRow(ctx, 'Deal', { id: row.id, version: row.version, tenant_id: row.tenant_id ?? ctx.tenantId } as { id: string; version: number; tenant_id: string }, dealAccessValues(row));
   if (!dto) throw new HttpError(403, 'この商談を読む権限がありません。', 'NO_GRANT');
-  const out: Record<string, any> = { ...row };
-  for (const k of Object.keys(dealAccessValues(row))) delete out[k];
+  const out: Record<string, any> = {
+    account_name: row.account_name,
+    owner_name: row.owner_name,
+    next_step_due_date: row.next_step_due_date ?? null,
+    custom: row.custom ?? {},
+    stage_since: row.stage_since,
+    touched_at: row.touched_at,
+    last_contact_at: row.last_contact_at ?? null,
+    version: Number(row.version),
+    is_open: Boolean(row.is_open),
+    is_stalled: Boolean(row.is_stalled),
+    is_overdue: Boolean(row.is_overdue),
+    is_next_step_overdue: Boolean(row.is_next_step_overdue),
+    quiet_days: Number(row.quiet_days),
+  };
   Object.assign(out, dto);
   if (out.primary_contact_id === '') out.primary_contact_id = null;
   return out;
@@ -115,7 +128,10 @@ export async function readDeal(q: Q, ctx: Ctx, id: string) {
         case when e.kind = 'owner' then (select au.name from rock.app_user au where au.id::text = e.new_value and au.tenant_id = e.tenant_id) else e.new_value end as new_value
       from rock.deal_event e join rock.app_user u on u.id = e.actor_id and u.tenant_id = e.tenant_id
       where e.tenant_id = $1 and e.deal_id = $2 and e.kind = any($3::text[])
-      order by e.created_at desc, e.id desc limit 200`, [ctx.tenantId, id, allowedKinds])).rows;
+      order by e.created_at desc, e.id desc limit 200`, [ctx.tenantId, id, allowedKinds])).rows.map((e) => ({
+        id: e.id, kind: e.kind, body: e.body, created_at: e.created_at, actor: e.actor,
+        old_value: e.old_value, new_value: e.new_value,
+      }));
   return { ...deal, events };
 }
 export const getDeal = (db: Db, ctx: Ctx, id: string) => db.read((q) => readDeal(q, ctx, id));

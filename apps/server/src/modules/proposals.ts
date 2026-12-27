@@ -82,10 +82,16 @@ async function lockOwnedProposal(q: Q, ctx: Ctx, id: string): Promise<Record<str
   return row;
 }
 
+const PROPOSAL_SELECT_COLS = `p.id, p.tenant_id, p.target_type, p.target_id, p.effect_kind, p.base_version,
+  p.base_values, p.proposed_values, p.evidence, p.field_names, p.generator, p.origin_kind,
+  p.derived_from_id, p.human_edited_fields, p.status, p.decision_reason_code, p.decided_by, p.decided_at,
+  p.applied_at, p.applied_by, p.expires_at, p.payload_purged_at, p.retention_until, p.created_by, p.created_at, p.updated_at`;
+const APPLY_SELECT_COLS = `proposal_id, applied_by, applied_at, base_version, result_version, result_ref, result, idempotency_key`;
+
 async function readOwnedProposal(q: Q, ctx: Ctx, id: string): Promise<Record<string, any> | undefined> {
   if (!isUuid(id)) return undefined;
   return (await q(
-    `select p.* from rock.ai_change_proposal p
+    `select ${PROPOSAL_SELECT_COLS} from rock.ai_change_proposal p
        join rock.deal d on d.id = p.target_id and d.tenant_id = p.tenant_id
       where p.id = $3 and p.tenant_id = $1 and p.created_by = $2 and d.archived_at is null
         and d.owner_id in (select user_id from rock.visible_users($1, $2))`,
@@ -281,7 +287,7 @@ export async function listDealProposals(db: Db, ctx: Ctx, dealId: string) {
     if (!deal) throw new HttpError(404, '商談が見つかりません。');
     const nowMs = await dbNowMs(q);
     const rows = (await q(
-      `select p.* from rock.ai_change_proposal p
+      `select ${PROPOSAL_SELECT_COLS} from rock.ai_change_proposal p
         where p.tenant_id = $1 and p.target_id = $3 and p.created_by = $2
         order by p.created_at desc, p.id desc limit 50`,
       [ctx.tenantId, ctx.userId, dealId],
@@ -334,7 +340,7 @@ function sameDraft(row: Record<string, any>, draft: { proposedValues: Record<str
 
 async function openProposalsFor(q: Q, ctx: Ctx, dealId: string, nowMs: number): Promise<ProposalDto[]> {
   const rows = (await q(
-    `select p.* from rock.ai_change_proposal p
+    `select ${PROPOSAL_SELECT_COLS} from rock.ai_change_proposal p
       where p.tenant_id = $1 and p.target_id = $3 and p.created_by = $2 and p.status = 'open'
       order by p.created_at asc, p.id asc limit 2`,
     [ctx.tenantId, ctx.userId, dealId],
@@ -705,11 +711,17 @@ async function markApplyConflict(q: Q, ctx: Ctx, row: Record<string, any>): Prom
 }
 
 function applyResponse(row: Record<string, any>, applyRow: Record<string, any>, resultPayload: Record<string, unknown>, replay: boolean, nowMs: number): Record<string, unknown> {
+  const safeResult: Record<string, unknown> = {
+    effectKind: typeof resultPayload.effectKind === 'string' ? resultPayload.effectKind : String(row.effect_kind),
+    status: typeof resultPayload.status === 'string' ? resultPayload.status : 'applied',
+    resultVersion: resultPayload.resultVersion === null || resultPayload.resultVersion === undefined ? null : Number(resultPayload.resultVersion),
+    resultRef: resultPayload.resultRef === null || resultPayload.resultRef === undefined ? null : String(resultPayload.resultRef),
+  };
   return {
     applied: true, status: 'applied', proposalId: String(row.id), effectKind: row.effect_kind,
     appliedAt: iso(applyRow.applied_at), appliedBy: String(applyRow.applied_by),
     resultVersion: applyRow.result_version === null || applyRow.result_version === undefined ? null : Number(applyRow.result_version),
-    resultRef: applyRow.result_ref ?? null, result: resultPayload, idempotentReplay: replay,
+    resultRef: applyRow.result_ref ?? null, result: safeResult, idempotentReplay: replay,
     proposal: dto(row, nowMs),
   };
 }
@@ -743,7 +755,7 @@ export async function applyProposal(db: Db, ctx: Ctx, id: string, rawBody: unkno
       const row = await lockOwnedProposal(q, ctx, idLower);
       const nowMs = await dbNowMs(q);
       // 3. Idempotency: existing key on the same proposal is a replay; same key on another proposal is a conflict.
-      const existingApply = (await q('select * from rock.ai_proposal_apply where tenant_id = $1 and idempotency_key = $2', [ctx.tenantId, idempotencyKey])).rows[0];
+      const existingApply = (await q(`select ${APPLY_SELECT_COLS} from rock.ai_proposal_apply where tenant_id = $1 and idempotency_key = $2`, [ctx.tenantId, idempotencyKey])).rows[0];
       if (existingApply) {
         if (String(existingApply.proposal_id).toLowerCase() !== idLower) throw new HttpError(409, 'この冪等キーは別の提案の適用に使用されています。', 'IDEMPOTENCY_KEY_CONFLICT');
         assertApplyPermissions(ctx, row);

@@ -14,7 +14,10 @@ const KINDS = ['leads', 'contacts', 'deals'] as const;
 type Kind = (typeof KINDS)[number];
 
 async function loadPolicy(q: Q, tenantId: string) {
-  const row = (await q('select p.*, u.name as updated_by_name from rock.retention_policy p left join rock.app_user u on u.id = p.updated_by where p.tenant_id = $1', [tenantId])).rows[0];
+  const row = (await q(
+    'select p.lead_archive_days, p.contact_anonymize_days, p.deal_archive_days, p.updated_at, u.name as updated_by_name from rock.retention_policy p left join rock.app_user u on u.id = p.updated_by where p.tenant_id = $1',
+    [tenantId],
+  )).rows[0];
   return {
     policy: {
       leadArchiveDays: Number(row?.lead_archive_days ?? DEFAULTS.leadArchiveDays),

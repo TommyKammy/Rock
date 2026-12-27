@@ -38,6 +38,19 @@ type LeadRow = { id: string; version: number; tenant_id: string } & Record<strin
 /** Escapes LIKE wildcards so q always means a literal substring. Uses '!' as the escape character. */
 const likePattern = (term: string) => `%${term.replace(/[!%_]/g, '!$&')}%`;
 
+function leadDto(row: Record<string, any>, includeArchived = false): Record<string, any> {
+  return {
+    id: row.id, company_name: row.company_name, contact_name: row.contact_name, title: row.title,
+    email: row.email, phone: row.phone, source: row.source, status: row.status,
+    estimated_amount: Number(row.estimated_amount), notes: row.notes, custom: row.custom ?? {},
+    owner_id: row.owner_id, owner_name: row.owner_name, converted_at: row.converted_at ?? null,
+    converted_account_id: row.converted_account_id ?? null, converted_contact_id: row.converted_contact_id ?? null,
+    converted_deal_id: row.converted_deal_id ?? null, version: Number(row.version),
+    created_at: row.created_at, updated_at: row.updated_at, touched_at: row.touched_at,
+    ...(includeArchived ? { archived_at: row.archived_at ?? null } : {}),
+  };
+}
+
 /** Reads one visible, non-archived lead as the public DTO. */
 async function readLead(q: Q, ctx: Ctx, id: string): Promise<Record<string, any>> {
   const r = await q(
@@ -45,7 +58,7 @@ async function readLead(q: Q, ctx: Ctx, id: string): Promise<Record<string, any>
     [ctx.tenantId, ctx.userId, id],
   );
   if (!r.rows[0]) throw new HttpError(404, NOT_FOUND);
-  return r.rows[0];
+  return leadDto(r.rows[0]);
 }
 
 /** Locks one visible, non-archived lead for writing. Invisible and missing leads look exactly the same. */
@@ -82,7 +95,7 @@ export const listLeads = (db: Db, ctx: Ctx, filters: LeadFilters = {}) => db.rea
   const rows = (await q(
     `select ${LEAD_SELECT}${archived ? ', l.archived_at' : ''} from ${LEAD_FROM} where ${where.join(' and ')}
       order by ${archived ? 'l.archived_at desc, ' : ''}l.touched_at desc, l.created_at desc, l.id`, params)).rows;
-  return rows;
+  return rows.map((row) => leadDto(row, archived));
 });
 
 export const getLead = (db: Db, ctx: Ctx, rawId: string) => {

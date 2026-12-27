@@ -26,6 +26,14 @@ export async function createNotification(q: Q, tenantId: string, n: Notification
 const NOTIF_COLS = 'id, kind, title, body, link_type, link_id, read_at, created_at';
 const NOT_FOUND = '通知が見つかりません。';
 
+function notificationDto(row: Record<string, any>) {
+  return {
+    id: row.id, kind: row.kind, title: row.title, body: row.body,
+    link_type: row.link_type, link_id: row.link_id ?? null,
+    read_at: row.read_at ?? null, created_at: row.created_at,
+  };
+}
+
 export function mountNotifications(app: Hono<AppEnv>, db: Db): void {
   app.get('/notifications', async (c) => {
     const ctx = c.var.ctx;
@@ -33,7 +41,7 @@ export function mountNotifications(app: Hono<AppEnv>, db: Db): void {
     const limit = Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= 100 ? parsed : 30;
     const unreadOnly = c.req.query('unread') === '1' || c.req.query('unread') === 'true';
     const result = await db.read(async (q) => {
-      const items = (await q(`select ${NOTIF_COLS} from rock.notification where tenant_id = $1 and user_id = $2 ${unreadOnly ? 'and read_at is null' : ''} order by created_at desc, id desc limit $3`, [ctx.tenantId, ctx.userId, limit])).rows;
+      const items = (await q(`select ${NOTIF_COLS} from rock.notification where tenant_id = $1 and user_id = $2 ${unreadOnly ? 'and read_at is null' : ''} order by created_at desc, id desc limit $3`, [ctx.tenantId, ctx.userId, limit])).rows.map(notificationDto);
       const unread = (await q('select count(*)::int as n from rock.notification where tenant_id = $1 and user_id = $2 and read_at is null', [ctx.tenantId, ctx.userId])).rows[0].n as number;
       return { items, unread };
     });
@@ -46,7 +54,7 @@ export function mountNotifications(app: Hono<AppEnv>, db: Db): void {
     const row = await db.write(async (q) => {
       const r = await q(`update rock.notification set read_at = coalesce(read_at, now()) where id = $1 and tenant_id = $2 and user_id = $3 returning ${NOTIF_COLS}`, [id, ctx.tenantId, ctx.userId]);
       if (!r.rows[0]) throw new HttpError(404, NOT_FOUND);
-      return r.rows[0];
+      return notificationDto(r.rows[0]);
     });
     return c.json(row);
   });

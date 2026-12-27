@@ -17,6 +17,7 @@ import {
 } from '../draflow.ts';
 
 type Row = Record<string, any> & { id: string; version: number; tenant_id: string };
+type Dto = Record<string, any>;
 export const QUOTE_STATUSES = ['draft', 'pending_approval', 'approved', 'rejected', 'confirmed', 'cancelled'] as const;
 export const APPROVAL_STATUSES = ['pending_dispatch', 'pending', 'approved', 'rejected', 'superseded', 'failed'] as const;
 const OPEN_DEAL_STAGES = ['contact', 'discovery', 'proposal', 'negotiation'];
@@ -196,10 +197,46 @@ async function quoteForUpdate(q: Q, ctx: Ctx, id: string): Promise<Row> {
 }
 
 const QUOTE_LINE_COLUMNS = 'id, line_no, product_id, description, quantity, list_unit_price, unit_price, discount_bp, discount_amount, gross_amount, net_amount';
+const QUOTE_SELECT_COLS = `q.id, q.deal_id, q.quote_number, q.title, q.status, q.valid_until, q.notes,
+  q.subtotal, q.discount_total, q.total, q.requires_approval, q.content_revision, q.version,
+  q.confirmed_by, q.confirmed_at, q.created_by, q.created_at, q.updated_at, q.archived_at`;
+const APPROVAL_SELECT_COLS = `a.id, a.quote_id, a.content_revision, a.content_hash, a.policy_version, a.engine, a.run_id,
+  a.status, a.requested_by, a.requested_at, a.decided_by, a.decided_at, a.decision_note, a.updated_at`;
 
-async function readQuote(q: Q, ctx: Ctx, id: string): Promise<Row> {
+function quoteLineDto(row: Row): Dto {
+  return {
+    id: row.id, line_no: Number(row.line_no), product_id: row.product_id ?? null,
+    description: row.description, quantity: Number(row.quantity), list_unit_price: Number(row.list_unit_price),
+    unit_price: Number(row.unit_price), discount_bp: Number(row.discount_bp), discount_amount: Number(row.discount_amount),
+    gross_amount: Number(row.gross_amount), net_amount: Number(row.net_amount),
+  };
+}
+
+function quoteApprovalSummaryDto(row: Row): Dto {
+  return {
+    id: row.id, quote_id: row.quote_id, content_revision: Number(row.content_revision),
+    content_hash: row.content_hash, policy_version: row.policy_version, engine: row.engine, run_id: row.run_id ?? null,
+    status: row.status, requested_by: row.requested_by, requested_by_name: row.requested_by_name ?? null,
+    requested_at: row.requested_at, decided_by: row.decided_by ?? null, decided_by_name: row.decided_by_name ?? null,
+    decided_at: row.decided_at ?? null, decision_note: row.decision_note ?? '', updated_at: row.updated_at,
+  };
+}
+
+function quoteBaseDto(row: Row): Dto {
+  return {
+    id: row.id, deal_id: row.deal_id, quote_number: row.quote_number, title: row.title, status: row.status,
+    valid_until: row.valid_until ?? null, notes: row.notes ?? '',
+    subtotal: Number(row.subtotal), discount_total: Number(row.discount_total), total: Number(row.total),
+    requires_approval: Boolean(row.requires_approval), content_revision: Number(row.content_revision),
+    version: Number(row.version), confirmed_by: row.confirmed_by ?? null, confirmed_at: row.confirmed_at ?? null,
+    created_by: row.created_by, created_at: row.created_at, updated_at: row.updated_at, archived_at: row.archived_at ?? null,
+    deal_name: row.deal_name, deal_owner_id: row.deal_owner_id, owner_name: row.owner_name, creator_name: row.creator_name,
+  };
+}
+
+async function readQuote(q: Q, ctx: Ctx, id: string): Promise<Dto> {
   const row = (await q(
-    `select q.*, d.name as deal_name, d.owner_id as deal_owner_id, d.stage as deal_stage,
+    `select ${QUOTE_SELECT_COLS}, d.name as deal_name, d.owner_id as deal_owner_id, d.stage as deal_stage,
        ou.name as owner_name, cu.name as creator_name
        from rock.quote q join rock.deal d on d.id = q.deal_id and d.tenant_id = q.tenant_id
        join rock.app_user ou on ou.id = d.owner_id join rock.app_user cu on cu.id = q.created_by
@@ -208,17 +245,23 @@ async function readQuote(q: Q, ctx: Ctx, id: string): Promise<Row> {
     [ctx.tenantId, ctx.userId, id],
   )).rows[0];
   if (!row) throw new HttpError(404, '見積が見つかりません。');
-  const lines = (await q(`select ${QUOTE_LINE_COLUMNS} from rock.quote_line where quote_id = $1 and tenant_id = $2 order by line_no`, [id, ctx.tenantId])).rows;
+  const lines = (await q(`select ${QUOTE_LINE_COLUMNS} from rock.quote_line where quote_id = $1 and tenant_id = $2 order by line_no`, [id, ctx.tenantId])).rows.map(quoteLineDto);
   const approvals = (await q(
-    `select a.*, ru.name as requested_by_name, du.name as decided_by_name
+    `select ${APPROVAL_SELECT_COLS}, ru.name as requested_by_name, du.name as decided_by_name
        from rock.quote_approval a join rock.app_user ru on ru.id = a.requested_by
        left join rock.app_user du on du.id = a.decided_by
       where a.quote_id = $1 and a.tenant_id = $2 order by a.requested_at desc, a.id desc`,
     [id, ctx.tenantId],
-  )).rows;
+  )).rows.map(quoteApprovalSummaryDto);
   return {
-    ...row, lines, approvals, approval_history: approvals, latest_approval: approvals[0] ?? null,
-    linesCount: lines.length, lines_count: lines.length,
+    ...quoteBaseDto(row),
+    deal_stage: row.deal_stage,
+    lines,
+    approvals,
+    approval_history: approvals,
+    latest_approval: approvals[0] ?? null,
+    linesCount: lines.length,
+    lines_count: lines.length,
   };
 }
 
@@ -226,9 +269,9 @@ async function readQuote(q: Q, ctx: Ctx, id: string): Promise<Row> {
 
 const PRODUCT_COLUMNS = 'id, code, name, category, unit, unit_price, description, active, version, created_at, updated_at';
 
-function productDto(row: Row): Row {
+function productDto(row: Row): Dto {
   return {
-    id: row.id, tenant_id: row.tenant_id, code: row.code, name: row.name, category: row.category, unit: row.unit,
+    id: row.id, code: row.code, name: row.name, category: row.category, unit: row.unit,
     unit_price: Number(row.unit_price), description: row.description, active: Boolean(row.active),
     version: Number(row.version), created_at: row.created_at, updated_at: row.updated_at,
   };
@@ -236,7 +279,7 @@ function productDto(row: Row): Row {
 
 const PRODUCT_LIMITS = { code: 40, name: 120, category: 40, unit: 20, description: 1000 } as const;
 
-async function listProducts(db: Db, ctx: Ctx, query: Record<string, string | undefined>): Promise<Row[]> {
+async function listProducts(db: Db, ctx: Ctx, query: Record<string, string | undefined>): Promise<Dto[]> {
   return db.read(async (q) => {
     const where = ['tenant_id = $1']; const params: unknown[] = [ctx.tenantId];
     const activeParam = query.active; const includeInactive = query.includeInactive === 'true' || query.includeInactive === '1';
@@ -260,7 +303,7 @@ async function listProducts(db: Db, ctx: Ctx, query: Record<string, string | und
   });
 }
 
-async function getProduct(db: Db, ctx: Ctx, id: string): Promise<Row> {
+async function getProduct(db: Db, ctx: Ctx, id: string): Promise<Dto> {
   return db.read(async (q) => {
     const row = (await q(`select ${PRODUCT_COLUMNS} from rock.product where id = $1 and tenant_id = $2`, [id, ctx.tenantId])).rows[0];
     if (!row) throw new HttpError(404, '商品が見つかりません。');
@@ -268,7 +311,7 @@ async function getProduct(db: Db, ctx: Ctx, id: string): Promise<Row> {
   });
 }
 
-export async function createProduct(db: Db, ctx: Ctx, body: unknown): Promise<Row> {
+export async function createProduct(db: Db, ctx: Ctx, body: unknown): Promise<Dto> {
   return writeWithDeniedAudit(db, ctx, { action: 'product.create', objectType: 'product' }, async (q) => {
     const b = only(body, ['code', 'name', 'category', 'unit', 'unitPrice', 'description', 'active']);
     assertAllowed(ctx, 'Product', 'create');
@@ -292,7 +335,7 @@ export async function createProduct(db: Db, ctx: Ctx, body: unknown): Promise<Ro
   });
 }
 
-export async function updateProduct(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Row> {
+export async function updateProduct(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Dto> {
   return writeWithDeniedAudit(db, ctx, { action: 'product.update', objectType: 'product', objectId: id }, async (q) => {
     const b = only(body, ['version', 'code', 'name', 'category', 'unit', 'unitPrice', 'description', 'active']);
     const cur = (await q(`select * from rock.product where id = $1 and tenant_id = $2 for update`, [id, ctx.tenantId])).rows[0];
@@ -330,7 +373,7 @@ export async function updateProduct(db: Db, ctx: Ctx, id: string, body: unknown)
   });
 }
 
-export async function archiveProduct(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Row> {
+export async function archiveProduct(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Dto> {
   return writeWithDeniedAudit(db, ctx, { action: 'product.archive', objectType: 'product', objectId: id }, async (q) => {
     const b = only(body, ['version']);
     const cur = (await q('select * from rock.product where id = $1 and tenant_id = $2 for update', [id, ctx.tenantId])).rows[0];
@@ -346,7 +389,7 @@ export async function archiveProduct(db: Db, ctx: Ctx, id: string, body: unknown
 
 // ---- quotes ----
 
-export async function listQuotes(db: Db, ctx: Ctx, query: Record<string, string | undefined>): Promise<Row[]> {
+export async function listQuotes(db: Db, ctx: Ctx, query: Record<string, string | undefined>): Promise<Dto[]> {
   const dealIdFilter = query.dealId;
   if (dealIdFilter !== undefined && dealIdFilter !== '' && !isUuid(dealIdFilter)) throw bad('商談の指定が正しくありません。');
   const archived = query.archived === '1' || query.archived === 'true';
@@ -355,9 +398,9 @@ export async function listQuotes(db: Db, ctx: Ctx, query: Record<string, string 
     let dealClause = '';
     if (dealIdFilter) { params.push(dealIdFilter); dealClause = 'and q.deal_id = $3'; }
     const rows = (await q(
-      `select q.*, d.name as deal_name, d.owner_id as deal_owner_id, ou.name as owner_name, cu.name as creator_name,
+      `select ${QUOTE_SELECT_COLS}, d.name as deal_name, d.owner_id as deal_owner_id, ou.name as owner_name, cu.name as creator_name,
          (select count(*)::int from rock.quote_line l where l.quote_id = q.id and l.tenant_id = q.tenant_id) as "linesCount",
-         la.latest_approval${archived ? ', d.archived_at as parent_deal_archived_at' : ''}
+         la.latest_approval${archived ? ', q.archived_at, d.archived_at as parent_deal_archived_at' : ''}
          from rock.quote q
          join rock.deal d on d.id = q.deal_id and d.tenant_id = q.tenant_id
          join rock.app_user ou on ou.id = d.owner_id join rock.app_user cu on cu.id = q.created_by
@@ -374,15 +417,21 @@ export async function listQuotes(db: Db, ctx: Ctx, query: Record<string, string 
          where q.tenant_id = $1 and q.archived_at is ${archived ? 'not null' : 'null'}${archived ? '' : ' and d.archived_at is null'}
            and d.owner_id in (select user_id from rock.visible_users($1, $2)) ${dealClause}
          order by ${archived ? 'q.archived_at desc, ' : ''}q.updated_at desc, q.created_at desc, q.id`, params)).rows;
-    return rows.map((r) => ({ ...r, lines_count: Number(r.linesCount), latest_approval: r.latest_approval ?? null }));
+    return rows.map((r) => ({
+      ...quoteBaseDto(r),
+      linesCount: Number(r.linesCount),
+      lines_count: Number(r.linesCount),
+      latest_approval: r.latest_approval ? quoteApprovalSummaryDto(r.latest_approval) : null,
+      ...(archived ? { archived_at: r.archived_at, parent_deal_archived_at: r.parent_deal_archived_at ?? null } : {}),
+    }));
   });
 }
 
-export async function getQuote(db: Db, ctx: Ctx, id: string): Promise<Row> {
+export async function getQuote(db: Db, ctx: Ctx, id: string): Promise<Dto> {
   return db.read((q) => readQuote(q, ctx, id));
 }
 
-export async function createQuote(db: Db, ctx: Ctx, body: unknown): Promise<Row> {
+export async function createQuote(db: Db, ctx: Ctx, body: unknown): Promise<Dto> {
   return writeWithDeniedAudit(db, ctx, { action: 'quote.create', objectType: 'quote' }, async (q) => {
     const b = only(body, ['dealId', 'title', 'validUntil', 'notes', 'lines']);
     assertAllowed(ctx, 'Quote', 'create');
@@ -418,7 +467,7 @@ export async function createQuote(db: Db, ctx: Ctx, body: unknown): Promise<Row>
   });
 }
 
-export async function updateQuote(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Row> {
+export async function updateQuote(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Dto> {
   return writeWithDeniedAudit(db, ctx, { action: 'quote.update', objectType: 'quote', objectId: id }, async (q) => {
     const b = only(body, ['version', 'title', 'validUntil', 'notes', 'lines']);
     const cur = await quoteForUpdate(q, ctx, id);
@@ -484,7 +533,7 @@ async function waitForApprovalStatus(db: Db, approvalId: string, statuses: strin
   }
 }
 
-export async function submitQuote(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Row> {
+export async function submitQuote(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Dto> {
   const b = only(body, ['version']);
   const engine: ApprovalEngine = approvalEngine();
   const result = await writeWithDeniedAudit(db, ctx, { action: 'quote.submit', objectType: 'quote', objectId: id }, async (q) => {
@@ -524,7 +573,7 @@ export async function submitQuote(db: Db, ctx: Ctx, id: string, body: unknown): 
   return result.detail;
 }
 
-export async function withdrawQuote(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Row> {
+export async function withdrawQuote(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Dto> {
   const b = only(body, ['version']);
   const result = await writeWithDeniedAudit(db, ctx, { action: 'quote.approval_withdrawn', objectType: 'quote', objectId: id }, async (q) => {
     const cur = await quoteForUpdate(q, ctx, id);
@@ -547,7 +596,7 @@ export async function withdrawQuote(db: Db, ctx: Ctx, id: string, body: unknown)
   return result.detail;
 }
 
-export async function cancelQuote(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Row> {
+export async function cancelQuote(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Dto> {
   const b = only(body, ['version']);
   const result = await writeWithDeniedAudit(db, ctx, { action: 'quote.cancel', objectType: 'quote', objectId: id }, async (q) => {
     const cur = await quoteForUpdate(q, ctx, id);
@@ -613,7 +662,7 @@ export async function restoreQuote(db: Db, ctx: Ctx, id: string, body: unknown) 
   });
 }
 
-export async function confirmQuote(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Row> {
+export async function confirmQuote(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Dto> {
   const b = only(body, ['version']);
   return writeWithDeniedAudit(db, ctx, { action: 'quote.confirm', objectType: 'quote', objectId: id }, async (q) => {
     const cur = await quoteForUpdate(q, ctx, id);
@@ -626,7 +675,7 @@ export async function confirmQuote(db: Db, ctx: Ctx, id: string, body: unknown):
     if (cur.status === 'draft') {
       if (summary.requires_approval) throw new HttpError(422, 'この見積には値引き承認が必要です。先に承認を申請してください。');
     } else if (cur.status === 'approved') {
-      const latest = (await q('select * from rock.quote_approval where quote_id = $1 and tenant_id = $2 order by requested_at desc, id desc limit 1', [id, ctx.tenantId])).rows[0] as ApprovalRow | undefined;
+      const latest = (await q(`select ${APPROVAL_SELECT_COLS} from rock.quote_approval a where a.quote_id = $1 and a.tenant_id = $2 order by a.requested_at desc, a.id desc limit 1`, [id, ctx.tenantId])).rows[0] as ApprovalRow | undefined;
       if (!latest || latest.status !== 'approved' || Number(latest.content_revision) !== Number(cur.content_revision)
         || latest.content_hash !== summary.content_hash || latest.policy_version !== summary.policy_version
         || latest.engine !== approvalEngine()) {
@@ -666,17 +715,26 @@ export async function confirmQuote(db: Db, ctx: Ctx, id: string, body: unknown):
 
 // ---- approvals ----
 
-function approvalDto(row: Row): Row {
+function approvalDto(row: Row): Dto {
   const subtotal = Number(row.subtotal ?? 0); const discount = Number(row.discount_total ?? 0);
   return {
-    ...row,
+    id: row.id, quote_id: row.quote_id, content_revision: Number(row.content_revision),
+    content_hash: row.content_hash, policy_version: row.policy_version, engine: row.engine, run_id: row.run_id ?? null,
+    status: row.status, requested_by: row.requested_by, requester_name: row.requester_name ?? null,
+    requested_at: row.requested_at, decided_by: row.decided_by ?? null, decider_name: row.decider_name ?? null,
+    decided_at: row.decided_at ?? null, decision_note: row.decision_note ?? '', updated_at: row.updated_at,
+    quote_number: row.quote_number, quote_title: row.quote_title, quote_status: row.quote_status,
     subtotal, discount_total: discount, total: Number(row.total ?? 0),
+    requires_approval: Boolean(row.requires_approval), valid_until: row.valid_until ?? null,
+    deal_id: row.deal_id, quote_content_revision: Number(row.quote_content_revision), quote_version: Number(row.quote_version),
+    deal_name: row.deal_name, deal_owner_id: row.deal_owner_id, deal_stage: row.deal_stage, deal_owner_name: row.deal_owner_name,
+    line_count: Number(row.line_count ?? 0),
     effective_discount_bp: subtotal > 0 ? Math.round((discount * 10000) / subtotal) : 0,
     threshold_bp: discountThresholdBp(),
   };
 }
 
-const APPROVAL_JOIN_SELECT = `a.*, ru.name as requester_name, du.name as decider_name,
+const APPROVAL_JOIN_SELECT = `${APPROVAL_SELECT_COLS}, ru.name as requester_name, du.name as decider_name,
   q.quote_number, q.title as quote_title, q.status as quote_status, q.subtotal, q.discount_total, q.total,
   q.requires_approval, q.valid_until, q.deal_id, q.content_revision as quote_content_revision, q.version as quote_version,
   d.name as deal_name, d.owner_id as deal_owner_id, d.stage as deal_stage, ou.name as deal_owner_name,
@@ -688,14 +746,14 @@ const APPROVAL_JOIN_FROM = `from rock.quote_approval a
   left join rock.app_user du on du.id = a.decided_by
   join rock.app_user ou on ou.id = d.owner_id`;
 
-async function readApprovalDetail(q: Q, id: string): Promise<Row | undefined> {
-  const row = (await q(`select ${APPROVAL_JOIN_SELECT} ${APPROVAL_JOIN_FROM} where a.id = $1`, [id])).rows[0];
+async function readApprovalDetail(q: Q, tenantId: string, id: string): Promise<Dto | undefined> {
+  const row = (await q(`select ${APPROVAL_JOIN_SELECT} ${APPROVAL_JOIN_FROM} where a.id = $1 and a.tenant_id = $2`, [id, tenantId])).rows[0];
   if (!row) return undefined;
-  const lines = (await q(`select ${QUOTE_LINE_COLUMNS} from rock.quote_line where quote_id = $1 and tenant_id = $2 order by line_no`, [row.quote_id, row.tenant_id])).rows;
+  const lines = (await q(`select ${QUOTE_LINE_COLUMNS} from rock.quote_line where quote_id = $1 and tenant_id = $2 order by line_no`, [row.quote_id, tenantId])).rows.map(quoteLineDto);
   return { ...approvalDto(row), lines };
 }
 
-export async function listApprovals(db: Db, ctx: Ctx, query: Record<string, string | undefined>): Promise<Row[]> {
+export async function listApprovals(db: Db, ctx: Ctx, query: Record<string, string | undefined>): Promise<Dto[]> {
   if (!isManagerOrAdmin(ctx)) throw new HttpError(403, '承認一覧は上長以上の権限が必要です。');
   assertAllowed(ctx, 'Quote', 'approve');
   const statusParam = (query.status ?? '').trim();
@@ -720,7 +778,7 @@ export async function listApprovals(db: Db, ctx: Ctx, query: Record<string, stri
   });
 }
 
-export async function getApproval(db: Db, ctx: Ctx, id: string): Promise<Row> {
+export async function getApproval(db: Db, ctx: Ctx, id: string): Promise<Dto> {
   return db.read(async (q) => {
     const row = (await q(
       `select ${APPROVAL_JOIN_SELECT} ${APPROVAL_JOIN_FROM}
@@ -730,14 +788,14 @@ export async function getApproval(db: Db, ctx: Ctx, id: string): Promise<Row> {
     )).rows[0];
     if (!row) throw new HttpError(404, '承認申請が見つかりません。');
     if (!isManagerOrAdmin(ctx) && row.requested_by !== ctx.userId) throw new HttpError(403, 'この承認申請を閲覧する権限がありません。');
-    const lines = (await q(`select ${QUOTE_LINE_COLUMNS} from rock.quote_line where quote_id = $1 and tenant_id = $2 order by line_no`, [row.quote_id, ctx.tenantId])).rows;
+    const lines = (await q(`select ${QUOTE_LINE_COLUMNS} from rock.quote_line where quote_id = $1 and tenant_id = $2 order by line_no`, [row.quote_id, ctx.tenantId])).rows.map(quoteLineDto);
     return { ...approvalDto(row), lines };
   });
 }
 
 const APPROVAL_DECISION_ACTIONS = new Set(['SELF_APPROVAL', 'NOT_APPROVER', 'DEAL_NOT_VISIBLE', 'APPROVAL_NOT_OPEN', 'STALE_CONTENT']);
 
-export async function decideApproval(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Row> {
+export async function decideApproval(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Dto> {
   const b = only(body, ['decision', 'note']);
   const decision = oneOf(b.decision, ['approved', 'rejected'] as const, '承認結果');
   const note = text(b.note ?? '', 'コメント', 2000, false);
@@ -773,7 +831,7 @@ export async function decideApproval(db: Db, ctx: Ctx, id: string, body: unknown
       await q('update rock.quote set status = $2, version = version + 1, updated_at = now() where id = $1', [quote.id, decision]);
       await recordAudit(q, ctx, { action, objectType: 'quote', objectId: quote.id, detail: { approvalId: approval.id } });
       await emitEvent(q, ctx, { type: 'quote.approval_decided', aggregateType: 'quote', aggregateId: quote.id, payload: { approvalId: approval.id, decision } });
-      const detail = await readApprovalDetail(q, approval.id);
+      const detail = await readApprovalDetail(q, ctx.tenantId, approval.id);
       return { approval: updated, detail };
     });
     let delivery: unknown = null;
@@ -787,13 +845,13 @@ export async function decideApproval(db: Db, ctx: Ctx, id: string, body: unknown
   }
 }
 
-export async function retryApproval(db: Db, ctx: Ctx, id: string): Promise<Row> {
+export async function retryApproval(db: Db, ctx: Ctx, id: string): Promise<Dto> {
   try {
     const target = await writeWithDeniedAudit(db, ctx, { action: 'quote.approval_retry', objectType: 'quote', objectId: id }, async (q) => {
       const quote = await quoteForUpdate(q, ctx, id);
       if (!isManagerOrAdmin(ctx)) throw new HttpError(403, '承認の再試行は上長以上の権限が必要です。', 'NOT_APPROVER');
       assertAllowed(ctx, 'Quote', 'approve', quote);
-      const latest = (await q('select * from rock.quote_approval where quote_id = $1 and tenant_id = $2 order by requested_at desc, id desc limit 1', [id, ctx.tenantId])).rows[0] as ApprovalRow | undefined;
+      const latest = (await q(`select ${APPROVAL_SELECT_COLS} from rock.quote_approval a where a.quote_id = $1 and a.tenant_id = $2 order by a.requested_at desc, a.id desc limit 1`, [id, ctx.tenantId])).rows[0] as ApprovalRow | undefined;
       if (!latest) throw new HttpError(409, '再試行する承認申請がありません。');
       if (latest.engine !== 'draflow') throw new HttpError(409, 'この承認申請はDraflowを使用していません。');
       if (latest.status === 'pending_dispatch' || latest.status === 'approved' || latest.status === 'rejected' || latest.status === 'pending') {

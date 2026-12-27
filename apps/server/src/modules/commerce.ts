@@ -1241,7 +1241,6 @@ export function mountCommerce(app: Hono<AppEnv>, db: Db): void {
     }
     assertAllowed(ctx, 'Quote', 'export');
     const quote = await getQuote(db, ctx, id);
-    await db.write((q) => recordAudit(q, ctx, { action: 'quote.pdf_export', objectType: 'quote', objectId: id, detail: { lineCount: (quote.lines ?? []).length } }));
     const pdfBytes = await generateQuotePdf({
       quote_number: String(quote.quote_number),
       title: String(quote.title ?? ''),
@@ -1260,6 +1259,7 @@ export function mountCommerce(app: Hono<AppEnv>, db: Db): void {
       lines: quote.lines ?? [],
       confirmed_at: quote.confirmed_at ? String(quote.confirmed_at) : null,
     });
+    await db.write((q) => recordAudit(q, ctx, { action: 'quote.pdf_export', objectType: 'quote', objectId: id, detail: { lineCount: (quote.lines ?? []).length } }));
     const safeName = String(quote.quote_number).replace(/[^A-Za-z0-9._-]/g, '_') || 'quote';
     return new Response(Buffer.from(pdfBytes), {
       status: 200,

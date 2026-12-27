@@ -119,13 +119,15 @@ export async function generateQuotePdf(input: QuotePdfInput): Promise<Uint8Array
   const fontOpt: Font | undefined = cjk ? { [cjk.name]: { data: cjk.data, fallback: true } } : undefined;
   const styleFont = fontName ? { fontName } : {};
 
-  // Build wrapped text rows for EVERY line item so nothing is ever silently truncated.
+  // Build wrapped text rows with conservative character limits so even wide glyphs ('W' / CJK) never
+  // force secondary wrapping inside @pdfme that could overflow the page box.
+  const wrapWidth = hasCjk ? 36 : 48;
   const detailRows: string[] = [];
   for (const l of input.lines) {
     const rate = `${Math.round(l.tax_rate_bp / 100)}%`;
     const disc = l.discount_bp > 0 ? `-${(l.discount_bp / 100).toFixed(l.discount_bp % 100 === 0 ? 0 : 2)}%` : '0%';
     const fullDesc = safeText(l.description, hasCjk);
-    const wrappedDesc = wrapText(fullDesc, hasCjk ? 40 : 60);
+    const wrappedDesc = wrapText(fullDesc, wrapWidth);
     detailRows.push(`${String(l.line_no).padStart(3, '0')}  ${wrappedDesc[0]}`);
     for (let i = 1; i < wrappedDesc.length; i += 1) {
       detailRows.push(`     ${wrappedDesc[i]}`);
@@ -147,23 +149,24 @@ export async function generateQuotePdf(input: QuotePdfInput): Promise<Uint8Array
   ];
 
   const noteRows = input.notes
-    ? [hasCjk ? '備考:' : 'Notes:', ...wrapText(safeText(input.notes, hasCjk), hasCjk ? 52 : 84)]
+    ? [hasCjk ? '備考:' : 'Notes:', ...wrapText(safeText(input.notes, hasCjk), wrapWidth)]
     : [];
 
   const heading = hasCjk ? '御見積書' : 'QUOTE';
-  const metaText = [
-    `${hasCjk ? '見積番号' : 'Quote No'}: ${safeText(input.quote_number, hasCjk)}`,
-    `${hasCjk ? '件名' : 'Title'}: ${safeText(input.title || '-', hasCjk)}`,
-    `${hasCjk ? '商談' : 'Deal'}: ${safeText(input.deal_name, hasCjk)}`,
-    `${hasCjk ? '担当' : 'Owner'}: ${safeText(input.owner_name, hasCjk)}`,
+  // Put metadata INSIDE the paginated body flow so even 200-char titles never overlap line items.
+  const metaRows = [
+    ...wrapText(`${hasCjk ? '見積番号' : 'Quote No'}: ${safeText(input.quote_number, hasCjk)}`, wrapWidth),
+    ...wrapText(`${hasCjk ? '件名' : 'Title'}: ${safeText(input.title || '-', hasCjk)}`, wrapWidth),
+    ...wrapText(`${hasCjk ? '商談' : 'Deal'}: ${safeText(input.deal_name, hasCjk)}`, wrapWidth),
+    ...wrapText(`${hasCjk ? '担当' : 'Owner'}: ${safeText(input.owner_name, hasCjk)}`, wrapWidth),
     `${hasCjk ? '状態' : 'Status'}: ${safeText(input.status, hasCjk)}`,
     `${hasCjk ? '有効期限' : 'Valid Until'}: ${safeText(input.valid_until ?? '-', hasCjk)}`,
-  ].join('\n');
+  ];
 
-  // Assemble sequential body blocks and paginate cleanly across A4 pages.
-  const firstPageCap = 36;
-  const contPageCap = 52;
+  const linesPerPage = 42;
   const allBodyLines: string[] = [
+    ...metaRows,
+    '',
     hasCjk ? '【明細】' : '[Line Items]',
     ...detailRows,
     '',
@@ -173,31 +176,20 @@ export async function generateQuotePdf(input: QuotePdfInput): Promise<Uint8Array
   ];
 
   const pages: string[][] = [];
-  let cursor = 0;
-  let pageIndex = 0;
-  while (cursor < allBodyLines.length || pages.length === 0) {
-    const cap = pageIndex === 0 ? firstPageCap : contPageCap;
-    pages.push(allBodyLines.slice(cursor, cursor + cap));
-    cursor += cap;
-    pageIndex += 1;
+  for (let cursor = 0; cursor < allBodyLines.length || pages.length === 0; cursor += linesPerPage) {
+    pages.push(allBodyLines.slice(cursor, cursor + linesPerPage));
   }
 
-  // Use a uniform A4 page schema with one input object per page so @pdfme emits exactly pages.length PDF pages.
+  // Uniform A4 page schema (header + divider + generous body box) with one input entry per page.
   const pageSchema: Schema[] = [
     { name: 'header', type: 'text', position: { x: 15, y: 14 }, width: 180, height: 9, fontSize: 12, ...styleFont },
     { name: 'divider1', type: 'line', position: { x: 15, y: 24 }, width: 180, height: 0.4, color: '#333333' },
-    { name: 'meta', type: 'text', position: { x: 15, y: 28 }, width: 180, height: 24, fontSize: 8.5, lineHeight: 1.35, ...styleFont },
-    { name: 'divider2', type: 'line', position: { x: 15, y: 54 }, width: 180, height: 0.25, color: '#888888' },
-    { name: 'body', type: 'text', position: { x: 15, y: 58 }, width: 180, height: 222, fontSize: 8.5, lineHeight: 1.4, ...styleFont },
+    { name: 'body', type: 'text', position: { x: 15, y: 29 }, width: 180, height: 250, fontSize: 8.5, lineHeight: 1.4, ...styleFont },
   ];
 
   const pageInputs = pages.map((lines, idx) => ({
-    header: idx === 0
-      ? `${heading}  ${safeText(input.quote_number, hasCjk)}  (1/${pages.length})`
-      : `${heading}  ${safeText(input.quote_number, hasCjk)}  (${idx + 1}/${pages.length})`,
+    header: `${heading}  ${safeText(input.quote_number, hasCjk)}  (${idx + 1}/${pages.length})`,
     divider1: '',
-    meta: idx === 0 ? metaText : `${hasCjk ? '商談' : 'Deal'}: ${safeText(input.deal_name, hasCjk)}  |  ${hasCjk ? '担当' : 'Owner'}: ${safeText(input.owner_name, hasCjk)}`,
-    divider2: '',
     body: lines.join('\n'),
   }));
 

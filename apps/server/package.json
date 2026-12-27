@@ -33,6 +33,7 @@
     "@scalar/hono-api-reference": "^0.12.34",
     "@sinclair/typebox": "0.34.52",
     "@slack/web-api": "^8.10.0",
+    "ai": "7.1.10",
     "cel-js": "^0.8.2",
     "decimal.js": "^10.6.0",
     "exceljs": "^4.4.0",

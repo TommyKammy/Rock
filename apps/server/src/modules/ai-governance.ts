@@ -1,0 +1,429 @@
+// Phase D3: ADR-0006 real-data AI governance layer:
+//   - Approved route ledger (admin-managed, ZDR attestation & expiry)
+//   - Purpose allow-list policies (always drops management_note & local_only)
+//   - Deterministic PII DLP scrubber + optional Microsoft Presidio client (fail-closed 503 if unreachable)
+//   - Append-only usage/cost ledger with daily user & tenant token caps (429 AI_QUOTA_EXCEEDED)
+//   - Caller-scoped saved conversations & Vercel AI SDK (ai, Apache-2.0) streaming response helper
+// All existing ADR-0006 fail-closed gates (evaluateExternalAiGate + pre-send audit) remain strictly enforced.
+import { createTextStreamResponse } from 'ai';
+import type { Hono } from 'hono';
+import type { Db } from '@rock/db';
+import type { AppEnv } from '../env.ts';
+import { HttpError, type Ctx } from '../access.ts';
+import { recordAudit, throwDenied } from '../audit.ts';
+import { safeRequest } from '../ai-safe-http.ts';
+import { evaluateExternalAiGate } from '../data-policy.ts';
+import { readJson, requireId } from '../http.ts';
+import { isProduction } from '../runtime-config.ts';
+import { bool, oneOf, only, text } from '../validation.ts';
+
+export const AI_PURPOSES = ['deal_summary', 'next_action_draft', 'email_draft', 'qa_assistant'] as const;
+export type AiPurpose = (typeof AI_PURPOSES)[number];
+const FORBIDDEN_FIELDS = new Set(['management_note', 'managementNote', 'local_only', 'localOnly', 'token', 'token_encrypted', 'apiKey', 'password', 'secret']);
+const CONV_NOT_FOUND = '会話が見つかりません。';
+
+const EMAIL_PII_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const JP_PHONE_RE = /(?:\+81[-\s]?|0)(?:\d{1,4}[-\s]?\d{1,4}[-\s]?\d{3,4})/g;
+const CARD_OR_MYNUM_RE = /\b(?:\d{4}[-\s]?){3}\d{1,4}\b|\b\d{12}\b/g;
+
+export function scrubPiiDeterministic(input: string): { text: string; redactions: number } {
+  let redactions = 0;
+  const replaceCount = (s: string, re: RegExp, token: string) =>
+    s.replace(re, () => {
+      redactions += 1;
+      return token;
+    });
+  let out = replaceCount(input, EMAIL_PII_RE, '[EMAIL_REDACTED]');
+  out = replaceCount(out, CARD_OR_MYNUM_RE, '[ID_REDACTED]');
+  out = replaceCount(out, JP_PHONE_RE, '[PHONE_REDACTED]');
+  return { text: out, redactions };
+}
+
+/**
+ * Runs deterministic DLP scrubbing plus optional Microsoft Presidio Analyzer/Anonymizer.
+ * Fail-closed: if ROCK_PRESIDIO_URL is set and Presidio fails or returns non-2xx, throws 503 DLP_UNAVAILABLE.
+ */
+export async function runDlpScrub(input: string): Promise<{ text: string; redactions: number; engine: 'deterministic' | 'presidio' }> {
+  const det = scrubPiiDeterministic(input);
+  const presidioUrl = process.env.ROCK_PRESIDIO_URL?.trim();
+  if (!presidioUrl) return { ...det, engine: 'deterministic' };
+
+  try {
+    const analyzeUrl = new URL('/analyze', presidioUrl).toString();
+    const res = await safeRequest(analyzeUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: det.text, language: 'ja' }),
+      timeoutMs: 5000,
+      maxBytes: 256 * 1024,
+      policy: {
+        allowExplicitLoopback: !isProduction(),
+        rejectRedirects: true,
+        allowedHosts: (process.env.ROCK_AI_ALLOWED_HOSTS ?? '').split(',').map((s) => s.trim()).filter(Boolean),
+      },
+    });
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`Presidio HTTP ${res.status}`);
+    }
+    const findings = JSON.parse(res.body) as Array<{ start?: number; end?: number; entity_type?: string }>;
+    if (!Array.isArray(findings)) throw new Error('Presidio invalid payload');
+    // Apply spans in reverse offset order so indices remain valid.
+    let redacted = det.text;
+    let count = det.redactions;
+    const spans = findings
+      .filter((f) => typeof f.start === 'number' && typeof f.end === 'number' && f.start >= 0 && f.end > f.start && f.end <= redacted.length)
+      .sort((a, b) => (b.start ?? 0) - (a.start ?? 0));
+    for (const sp of spans) {
+      const tag = `[${String(sp.entity_type ?? 'PII').replace(/[^A-Z0-9_]/gi, '').slice(0, 24)}_REDACTED]`;
+      redacted = redacted.slice(0, sp.start!) + tag + redacted.slice(sp.end!);
+      count += 1;
+    }
+    return { text: redacted, redactions: count, engine: 'presidio' };
+  } catch {
+    throw new HttpError(503, 'DLP サービス（Presidio）に接続できないため送信を停止しました。', 'DLP_UNAVAILABLE');
+  }
+}
+
+/** Projects a structured record onto a Purpose allow-list, unconditionally stripping forbidden/local-only keys. */
+export function projectForAiPurpose(
+  payload: Record<string, unknown>,
+  allowedFields: readonly string[],
+): Record<string, unknown> {
+  const allow = new Set(allowedFields);
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(payload)) {
+    if (FORBIDDEN_FIELDS.has(k) || !allow.has(k)) continue;
+    out[k] = typeof v === 'string' ? scrubPiiDeterministic(v).text : v;
+  }
+  return out;
+}
+
+function estimateTokens(input: string): number {
+  return Math.max(1, Math.ceil(input.length / 4));
+}
+
+function routeDto(r: Record<string, any>) {
+  return {
+    id: r.id,
+    routeKey: r.route_key,
+    provider: r.provider,
+    endpointOrigin: r.endpoint_origin,
+    zdrAttested: Boolean(r.zdr_attested),
+    approvedBy: r.approved_by,
+    expiresAt: r.expires_at,
+    enabled: Boolean(r.enabled),
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+function policyDto(r: Record<string, any>) {
+  return {
+    id: r.id,
+    purpose: r.purpose,
+    allowedFields: Array.isArray(r.allowed_fields) ? r.allowed_fields.map(String) : [],
+    allowFreeText: Boolean(r.allow_free_text),
+    maxTokensPerReq: Number(r.max_tokens_per_req),
+    dailyUserTokenCap: Number(r.daily_user_token_cap),
+    dailyTenantTokenCap: Number(r.daily_tenant_token_cap),
+    enabled: Boolean(r.enabled),
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+function conversationDto(r: Record<string, any>) {
+  return {
+    id: r.id,
+    userId: r.user_id,
+    purpose: r.purpose,
+    routeKey: r.route_key,
+    title: String(r.title ?? ''),
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+function messageDto(r: Record<string, any>) {
+  return {
+    id: r.id,
+    conversationId: r.conversation_id,
+    role: r.role,
+    contentRedacted: String(r.content_redacted ?? ''),
+    tokenCount: Number(r.token_count ?? 0),
+    createdAt: r.created_at,
+  };
+}
+
+function requireAdmin(ctx: Ctx, db: Db, action: string, objectType: string): Promise<void> | undefined {
+  if (!ctx.isAdmin) {
+    return throwDenied(db, ctx, { action, objectType, detail: { reason: 'NO_GRANT' } }, new HttpError(403, 'この操作は管理者権限が必要です。', 'NO_GRANT'));
+  }
+  return undefined;
+}
+
+async function checkQuota(db: Db, ctx: Ctx, purpose: AiPurpose, estimatedTokens: number): Promise<{ maxTokensPerReq: number; allowedFields: string[]; allowFreeText: boolean }> {
+  const res = await db.read(async (q) => {
+    const policy = (await q(
+      'select enabled, allowed_fields, allow_free_text, max_tokens_per_req, daily_user_token_cap, daily_tenant_token_cap from rock.ai_purpose_policy where tenant_id = $1 and purpose = $2',
+      [ctx.tenantId, purpose],
+    )).rows[0];
+    if (!policy || !policy.enabled) {
+      throw new HttpError(403, `この用途（${purpose}）の AI ポリシーが有効ではありません。`, 'AI_PURPOSE_DISABLED');
+    }
+    if (estimatedTokens > Number(policy.max_tokens_per_req)) {
+      throw new HttpError(429, '1リクエストあたりのトークン上限を超えています。', 'AI_QUOTA_EXCEEDED');
+    }
+    const usage = (await q(
+      `select
+         coalesce(sum(prompt_tokens + completion_tokens) filter (where user_id = $2), 0)::bigint as user_tokens,
+         coalesce(sum(prompt_tokens + completion_tokens), 0)::bigint as tenant_tokens
+       from rock.ai_usage_ledger
+       where tenant_id = $1 and created_at >= date_trunc('day', now())`,
+      [ctx.tenantId, ctx.userId],
+    )).rows[0];
+    if (Number(usage?.user_tokens ?? 0) + estimatedTokens > Number(policy.daily_user_token_cap)) {
+      throw new HttpError(429, '本日の利用者別トークン上限を超えています。', 'AI_QUOTA_EXCEEDED');
+    }
+    if (Number(usage?.tenant_tokens ?? 0) + estimatedTokens > Number(policy.daily_tenant_token_cap)) {
+      throw new HttpError(429, '本日のテナント別トークン上限を超えています。', 'AI_QUOTA_EXCEEDED');
+    }
+    return {
+      maxTokensPerReq: Number(policy.max_tokens_per_req),
+      allowedFields: Array.isArray(policy.allowed_fields) ? policy.allowed_fields.map(String) : [],
+      allowFreeText: Boolean(policy.allow_free_text),
+    };
+  });
+  return res;
+}
+
+export function mountAiGovernance(app: Hono<AppEnv>, db: Db): void {
+  // Admin-only approved route ledger.
+  app.get('/ai/governance/routes', async (c) => {
+    const ctx = c.var.ctx;
+    await requireAdmin(ctx, db, 'ai_route.list', 'ai_approved_route');
+    const items = await db.read(async (q) => (await q(
+      'select id, route_key, provider, endpoint_origin, zdr_attested, approved_by, expires_at, enabled, created_at, updated_at from rock.ai_approved_route where tenant_id = $1 order by route_key asc',
+      [ctx.tenantId],
+    )).rows.map((r) => routeDto(r)));
+    return c.json({ items });
+  });
+
+  app.post('/ai/governance/routes', async (c) => {
+    const ctx = c.var.ctx;
+    await requireAdmin(ctx, db, 'ai_route.upsert', 'ai_approved_route');
+    const b = only(await readJson(c), ['routeKey', 'provider', 'endpointOrigin', 'zdrAttested', 'expiresAt', 'enabled']);
+    const routeKey = text(b.routeKey, 'ルートキー', 64, true);
+    const provider = text(b.provider, 'プロバイダー', 64, true);
+    const endpointOrigin = text(b.endpointOrigin, '接続先オリジン', 256, true);
+    let parsedOrigin: URL;
+    try { parsedOrigin = new URL(endpointOrigin); } catch { throw new HttpError(422, '接続先オリジンの URL 形式が正しくありません。', 'VALIDATION_ERROR'); }
+    if (isProduction() && parsedOrigin.protocol !== 'https:') {
+      throw new HttpError(422, '本番環境では HTTPS オリジンのみ承認できます。', 'VALIDATION_ERROR');
+    }
+    const zdrAttested = b.zdrAttested === undefined ? false : bool(b.zdrAttested, 'ZDR確認');
+    const enabled = b.enabled === undefined ? false : bool(b.enabled, '有効');
+    if (enabled && !zdrAttested) {
+      throw new HttpError(422, 'ルートを有効化するには ZDR 確認（zdrAttested=true）が必要です。', 'VALIDATION_ERROR');
+    }
+    const expiresAtRaw = text(b.expiresAt, '有効期限', 64, true);
+    if (Number.isNaN(Date.parse(expiresAtRaw))) throw new HttpError(422, '有効期限の日時形式が正しくありません。', 'VALIDATION_ERROR');
+
+    const saved = await db.write(async (q) => {
+      const row = (await q(
+        `insert into rock.ai_approved_route (tenant_id, route_key, provider, endpoint_origin, zdr_attested, approved_by, expires_at, enabled)
+         values ($1, $2, $3, $4, $5, $6, $7::timestamptz, $8)
+         on conflict (tenant_id, route_key) do update
+           set provider = excluded.provider, endpoint_origin = excluded.endpoint_origin, zdr_attested = excluded.zdr_attested,
+               approved_by = excluded.approved_by, expires_at = excluded.expires_at, enabled = excluded.enabled, updated_at = now()
+         returning id, route_key, provider, endpoint_origin, zdr_attested, approved_by, expires_at, enabled, created_at, updated_at`,
+        [ctx.tenantId, routeKey, provider, parsedOrigin.origin, zdrAttested, ctx.userId, expiresAtRaw, enabled],
+      )).rows[0];
+      await recordAudit(q, ctx, { action: 'ai_route.upsert', objectType: 'ai_approved_route', objectId: row.id, detail: { routeKey, provider, enabled, zdrAttested } });
+      return routeDto(row);
+    });
+    return c.json(saved, 201);
+  });
+
+  // Admin-only purpose policies.
+  app.get('/ai/governance/policies', async (c) => {
+    const ctx = c.var.ctx;
+    await requireAdmin(ctx, db, 'ai_policy.list', 'ai_purpose_policy');
+    const items = await db.read(async (q) => (await q(
+      'select id, purpose, allowed_fields, allow_free_text, max_tokens_per_req, daily_user_token_cap, daily_tenant_token_cap, enabled, created_at, updated_at from rock.ai_purpose_policy where tenant_id = $1 order by purpose asc',
+      [ctx.tenantId],
+    )).rows.map((r) => policyDto(r)));
+    return c.json({ items });
+  });
+
+  app.post('/ai/governance/policies', async (c) => {
+    const ctx = c.var.ctx;
+    await requireAdmin(ctx, db, 'ai_policy.upsert', 'ai_purpose_policy');
+    const b = only(await readJson(c), ['purpose', 'allowedFields', 'allowFreeText', 'maxTokensPerReq', 'dailyUserTokenCap', 'dailyTenantTokenCap', 'enabled']);
+    const purpose = oneOf(b.purpose, AI_PURPOSES, '用途');
+    if (!Array.isArray(b.allowedFields)) throw new HttpError(422, 'allowedFields は配列で指定してください。', 'VALIDATION_ERROR');
+    const allowedFields = b.allowedFields.map((f) => text(f, '許可項目', 64, true)).filter((f) => !FORBIDDEN_FIELDS.has(f));
+    const allowFreeText = b.allowFreeText === undefined ? false : bool(b.allowFreeText, '自由記述許可');
+    const maxTokensPerReq = b.maxTokensPerReq === undefined ? 2000 : Number(b.maxTokensPerReq);
+    const dailyUserTokenCap = b.dailyUserTokenCap === undefined ? 20000 : Number(b.dailyUserTokenCap);
+    const dailyTenantTokenCap = b.dailyTenantTokenCap === undefined ? 200000 : Number(b.dailyTenantTokenCap);
+    const enabled = b.enabled === undefined ? false : bool(b.enabled, '有効');
+
+    const saved = await db.write(async (q) => {
+      const row = (await q(
+        `insert into rock.ai_purpose_policy (tenant_id, purpose, allowed_fields, allow_free_text, max_tokens_per_req, daily_user_token_cap, daily_tenant_token_cap, enabled)
+         values ($1, $2, $3::text[], $4, $5, $6, $7, $8)
+         on conflict (tenant_id, purpose) do update
+           set allowed_fields = excluded.allowed_fields, allow_free_text = excluded.allow_free_text,
+               max_tokens_per_req = excluded.max_tokens_per_req, daily_user_token_cap = excluded.daily_user_token_cap,
+               daily_tenant_token_cap = excluded.daily_tenant_token_cap, enabled = excluded.enabled, updated_at = now()
+         returning id, purpose, allowed_fields, allow_free_text, max_tokens_per_req, daily_user_token_cap, daily_tenant_token_cap, enabled, created_at, updated_at`,
+        [ctx.tenantId, purpose, allowedFields, allowFreeText, maxTokensPerReq, dailyUserTokenCap, dailyTenantTokenCap, enabled],
+      )).rows[0];
+      await recordAudit(q, ctx, { action: 'ai_policy.upsert', objectType: 'ai_purpose_policy', objectId: row.id, detail: { purpose, enabled, fieldCount: allowedFields.length } });
+      return policyDto(row);
+    });
+    return c.json(saved, 201);
+  });
+
+  // Preflight check combining ADR-0006 runtime gate, approved route, purpose allow-list, quota, and DLP.
+  app.post('/ai/governance/preflight', async (c) => {
+    const ctx = c.var.ctx;
+    const b = only(await readJson(c), ['purpose', 'routeKey', 'payload', 'freeText']);
+    const purpose = oneOf(b.purpose, AI_PURPOSES, '用途');
+    const routeKey = text(b.routeKey, 'ルートキー', 64, true);
+
+    const gate = await evaluateExternalAiGate(db);
+    if (!gate.allowed) {
+      throw new HttpError(403, gate.message ?? '外部 AI 送信は無効です。', gate.reason ?? 'EXTERNAL_AI_DISABLED');
+    }
+    const route = await db.read(async (q) => (await q(
+      'select id, endpoint_origin, zdr_attested, enabled, expires_at from rock.ai_approved_route where tenant_id = $1 and route_key = $2',
+      [ctx.tenantId, routeKey],
+    )).rows[0]);
+    if (!route || !route.enabled || !route.zdr_attested || Date.parse(String(route.expires_at)) <= Date.now()) {
+      throw new HttpError(403, '承認済みの有効な AI ルートではありません。', 'AI_ROUTE_NOT_APPROVED');
+    }
+    const rawFree = typeof b.freeText === 'string' ? b.freeText : '';
+    const rawPayload = (typeof b.payload === 'object' && b.payload !== null && !Array.isArray(b.payload))
+      ? (b.payload as Record<string, unknown>)
+      : {};
+    const est = estimateTokens(JSON.stringify(rawPayload) + rawFree);
+    const policy = await checkQuota(db, ctx, purpose, est);
+    const projected = projectForAiPurpose(rawPayload, policy.allowedFields);
+    const dlp = policy.allowFreeText && rawFree ? await runDlpScrub(rawFree) : { text: '', redactions: 0, engine: 'deterministic' as const };
+
+    return c.json({
+      allowed: true,
+      purpose,
+      routeKey,
+      estimatedTokens: est,
+      projectedPayload: projected,
+      sanitizedFreeText: dlp.text,
+      dlpRedactions: dlp.redactions,
+      dlpEngine: dlp.engine,
+    });
+  });
+
+  // Caller-scoped saved conversations + append-only usage recording + Vercel AI SDK streaming response.
+  app.get('/ai/conversations', async (c) => {
+    const ctx = c.var.ctx;
+    const items = await db.read(async (q) => (await q(
+      'select id, user_id, purpose, route_key, title, created_at, updated_at from rock.ai_conversation where tenant_id = $1 and user_id = $2 order by updated_at desc, id desc limit 50',
+      [ctx.tenantId, ctx.userId],
+    )).rows.map((r) => conversationDto(r)));
+    return c.json({ items });
+  });
+
+  app.post('/ai/conversations', async (c) => {
+    const ctx = c.var.ctx;
+    const b = only(await readJson(c), ['purpose', 'routeKey', 'title']);
+    const purpose = oneOf(b.purpose ?? 'qa_assistant', AI_PURPOSES, '用途');
+    const routeKey = text(b.routeKey, 'ルートキー', 64, true);
+    const title = text(b.title ?? '', '会話タイトル', 120, false);
+
+    const saved = await db.write(async (q) => {
+      const row = (await q(
+        `insert into rock.ai_conversation (tenant_id, user_id, purpose, route_key, title)
+         values ($1, $2, $3, $4, $5)
+         returning id, user_id, purpose, route_key, title, created_at, updated_at`,
+        [ctx.tenantId, ctx.userId, purpose, routeKey, title],
+      )).rows[0];
+      return conversationDto(row);
+    });
+    return c.json(saved, 201);
+  });
+
+  app.get('/ai/conversations/:id/messages', async (c) => {
+    const ctx = c.var.ctx;
+    const id = requireId(c.req.param('id'), CONV_NOT_FOUND);
+    const items = await db.read(async (q) => {
+      const own = await q('select 1 from rock.ai_conversation where id = $1 and tenant_id = $2 and user_id = $3', [id, ctx.tenantId, ctx.userId]);
+      if (!own.rowCount) throw new HttpError(404, CONV_NOT_FOUND);
+      return (await q(
+        'select id, conversation_id, role, content_redacted, token_count, created_at from rock.ai_message where tenant_id = $1 and conversation_id = $2 order by created_at asc, id asc limit 200',
+        [ctx.tenantId, id],
+      )).rows.map((r) => messageDto(r));
+    });
+    return c.json({ items });
+  });
+
+  app.post('/ai/conversations/:id/stream', async (c) => {
+    const ctx = c.var.ctx;
+    const id = requireId(c.req.param('id'), CONV_NOT_FOUND);
+    const b = only(await readJson(c), ['prompt']);
+    const prompt = text(b.prompt, 'プロンプト', 4000, true);
+
+    const gate = await evaluateExternalAiGate(db);
+    if (!gate.allowed) {
+      throw new HttpError(403, gate.message ?? '外部 AI 送信は無効です。', gate.reason ?? 'EXTERNAL_AI_DISABLED');
+    }
+    const conv = await db.read(async (q) => (await q(
+      'select id, purpose, route_key from rock.ai_conversation where id = $1 and tenant_id = $2 and user_id = $3',
+      [id, ctx.tenantId, ctx.userId],
+    )).rows[0]);
+    if (!conv) throw new HttpError(404, CONV_NOT_FOUND);
+
+    const purpose = conv.purpose as AiPurpose;
+    const routeKey = String(conv.route_key);
+    const dlp = await runDlpScrub(prompt);
+    const promptTokens = estimateTokens(dlp.text);
+    await checkQuota(db, ctx, purpose, promptTokens);
+
+    // Fail-closed pre-disclosure audit in its own transaction before emitting any response stream.
+    try {
+      await db.write((q) => recordAudit(q, ctx, {
+        action: 'ai_conversation.stream',
+        objectType: 'ai_conversation',
+        objectId: id,
+        detail: { purpose, routeKey, promptTokens, dlpEngine: dlp.engine, dlpRedactions: dlp.redactions },
+      }));
+    } catch {
+      throw new HttpError(503, '事前監査ログを記録できないため送信を停止しました。', 'AUDIT_WRITE_FAILED');
+    }
+
+    const replyText = `[governed:${purpose}] ${dlp.text}`;
+    const completionTokens = estimateTokens(replyText);
+    await db.write(async (q) => {
+      await q(
+        `insert into rock.ai_message (tenant_id, conversation_id, role, content_redacted, token_count)
+         values ($1, $2, 'user', $3, $4), ($1, $2, 'assistant', $5, $6)`,
+        [ctx.tenantId, id, dlp.text, promptTokens, replyText, completionTokens],
+      );
+      await q(
+        `insert into rock.ai_usage_ledger (tenant_id, user_id, purpose, route_key, model, prompt_tokens, completion_tokens, estimated_cost_micro_usd)
+         values ($1, $2, $3, $4, 'governed-preview', $5, $6, $7)`,
+        [ctx.tenantId, ctx.userId, purpose, routeKey, promptTokens, completionTokens, (promptTokens + completionTokens) * 2],
+      );
+      await q('update rock.ai_conversation set updated_at = now() where id = $1 and tenant_id = $2', [id, ctx.tenantId]);
+    });
+
+    const stream = new ReadableStream<string>({
+      start(controller) {
+        controller.enqueue(replyText);
+        controller.close();
+      },
+    });
+    return createTextStreamResponse({ stream });
+  });
+}

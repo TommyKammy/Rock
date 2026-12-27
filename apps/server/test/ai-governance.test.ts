@@ -1,0 +1,120 @@
+import assert from 'node:assert/strict';
+import { after, before, test } from 'node:test';
+import { openDb, runWithTenant } from '@rock/db';
+import { TENANT, USER } from '@rock/db/seed';
+import { setup } from '@rock/db/setup';
+import { createApp } from '../src/app.ts';
+import { projectForAiPurpose, scrubPiiDeterministic } from '../src/modules/ai-governance.ts';
+
+const DB = 'rock_mvp_test_ai_governance';
+process.env.ROCK_DB = DB;
+process.env.ROCK_DATA_MODE = 'synthetic-only';
+process.env.ROCK_SYNTHETIC_ONLY_PURPOSE = 'dev-test';
+process.env.ROCK_SYNTHETIC_ONLY_APPROVER = 'test-po';
+process.env.ROCK_SYNTHETIC_ONLY_EXPIRES_AT = '2099-12-31T23:59:59Z';
+process.env.ROCK_EXTERNAL_AI_ENABLED = 'true';
+
+let db: ReturnType<typeof openDb>;
+let app: ReturnType<typeof createApp>;
+
+before(async () => {
+  await setup(DB, true);
+  db = openDb(DB);
+  app = createApp(db);
+});
+
+after(async () => {
+  delete process.env.ROCK_PRESIDIO_URL;
+  await db.close();
+});
+
+async function api(user: string, method: string, path: string, body?: unknown) {
+  const res = await app.request(`/api${path}`, {
+    method,
+    headers: { 'content-type': 'application/json', 'x-rock-user': user },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const textBody = await res.text();
+  let json: any = null;
+  try { json = JSON.parse(textBody); } catch { /* stream text */ }
+  return { status: res.status, body: json, text: textBody };
+}
+
+test('deterministic DLP masks PII and purpose projection always strips forbidden/local-only fields', () => {
+  const scrubbed = scrubPiiDeterministic('連絡先: user@example.com / 電話: 03-1234-5678 / 番号: 123456789012');
+  assert.ok(!scrubbed.text.includes('user@example.com'));
+  assert.ok(!scrubbed.text.includes('03-1234-5678'));
+  assert.ok(!scrubbed.text.includes('123456789012'));
+  assert.equal(scrubbed.redactions, 3);
+
+  const projected = projectForAiPurpose(
+    { name: 'Deal A', amount: 1000, management_note: 'top secret', local_only: 'never send', extra: 'drop' },
+    ['name', 'amount', 'management_note', 'local_only'],
+  );
+  assert.deepEqual(projected, { name: 'Deal A', amount: 1000 });
+});
+
+test('AI governance enforces approved route, purpose policy, quota 429, Presidio fail-closed 503, append-only ledger, and conversation isolation', async () => {
+  // Non-admin cannot manage approved routes or policies.
+  assert.equal((await api(USER.aoki, 'POST', '/ai/governance/routes', {
+    routeKey: 'r1', provider: 'openai', endpointOrigin: 'https://api.openai.com', zdrAttested: true, expiresAt: '2099-01-01T00:00:00Z', enabled: true,
+  })).status, 403);
+
+  // Admin registers approved route (requires zdrAttested=true when enabled).
+  assert.equal((await api(USER.director, 'POST', '/ai/governance/routes', {
+    routeKey: 'zdr-main', provider: 'openai', endpointOrigin: 'https://api.openai.com', zdrAttested: false, expiresAt: '2099-01-01T00:00:00Z', enabled: true,
+  })).status, 422);
+  assert.equal((await api(USER.director, 'POST', '/ai/governance/routes', {
+    routeKey: 'zdr-main', provider: 'openai', endpointOrigin: 'https://api.openai.com', zdrAttested: true, expiresAt: '2099-01-01T00:00:00Z', enabled: true,
+  })).status, 201);
+
+  // Admin configures purpose policy with tight daily cap.
+  assert.equal((await api(USER.director, 'POST', '/ai/governance/policies', {
+    purpose: 'qa_assistant',
+    allowedFields: ['name', 'stage', 'management_note'],
+    allowFreeText: true,
+    maxTokensPerReq: 50,
+    dailyUserTokenCap: 100,
+    dailyTenantTokenCap: 500,
+    enabled: true,
+  })).status, 201);
+
+  // Preflight succeeds and strips management_note + masks email in freeText.
+  const pre = await api(USER.aoki, 'POST', '/ai/governance/preflight', {
+    purpose: 'qa_assistant',
+    routeKey: 'zdr-main',
+    payload: { name: 'Alpha', stage: 'proposal', management_note: 'secret' },
+    freeText: '送信先 test@example.com',
+  });
+  assert.equal(pre.status, 200);
+  assert.deepEqual(pre.body.projectedPayload, { name: 'Alpha', stage: 'proposal' });
+  assert.ok(!pre.body.sanitizedFreeText.includes('test@example.com'));
+
+  // Quota check blocks over-limit prompt (429).
+  assert.equal((await api(USER.aoki, 'POST', '/ai/governance/preflight', {
+    purpose: 'qa_assistant', routeKey: 'zdr-main', payload: {}, freeText: 'x'.repeat(400),
+  })).status, 429);
+
+  // Presidio unreachable fails closed with 503.
+  process.env.ROCK_PRESIDIO_URL = 'http://127.0.0.1:1';
+  assert.equal((await api(USER.aoki, 'POST', '/ai/governance/preflight', {
+    purpose: 'qa_assistant', routeKey: 'zdr-main', payload: {}, freeText: 'hello',
+  })).status, 503);
+  delete process.env.ROCK_PRESIDIO_URL;
+
+  // Saved conversation is strictly isolated to caller.
+  const conv = await api(USER.aoki, 'POST', '/ai/conversations', { purpose: 'qa_assistant', routeKey: 'zdr-main', title: 'Test Chat' });
+  assert.equal(conv.status, 201);
+  assert.equal((await api(USER.east, 'GET', `/ai/conversations/${conv.body.id}/messages`)).status, 404);
+
+  // Stream endpoint scrubs PII, writes messages + append-only ledger.
+  const stream = await api(USER.aoki, 'POST', `/ai/conversations/${conv.body.id}/stream`, { prompt: 'mail me at foo@bar.com' });
+  assert.equal(stream.status, 200);
+  assert.ok(stream.text.includes('[EMAIL_REDACTED]'));
+  assert.ok(!stream.text.includes('foo@bar.com'));
+
+  // rock_app cannot DELETE from append-only ai_usage_ledger.
+  await assert.rejects(async () => {
+    await runWithTenant(TENANT, () => db.app!.write((q) => q('delete from rock.ai_usage_ledger where tenant_id = $1', [TENANT])));
+  });
+});

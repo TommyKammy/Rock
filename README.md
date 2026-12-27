@@ -111,7 +111,7 @@ mise をシェルで有効にしていない場合は、`pnpm` の前に `mise e
  - 既定の `dev` 認証は仮ログイン。本番・公開には `sso` と HTTPS が必須で、`ROCK_ENV=production` では設定不備や `dev` 認証を起動時に拒否。
 - `outbox_event` は通知・Webhookの配送ワーカーが処理します（イベントごとの再試行・指数バックオフあり）。
  - 監査ログは `rock_app` の UPDATE/DELETE/TRUNCATE 権限剥奪＋トリガーで追記専用。ただし同一テナント内の権限変更と読み取りの直列化（固定 epoch）や監査の完全網羅性・改ざん検知は未実装。
- - テナント RLS はテナント単位の **54表**に適用（コンテキストなしは0行、越境書込み拒否）。対象外の5表（`tenant` / `sales_role` / `app_user` / `ai_environment_control` / `schema_migration`）を含め全59表の分類は [docs/data-ownership.md](docs/data-ownership.md)。
+ - テナント RLS はテナント単位の **59表**に適用（コンテキストなしは0行、越境書込み拒否）。対象外の5表（`tenant` / `sales_role` / `app_user` / `ai_environment_control` / `schema_migration`）を含め全64表の分類は [docs/data-ownership.md](docs/data-ownership.md)。
 - 限定パイロット前の残課題：実 IdP でのブラウザ E2E、クラウド環境での TLS/リバースプロキシ/監視、オフサイトバックアップ自動化、ペネトレーションテスト。仮説は未実施・未検証で、D22により30分検証を限定的な2bの開始条件から外し、2b内の上長・担当者への聞き取り（2組以上）と本格展開前のPO確認に置き換えた（仮説が支持されたという意味ではない）。詳細は [docs/operations.md](docs/operations.md)。
  - Phase 1〜3 および Phase A として、組織管理・通知（外部メール/Slack オプトイン配送含む）・予実・分析レビュー（ECharts＋GridStack.jsによるカスタマイズ可能なダッシュボードを含む）・CSV移行（取引先/担当者/商談）・重複検知/統合・Excel向けCSV出力・見積PDF/消費税/採用見積/有効期限確定ガード・`pg-boss` 非同期ジョブ基盤・承認エンジン既定 `host` 化・確率/停滞日数の設定化・保持/匿名化・Webhook・読み取り専用APIトークン/MCP・議事録からのルールベース更新案（旧アシスタント経路はD6で既定停止中）・保存済み提案のルールv3プレビュー・SCIMグループのオプトインロール同期まで実装済み。外部カレンダー/メール双方向同期、外部LLMによるAI更新案、業種テンプレートは未実装または顧客・同意待ちで見送り。詳細と残リスクは [docs/oss-integration.md](docs/oss-integration.md) 第8章以降。
 - Draflow の既定台帳は SQLite。複数インスタンス運用では PostgreSQL 台帳を推奨。

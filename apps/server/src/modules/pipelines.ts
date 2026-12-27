@@ -46,11 +46,10 @@ async function normalizeExitCriteria(q: Q, tenantId: string, raw: unknown): Prom
     out.requiredFields = [...new Set(fields)];
   }
   if (obj.minAmount !== undefined) {
-    const n = Number(obj.minAmount);
-    if (!Number.isInteger(n) || n < 0 || n > 100_000_000_000) {
+    if (typeof obj.minAmount !== 'number' || !Number.isInteger(obj.minAmount) || obj.minAmount < 0 || obj.minAmount > 100_000_000_000) {
       throw new HttpError(422, 'minAmount は0以上の整数で指定してください。', 'VALIDATION_ERROR');
     }
-    out.minAmount = n;
+    out.minAmount = obj.minAmount;
   }
   return out;
 }
@@ -68,17 +67,20 @@ async function normalizeStages(q: Q, tenantId: string, raw: unknown) {
     seen.add(key);
     const label = text(s.label, 'ステージ名', 40);
     const category = oneOf(s.category, STAGE_CATEGORIES, 'カテゴリ');
-    const prob = Number(s.probability);
-    if (!Number.isInteger(prob) || prob < 0 || prob > 100) {
+    if (typeof s.probability !== 'number' || !Number.isInteger(s.probability) || s.probability < 0 || s.probability > 100) {
       throw new HttpError(422, '確率は0〜100の整数で指定してください。', 'VALIDATION_ERROR');
     }
-    const stallDays = s.stallDays === undefined ? 14 : Number(s.stallDays);
-    if (!Number.isInteger(stallDays) || stallDays < 1 || stallDays > 365) {
+    const prob = s.probability;
+    if (s.stallDays !== undefined && (typeof s.stallDays !== 'number' || !Number.isInteger(s.stallDays) || s.stallDays < 1 || s.stallDays > 365)) {
       throw new HttpError(422, '停滞日数は1〜365の整数で指定してください。', 'VALIDATION_ERROR');
     }
-    const sort = s.sort === undefined ? i : Number(s.sort);
+    const stallDays = s.stallDays === undefined ? 14 : s.stallDays;
+    if (s.sort !== undefined && (typeof s.sort !== 'number' || !Number.isInteger(s.sort) || s.sort < 0 || s.sort > 1000)) {
+      throw new HttpError(422, '並び順は0〜1000の整数で指定してください。', 'VALIDATION_ERROR');
+    }
+    const sort = s.sort === undefined ? i : s.sort;
     const exitCriteria = await normalizeExitCriteria(q, tenantId, s.exitCriteria);
-    stages.push({ key, label, category, probability: prob, stallDays, sort: Number.isInteger(sort) ? sort : i, exitCriteria });
+    stages.push({ key, label, category, probability: prob, stallDays, sort, exitCriteria });
   }
   return stages;
 }
@@ -123,7 +125,10 @@ export async function assertStageExitCriteria(
     'select exit_criteria, label from rock.pipeline_stage where tenant_id = $1 and pipeline_id = $2 and key = $3',
     [tenantId, pipelineId, nextStage],
   )).rows[0];
-  if (!st || !st.exit_criteria || typeof st.exit_criteria !== 'object') return;
+  if (!st) {
+    throw new HttpError(422, `このパイプラインに未定義のステージです: ${nextStage}`, 'STAGE_NOT_IN_PIPELINE');
+  }
+  if (!st.exit_criteria || typeof st.exit_criteria !== 'object') return;
   const criteria = st.exit_criteria as StageExitCriteria;
   const missing: string[] = [];
 

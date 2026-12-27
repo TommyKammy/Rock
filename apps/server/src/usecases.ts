@@ -186,6 +186,12 @@ export const createDeal = (db: Db, ctx: Ctx, body: unknown) => writeWithDeniedAu
   await assertAssignable(q, ctx, ownerId);
   if (!(await q('select 1 from rock.account where id = $1 and tenant_id = $2 and archived_at is null', [accountId, ctx.tenantId])).rowCount) throw bad('取引先を選んでください。');
   const contactId = await primaryContact(q, ctx, accountId, b.primaryContactId);
+  if (pipelineId) {
+    await assertStageExitCriteria(q, ctx.tenantId, pipelineId, stage, {
+      amount: amt, close_date: closeDate, next_step: nextStep, next_step_due_date: nextStepDueDate,
+      primary_contact_id: contactId, lost_reason: lostReason, custom: JSON.parse(customJson),
+    });
+  }
   const id = (await q(
     `insert into rock.deal (tenant_id, account_id, owner_id, name, stage, amount, close_date, next_step, primary_contact_id, lost_reason, management_note, custom, next_step_due_date, pipeline_id) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13::date, $14) returning id`,
     [ctx.tenantId, accountId, ownerId, name, stage, amt, closeDate, nextStep, contactId, lostReason, managementNote, customJson, nextStepDueDate, pipelineId])).rows[0].id;

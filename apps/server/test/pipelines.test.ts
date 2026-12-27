@@ -75,6 +75,22 @@ test('pipelines enforce manager/admin RBAC, configure stages, and enforce Exit C
   assert.equal(blocked.status, 422);
   assert.equal(blocked.body.code, 'EXIT_CRITERIA_NOT_MET');
 
+  // Create a deal directly into a stage with Exit Criteria -> blocked.
+  const badCreate = await api(USER.east, 'POST', '/deals', {
+    accountId: acc.id, pipelineId: pipe.body.id, name: 'Bad Create', stage: 'proposal', amount: 1000, closeDate: '2027-08-01',
+  });
+  assert.equal(badCreate.status, 422);
+  assert.equal(badCreate.body.code, 'EXIT_CRITERIA_NOT_MET');
+
+  // Undefined stage in pipeline ('negotiation' not configured above) -> rejected with 422 STAGE_NOT_IN_PIPELINE.
+  const badStage = await api(USER.east, 'PATCH', `/deals/${deal.id}`, { version: deal.version, stage: 'negotiation' });
+  assert.equal(badStage.status, 422);
+  assert.equal(badStage.body.code, 'STAGE_NOT_IN_PIPELINE');
+
+  // Rep denied on PATCH & DELETE as well.
+  assert.equal((await api(USER.aoki, 'PATCH', `/pipelines/${pipe.body.id}`, { name: 'Hacked' })).status, 403);
+  assert.equal((await api(USER.aoki, 'DELETE', `/pipelines/${pipe.body.id}`)).status, 403);
+
   // Satisfy criteria -> transition succeeds.
   const ok = await api(USER.east, 'PATCH', `/deals/${deal.id}`, {
     version: deal.version, stage: 'proposal', nextStep: '提案書送付', amount: 250000,

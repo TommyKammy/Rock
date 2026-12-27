@@ -20,7 +20,7 @@ const TASK_NOT_FOUND = 'タスクが見つかりません。';
 const TASK_STALE = 'ほかの人が先に更新しました。最新の内容を読み直してください。';
 
 /** Layer 2: exactly the tasks this caller may see. $1 = tenant, $2 = caller. */
-const VISIBLE_TASK = `t.tenant_id = $1 and t.archived_at is null
+export const VISIBLE_TASK = `t.tenant_id = $1 and t.archived_at is null
   and t.assignee_id in (select user_id from rock.visible_users($1, $2))
   and (t.deal_id is null or exists (
     select 1 from rock.deal vd where vd.id = t.deal_id and vd.tenant_id = $1 and vd.archived_at is null

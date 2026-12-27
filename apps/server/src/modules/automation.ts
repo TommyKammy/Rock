@@ -1,0 +1,386 @@
+// Phase C3: No-code rule automation evaluated safely via cel-js (MIT) — zero eval/Function.
+// Enforces trigger/action allowlists (zero privilege escalation), recursion depth <= 2,
+// event deduplication via UNIQUE(tenant_id, rule_id, event_id), and max 20 rules per event.
+import { evaluate, parse } from 'cel-js';
+import type { Hono } from 'hono';
+import type { Db, Q } from '@rock/db';
+import type { AppEnv } from '../env.ts';
+import { HttpError, type Ctx } from '../access.ts';
+import { recordAudit, throwDenied } from '../audit.ts';
+import { readJson, requireId } from '../http.ts';
+import { bool, oneOf, only, text } from '../validation.ts';
+import { createNotification } from './notifications.ts';
+
+export const TRIGGER_EVENTS = ['deal.created', 'deal.stage_changed', 'opportunity.closed_won', 'deal.updated', 'quote.approval_requested'] as const;
+const MAX_CEL_LEN = 500;
+const MAX_ACTIONS = 5;
+const MAX_RULES_PER_EVENT = 20;
+const MAX_DEPTH = 2;
+const NOT_FOUND = '自動化ルールが見つかりません。';
+
+type AutomationAction =
+  | { type: 'create_task'; title: string; priority: 'low' | 'normal' | 'high'; dueDays: number }
+  | { type: 'send_notification'; title: string; body: string }
+  | { type: 'update_deal_next_step'; nextStep: string };
+
+function isAutomationAdmin(ctx: Ctx): boolean {
+  const roles = ctx.roles ?? [];
+  return Boolean(ctx.isAdmin || roles.includes('manager'));
+}
+
+function validateCelExpression(raw: unknown): string {
+  const expr = text(raw, '条件式 (CEL)', MAX_CEL_LEN, true);
+  let parsed: ReturnType<typeof parse>;
+  try {
+    parsed = parse(expr);
+  } catch {
+    throw new HttpError(422, 'CEL 条件式の構文が正しくありません。', 'VALIDATION_ERROR');
+  }
+  if (!parsed || !parsed.isSuccess) {
+    throw new HttpError(422, 'CEL 条件式の構文が正しくありません。', 'VALIDATION_ERROR');
+  }
+  return expr;
+}
+
+function validateActions(raw: unknown): AutomationAction[] {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_ACTIONS) {
+    throw new HttpError(422, `アクションは1〜${MAX_ACTIONS}件の配列で指定してください。`, 'VALIDATION_ERROR');
+  }
+  const out: AutomationAction[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      throw new HttpError(422, 'アクション形式が正しくありません。', 'VALIDATION_ERROR');
+    }
+    const obj = item as Record<string, unknown>;
+    const type = String(obj.type ?? '');
+    if (type === 'create_task') {
+      const a = only(obj, ['type', 'title', 'priority', 'dueDays']);
+      const title = text(a.title, 'タスク名', 120);
+      const priority = a.priority === undefined ? 'normal' : oneOf(a.priority, ['low', 'normal', 'high'] as const, '優先度');
+      const dueDays = a.dueDays === undefined ? 3 : a.dueDays;
+      if (typeof dueDays !== 'number' || !Number.isInteger(dueDays) || dueDays < 0 || dueDays > 90) {
+        throw new HttpError(422, 'dueDays は0〜90の整数で指定してください。', 'VALIDATION_ERROR');
+      }
+      out.push({ type: 'create_task', title, priority, dueDays });
+    } else if (type === 'send_notification') {
+      const a = only(obj, ['type', 'title', 'body']);
+      out.push({
+        type: 'send_notification',
+        title: text(a.title, '通知タイトル', 120),
+        body: text(a.body ?? '', '通知本文', 500, false),
+      });
+    } else if (type === 'update_deal_next_step') {
+      const a = only(obj, ['type', 'nextStep']);
+      out.push({
+        type: 'update_deal_next_step',
+        nextStep: text(a.nextStep, '次の一手', 500),
+      });
+    } else {
+      throw new HttpError(422, `使用できないアクション種別です: ${type}`, 'VALIDATION_ERROR');
+    }
+  }
+  return out;
+}
+
+function ruleDto(r: Record<string, any>) {
+  return {
+    id: r.id,
+    name: r.name,
+    enabled: Boolean(r.enabled),
+    triggerEvent: r.trigger_event,
+    conditionCel: r.condition_cel,
+    actions: Array.isArray(r.actions_json) ? r.actions_json : [],
+    createdBy: r.created_by,
+    updatedBy: r.updated_by ?? null,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+function runDto(r: Record<string, any>) {
+  return {
+    id: r.id,
+    ruleId: r.rule_id,
+    eventId: Number(r.event_id),
+    depth: Number(r.depth),
+    status: r.status,
+    actionsExecuted: Number(r.actions_executed),
+    errorCode: r.error_code ?? null,
+    createdAt: r.created_at,
+  };
+}
+
+/**
+ * Evaluates active automation rules matching an outbox event inside the outbox savepoint.
+ * Loop guard: skips immediately when depth >= MAX_DEPTH. Never exposes management_note or secrets to CEL.
+ */
+export async function evaluateAutomationRules(
+  q: Q,
+  tenantId: string,
+  ev: { id: number; event_type: string; aggregate_type: string; aggregate_id: string | null; payload: Record<string, any> },
+): Promise<number> {
+  if (!(TRIGGER_EVENTS as readonly string[]).includes(ev.event_type)) return 0;
+  const depth = Number(ev.payload?._automationDepth ?? 0);
+  if (!Number.isInteger(depth) || depth >= MAX_DEPTH) return 0;
+
+  const rules = (await q(
+    `select id, name, condition_cel, actions_json, created_by
+       from rock.automation_rule
+      where tenant_id = $1 and trigger_event = $2 and enabled = true
+      order by created_at asc, id asc
+      limit $3`,
+    [tenantId, ev.event_type, MAX_RULES_PER_EVENT],
+  )).rows;
+  if (!rules.length) return 0;
+
+  let dealCtx: Record<string, unknown> | null = null;
+  let quoteCtx: Record<string, unknown> | null = null;
+  let dealRow: { id: string; owner_id: string; name: string } | null = null;
+  if (ev.aggregate_type === 'deal' && ev.aggregate_id) {
+    const d = (await q(
+      'select id, name, stage, amount, close_date, owner_id from rock.deal where id = $1 and tenant_id = $2 and archived_at is null',
+      [ev.aggregate_id, tenantId],
+    )).rows[0];
+    if (d) {
+      dealRow = { id: String(d.id), owner_id: String(d.owner_id), name: String(d.name) };
+      dealCtx = {
+        id: String(d.id),
+        name: String(d.name),
+        stage: String(d.stage),
+        amount: Number(d.amount ?? 0),
+        close_date: String(d.close_date ?? ''),
+        is_open: ['contact', 'discovery', 'proposal', 'negotiation'].includes(String(d.stage)),
+      };
+    }
+  } else if (ev.aggregate_type === 'quote' && ev.aggregate_id) {
+    const qr = (await q(
+      `select qt.id as quote_id, qt.title as quote_title, qt.total as quote_total,
+              d.id, d.name, d.stage, d.amount, d.close_date, d.owner_id
+         from rock.quote qt
+         join rock.deal d on d.id = qt.deal_id and d.tenant_id = qt.tenant_id
+        where qt.id = $1 and qt.tenant_id = $2 and qt.archived_at is null and d.archived_at is null`,
+      [ev.aggregate_id, tenantId],
+    )).rows[0];
+    if (qr) {
+      quoteCtx = {
+        id: String(qr.quote_id),
+        title: String(qr.quote_title ?? ''),
+        total: Number(qr.quote_total ?? 0),
+      };
+      dealRow = { id: String(qr.id), owner_id: String(qr.owner_id), name: String(qr.name) };
+      dealCtx = {
+        id: String(qr.id),
+        name: String(qr.name),
+        stage: String(qr.stage),
+        amount: Number(qr.amount ?? 0),
+        close_date: String(qr.close_date ?? ''),
+        is_open: ['contact', 'discovery', 'proposal', 'negotiation'].includes(String(qr.stage)),
+      };
+    }
+  }
+
+  const celCtx = {
+    deal: dealCtx ?? {},
+    quote: quoteCtx ?? {},
+    event: {
+      type: ev.event_type,
+      from: String(ev.payload?.from ?? ''),
+      to: String(ev.payload?.to ?? ''),
+    },
+  };
+
+  let executedRules = 0;
+  for (const rule of rules) {
+    const claim = await q(
+      `insert into rock.automation_run (tenant_id, rule_id, event_id, depth, status, actions_executed)
+       values ($1, $2, $3, $4, 'skipped', 0)
+       on conflict (tenant_id, rule_id, event_id) do nothing
+       returning id`,
+      [tenantId, rule.id, ev.id, depth],
+    );
+    if (!claim.rowCount || !claim.rows[0]?.id) continue;
+    const runId = String(claim.rows[0].id);
+
+    await q('savepoint auto_rule');
+    try {
+      const evaluated = evaluate(String(rule.condition_cel), celCtx);
+      if (typeof evaluated !== 'boolean') {
+        await q('release savepoint auto_rule');
+        await q(
+          "update rock.automation_run set status = 'failed', error_code = 'CEL_NON_BOOLEAN' where id = $1 and tenant_id = $2",
+          [runId, tenantId],
+        );
+        continue;
+      }
+      if (!evaluated) {
+        await q('release savepoint auto_rule');
+        continue;
+      }
+
+      const actions = Array.isArray(rule.actions_json) ? (rule.actions_json as AutomationAction[]) : [];
+      let actionCount = 0;
+      for (const action of actions) {
+        if (action.type === 'create_task' && dealRow) {
+          await q(
+            `insert into rock.task (tenant_id, title, kind, status, priority, due_date, assignee_id, created_by, deal_id)
+             values ($1, $2, 'todo', 'open', $3, current_date + make_interval(days => $4::int), $5, $6, $7)`,
+            [tenantId, action.title, action.priority, action.dueDays, dealRow.owner_id, String(rule.created_by), dealRow.id],
+          );
+          actionCount += 1;
+        } else if (action.type === 'send_notification' && dealRow) {
+          await createNotification(q, tenantId, {
+            userId: dealRow.owner_id,
+            kind: 'system',
+            title: action.title,
+            body: action.body || dealRow.name,
+            linkType: 'deal',
+            linkId: dealRow.id,
+            dedupeKey: `auto:${rule.id}:${ev.id}:${actionCount}`,
+          });
+          actionCount += 1;
+        } else if (action.type === 'update_deal_next_step' && dealRow) {
+          // Strict allowlist: automation may update ONLY next_step (never owner_id, management_note, or amount).
+          const upd = await q(
+            `update rock.deal set next_step = $2, version = version + 1, updated_at = now(), touched_at = now()
+              where id = $1 and tenant_id = $3 and archived_at is null and next_step is distinct from $2`,
+            [dealRow.id, action.nextStep, tenantId],
+          );
+          if (upd.rowCount) {
+            await q(
+              `insert into rock.outbox_event (tenant_id, event_type, aggregate_type, aggregate_id, payload)
+               values ($1, 'deal.updated', 'deal', $2, $3::jsonb)`,
+              [tenantId, dealRow.id, JSON.stringify({ fields: ['next_step'], _automationDepth: depth + 1 })],
+            );
+            actionCount += 1;
+          }
+        }
+      }
+      await q(
+        "update rock.automation_run set status = 'matched', actions_executed = $2 where id = $1 and tenant_id = $3",
+        [runId, actionCount, tenantId],
+      );
+      await q('release savepoint auto_rule');
+      executedRules += 1;
+    } catch {
+      await q('rollback to savepoint auto_rule');
+      await q('release savepoint auto_rule');
+      await q(
+        "update rock.automation_run set status = 'failed', error_code = 'RULE_EXECUTION_FAILED' where id = $1 and tenant_id = $2",
+        [runId, tenantId],
+      );
+    }
+  }
+  return executedRules;
+}
+
+export function mountAutomation(app: Hono<AppEnv>, db: Db): void {
+  app.get('/automation/rules', async (c) => {
+    const ctx = c.var.ctx;
+    if (!isAutomationAdmin(ctx)) {
+      await throwDenied(db, ctx, { action: 'automation_rule.list', objectType: 'automation_rule', detail: { reason: 'NO_GRANT' } }, new HttpError(403, '自動化ルールの参照は上長以上の権限が必要です。', 'NO_GRANT'));
+    }
+    const items = await db.read(async (q) => (await q(
+      'select id, name, enabled, trigger_event, condition_cel, actions_json, created_by, updated_by, created_at, updated_at from rock.automation_rule where tenant_id = $1 order by created_at desc, id desc',
+      [ctx.tenantId],
+    )).rows.map(ruleDto));
+    return c.json({ items });
+  });
+
+  app.get('/automation/runs', async (c) => {
+    const ctx = c.var.ctx;
+    if (!isAutomationAdmin(ctx)) {
+      await throwDenied(db, ctx, { action: 'automation_run.list', objectType: 'automation_run', detail: { reason: 'NO_GRANT' } }, new HttpError(403, '自動化実行履歴の参照は上長以上の権限が必要です。', 'NO_GRANT'));
+    }
+    const items = await db.read(async (q) => (await q(
+      'select id, rule_id, event_id, depth, status, actions_executed, error_code, created_at from rock.automation_run where tenant_id = $1 order by created_at desc, id desc limit 100',
+      [ctx.tenantId],
+    )).rows.map(runDto));
+    return c.json({ items });
+  });
+
+  app.post('/automation/rules', async (c) => {
+    const ctx = c.var.ctx;
+    if (!isAutomationAdmin(ctx)) {
+      await throwDenied(db, ctx, { action: 'automation_rule.create', objectType: 'automation_rule', detail: { reason: 'NO_GRANT' } }, new HttpError(403, '自動化ルールの作成は上長以上の権限が必要です。', 'NO_GRANT'));
+    }
+    const b = only(await readJson(c), ['name', 'enabled', 'triggerEvent', 'conditionCel', 'actions']);
+    const name = text(b.name, 'ルール名', 80);
+    const enabled = b.enabled === undefined ? true : bool(b.enabled, '有効');
+    const triggerEvent = oneOf(b.triggerEvent, TRIGGER_EVENTS, 'トリガーイベント');
+    const conditionCel = validateCelExpression(b.conditionCel ?? 'true');
+    const actions = validateActions(b.actions);
+
+    const saved = await db.write(async (q) => {
+      if (enabled) {
+        const cnt = (await q(
+          'select count(*)::int as n from rock.automation_rule where tenant_id = $1 and trigger_event = $2 and enabled = true',
+          [ctx.tenantId, triggerEvent],
+        )).rows[0]?.n ?? 0;
+        if (cnt >= MAX_RULES_PER_EVENT) {
+          throw new HttpError(422, `同一トリガーの有効な自動化ルールは最大${MAX_RULES_PER_EVENT}件までです。`, 'RULE_LIMIT_EXCEEDED');
+        }
+      }
+      const inserted = (await q(
+        `insert into rock.automation_rule (tenant_id, name, enabled, trigger_event, condition_cel, actions_json, created_by, updated_by)
+         values ($1, $2, $3, $4, $5, $6::jsonb, $7, $7)
+         returning id, name, enabled, trigger_event, condition_cel, actions_json, created_by, updated_by, created_at, updated_at`,
+        [ctx.tenantId, name, enabled, triggerEvent, conditionCel, JSON.stringify(actions), ctx.userId],
+      )).rows[0];
+      await recordAudit(q, ctx, { action: 'automation_rule.create', objectType: 'automation_rule', objectId: inserted.id, detail: { name, triggerEvent, actionCount: actions.length } });
+      return ruleDto(inserted);
+    });
+    return c.json(saved, 201);
+  });
+
+  app.patch('/automation/rules/:id', async (c) => {
+    const ctx = c.var.ctx;
+    const id = requireId(c.req.param('id'), NOT_FOUND);
+    if (!isAutomationAdmin(ctx)) {
+      await throwDenied(db, ctx, { action: 'automation_rule.update', objectType: 'automation_rule', objectId: id, detail: { reason: 'NO_GRANT' } }, new HttpError(403, '自動化ルールの変更は上長以上の権限が必要です。', 'NO_GRANT'));
+    }
+    const b = only(await readJson(c), ['name', 'enabled', 'triggerEvent', 'conditionCel', 'actions']);
+
+    const saved = await db.write(async (q) => {
+      const cur = (await q('select id, name, enabled, trigger_event, condition_cel, actions_json from rock.automation_rule where id = $1 and tenant_id = $2 for update', [id, ctx.tenantId])).rows[0];
+      if (!cur) throw new HttpError(404, NOT_FOUND);
+      const nextName = b.name === undefined ? cur.name : text(b.name, 'ルール名', 80);
+      const nextEnabled = b.enabled === undefined ? Boolean(cur.enabled) : bool(b.enabled, '有効');
+      const nextTrigger = b.triggerEvent === undefined ? cur.trigger_event : oneOf(b.triggerEvent, TRIGGER_EVENTS, 'トリガーイベント');
+      const nextCel = b.conditionCel === undefined ? cur.condition_cel : validateCelExpression(b.conditionCel);
+      const nextActions = b.actions === undefined ? cur.actions_json : validateActions(b.actions);
+      if (nextEnabled && (!cur.enabled || nextTrigger !== cur.trigger_event)) {
+        const cnt = (await q(
+          'select count(*)::int as n from rock.automation_rule where tenant_id = $1 and trigger_event = $2 and enabled = true and id <> $3',
+          [ctx.tenantId, nextTrigger, id],
+        )).rows[0]?.n ?? 0;
+        if (cnt >= MAX_RULES_PER_EVENT) {
+          throw new HttpError(422, `同一トリガーの有効な自動化ルールは最大${MAX_RULES_PER_EVENT}件までです。`, 'RULE_LIMIT_EXCEEDED');
+        }
+      }
+      const updated = (await q(
+        `update rock.automation_rule
+            set name = $2, enabled = $3, trigger_event = $4, condition_cel = $5, actions_json = $6::jsonb, updated_by = $7, updated_at = now()
+          where id = $1 and tenant_id = $8
+          returning id, name, enabled, trigger_event, condition_cel, actions_json, created_by, updated_by, created_at, updated_at`,
+        [id, nextName, nextEnabled, nextTrigger, nextCel, JSON.stringify(nextActions), ctx.userId, ctx.tenantId],
+      )).rows[0];
+      await recordAudit(q, ctx, { action: 'automation_rule.update', objectType: 'automation_rule', objectId: id, detail: { enabled: nextEnabled } });
+      return ruleDto(updated);
+    });
+    return c.json(saved);
+  });
+
+  app.delete('/automation/rules/:id', async (c) => {
+    const ctx = c.var.ctx;
+    const id = requireId(c.req.param('id'), NOT_FOUND);
+    if (!isAutomationAdmin(ctx)) {
+      await throwDenied(db, ctx, { action: 'automation_rule.delete', objectType: 'automation_rule', objectId: id, detail: { reason: 'NO_GRANT' } }, new HttpError(403, '自動化ルールの削除は上長以上の権限が必要です。', 'NO_GRANT'));
+    }
+    await db.write(async (q) => {
+      const r = await q('delete from rock.automation_rule where id = $1 and tenant_id = $2 returning id', [id, ctx.tenantId]);
+      if (!r.rowCount) throw new HttpError(404, NOT_FOUND);
+      await recordAudit(q, ctx, { action: 'automation_rule.delete', objectType: 'automation_rule', objectId: id });
+    });
+    return c.json({ ok: true });
+  });
+}

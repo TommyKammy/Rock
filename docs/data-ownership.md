@@ -2,8 +2,8 @@
 
 Rock が扱う業務データ・ID連携データ・派生データおよび全 DB テーブルの「正本（System of Record）」「受け取り元」「再生成可否」を一覧にした公開文書です。
 
-- **検証ベースライン**：DB 移行 `025_webhook_delivery_failed_at.sql`（2026-12-27 時点）
-- **スキーマ規模**：`rock` スキーマ全 **44 テーブル**（テナント RLS 有効 **39** / 対象外 **5**）
+- **検証ベースライン**：DB 移行 `038_ai_governance.sql`（2026-12-27 時点）
+- **スキーマ規模**：`rock` スキーマ全 **64 テーブル**（テナント RLS 有効 **59** / 対象外 **5**）。これとは別に非同期ジョブキュー用に `pg-boss`（MIT）管理スキーマ `pgboss` を所有者移行で作成し、実行時ロール `rock_app` には最小権限 DML/EXECUTE のみを付与します（業務正本は引き続き `rock` スキーマ）。
 - **前提**：Rock は合成データ限定の実験開発アプリです。この文書はデータ所有権と設計境界の整理であり、実顧客データの投入承認や本番適合を意味しません。
 
 ---
@@ -38,9 +38,9 @@ Rock が扱う業務データ・ID連携データ・派生データおよび全 
 | 正本か | **はい（常に正本）** | いいえ（待ち合わせ・再開の進行役） |
 | 保持するもの | 承認申請・承認/却下判断・判断者・判断時刻・対象版（`content_revision`）・内容ハッシュ（`content_hash`）・ポリシー版（`policy_version`） | 承認ワークフロー実行状態、ノード遷移履歴、承認待機バインディング |
 | 見積確定の権限 | Rock が内容ハッシュ・版・ポリシー版・合計金額を再検証して確定 | なし |
-| 食い違ったとき | **Rock の `quote_approval` と見積再計算結果を正とする** | Rock 側の確定済み状態から再配送・照合する（`ROCK_APPROVAL_ENGINE=host` では Draflow 非使用） |
+| 食い違ったとき | **Rock の `quote_approval` と見積再計算結果を正とする** | Rock 側の確定済み状態から再配送・照合する（新規申請の既定は `ROCK_APPROVAL_ENGINE=host`、`draflow` はオプトイン。既存の `draflow` 申請は保存済みの `engine` に従う） |
 
-- 承認判断および取下げ・取消は Rock の DB に確定する同一トランザクションで `rock.quote_approval_delivery`（`status='pending'`、`attempt_seq` / `attempts`、`event_id`）を記録し、commit 後に Draflow へ配送します（決定的な `eventId` による二重実行防止あり）。
+- `engine = 'draflow'` の承認申請では、承認判断および取下げ・取消を Rock の DB に確定する同一トランザクションで `rock.quote_approval_delivery`（`status='pending'`、`attempt_seq` / `attempts`、`event_id`）を記録し、commit 後に Draflow へ配送します（決定的な `eventId` による二重実行防止あり）。既定の `engine = 'host'` ではこの配送行は作成しません。
 - タイムアウトや接続断など結果が曖昧な失敗は `status='unknown'` として保持し、再試行時には Draflow 台帳の照合を先に行ってから配送または `delivered` へ収束させます。完了時は `attempt_seq` による CAS 更新で遅延・古い試行の上書きや `unknown` の `pending` 降格を防ぎます（一覧 `GET /api/approvals/deliveries`・再試行 `POST /api/approvals/deliveries/:id/retry`）。
 
 ---
@@ -75,7 +75,7 @@ Rock は **Better Auth を使用していません**。認証セッションは 
 
 ---
 
-## 5. 全 DB テーブル分類（全 44 テーブル）
+## 5. 全 DB テーブル分類（全 64 テーブル）
 
 分類は Issue #13 の 4 区分（**正本** / **ほかから受け取った写し** / **作り直せるもの** / **それ以外**）に従います。
 
@@ -117,7 +117,7 @@ Rock は **Better Auth を使用していません**。認証セッションは 
 
 独立したマテリアライズドビュー・集計キャッシュ表・専用検索索引表は存在しません（第4章参照）。
 
-### 5.4 それ以外（送信予定・設定・セッション・制御・移行履歴など：22 テーブル）
+### 5.4 それ以外（送信予定・設定・セッション・制御・移行履歴など：42 テーブル）
 
 | テーブル | RLS | 区分・用途 |
 |---|---|---|
@@ -126,9 +126,11 @@ Rock は **Better Auth を使用していません**。認証セッションは 
 | `rock.user_session` | 有効 | 認証セッション（トークンハッシュのみ） |
 | `rock.auth_transaction` | 有効 | OIDC/SAML ログイン中の一時状態（PKCE/state/nonce） |
 | `rock.saml_replay` | 有効 | SAML アサーション ID のリプレイ防止記録 |
-| `rock.api_token` | 有効 | MCP 読み取り専用 API トークン（ハッシュのみ） |
+| `rock.api_token` | 有効 | MCP / Public API v1 Bearer トークン（`mcp:read` / `api:read` / `api:write`、ハッシュのみ） |
 | `rock.outbox_event` | 有効 | トランザクション送信予定キュー（通知・Webhook） |
 | `rock.notification` | 有効 | アプリ内通知（宛先利用者向け） |
+| `rock.notification_preference` | 有効 | 利用者別の外部通知設定（メール / Slack / 通知種別、既定 OFF） |
+| `rock.notification_delivery` | 有効 | 外部通知のチャネル別配送予定・結果・エラーコード |
 | `rock.webhook_endpoint` | 有効 | テナント別 Webhook 送信先設定 |
 | `rock.webhook_delivery` | 有効 | Webhook 配送予定・試行結果・再試行履歴 |
 | `rock.quote_approval_delivery` | 有効 | Draflow 承認結果・取消の配送状態・照合・再試行履歴（Issue #7） |
@@ -137,6 +139,24 @@ Rock は **Better Auth を使用していません**。認証セッションは 
 | `rock.retention_policy` | 有効 | データ保持・匿名化ポリシー設定 |
 | `rock.scim_settings` | 有効 | SCIM グループ→ロール同期設定（既定 OFF） |
 | `rock.dashboard_layout` | 有効 | 利用者別ダッシュボードレイアウト設定 |
+| `rock.saved_view` | 有効 | 保存ビュー（個人／チーム共有、ホワイトリスト条件・並び順・表示列） |
+| `rock.deal_contact_role` | 有効 | 商談の複数関係者・役割（Buying Committee） |
+| `rock.attachment` | 有効 | 添付ファイルメタデータ（本体は S3 互換ストレージ、最大 20MB・MIME 許可リスト制） |
+| `rock.pipeline` | 有効 | テナント別マルチパイプライン定義 |
+| `rock.pipeline_stage` | 有効 | パイプライン別ステージ設定・確率・停滞日数・Exit Criteria |
+| `rock.api_idempotency_key` | 有効 | Public API v1 書込時の Idempotency-Key 結果キャッシュ（24時間再送有効期限、期限切れ行は再利用時に遅延削除） |
+| `rock.automation_rule` | 有効 | ノーコード業務自動化ルール定義（`cel-js` 条件式・許可済みアクション） |
+| `rock.automation_run` | 有効 | 自動化ルール実行履歴・重複防止・再帰深さガード |
+| `rock.external_sync_connection` | 有効 | ユーザー別メール・カレンダー同期接続（AES-256-GCM 暗号化トークン・既定 OFF） |
+| `rock.synced_activity` | 有効 | 外部メール・予定の差分同期データ（選択記録前は本人のみ参照可） |
+| `rock.deal_team_member` | 有効 | 商談チームによる動的共有（`read` / `write`、PG RLS と二重防御） |
+| `rock.sharing_rule` | 有効 | 部門横断の共有ルール（上長・管理者管理、PG RLS と二重防御） |
+| `rock.custom_report` | 有効 | 保存済みカスタムレポート（Cube 互換ホワイトリスト集計・個人/チーム共有） |
+| `rock.ai_approved_route` | 有効 | ADR-0006 承認済み外部 AI ルート台帳（ZDR 確認・有効期限） |
+| `rock.ai_purpose_policy` | 有効 | 用途別 AI 送信許可項目・自由記述・トークン上限ポリシー |
+| `rock.ai_usage_ledger` | 有効 | AI 利用量・コスト台帳（追記専用、`rock_app` の更新/削除不可） |
+| `rock.ai_conversation` | 有効 | 利用者別の保存済み AI 会話ヘッダー |
+| `rock.ai_message` | 有効 | DLP マスク済み AI 会話メッセージ履歴 |
 | `rock.ai_gateway_settings` | 有効 | LiteLLM 接続設定（暗号化キー・予算） |
 | `rock.ai_provider_connection` | 有効 | AI プロバイダー接続設定（暗号化キー＋再取得可能な `models_cache` 列） |
 | `rock.ai_assistant_config` | 有効 | テナント別 AI アシスタント設定（モデル・Effort・有効化） |
@@ -150,11 +170,8 @@ Rock は **Better Auth を使用していません**。認証セッションは 
 
 以下は設計・計画段階であり、現行リポジトリには実装されていません。
 
-- **計画**：添付ファイル本体ストア（S3 互換ストレージ等）とメタデータ管理
 - **計画**：外部監査ログ保管・検索（Retraced 等）への配送
 - **計画**：専用の全文検索索引・RAG／埋め込みベクトルストア
-- **計画**：外部カレンダー・メール連携データの取り込み
-- **計画**：見積 PDF 生成・採用見積フラグ管理
 
 ---
 

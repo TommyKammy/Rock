@@ -22,7 +22,7 @@ const ACCOUNT = (n: number) => gid(4, n);
 const CONTACT = (n: number) => gid(6, n);
 const MISSING = '11111111-1111-4111-8111-111111111111';
 const DTO_KEYS = ['account_id', 'account_name', 'custom', 'department', 'email', 'id', 'is_primary', 'mobile', 'name', 'owner_id', 'owner_name', 'phone', 'title', 'version'];
-const ACCOUNT_DETAIL_KEYS = ['id', 'name', 'industry', 'website', 'phone', 'address', 'description', 'custom', 'owner_id', 'owner_name', 'version', 'can_edit', 'created_at', 'updated_at', 'contacts', 'open_count', 'open_amount', 'stalled_count'];
+const ACCOUNT_DETAIL_KEYS = ['id', 'name', 'industry', 'website', 'phone', 'address', 'description', 'parent_account_id', 'custom', 'owner_id', 'owner_name', 'version', 'can_edit', 'created_at', 'updated_at', 'contacts', 'open_count', 'open_amount', 'stalled_count'];
 
 const dbContact = async (id: string) => (await db.read((q) => q('select * from rock.contact where id = $1', [id]))).rows[0];
 const dbAccount = async (id: string) => (await db.read((q) => q('select * from rock.account where id = $1', [id]))).rows[0];

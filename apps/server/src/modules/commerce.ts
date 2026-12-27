@@ -3,6 +3,7 @@
 // Rock's own approval record, content hash and recalculation decide whether a quote may be confirmed.
 import type { Hono } from 'hono';
 import { createHash } from 'node:crypto';
+import { Decimal } from 'decimal.js';
 import type { Db, Q } from '@rock/db';
 import type { AppEnv } from '../env.ts';
 import { HttpError, dealForUpdate, type Ctx } from '../access.ts';
@@ -15,6 +16,61 @@ import {
   approvalEngine, deliverDraflowDecision, executeDraflowDelivery, startDraflowApproval,
   type ApprovalEngine, type ApprovalRow,
 } from '../draflow.ts';
+import { generateQuotePdf } from '../quote-pdf.ts';
+
+export type TaxRounding = 'floor' | 'round' | 'ceil';
+export type TaxBreakdownRow = { tax_rate_bp: number; taxable_amount: number; tax_amount: number };
+const TAX_ROUNDINGS = ['floor', 'round', 'ceil'] as const;
+const TAX_RATES_BP = new Set([0, 800, 1000]);
+const DECIMAL_ROUNDING: Record<TaxRounding, Decimal.Rounding> = {
+  floor: Decimal.ROUND_DOWN,
+  round: Decimal.ROUND_HALF_UP,
+  ceil: Decimal.ROUND_UP,
+};
+
+function todayJst(): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Tokyo', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+}
+
+function parseTaxRounding(raw: unknown): TaxRounding {
+  if (raw === undefined || raw === null || raw === '') return 'floor';
+  return oneOf(raw, TAX_ROUNDINGS, '消費税の端数処理');
+}
+
+function parseTaxRateBp(raw: unknown, label: string): number {
+  if (raw === undefined || raw === null || raw === '') return 0;
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || ![0, 8, 10].includes(raw)) {
+    throw bad(`${label}の消費税率は 0 / 8 / 10 のいずれかを指定してください。`);
+  }
+  return raw * 100;
+}
+
+export function computeTaxBreakdown(
+  lines: Array<{ net_amount: number; tax_rate_bp: number }>,
+  rounding: TaxRounding = 'floor',
+): { tax_total: number; tax_breakdown: TaxBreakdownRow[] } {
+  const buckets = new Map<number, bigint>();
+  for (const l of lines) {
+    const rate = TAX_RATES_BP.has(l.tax_rate_bp) ? l.tax_rate_bp : 0;
+    buckets.set(rate, (buckets.get(rate) ?? 0n) + BigInt(l.net_amount));
+  }
+  const mode = DECIMAL_ROUNDING[rounding] ?? Decimal.ROUND_DOWN;
+  const breakdown: TaxBreakdownRow[] = [];
+  let taxTotal = 0n;
+  for (const rate of [...buckets.keys()].sort((a, b) => b - a)) {
+    const taxable = buckets.get(rate) ?? 0n;
+    if (rate === 0) {
+      breakdown.push({ tax_rate_bp: 0, taxable_amount: Number(taxable), tax_amount: 0 });
+      continue;
+    }
+    const taxDec = new Decimal(taxable.toString()).mul(rate).div(10000).toDecimalPlaces(0, mode);
+    const tax = BigInt(taxDec.toFixed(0));
+    taxTotal += tax;
+    breakdown.push({ tax_rate_bp: rate, taxable_amount: Number(taxable), tax_amount: Number(tax) });
+  }
+  if (taxTotal > MAX_MONEY) throw new HttpError(422, '消費税額の上限（1兆円）を超えています。');
+  return { tax_total: Number(taxTotal), tax_breakdown: breakdown };
+}
 
 type Row = Record<string, any> & { id: string; version: number; tenant_id: string };
 type Dto = Record<string, any>;
@@ -48,32 +104,38 @@ export function discountPolicyVersion(thresholdBp = discountThresholdBp()): stri
 type PricedLine = {
   line_no: number; product_id: string | null; description: string; quantity: number;
   list_unit_price: number; unit_price: number; discount_bp: number;
-  gross_amount: number; discount_amount: number; net_amount: number;
+  gross_amount: number; discount_amount: number; net_amount: number; tax_rate_bp: number;
 };
-type QuoteFields = { quote_number: string; title: string; valid_until: string | null; notes: string; content_revision: number };
+type QuoteFields = { quote_number: string; title: string; valid_until: string | null; notes: string; content_revision: number; tax_rounding?: TaxRounding };
 
-/** SHA-256 of the canonical quote header + ordered lines. Any header or line change changes this digest. */
-export function quoteContentHash(fields: QuoteFields, lines: PricedLine[]): string {
+/** SHA-256 of the canonical quote header + ordered lines. Any header, line, or tax change changes this digest. */
+export function quoteContentHash(fields: QuoteFields, lines: Array<Omit<PricedLine, 'tax_rate_bp'> & { tax_rate_bp?: number }>): string {
   const ordered = [...lines].sort((a, b) => a.line_no - b.line_no);
+  const taxRounding = fields.tax_rounding ?? 'floor';
   const payload = {
     quote: {
       quote_number: fields.quote_number, title: fields.title, validUntil: fields.valid_until ?? null,
       notes: fields.notes, content_revision: fields.content_revision,
+      ...(taxRounding !== 'floor' ? { tax_rounding: taxRounding } : {}),
     },
     lines: ordered.map((l) => [
       l.line_no, l.product_id, l.description, l.quantity, l.list_unit_price, l.unit_price,
       l.discount_bp, l.gross_amount, l.discount_amount, l.net_amount,
+      ...((l.tax_rate_bp ?? 0) !== 0 ? [l.tax_rate_bp] : []),
     ]),
   };
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
 type QuoteSummary = {
-  subtotal: number; discount_total: number; total: number; requires_approval: boolean;
+  subtotal: number; discount_total: number; total: number;
+  tax_rounding: TaxRounding; tax_total: number; grand_total: number; tax_breakdown: TaxBreakdownRow[];
+  requires_approval: boolean;
   policy_version: string; content_hash: string; threshold_bp: number;
 };
 
 export function summarizeQuote(fields: QuoteFields, lines: PricedLine[], thresholdBp = discountThresholdBp()): QuoteSummary {
+  const taxRounding: TaxRounding = fields.tax_rounding ?? 'floor';
   let gross = 0n; let net = 0n; let discount = 0n;
   for (const l of lines) {
     gross += BigInt(l.gross_amount);
@@ -81,11 +143,16 @@ export function summarizeQuote(fields: QuoteFields, lines: PricedLine[], thresho
     discount += BigInt(l.discount_amount);
   }
   if (gross > MAX_MONEY || net > MAX_MONEY || discount > MAX_MONEY) throw new HttpError(422, '金額の上限（1兆円）を超えています。');
+  const { tax_total, tax_breakdown } = computeTaxBreakdown(lines, taxRounding);
+  const grandTotalBig = net + BigInt(tax_total);
+  if (grandTotalBig > MAX_MONEY) throw new HttpError(422, '税込合計の上限（1兆円）を超えています。');
   const hasFreeForm = lines.some((l) => l.product_id === null);
   const requires = hasFreeForm || discount * 10000n > gross * BigInt(thresholdBp);
   return {
-    subtotal: Number(gross), discount_total: Number(discount), total: Number(net), requires_approval: requires,
-    policy_version: discountPolicyVersion(thresholdBp), content_hash: quoteContentHash(fields, lines), threshold_bp: thresholdBp,
+    subtotal: Number(gross), discount_total: Number(discount), total: Number(net),
+    tax_rounding: taxRounding, tax_total, grand_total: Number(grandTotalBig), tax_breakdown,
+    requires_approval: requires,
+    policy_version: discountPolicyVersion(thresholdBp), content_hash: quoteContentHash({ ...fields, tax_rounding: taxRounding }, lines), threshold_bp: thresholdBp,
   };
 }
 
@@ -106,9 +173,10 @@ async function validateLines(q: Q, tenantId: string, rawLines: unknown): Promise
   if (!Array.isArray(rawLines) || rawLines.length < 1 || rawLines.length > 200) throw bad('明細は1〜200行で指定してください。');
   const out: PricedLine[] = [];
   for (let i = 0; i < rawLines.length; i += 1) {
-    const raw = only(rawLines[i], ['productId', 'description', 'quantity', 'unitPrice', 'discountPercent']);
+    const raw = only(rawLines[i], ['productId', 'description', 'quantity', 'unitPrice', 'discountPercent', 'taxRatePercent']);
     const label = `明細${i + 1}`;
     const quantity = integer(raw.quantity, `${label}の数量`, 1, 1_000_000);
+    const taxRateBp = parseTaxRateBp(raw.taxRatePercent, label);
     let product: Row | undefined;
     let productId: string | null = null;
     if (raw.productId !== undefined && raw.productId !== null && raw.productId !== '') {
@@ -145,6 +213,7 @@ async function validateLines(q: Q, tenantId: string, rawLines: unknown): Promise
       line_no: i + 1, product_id: productId, description, quantity,
       list_unit_price: listUnitPrice, unit_price: unitPrice, discount_bp: discountBp,
       gross_amount: Number(gross), discount_amount: Number(discountAmount), net_amount: Number(net),
+      tax_rate_bp: taxRateBp,
     });
   }
   return out;
@@ -156,28 +225,30 @@ function linesEqual(a: PricedLine[], b: PricedLine[]): boolean {
     const x = a[i]!; const y = b[i]!;
     if (x.product_id !== y.product_id || x.description !== y.description || x.quantity !== y.quantity
       || x.list_unit_price !== y.list_unit_price || x.unit_price !== y.unit_price || x.discount_bp !== y.discount_bp
-      || x.gross_amount !== y.gross_amount || x.discount_amount !== y.discount_amount || x.net_amount !== y.net_amount) return false;
+      || x.gross_amount !== y.gross_amount || x.discount_amount !== y.discount_amount || x.net_amount !== y.net_amount
+      || x.tax_rate_bp !== y.tax_rate_bp) return false;
   }
   return true;
 }
 
 async function loadLines(q: Q, tenantId: string, quoteId: string): Promise<PricedLine[]> {
   const rows = (await q(
-    `select line_no, product_id, description, quantity, list_unit_price, unit_price, discount_bp, gross_amount, discount_amount, net_amount
+    `select line_no, product_id, description, quantity, list_unit_price, unit_price, discount_bp, gross_amount, discount_amount, net_amount, tax_rate_bp
        from rock.quote_line where quote_id = $1 and tenant_id = $2 order by line_no`, [quoteId, tenantId])).rows;
   return rows.map((r) => ({
     line_no: Number(r.line_no), product_id: r.product_id ?? null, description: String(r.description), quantity: Number(r.quantity),
     list_unit_price: Number(r.list_unit_price), unit_price: Number(r.unit_price), discount_bp: Number(r.discount_bp),
     gross_amount: Number(r.gross_amount), discount_amount: Number(r.discount_amount), net_amount: Number(r.net_amount),
+    tax_rate_bp: Number(r.tax_rate_bp ?? 0),
   }));
 }
 
 async function insertLines(q: Q, tenantId: string, quoteId: string, lines: PricedLine[]): Promise<void> {
   for (const l of lines) {
     await q(
-      `insert into rock.quote_line (tenant_id, quote_id, line_no, product_id, description, quantity, list_unit_price, unit_price, discount_bp, gross_amount, discount_amount, net_amount)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
-      [tenantId, quoteId, l.line_no, l.product_id, l.description, l.quantity, l.list_unit_price, l.unit_price, l.discount_bp, l.gross_amount, l.discount_amount, l.net_amount],
+      `insert into rock.quote_line (tenant_id, quote_id, line_no, product_id, description, quantity, list_unit_price, unit_price, discount_bp, gross_amount, discount_amount, net_amount, tax_rate_bp)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+      [tenantId, quoteId, l.line_no, l.product_id, l.description, l.quantity, l.list_unit_price, l.unit_price, l.discount_bp, l.gross_amount, l.discount_amount, l.net_amount, l.tax_rate_bp],
     );
   }
 }
@@ -196,12 +267,13 @@ async function quoteForUpdate(q: Q, ctx: Ctx, id: string): Promise<Row> {
   return r.rows[0];
 }
 
-const QUOTE_LINE_COLUMNS = 'id, line_no, product_id, description, quantity, list_unit_price, unit_price, discount_bp, discount_amount, gross_amount, net_amount';
+const QUOTE_LINE_COLUMNS = 'id, line_no, product_id, description, quantity, list_unit_price, unit_price, discount_bp, discount_amount, gross_amount, net_amount, tax_rate_bp';
 const QUOTE_SELECT_COLS = `q.id, q.deal_id, q.quote_number, q.title, q.status, q.valid_until, q.notes,
-  q.subtotal, q.discount_total, q.total, q.requires_approval, q.content_revision, q.version,
+  q.subtotal, q.discount_total, q.total, q.tax_rounding, q.tax_total, q.grand_total, q.is_adopted,
+  q.requires_approval, q.content_revision, q.version,
   q.confirmed_by, q.confirmed_at, q.created_by, q.created_at, q.updated_at, q.archived_at`;
 const APPROVAL_SELECT_COLS = `a.id, a.quote_id, a.content_revision, a.content_hash, a.policy_version, a.engine, a.run_id,
-  a.status, a.requested_by, a.requested_at, a.decided_by, a.decided_at, a.decision_note, a.updated_at`;
+  a.status, a.step_no, a.total_steps, a.requested_by, a.requested_at, a.decided_by, a.decided_at, a.decision_note, a.updated_at`;
 
 function quoteLineDto(row: Row): Dto {
   return {
@@ -209,6 +281,7 @@ function quoteLineDto(row: Row): Dto {
     description: row.description, quantity: Number(row.quantity), list_unit_price: Number(row.list_unit_price),
     unit_price: Number(row.unit_price), discount_bp: Number(row.discount_bp), discount_amount: Number(row.discount_amount),
     gross_amount: Number(row.gross_amount), net_amount: Number(row.net_amount),
+    tax_rate_bp: Number(row.tax_rate_bp ?? 0),
   };
 }
 
@@ -216,7 +289,8 @@ function quoteApprovalSummaryDto(row: Row): Dto {
   return {
     id: row.id, quote_id: row.quote_id, content_revision: Number(row.content_revision),
     content_hash: row.content_hash, policy_version: row.policy_version, engine: row.engine, run_id: row.run_id ?? null,
-    status: row.status, requested_by: row.requested_by, requested_by_name: row.requested_by_name ?? null,
+    status: row.status, step_no: Number(row.step_no ?? 1), total_steps: Number(row.total_steps ?? 1),
+    requested_by: row.requested_by, requested_by_name: row.requested_by_name ?? null,
     requested_at: row.requested_at, decided_by: row.decided_by ?? null, decided_by_name: row.decided_by_name ?? null,
     decided_at: row.decided_at ?? null, decision_note: row.decision_note ?? '', updated_at: row.updated_at,
   };
@@ -227,6 +301,10 @@ function quoteBaseDto(row: Row): Dto {
     id: row.id, deal_id: row.deal_id, quote_number: row.quote_number, title: row.title, status: row.status,
     valid_until: row.valid_until ?? null, notes: row.notes ?? '',
     subtotal: Number(row.subtotal), discount_total: Number(row.discount_total), total: Number(row.total),
+    tax_rounding: (row.tax_rounding ?? 'floor') as TaxRounding,
+    tax_total: Number(row.tax_total ?? 0),
+    grand_total: Number(row.grand_total ?? row.total ?? 0),
+    is_adopted: Boolean(row.is_adopted),
     requires_approval: Boolean(row.requires_approval), content_revision: Number(row.content_revision),
     version: Number(row.version), confirmed_by: row.confirmed_by ?? null, confirmed_at: row.confirmed_at ?? null,
     created_by: row.created_by, created_at: row.created_at, updated_at: row.updated_at, archived_at: row.archived_at ?? null,
@@ -253,9 +331,15 @@ async function readQuote(q: Q, ctx: Ctx, id: string): Promise<Dto> {
       where a.quote_id = $1 and a.tenant_id = $2 order by a.requested_at desc, a.id desc`,
     [id, ctx.tenantId],
   )).rows.map(quoteApprovalSummaryDto);
+  const taxRounding = (row.tax_rounding ?? 'floor') as TaxRounding;
+  const { tax_breakdown } = computeTaxBreakdown(
+    lines.map((l) => ({ net_amount: Number(l.net_amount), tax_rate_bp: Number(l.tax_rate_bp ?? 0) })),
+    taxRounding,
+  );
   return {
     ...quoteBaseDto(row),
     deal_stage: row.deal_stage,
+    tax_breakdown,
     lines,
     approvals,
     approval_history: approvals,
@@ -433,16 +517,17 @@ export async function getQuote(db: Db, ctx: Ctx, id: string): Promise<Dto> {
 
 export async function createQuote(db: Db, ctx: Ctx, body: unknown): Promise<Dto> {
   return writeWithDeniedAudit(db, ctx, { action: 'quote.create', objectType: 'quote', operation: 'create' }, async (q) => {
-    const b = only(body, ['dealId', 'title', 'validUntil', 'notes', 'lines']);
+    const b = only(body, ['dealId', 'title', 'validUntil', 'notes', 'lines', 'taxRounding']);
     assertAllowed(ctx, 'Quote', 'create');
     const dealId = uuid(b.dealId, '商談');
     await dealForUpdate(q, ctx, dealId);
     const title = text(b.title ?? '', '見積タイトル', 200, false);
     const validUntil = optionalDay(b.validUntil ?? null, '有効期限');
     const notes = text(b.notes ?? '', '備考', 4000, false);
+    const taxRounding = parseTaxRounding(b.taxRounding);
     const lines = await validateLines(q, ctx.tenantId, b.lines);
     const thresholdBp = discountThresholdBp();
-    const totals = summarizeQuote({ quote_number: '', title, valid_until: validUntil, notes, content_revision: 1 }, lines, thresholdBp);
+    const totals = summarizeQuote({ quote_number: '', title, valid_until: validUntil, notes, content_revision: 1, tax_rounding: taxRounding }, lines, thresholdBp);
     const year = new Date().getFullYear();
     const prefix = `Q-${year}-`;
     let quoteId = ''; let quoteNumber = '';
@@ -452,10 +537,10 @@ export async function createQuote(db: Db, ctx: Ctx, body: unknown): Promise<Dto>
       const nextNumber = (m ? Number(m[1]) : 0) + 1;
       quoteNumber = `${prefix}${String(nextNumber).padStart(4, '0')}`;
       const inserted = await q(
-        `insert into rock.quote (tenant_id, deal_id, quote_number, title, status, valid_until, notes, subtotal, discount_total, total, requires_approval, content_revision, version, created_by)
-         values ($1,$2,$3,$4,'draft',$5,$6,$7,$8,$9,$10,1,1,$11)
+        `insert into rock.quote (tenant_id, deal_id, quote_number, title, status, valid_until, notes, subtotal, discount_total, total, tax_rounding, tax_total, grand_total, requires_approval, content_revision, version, created_by)
+         values ($1,$2,$3,$4,'draft',$5,$6,$7,$8,$9,$10,$11,$12,$13,1,1,$14)
          on conflict (tenant_id, quote_number) do nothing returning id`,
-        [ctx.tenantId, dealId, quoteNumber, title, validUntil, notes, totals.subtotal, totals.discount_total, totals.total, totals.requires_approval, ctx.userId],
+        [ctx.tenantId, dealId, quoteNumber, title, validUntil, notes, totals.subtotal, totals.discount_total, totals.total, totals.tax_rounding, totals.tax_total, totals.grand_total, totals.requires_approval, ctx.userId],
       );
       if (inserted.rows[0]) quoteId = inserted.rows[0].id;
     }
@@ -469,7 +554,7 @@ export async function createQuote(db: Db, ctx: Ctx, body: unknown): Promise<Dto>
 
 export async function updateQuote(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Dto> {
   return writeWithDeniedAudit(db, ctx, { action: 'quote.update', objectType: 'quote', objectId: id, operation: 'update', existenceCheck: { table: 'quote', id } }, async (q) => {
-    const b = only(body, ['version', 'title', 'validUntil', 'notes', 'lines']);
+    const b = only(body, ['version', 'title', 'validUntil', 'notes', 'lines', 'taxRounding']);
     const cur = await quoteForUpdate(q, ctx, id);
     if (b.version !== cur.version) throw new HttpError(409, 'ほかの人が先に更新しました。最新の内容を読み直してください。');
     if (cur.status !== 'draft' && cur.status !== 'rejected') {
@@ -488,32 +573,35 @@ export async function updateQuote(db: Db, ctx: Ctx, id: string, body: unknown): 
     const nextTitle = checked.title !== undefined ? String(checked.title) : cur.title;
     const nextValidUntil = checked.valid_until !== undefined ? (String(checked.valid_until) === '' ? null : String(checked.valid_until)) : cur.valid_until;
     const nextNotes = checked.notes !== undefined ? String(checked.notes) : cur.notes;
+    const nextTaxRounding: TaxRounding = b.taxRounding !== undefined ? parseTaxRounding(b.taxRounding) : ((cur.tax_rounding ?? 'floor') as TaxRounding);
     const existingLines = await loadLines(q, ctx.tenantId, id);
     let nextLines = existingLines; let linesChanged = false;
     if (b.lines !== undefined) {
       nextLines = await validateLines(q, ctx.tenantId, b.lines);
       linesChanged = !linesEqual(existingLines, nextLines);
     }
-    const headerChanged = nextTitle !== cur.title || (nextValidUntil ?? null) !== (cur.valid_until ?? null) || nextNotes !== cur.notes;
+    const taxRoundingChanged = nextTaxRounding !== (cur.tax_rounding ?? 'floor');
+    const headerChanged = nextTitle !== cur.title || (nextValidUntil ?? null) !== (cur.valid_until ?? null) || nextNotes !== cur.notes || taxRoundingChanged;
     if (!headerChanged && !linesChanged) {
       if (cur.status === 'rejected') throw new HttpError(409, '却下された見積を下書きに戻すには内容を変更してください。');
       return readQuote(q, ctx, id);
     }
     const nextRevision = Number(cur.content_revision) + 1;
-    const summary = summarizeQuote({ quote_number: cur.quote_number, title: nextTitle, valid_until: nextValidUntil, notes: nextNotes, content_revision: nextRevision }, nextLines);
+    const summary = summarizeQuote({ quote_number: cur.quote_number, title: nextTitle, valid_until: nextValidUntil, notes: nextNotes, content_revision: nextRevision, tax_rounding: nextTaxRounding }, nextLines);
     if (linesChanged) {
       await q('delete from rock.quote_line where quote_id = $1 and tenant_id = $2', [id, ctx.tenantId]);
       await insertLines(q, ctx.tenantId, id, nextLines);
     }
     await q(
-      `update rock.quote set title=$2, valid_until=$3, notes=$4, subtotal=$5, discount_total=$6, total=$7, requires_approval=$8,
-         content_revision=$9, status='draft', version=version+1, updated_at=now() where id=$1`,
-      [id, nextTitle, nextValidUntil, nextNotes, summary.subtotal, summary.discount_total, summary.total, summary.requires_approval, nextRevision],
+      `update rock.quote set title=$2, valid_until=$3, notes=$4, subtotal=$5, discount_total=$6, total=$7, tax_rounding=$8, tax_total=$9, grand_total=$10, requires_approval=$11,
+         content_revision=$12, status='draft', version=version+1, updated_at=now() where id=$1`,
+      [id, nextTitle, nextValidUntil, nextNotes, summary.subtotal, summary.discount_total, summary.total, summary.tax_rounding, summary.tax_total, summary.grand_total, summary.requires_approval, nextRevision],
     );
     const fields: string[] = [];
     if (nextTitle !== cur.title) fields.push('title');
     if ((nextValidUntil ?? null) !== (cur.valid_until ?? null)) fields.push('valid_until');
     if (nextNotes !== cur.notes) fields.push('notes');
+    if (taxRoundingChanged) fields.push('tax_rounding');
     if (linesChanged) fields.push('lines');
     if (cur.status === 'rejected') fields.push('status');
     await recordAudit(q, ctx, { action: 'quote.update', objectType: 'quote', objectId: id, detail: { fields } });
@@ -542,7 +630,7 @@ export async function submitQuote(db: Db, ctx: Ctx, id: string, body: unknown): 
     if (b.version !== cur.version) throw new HttpError(409, 'ほかの人が先に更新しました。最新の内容を読み直してください。');
     if (cur.status !== 'draft') throw new HttpError(409, '下書きの見積だけが承認を申請できます。');
     const lines = await loadLines(q, ctx.tenantId, id);
-    const summary = summarizeQuote({ quote_number: cur.quote_number, title: cur.title, valid_until: cur.valid_until, notes: cur.notes, content_revision: Number(cur.content_revision) }, lines);
+    const summary = summarizeQuote({ quote_number: cur.quote_number, title: cur.title, valid_until: cur.valid_until, notes: cur.notes, content_revision: Number(cur.content_revision), tax_rounding: (cur.tax_rounding ?? 'floor') as TaxRounding }, lines);
     if (!summary.requires_approval) throw new HttpError(422, 'この見積は承認が不要です。そのまま確定してください。');
     const open = await q(`select id from rock.quote_approval where quote_id = $1 and tenant_id = $2 and status in ${OPEN_APPROVAL_SQL}`, [id, ctx.tenantId]);
     if (open.rowCount) throw new HttpError(409, 'この見積には未完了の承認申請があります。');
@@ -553,11 +641,13 @@ export async function submitQuote(db: Db, ctx: Ctx, id: string, body: unknown): 
       [id, summary.subtotal, summary.discount_total, summary.total],
     )).rows[0];
     const approvalStatus = engine === 'host' ? 'pending' : 'pending_dispatch';
+    const twoStepThreshold = Number(process.env.ROCK_TWO_STEP_APPROVAL_AMOUNT ?? 50_000_000);
+    const totalSteps = engine === 'host' && Number.isFinite(twoStepThreshold) && summary.total >= twoStepThreshold ? 2 : 1;
     const approval = (await q(
-      `insert into rock.quote_approval (tenant_id, quote_id, content_revision, content_hash, policy_version, engine, status, requested_by, requested_at, updated_at)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,now(),now())
+      `insert into rock.quote_approval (tenant_id, quote_id, content_revision, content_hash, policy_version, engine, status, requested_by, requested_at, updated_at, step_no, total_steps)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,now(),now(),1,$9)
        returning id, tenant_id, quote_id, content_revision, content_hash, policy_version, engine, run_id, status, requested_by, requested_at, decided_by, decided_at, decision_note, updated_at`,
-      [ctx.tenantId, id, updated.content_revision, summary.content_hash, summary.policy_version, engine, approvalStatus, ctx.userId],
+      [ctx.tenantId, id, updated.content_revision, summary.content_hash, summary.policy_version, engine, approvalStatus, ctx.userId, totalSteps],
     )).rows[0] as ApprovalRow;
     await recordAudit(q, ctx, { action: 'quote.submit', objectType: 'quote', objectId: id, detail: { approvalId: approval.id, engine } });
     await emitEvent(q, ctx, { type: 'quote.approval_requested', aggregateType: 'quote', aggregateId: id, payload: { approvalId: approval.id, engine } });
@@ -626,6 +716,30 @@ function deliveryDto(row: Row): Dto {
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
+}
+
+export async function getApprovalEngineStatus(db: Db, ctx: Ctx): Promise<Dto> {
+  const isAdmin = ctx.isAdmin === true || (ctx.roles ?? []).includes('admin');
+  if (!isAdmin) {
+    await throwDenied(db, ctx, { action: 'quote.approval_engine_status', objectType: 'quote_approval', detail: { reason: 'NOT_ADMIN', operation: 'read' } }, new HttpError(403, '承認エンジン状態の確認は管理者の権限が必要です。', 'NOT_ADMIN'));
+  }
+  assertAllowed(ctx, 'Quote', 'approve');
+  return db.read(async (q) => {
+    const counts = (await q(
+      `select
+         (select count(*)::int from rock.quote_approval where tenant_id = $1 and engine = 'draflow' and status in ${OPEN_APPROVAL_SQL}) as open_draflow_approvals,
+         (select count(*)::int from rock.quote_approval_delivery where tenant_id = $1 and status <> 'delivered') as open_draflow_deliveries`,
+      [ctx.tenantId],
+    )).rows[0];
+    const openDraflowApprovals = Number(counts?.open_draflow_approvals ?? 0);
+    const openDraflowDeliveries = Number(counts?.open_draflow_deliveries ?? 0);
+    return {
+      activeEngine: approvalEngine(),
+      openDraflowApprovals,
+      openDraflowDeliveries,
+      readyForHostOnly: openDraflowApprovals === 0 && openDraflowDeliveries === 0,
+    };
+  });
 }
 
 export async function listApprovalDeliveries(db: Db, ctx: Ctx, query: Record<string, string | undefined>): Promise<Dto[]> {
@@ -803,22 +917,26 @@ export async function restoreQuote(db: Db, ctx: Ctx, id: string, body: unknown) 
 }
 
 export async function confirmQuote(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Dto> {
-  const b = only(body, ['version']);
+  const b = only(body, ['version', 'adopt']);
+  const explicitAdopt = b.adopt === undefined ? undefined : bool(b.adopt, '採用見積フラグ');
   return writeWithDeniedAudit(db, ctx, { action: 'quote.confirm', objectType: 'quote', objectId: id, operation: 'update', existenceCheck: { table: 'quote', id } }, async (q) => {
     const cur = await quoteForUpdate(q, ctx, id);
     assertAllowed(ctx, 'Quote', 'confirm', cur);
     if (cur.status === 'confirmed') return readQuote(q, ctx, id);
     if (b.version !== cur.version) throw new HttpError(409, 'ほかの人が先に更新しました。最新の内容を読み直してください。');
+    // Expiration guard: expired quotes cannot be confirmed until valid_until is extended (and re-approved if needed).
+    if (cur.valid_until && String(cur.valid_until) < todayJst()) {
+      throw new HttpError(409, '有効期限を過ぎた見積は確定できません。有効期限を更新して再申請してください。', 'QUOTE_EXPIRED');
+    }
     const lines = await loadLines(q, ctx.tenantId, id);
-    const summary = summarizeQuote({ quote_number: cur.quote_number, title: cur.title, valid_until: cur.valid_until, notes: cur.notes, content_revision: Number(cur.content_revision) }, lines);
+    const summary = summarizeQuote({ quote_number: cur.quote_number, title: cur.title, valid_until: cur.valid_until, notes: cur.notes, content_revision: Number(cur.content_revision), tax_rounding: (cur.tax_rounding ?? 'floor') as TaxRounding }, lines);
     let approvalId: string | null = null;
     if (cur.status === 'draft') {
       if (summary.requires_approval) throw new HttpError(422, 'この見積には値引き承認が必要です。先に承認を申請してください。');
     } else if (cur.status === 'approved') {
       const latest = (await q(`select ${APPROVAL_SELECT_COLS} from rock.quote_approval a where a.quote_id = $1 and a.tenant_id = $2 order by a.requested_at desc, a.id desc limit 1`, [id, ctx.tenantId])).rows[0] as ApprovalRow | undefined;
       if (!latest || latest.status !== 'approved' || Number(latest.content_revision) !== Number(cur.content_revision)
-        || latest.content_hash !== summary.content_hash || latest.policy_version !== summary.policy_version
-        || latest.engine !== approvalEngine()) {
+        || latest.content_hash !== summary.content_hash || latest.policy_version !== summary.policy_version) {
         throw new HttpError(409, '承認記録が現在の見積内容と一致しないため確定できません。');
       }
       approvalId = latest.id;
@@ -831,25 +949,69 @@ export async function confirmQuote(db: Db, ctx: Ctx, id: string, body: unknown):
     } else {
       throw new HttpError(409, 'この状態の見積は確定できません。');
     }
+    // Lock the parent deal before checking/updating adopted quote so concurrent confirms cannot race.
+    const deal = (await q('select id, stage, amount, archived_at from rock.deal where id = $1 and tenant_id = $2 and archived_at is null for update', [cur.deal_id, ctx.tenantId])).rows[0];
+    const existingAdopted = (await q(
+      'select id from rock.quote where tenant_id = $1 and deal_id = $2 and is_adopted = true and archived_at is null and id <> $3',
+      [ctx.tenantId, cur.deal_id, id],
+    )).rows[0];
+    const shouldAdopt = explicitAdopt === true || !existingAdopted;
+    const previousAdoptedQuoteId = shouldAdopt && existingAdopted ? String(existingAdopted.id) : null;
+    if (shouldAdopt && existingAdopted) {
+      await q('update rock.quote set is_adopted = false, version = version + 1, updated_at = now() where id = $1 and tenant_id = $2', [existingAdopted.id, ctx.tenantId]);
+    }
     const updated = (await q(
       `update rock.quote set status = 'confirmed', confirmed_by = $2, confirmed_at = now(), version = version + 1, updated_at = now(),
-         subtotal = $3, discount_total = $4, total = $5, requires_approval = $6 where id = $1
+         subtotal = $3, discount_total = $4, total = $5, tax_total = $6, grand_total = $7, is_adopted = $8, requires_approval = $9 where id = $1
        returning id, deal_id, quote_number, status, total, version`,
-      [id, ctx.userId, summary.subtotal, summary.discount_total, summary.total, summary.requires_approval],
+      [id, ctx.userId, summary.subtotal, summary.discount_total, summary.total, summary.tax_total, summary.grand_total, shouldAdopt, summary.requires_approval],
     )).rows[0];
-    // Keep an open deal's amount in sync with the confirmed quote total.
-    const deal = (await q('select * from rock.deal where id = $1 and tenant_id = $2 and archived_at is null for update', [cur.deal_id, ctx.tenantId])).rows[0];
-    if (deal && OPEN_DEAL_STAGES.includes(deal.stage) && Number(deal.amount) !== Number(updated.total)) {
+    // Sync an open deal's amount ONLY when this quote becomes the adopted quote.
+    if (shouldAdopt && deal && OPEN_DEAL_STAGES.includes(deal.stage) && Number(deal.amount) !== Number(updated.total)) {
       await q('update rock.deal set amount = $2, version = version + 1, updated_at = now(), touched_at = now() where id = $1', [deal.id, updated.total]);
       await q("insert into rock.deal_event (tenant_id, deal_id, actor_id, kind, body, old_value, new_value) values ($1,$2,$3,'amount','',$4,$5)",
         [ctx.tenantId, deal.id, ctx.userId, String(deal.amount), String(updated.total)]);
       await q("insert into rock.deal_event (tenant_id, deal_id, actor_id, kind, body, old_value, new_value) values ($1,$2,$3,'quote',$4,$5,$6)",
-        [ctx.tenantId, deal.id, ctx.userId, `見積 ${cur.quote_number} を確定しました。`, null, cur.quote_number]);
+        [ctx.tenantId, deal.id, ctx.userId, `見積 ${cur.quote_number} を採用見積として確定しました。`, null, cur.quote_number]);
       await recordAudit(q, ctx, { action: 'deal.update', objectType: 'deal', objectId: deal.id, detail: { fields: ['amount'] } });
       await emitEvent(q, ctx, { type: 'deal.updated', aggregateType: 'deal', aggregateId: deal.id, payload: { fields: ['amount'] } });
     }
-    await recordAudit(q, ctx, { action: 'quote.confirm', objectType: 'quote', objectId: id, detail: { approvalId } });
-    await emitEvent(q, ctx, { type: 'quote.confirmed', aggregateType: 'quote', aggregateId: id, payload: { dealId: cur.deal_id } });
+    await recordAudit(q, ctx, { action: 'quote.confirm', objectType: 'quote', objectId: id, detail: { approvalId, adopted: shouldAdopt, ...(previousAdoptedQuoteId ? { previousAdoptedQuoteId } : {}) } });
+    await emitEvent(q, ctx, { type: 'quote.confirmed', aggregateType: 'quote', aggregateId: id, payload: { dealId: cur.deal_id, adopted: shouldAdopt } });
+    return readQuote(q, ctx, id);
+  });
+}
+
+export async function adoptQuote(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Dto> {
+  const b = only(body, ['version']);
+  return writeWithDeniedAudit(db, ctx, { action: 'quote.adopt', objectType: 'quote', objectId: id, operation: 'update', existenceCheck: { table: 'quote', id } }, async (q) => {
+    const cur = await quoteForUpdate(q, ctx, id);
+    assertAllowed(ctx, 'Quote', 'confirm', cur);
+    if (b.version !== cur.version) throw new HttpError(409, 'ほかの人が先に更新しました。最新の内容を読み直してください。');
+    if (cur.status !== 'confirmed') throw new HttpError(409, '確定済みの見積のみ採用見積に設定できます。');
+    if (cur.is_adopted) return readQuote(q, ctx, id);
+    const deal = (await q('select id, stage, amount, archived_at from rock.deal where id = $1 and tenant_id = $2 and archived_at is null for update', [cur.deal_id, ctx.tenantId])).rows[0];
+    const prevAdopted = (await q(
+      'select id from rock.quote where tenant_id = $1 and deal_id = $2 and is_adopted = true and archived_at is null and id <> $3',
+      [ctx.tenantId, cur.deal_id, id],
+    )).rows[0];
+    const previousAdoptedQuoteId = prevAdopted ? String(prevAdopted.id) : null;
+    await q(
+      'update rock.quote set is_adopted = false, version = version + 1, updated_at = now() where tenant_id = $1 and deal_id = $2 and is_adopted = true and archived_at is null and id <> $3',
+      [ctx.tenantId, cur.deal_id, id],
+    );
+    await q('update rock.quote set is_adopted = true, version = version + 1, updated_at = now() where id = $1 and tenant_id = $2', [id, ctx.tenantId]);
+    if (deal && OPEN_DEAL_STAGES.includes(deal.stage) && Number(deal.amount) !== Number(cur.total)) {
+      await q('update rock.deal set amount = $2, version = version + 1, updated_at = now(), touched_at = now() where id = $1', [deal.id, cur.total]);
+      await q("insert into rock.deal_event (tenant_id, deal_id, actor_id, kind, body, old_value, new_value) values ($1,$2,$3,'amount','',$4,$5)",
+        [ctx.tenantId, deal.id, ctx.userId, String(deal.amount), String(cur.total)]);
+      await q("insert into rock.deal_event (tenant_id, deal_id, actor_id, kind, body, old_value, new_value) values ($1,$2,$3,'quote',$4,$5,$6)",
+        [ctx.tenantId, deal.id, ctx.userId, `採用見積を ${cur.quote_number} に変更しました。`, null, cur.quote_number]);
+      await recordAudit(q, ctx, { action: 'deal.update', objectType: 'deal', objectId: deal.id, detail: { fields: ['amount'] } });
+      await emitEvent(q, ctx, { type: 'deal.updated', aggregateType: 'deal', aggregateId: deal.id, payload: { fields: ['amount'] } });
+    }
+    await recordAudit(q, ctx, { action: 'quote.adopt', objectType: 'quote', objectId: id, detail: { dealId: cur.deal_id, ...(previousAdoptedQuoteId ? { previousAdoptedQuoteId } : {}) } });
+    await emitEvent(q, ctx, { type: 'quote.adopted', aggregateType: 'quote', aggregateId: id, payload: { dealId: cur.deal_id } });
     return readQuote(q, ctx, id);
   });
 }
@@ -861,11 +1023,15 @@ function approvalDto(row: Row): Dto {
   return {
     id: row.id, quote_id: row.quote_id, content_revision: Number(row.content_revision),
     content_hash: row.content_hash, policy_version: row.policy_version, engine: row.engine, run_id: row.run_id ?? null,
-    status: row.status, requested_by: row.requested_by, requester_name: row.requester_name ?? null,
+    status: row.status, step_no: Number(row.step_no ?? 1), total_steps: Number(row.total_steps ?? 1),
+    requested_by: row.requested_by, requester_name: row.requester_name ?? null,
     requested_at: row.requested_at, decided_by: row.decided_by ?? null, decider_name: row.decider_name ?? null,
     decided_at: row.decided_at ?? null, decision_note: row.decision_note ?? '', updated_at: row.updated_at,
     quote_number: row.quote_number, quote_title: row.quote_title, quote_status: row.quote_status,
     subtotal, discount_total: discount, total: Number(row.total ?? 0),
+    tax_rounding: (row.tax_rounding ?? 'floor') as TaxRounding,
+    tax_total: Number(row.tax_total ?? 0),
+    grand_total: Number(row.grand_total ?? row.total ?? 0),
     requires_approval: Boolean(row.requires_approval), valid_until: row.valid_until ?? null,
     deal_id: row.deal_id, quote_content_revision: Number(row.quote_content_revision), quote_version: Number(row.quote_version),
     deal_name: row.deal_name, deal_owner_id: row.deal_owner_id, deal_stage: row.deal_stage, deal_owner_name: row.deal_owner_name,
@@ -877,6 +1043,7 @@ function approvalDto(row: Row): Dto {
 
 const APPROVAL_JOIN_SELECT = `${APPROVAL_SELECT_COLS}, ru.name as requester_name, du.name as decider_name,
   q.quote_number, q.title as quote_title, q.status as quote_status, q.subtotal, q.discount_total, q.total,
+  q.tax_rounding, q.tax_total, q.grand_total,
   q.requires_approval, q.valid_until, q.deal_id, q.content_revision as quote_content_revision, q.version as quote_version,
   d.name as deal_name, d.owner_id as deal_owner_id, d.stage as deal_stage, ou.name as deal_owner_name,
   (select count(*)::int from rock.quote_line l where l.quote_id = q.id and l.tenant_id = q.tenant_id) as line_count`;
@@ -965,11 +1132,32 @@ export async function decideApproval(db: Db, ctx: Ctx, id: string, body: unknown
       if (!visible.rowCount) throw new HttpError(403, 'この見積の承認権限がありません。', 'DEAL_NOT_VISIBLE');
       assertAllowed(ctx, 'Quote', decision === 'approved' ? 'approve' : 'reject', quote);
       const lines = await loadLines(q, ctx.tenantId, quote.id);
-      const summary = summarizeQuote({ quote_number: quote.quote_number, title: quote.title, valid_until: quote.valid_until, notes: quote.notes, content_revision: Number(quote.content_revision) }, lines);
+      const summary = summarizeQuote({ quote_number: quote.quote_number, title: quote.title, valid_until: quote.valid_until, notes: quote.notes, content_revision: Number(quote.content_revision), tax_rounding: (quote.tax_rounding ?? 'floor') as TaxRounding }, lines);
       if (quote.status !== 'pending_approval' || Number(quote.content_revision) !== Number(approval.content_revision)
         || summary.content_hash !== approval.content_hash || summary.policy_version !== approval.policy_version) {
         throw new HttpError(409, '見積の内容が承認申請時と一致しないため、この申請では判断できません。', 'STALE_CONTENT');
       }
+      const stepNo = Number((approval as any).step_no ?? 1);
+      const totalSteps = Number((approval as any).total_steps ?? 1);
+      const step1DecidedBy = (approval as any).step1_decided_by as string | null | undefined;
+      if (stepNo >= 2) {
+        if (!ctx.isAdmin) throw new HttpError(403, '最終承認（2段階目）は管理者の権限が必要です。', 'ADMIN_REQUIRED_FOR_FINAL_STEP');
+        if (step1DecidedBy && step1DecidedBy === ctx.userId) throw new HttpError(403, '1段階目と同じ承認者は最終承認できません。', 'SEPARATION_OF_DUTIES');
+      }
+
+      // Multi-step approval: approving step 1 of 2 advances to step 2 (requires a different admin).
+      if (decision === 'approved' && stepNo < totalSteps) {
+        const advanced = (await q(
+          `update rock.quote_approval set step_no = $2, step1_decided_by = $3, decision_note = $4, updated_at = now() where id = $1
+           returning id, tenant_id, quote_id, content_revision, content_hash, policy_version, engine, run_id, status, requested_by, requested_at, decided_by, decided_at, decision_note, updated_at`,
+          [approval.id, stepNo + 1, ctx.userId, note],
+        )).rows[0] as ApprovalRow;
+        await recordAudit(q, ctx, { action: 'quote.approve_step', objectType: 'quote', objectId: quote.id, detail: { approvalId: approval.id, stepNo, nextStepNo: stepNo + 1 } });
+        await emitEvent(q, ctx, { type: 'quote.approval_requested', aggregateType: 'quote', aggregateId: quote.id, payload: { approvalId: approval.id, stepNo: stepNo + 1 } });
+        const detail = await readApprovalDetail(q, ctx.tenantId, approval.id);
+        return { approval: advanced, detail, deliveryId: null };
+      }
+
       const updated = (await q(
         `update rock.quote_approval set status = $2, decided_by = $3, decided_at = now(), decision_note = $4, updated_at = now() where id = $1
          returning id, tenant_id, quote_id, content_revision, content_hash, policy_version, engine, run_id, status, requested_by, requested_at, decided_by, decided_at, decision_note, updated_at`,
@@ -1070,10 +1258,56 @@ export function mountCommerce(app: Hono<AppEnv>, db: Db): void {
 
   app.get('/quotes', async (c) => c.json(await listQuotes(db, c.var.ctx, c.req.query())));
   app.get('/quotes/:id', async (c) => c.json(await getQuote(db, c.var.ctx, requireId(c.req.param('id'), '見積が見つかりません。'))));
+  app.get('/quotes/:id/pdf', async (c) => {
+    const ctx = c.var.ctx;
+    const id = requireId(c.req.param('id'), '見積が見つかりません。');
+    if (!isManagerOrAdmin(ctx)) {
+      await throwDenied(db, ctx, { action: 'quote.pdf_export', objectType: 'quote', objectId: id, detail: { reason: 'NO_GRANT', operation: 'export' } }, new HttpError(403, '見積PDFの出力は上長以上の権限が必要です。', 'NO_GRANT'));
+    }
+    assertAllowed(ctx, 'Quote', 'export');
+    const quote = await getQuote(db, ctx, id);
+    let pdfBytes: Uint8Array;
+    try {
+      pdfBytes = await generateQuotePdf({
+        quote_number: String(quote.quote_number),
+        title: String(quote.title ?? ''),
+        deal_name: String(quote.deal_name ?? ''),
+        owner_name: String(quote.owner_name ?? ''),
+        status: String(quote.status ?? ''),
+        valid_until: quote.valid_until ? String(quote.valid_until) : null,
+        notes: String(quote.notes ?? ''),
+        subtotal: Number(quote.subtotal ?? 0),
+        discount_total: Number(quote.discount_total ?? 0),
+        total: Number(quote.total ?? 0),
+        tax_rounding: (quote.tax_rounding ?? 'floor') as TaxRounding,
+        tax_total: Number(quote.tax_total ?? 0),
+        grand_total: Number(quote.grand_total ?? quote.total ?? 0),
+        tax_breakdown: quote.tax_breakdown ?? [],
+        lines: quote.lines ?? [],
+        confirmed_at: quote.confirmed_at ? String(quote.confirmed_at) : null,
+      });
+    } catch (e) {
+      if (e instanceof Error && e.message === 'PDF_CJK_FONT_MISSING') {
+        throw new HttpError(503, '日本語フォントが設定されていないため、PDF を出力できません（ROCK_PDF_FONT_PATH を確認してください）。', 'PDF_FONT_UNAVAILABLE');
+      }
+      throw e;
+    }
+    await db.write((q) => recordAudit(q, ctx, { action: 'quote.pdf_export', objectType: 'quote', objectId: id, detail: { lineCount: (quote.lines ?? []).length } }));
+    const safeName = String(quote.quote_number).replace(/[^A-Za-z0-9._-]/g, '_') || 'quote';
+    return new Response(Buffer.from(pdfBytes), {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/pdf',
+        'Content-Disposition': `attachment; filename="${safeName}.pdf"`,
+        'Cache-Control': 'no-store',
+      },
+    });
+  });
   app.post('/quotes', async (c) => c.json(await createQuote(db, c.var.ctx, await readJson(c)), 201));
   app.patch('/quotes/:id', async (c) => c.json(await updateQuote(db, c.var.ctx, requireId(c.req.param('id'), '見積が見つかりません。'), await readJson(c))));
   app.post('/quotes/:id/submit', async (c) => c.json(await submitQuote(db, c.var.ctx, requireId(c.req.param('id'), '見積が見つかりません。'), await readJson(c))));
   app.post('/quotes/:id/confirm', async (c) => c.json(await confirmQuote(db, c.var.ctx, requireId(c.req.param('id'), '見積が見つかりません。'), await readJson(c))));
+  app.post('/quotes/:id/adopt', async (c) => c.json(await adoptQuote(db, c.var.ctx, requireId(c.req.param('id'), '見積が見つかりません。'), await readJson(c))));
   app.post('/quotes/:id/withdraw', async (c) => c.json(await withdrawQuote(db, c.var.ctx, requireId(c.req.param('id'), '見積が見つかりません。'), await readJson(c))));
   app.post('/quotes/:id/cancel', async (c) => c.json(await cancelQuote(db, c.var.ctx, requireId(c.req.param('id'), '見積が見つかりません。'), await readJson(c))));
   app.post('/quotes/:id/archive', async (c) => c.json(await archiveQuote(db, c.var.ctx, requireId(c.req.param('id'), '見積が見つかりません。'), await readJson(c))));
@@ -1081,6 +1315,7 @@ export function mountCommerce(app: Hono<AppEnv>, db: Db): void {
   app.post('/quotes/:id/retry-approval', async (c) => c.json(await retryApproval(db, c.var.ctx, requireId(c.req.param('id'), '見積が見つかりません。'))));
 
   app.get('/approvals', async (c) => c.json(await listApprovals(db, c.var.ctx, c.req.query())));
+  app.get('/approvals/engine-status', async (c) => c.json(await getApprovalEngineStatus(db, c.var.ctx)));
   app.get('/approvals/deliveries', async (c) => c.json(await listApprovalDeliveries(db, c.var.ctx, c.req.query())));
   app.post('/approvals/deliveries/:id/retry', async (c) => c.json(await retryApprovalDelivery(db, c.var.ctx, requireId(c.req.param('id'), '配送記録が見つかりません。'))));
   app.get('/approvals/:id', async (c) => c.json(await getApproval(db, c.var.ctx, requireId(c.req.param('id'), '承認申請が見つかりません。'))));

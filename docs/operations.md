@@ -9,7 +9,7 @@ Rock を「1顧客1環境」の独立クラウド環境で限定パイロット�
 | DB 移行 | `packages/db/src/schema.sql` を v0.2 の凍結ベースライン（001）とし、以降は `packages/db/migrations/NNN_name.sql` を番号順に一度だけ適用。適用履歴と SHA-256 を `rock.schema_migration` に記録し、改変された移行を検出したら停止 |
 | 既存 DB の更新 | `pnpm db:setup` または `pnpm db:migrate` は既存データを消さずに未適用の移行だけを適用（`--reset` は従来どおり破壊的。開発専用） |
 | 実行時ロール分離 | HTTP アプリは `rock_app`（非所有者・非スーパーユーザー）で接続。`openDb()` の所有者接続は setup・移行・テスト専用で、`apps/server/src/main.ts` は `openAppDb()` のみを使う |
-| テナント RLS | Phase 0 時点の業務22表に加え、以降に追加したテナント単位の表を含め **全39表**（移行 `024` 時点、`rock` 全44表）に `tenant_isolation` ポリシーを強制。認証済みコンテキストの `tenant_id` を `AsyncLocalStorage` で伝播し、各トランザクションの先頭で `set_config('rock.tenant_id', ..., true)` を設定。コンテキストなしでは0行。クロステナント INSERT は WITH CHECK で拒否（全表の分類は [docs/data-ownership.md](data-ownership.md)） |
+| テナント RLS | Phase 0 時点の業務22表に加え、以降に追加したテナント単位の表を含め **全44表**（移行 `031` 時点、`rock` 全49表）に `tenant_isolation` ポリシーを強制。認証済みコンテキストの `tenant_id` を `AsyncLocalStorage` で伝播し、各トランザクションの先頭で `set_config('rock.tenant_id', ..., true)` を設定。コンテキストなしでは0行。クロステナント INSERT は WITH CHECK で拒否（全表の分類は [docs/data-ownership.md](data-ownership.md)） |
 | RLS の対象外 | ログイン解決に必要な `rock.tenant` / `rock.sales_role` / `rock.app_user`、環境全体1行の `rock.ai_environment_control`、移行履歴 `rock.schema_migration`（所有者専用）の5表は RLS 対象外。ディレクトリ表はアプリコード側のテナント条件と最小権限で保護する。残リスクとして明記 |
 | 監査の追記専用 | `rock_app` から `audit_event` の UPDATE/DELETE/TRUNCATE 権限を剥奪。さらに所有者を含む全ロール向けに UPDATE/DELETE/TRUNCATE を拒否するトリガーを追加。INSERT と SELECT はテナント内のみ |
 | 実行時設定ガード | `ROCK_ENV` / `NODE_ENV` が両方未設定またはどちらかが `production` の場合は本番として扱い、不明・不正な環境名は設定エラーとして起動を拒否する。本番では SSO必須・HTTPS公開URL・明示テナントID・`rock_app` 接続・強固な秘密（DB/カーソル/暗号化/OIDC/SAML/SCIM）・開発用/試作用/RLS回避設定の1つ以上の残存拒否・試験用IdPの結合試験環境（`ROCK_ENV=test` 明示）限定を検証。起動時には実行用DBロールが SUPERUSER / BYPASSRLS / CREATEROLE / 表所有者およびその一員でないことと `row_security=on` を確認し、不備があればポートを開く前に終了。仮ログイン（`ROCK_AUTH_MODE=dev`）は `development` / `test` かつ有効な合成データ専用宣言とループバック限定ホスト/URLの両方がある場合のみ許可 |
@@ -58,6 +58,17 @@ Rock を「1顧客1環境」の独立クラウド環境で限定パイロット�
 | `ROCK_AI_PROVIDER_TIMEOUT_MS` | 任意。AIプロバイダー接続の登録・更新・再確認時のモデル一覧取得タイムアウト（ミリ秒、1,000〜60,000、既定15,000）。チャット呼び出しは Effort別の既定値または `ROCK_AI_ASSISTANT_TIMEOUT_MS` を使用 |
 | `ROCK_OIDC_*` または `ROCK_SAML_*` | いずれか一方以上。設定項目は [docs/identity.md](</Users/jp.infra/Dev/Rock/docs/identity.md>) を参照 |
 | `ROCK_HOST` / `PORT` | 例: `0.0.0.0` / `8790`。TLS終端プロキシの背後に置き、DBポートは公開しない |
+| `ROCK_JOB_RUNNER` | 任意・既定 `pg-boss`（MIT、`pgboss` スキーマを所有者移行で作成し、実行時は `rock_app` で `migrate: false` 接続）。`interval` を指定すると従来のインプロセス定期ポーリングへフォールバック |
+| `ROCK_SMTP_HOST` / `ROCK_SMTP_FROM` | 任意（メール通知を有効にする場合は両方必須）。Nodemailer の SMTP ホストと差出人アドレス。未設定時は `SMTP_NOT_CONFIGURED` で `skipped`（fail-closed） |
+| `ROCK_SMTP_PORT` / `ROCK_SMTP_SECURE` | 任意。SMTP ポート（既定 `587`、1〜65535）と TLS 接続フラグ（`1`/`true`/`yes` で有効、既定 `false`） |
+| `ROCK_SMTP_USER` / `ROCK_SMTP_PASS` | 任意。SMTP 認証ユーザー名とパスワード（`ROCK_SMTP_USER` 設定時のみ認証を使用） |
+| `ROCK_SLACK_BOT_TOKEN` | 任意。Slack Bot トークン（`@slack/web-api` 使用時は優先され、利用者設定の `slackChannel` 入力が必須） |
+| `ROCK_SLACK_WEBHOOK_URL` | 任意。Slack Incoming Webhook URL（Bot 未設定時に使用、`safeRequest` で DNS ピン止め・リダイレクト拒否） |
+| `ROCK_NOTIFICATION_ALLOWED_HOSTS` | 任意。外部通知 Webhook の内部ホスト許可リスト（カンマ区切り）。許可リストに一致するホスト以外は非パブリック IP を拒否（非本番の明示 loopback のみ例外） |
+| `ROCK_PDF_FONT_PATH` | 任意。見積 PDF で使用する日本語 TTF/OTF フォントパス。未設定時は OS 既定候補を探索し、日本語本文を含みフォントが見つからない場合は `503 PDF_FONT_UNAVAILABLE` で fail-closed |
+| `ROCK_S3_BUCKET` / `ROCK_S3_REGION` / `ROCK_S3_ENDPOINT` | 任意（添付ファイル利用時は `ROCK_S3_BUCKET` 必須）。S3 互換ストレージ（SeaweedFS / R2 / AWS S3 等）の設定。`ROCK_S3_REGION` 既定 `us-east-1`。未設定時は `503 ATTACHMENT_STORAGE_NOT_CONFIGURED` で fail-closed |
+| `ROCK_S3_ACCESS_KEY_ID` / `ROCK_S3_SECRET_ACCESS_KEY` / `ROCK_S3_FORCE_PATH_STYLE` | 任意。S3 認証情報と path-style 指定（`1`/`true`/`yes`）。未指定時は AWS SDK 標準認証チェーンを利用 |
+| `ROCK_ATTACHMENT_LOCAL_DIR` | 非本番環境専用（本番では拒否）。開発・テスト用のローカル添付保存先ディレクトリ |
 | `ROCK_SCIM_TOKENS` など | SCIM を使う場合のみ。必要最小限のトークンとロールを設定 |
 
 - **ADR-0006 環境ゲート（Issue #1/#2、2026-12-24実装）**：環境は `ROCK_DATA_MODE` と合成データ専用宣言（承認者・用途・有効期限）で判定します。宣言が未設定・不正・期限切れの環境は実データ環境として扱い、`ROCK_EXTERNAL_AI_ENABLED` と `ROCK_MCP_ENABLED` は既定OFFです。AIアシスタントのモデル呼び出しは初回だけでなく各ループの直前にRockのゲートを確認し、外部AI送信が無効（WebUI設定または環境既定値OFF）・緊急停止中・実データ環境ではLiteLLM経由を含めて送信しません。外部AI送信は管理者がWebUIのAIゲートウェイ画面から有効/無効を切り替えられます（合成データ専用宣言が有効で緊急停止中でない環境でのみ有効化可能）。MCPは有効な合成データ専用宣言と `ROCK_MCP_ENABLED=true` の両方が揃い、緊急停止中でないときだけトークン発行と `/api/mcp` を許可します。
@@ -73,7 +84,8 @@ Rock を「1顧客1環境」の独立クラウド環境で限定パイロット�
 - 初回のみ、所有者ロールに `CREATEROLE` 相当の権限が必要です（`rock_app` ロールの作成・パスワード同期のため）。2回目以降のアプリ起動には不要です。
 - `ROCK_APP_PASSWORD` をローテーションする場合は、新しい値で `pnpm db:migrate` を実行して `rock_app` のパスワードを同期してから、新しい値でアプリを再起動します。旧パスワードのアプリを残さないよう、ローリングではなく一時停止を推奨します。
 - アプリのヘルスチェックは `GET /api/healthz` が `200 {"ok":true,"db":"ok",...}` を返すこと。ロードバランサー/監視からこの URL を監視し、`503` やタイムアウトで通知します。
-- SIGINT/SIGTERM で HTTP サーバーを閉じて DB プールを閉じます。強制終了しないでください。
+- **外部通知の滞留・結果不明行（`sending` / `unknown`）の照合**：プロセス停止や送信成功後の DB 更新障害で `sending` に残った行は、300秒経過後に自動処理が `status='unknown'`（`last_error_code='STALE_SENDING_RECOVERED'`）へ収束させます。自動再送は行わないため、運用者は `rock.notification_delivery` の `status in ('unknown', 'failed')` を確認し、SMTP/Slack 側の到達有無を照合してください。
+- SIGINT/SIGTERM で HTTP サーバーを閉じ、ワーカー（`pg-boss` / `interval` ともに実行中ジョブ完了を期限付き待機）を停止してから DB プールを閉じます。強制終了しないでください。
 
 ## 3. スキーマ移行の運用
 
@@ -85,7 +97,7 @@ pnpm db:setup
 ```
 
 - リリース済みの移行ファイルは**編集しない**でください。チェックサム不一致で `pnpm db:migrate` が停止します。変更は新しい番号のファイルで追加します。
-- 新規DBは `schema.sql`（001）→ `002_contact_timestamps` → `003_least_privilege_rls_audit` → … → 最新の番号付き移行（移行 `025_webhook_delivery_failed_at` 時点）の順に適用されます。
+- 新規DBは `schema.sql`（001）→ `002_contact_timestamps` → `003_least_privilege_rls_audit` → … → 最新の番号付き移行（移行 `031_attachments` 時点）の順に適用されます。
 - デプロイ手順は「移行ジョブ（所有者）→ ヘルスチェック → 新コードのアプリ起動」の順。移行は前方互換（旧アプリでも動く追加変更）を原則とします。
 - 移行履歴は `select version, checksum, applied_at from rock.schema_migration order by version;` で確認できます（所有者接続）。
 - 新規テーブルを追加・変更・廃止する場合は、[docs/data-ownership.md](data-ownership.md) の更新手順（第7章）に従い、全テーブル分類・RLS 有無・総件数・検証ベースラインを同じ PR で更新します。
@@ -93,6 +105,8 @@ pnpm db:setup
 ## 4. バックアップと復元
 
 ### 4.1 バックアップ
+
+- **添付ファイル本体（S3 互換ストレージ）**：`scripts/backup.sh` は PostgreSQL のみを対象とします。添付ファイルを利用する環境では、バケットのバージョニング／レプリケーション（または定期同期）を別途実施し、復元後は `rock.attachment`（`status='ready'`）の `storage_key` とサイズ・SHA-256 を対象バケットと照合してください。論理削除済み（`status='deleted'`）かつ物理削除に失敗した孤立キーは運用ログ `attachment.delete_storage` で確認・清掃してください。
 
 ```bash
 ./scripts/backup.sh
@@ -131,6 +145,7 @@ ROCK_RESTORE_FORCE=1 ./scripts/restore.sh .local/backups/rock_mvp-YYYYMMDDTHHMMS
 | AI アシスタント／プロバイダー推論 | `apps/server/src/modules/ai-assistant.ts` | `safeRequest` | 3xx即時破棄・拒否（502） | `ROCK_AI_ALLOWED_HOSTS`（非本番の明示loopbackのみ例外） |
 | OIDC IdP（Discovery / Token / JWKS） | `apps/server/src/modules/auth.ts`（`buildOidcSafeFetch`） | `safeRequest`（`openid-client` `customFetch`） | 3xx即時破棄・拒否 | 固定 `ROCK_OIDC_ISSUER` ホスト + `ROCK_OIDC_ALLOWED_HOSTS` |
 | 外部監視・アラート通知 | `apps/server/src/monitor.ts`（`monitor-cli.ts`） | `safeRequest`（全環境で非パブリックIP拒否） | 3xx即時破棄・拒否 | `ROCK_MONITOR_ALLOWED_HOSTS`（非本番の明示loopbackのみ例外） |
+| 外部通知 Webhook（Slack） | `apps/server/src/external-notifications.ts` | `safeRequest`（全環境で非パブリックIP拒否） | 3xx即時破棄・拒否 | `ROCK_NOTIFICATION_ALLOWED_HOSTS`（非本番の明示loopbackのみ例外） |
 | SAML IdP | `apps/server/src/modules/auth.ts` | ブラウザリダイレクトのみ（サーバー発外向きHTTPなし） | — | — |
 | Draflow ワークフロー実行 | `apps/server/src/draflow.ts` | インプロセス実行（SQLite台帳） | — | — |
 | PostgreSQL | `packages/db/src` | 運用設定のDB接続URL（`ROCK_APP_URL` / `ROCK_ADMIN_URL`） | — | — |

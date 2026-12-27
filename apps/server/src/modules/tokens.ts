@@ -232,22 +232,30 @@ export function mountTokens(app: Hono<AppEnv>, db: Db): void {
     if (!gate.allowed) {
       await throwDenied(db, ctx, { action: 'api_token.create', objectType: 'api_token', detail: { reason: gate.reason } }, new HttpError(403, gate.message ?? 'MCPは現在無効です。'));
     }
-    const b = only(await readJson(c), ['name', 'userId', 'expiresInDays']);
+    const b = only(await readJson(c), ['name', 'userId', 'expiresInDays', 'scopes']);
     const name = text(b.name, 'トークン名', 80);
     const userId = b.userId === undefined ? ctx.userId : uuid(b.userId, '利用者');
     const days = b.expiresInDays === undefined ? 90 : b.expiresInDays;
     if (typeof days !== 'number' || !Number.isInteger(days) || days < 1 || days > 365) throw new HttpError(422, '有効日数は1〜365の整数で指定してください。');
+    const allowedScopes = new Set(['mcp:read', 'api:read', 'api:write']);
+    let scopes = ['mcp:read'];
+    if (b.scopes !== undefined) {
+      if (!Array.isArray(b.scopes) || b.scopes.length === 0 || b.scopes.some((s) => typeof s !== 'string' || !allowedScopes.has(s))) {
+        throw new HttpError(422, 'scopes は mcp:read / api:read / api:write から1つ以上指定してください。', 'VALIDATION_ERROR');
+      }
+      scopes = [...new Set(b.scopes as string[])];
+    }
     const raw = 'rock_pat_' + ctx.tenantId + '.' + randomBytes(32).toString('base64url');
     const hash = sha256Hex(raw); const prefix = raw.slice(-8);
     const row = await db.write(async (q) => {
       const target = (await q('select id, name from rock.app_user where id = $1 and tenant_id = $2 and active', [userId, ctx.tenantId])).rows[0];
       if (!target) throw new HttpError(422, '有効な利用者を指定してください。');
-      const r = (await q('insert into rock.api_token (tenant_id, user_id, name, token_hash, token_prefix, scopes, expires_at, created_by) values ($1,$2,$3,$4,$5,$6::jsonb, now() + make_interval(days => $7::int), $8) returning id, name, user_id, token_prefix, scopes, expires_at, created_at', [ctx.tenantId, userId, name, hash, prefix, JSON.stringify(['mcp:read']), days, ctx.userId])).rows[0];
-      await recordAudit(q, ctx, { action: 'api_token.create', objectType: 'api_token', objectId: r.id, detail: { name, userId, expiresInDays: days, scopes: ['mcp:read'] } });
+      const r = (await q('insert into rock.api_token (tenant_id, user_id, name, token_hash, token_prefix, scopes, expires_at, created_by) values ($1,$2,$3,$4,$5,$6::jsonb, now() + make_interval(days => $7::int), $8) returning id, name, user_id, token_prefix, scopes, expires_at, created_at', [ctx.tenantId, userId, name, hash, prefix, JSON.stringify(scopes), days, ctx.userId])).rows[0];
+      await recordAudit(q, ctx, { action: 'api_token.create', objectType: 'api_token', objectId: r.id, detail: { name, userId, expiresInDays: days, scopes } });
       return { id: r.id, name: r.name, user_id: r.user_id, token_prefix: r.token_prefix, scopes: r.scopes, expires_at: r.expires_at, created_at: r.created_at, userId };
     });
     // The raw token is returned exactly once; only its SHA-256 hash is stored.
-    return c.json({ id: row.id, name: row.name, user_id: userId, token_prefix: prefix, scopes: ['mcp:read'], expires_at: row.expires_at, created_at: row.created_at, token: raw }, 201);
+    return c.json({ id: row.id, name: row.name, user_id: userId, token_prefix: prefix, scopes, expires_at: row.expires_at, created_at: row.created_at, token: raw }, 201);
   });
   app.delete('/tokens/:id', async (c) => {
     const ctx = c.var.ctx; const id = c.req.param('id'); if (!UUID_RE.test(id)) throw new HttpError(404, 'トークンが見つかりません。'); await requireAdmin(ctx, 'api_token.revoke', id);

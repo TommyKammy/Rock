@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import pg from 'pg';
 import { ADMIN_URL, dbUrl } from './index.ts';
 import { applyMigrations, migrateInTransaction } from './migrate.ts';
+import { ensurePgBossSchema } from './pgboss-setup.ts';
 import { seed } from './seed.ts';
 
 export type SetupResult = 'created' | 'kept' | 'migrated';
@@ -45,6 +46,7 @@ export async function setup(name: string, reset: boolean): Promise<SetupResult> 
     throw e;
   }
   await c.end();
+  await ensurePgBossSchema(name);
   return 'created';
 }
 

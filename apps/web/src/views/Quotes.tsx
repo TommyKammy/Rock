@@ -1,7 +1,7 @@
 import { Plus } from 'lucide-react';
 import { type FormEvent, useEffect, useState } from 'react';
 import type { ViewProps } from '@/App';
-import { type Deal, type Me, api, useData } from '@/lib/api';
+import { type Deal, type Me, api, currentUser, useData } from '@/lib/api';
 import { money, when } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { Badge, Button, CloseButton, Empty, Field, FormFooter, Loading, Modal, Segments, Stale, cardClass, formOk, inputClass, selectClass, table } from '@/ui/kit';
@@ -15,23 +15,28 @@ type ApprovalRow = {
   decider_name?: string | null; decided_at: string | null; decision_note: string; updated_at: string;
   quote_number?: string; quote_title?: string; quote_status?: string; deal_id?: string; deal_name?: string;
   deal_owner_name?: string; subtotal?: number; discount_total?: number; total?: number;
+  tax_rounding?: 'floor' | 'round' | 'ceil'; tax_total?: number; grand_total?: number;
   effective_discount_bp?: number; threshold_bp?: number; line_count?: number; lines?: LineRow[];
   draflow_delivery?: { delivered: boolean; error?: string; outcome?: unknown } | null;
 };
 type LineRow = {
   id?: string; line_no?: number; product_id: string | null; description: string; quantity: number;
   list_unit_price: number; unit_price: number; discount_bp: number; gross_amount: number; discount_amount: number; net_amount: number;
+  tax_rate_bp?: number;
 };
+type TaxBreakdownRow = { tax_rate_bp: number; taxable_amount: number; tax_amount: number };
 type QuoteRow = {
   id: string; deal_id: string; quote_number: string; title: string; status: string; valid_until: string | null; notes: string;
-  subtotal: number; discount_total: number; total: number; requires_approval: boolean; content_revision: number; version: number;
+  subtotal: number; discount_total: number; total: number;
+  tax_rounding?: 'floor' | 'round' | 'ceil'; tax_total?: number; grand_total?: number; is_adopted?: boolean;
+  requires_approval: boolean; content_revision: number; version: number;
   confirmed_by: string | null; confirmed_at: string | null; created_by: string; created_at: string; updated_at: string;
   deal_name: string; owner_name: string; creator_name: string; linesCount: number; latest_approval: ApprovalRow | null;
   archived_at?: string | null; parent_deal_archived_at?: string | null;
 };
-type QuoteDetail = QuoteRow & { lines: LineRow[]; approvals: ApprovalRow[] };
+type QuoteDetail = QuoteRow & { lines: LineRow[]; approvals: ApprovalRow[]; tax_breakdown?: TaxBreakdownRow[] };
 type Product = { id: string; code: string; name: string; category: string; unit: string; unit_price: number; active: boolean };
-type DraftLine = { productId: string; description: string; quantity: string; unitPrice: string; discountPercent: string };
+type DraftLine = { productId: string; description: string; quantity: string; unitPrice: string; discountPercent: string; taxRatePercent: string };
 
 const QUOTE_STATUS: Record<string, { label: string; tone: 'plain' | 'blue' | 'green' | 'red' | 'yellow' }> = {
   draft: { label: '下書き', tone: 'plain' }, pending_approval: { label: '承認待ち', tone: 'yellow' },
@@ -47,7 +52,8 @@ const QuoteStatusBadge = ({ status }: { status: string }) => { const s = QUOTE_S
 const ApprovalStatusBadge = ({ status }: { status: string }) => { const s = APPROVAL_STATUS[status] ?? { label: status, tone: 'plain' as const }; return <Badge tone={s.tone}>{s.label}</Badge>; };
 const rateText = (bp: number) => `${(bp / 100).toFixed(bp % 100 === 0 ? 0 : 2)}%`;
 const effectiveBp = (subtotal: number, discountTotal: number) => (subtotal > 0 ? Math.round((discountTotal * 10000) / subtotal) : 0);
-const emptyLine = (): DraftLine => ({ productId: '', description: '', quantity: '1', unitPrice: '', discountPercent: '0' });
+const emptyLine = (): DraftLine => ({ productId: '', description: '', quantity: '1', unitPrice: '', discountPercent: '0', taxRatePercent: '10' });
+const TAX_ROUNDING_LABEL: Record<'floor' | 'round' | 'ceil', string> = { floor: '切り捨て', round: '四捨五入', ceil: '切り上げ' };
 
 export function Quotes({ me, rev, changed, say }: ViewProps) {
   const [tab, setTab] = useState<'quotes' | 'approvals'>('quotes');
@@ -88,8 +94,8 @@ export function Quotes({ me, rev, changed, say }: ViewProps) {
                   <td className={cn(table.td, 'whitespace-nowrap')}>{q.deal_name}</td>
                   <td className={cn(table.td, 'whitespace-nowrap text-xs text-fu-body')}>{q.owner_name}<span className="text-fu-muted"> / 作成 {q.creator_name}</span></td>
                   <td className={cn(table.td, 'text-right tabular-nums whitespace-nowrap')}>{rateText(effectiveBp(q.subtotal, q.discount_total))}<p className="text-[11px] text-fu-muted">{money(q.discount_total)} 値引き</p></td>
-                  <td className={cn(table.td, 'text-right font-medium tabular-nums whitespace-nowrap')}>{money(q.total)}</td>
-                  <td className={table.td}><QuoteStatusBadge status={q.status} />{q.requires_approval && <p className="mt-1 text-[11px] text-fu-muted">承認必要</p>}</td>
+                  <td className={cn(table.td, 'text-right font-medium tabular-nums whitespace-nowrap')}>{money(q.grand_total ?? q.total)}{(q.tax_total ?? 0) > 0 && <p className="text-[11px] font-normal text-fu-muted">税抜 {money(q.total)}</p>}</td>
+                  <td className={table.td}><div className="flex flex-wrap gap-1"><QuoteStatusBadge status={q.status} />{q.is_adopted && <Badge tone="green">採用見積</Badge>}</div>{q.requires_approval && <p className="mt-1 text-[11px] text-fu-muted">承認必要</p>}</td>
                   <td className={table.td}>{q.latest_approval ? <><ApprovalStatusBadge status={q.latest_approval.status} /><p className="mt-1 text-[11px] text-fu-muted">{q.latest_approval.engine === 'draflow' ? 'Draflow' : 'ホスト'}{q.latest_approval.requested_by_name ? ` · 申請 ${q.latest_approval.requested_by_name}` : ''}</p></> : <span className="text-xs text-fu-muted">なし</span>}</td>
                   {archived && <td className={cn(table.td, 'text-right whitespace-nowrap')}><Button size="sm" onClick={() => setRestoring(q)}>復元</Button></td>}
                 </tr>
@@ -148,7 +154,7 @@ function LinesTable({ lines }: { lines: LineRow[] }) {
   return (
     <div className={cn(table.wrap, 'shadow-none')}>
       <table className={cn(table.table, 'min-w-[760px]')}>
-        <thead><tr className={table.head}><th className={table.th}>#</th><th className={table.th}>品目・説明</th><th className={cn(table.th, 'text-right')}>数量</th><th className={cn(table.th, 'text-right')}>定価単価</th><th className={cn(table.th, 'text-right')}>販売単価</th><th className={cn(table.th, 'text-right')}>値引き率</th><th className={cn(table.th, 'text-right')}>値引き額</th><th className={cn(table.th, 'text-right')}>実売額</th></tr></thead>
+        <thead><tr className={table.head}><th className={table.th}>#</th><th className={table.th}>品目・説明</th><th className={cn(table.th, 'text-right')}>数量</th><th className={cn(table.th, 'text-right')}>定価単価</th><th className={cn(table.th, 'text-right')}>販売単価</th><th className={cn(table.th, 'text-right')}>値引き率</th><th className={cn(table.th, 'text-right')}>税率</th><th className={cn(table.th, 'text-right')}>値引き額</th><th className={cn(table.th, 'text-right')}>実売額</th></tr></thead>
         <tbody>{lines.map((l, i) => (
           <tr key={l.id ?? i} className={table.row}>
             <td className={table.td}>{l.line_no ?? i + 1}</td>
@@ -157,6 +163,7 @@ function LinesTable({ lines }: { lines: LineRow[] }) {
             <td className={cn(table.td, 'text-right tabular-nums whitespace-nowrap')}>{money(l.list_unit_price)}</td>
             <td className={cn(table.td, 'text-right tabular-nums whitespace-nowrap')}>{money(l.unit_price)}</td>
             <td className={cn(table.td, 'text-right tabular-nums')}>{rateText(l.discount_bp)}</td>
+            <td className={cn(table.td, 'text-right tabular-nums')}>{Math.round((l.tax_rate_bp ?? 0) / 100)}%</td>
             <td className={cn(table.td, 'text-right tabular-nums whitespace-nowrap')}>{money(l.discount_amount)}</td>
             <td className={cn(table.td, 'text-right font-medium tabular-nums whitespace-nowrap')}>{money(l.net_amount)}</td>
           </tr>
@@ -185,7 +192,7 @@ function QuoteDrawer({ id, me, say, onClose, onChanged, onEdit }: { id: string; 
     <Modal drawer label={`見積 ${quote.quote_number}`} onClose={onClose}>
       <div className="flex h-full flex-col">
         <header className="flex items-start gap-3 border-b border-fu-line px-5 py-4">
-          <div className="min-w-0 flex-1"><p className="text-xs text-fu-muted">{quote.deal_name} · 担当 {quote.owner_name}</p><h2 className="text-lg leading-6 font-medium tracking-[-0.02em]">{quote.quote_number} {quote.title}</h2><div className="mt-2 flex flex-wrap items-center gap-2 text-[13px]"><QuoteStatusBadge status={quote.status} /><span className="font-medium tabular-nums">{money(quote.total)}</span><span className="text-fu-muted">定価 {money(quote.subtotal)} · 値引き {money(quote.discount_total)}（{rateText(bp)} / 基準 {rateText(threshold)}）</span></div></div>
+          <div className="min-w-0 flex-1"><p className="text-xs text-fu-muted">{quote.deal_name} · 担当 {quote.owner_name}</p><h2 className="text-lg leading-6 font-medium tracking-[-0.02em]">{quote.quote_number} {quote.title}</h2><div className="mt-2 flex flex-wrap items-center gap-2 text-[13px]"><QuoteStatusBadge status={quote.status} />{quote.is_adopted && <Badge tone="green">採用見積</Badge>}<span className="font-medium tabular-nums">{money(quote.grand_total ?? quote.total)}</span><span className="text-fu-muted">税抜 {money(quote.total)} · 税 {money(quote.tax_total ?? 0)} · 値引き {money(quote.discount_total)}（{rateText(bp)} / 基準 {rateText(threshold)}）</span></div></div>
           <CloseButton onClick={onClose} />
         </header>
         {error && <div role="alert" className="bg-fu-negative-soft px-5 py-2 text-[13px] text-fu-negative-text">{error}</div>}
@@ -196,14 +203,32 @@ function QuoteDrawer({ id, me, say, onClose, onChanged, onEdit }: { id: string; 
             <div className="col-span-2"><p className="text-xs text-fu-muted">備考</p><p className="whitespace-pre-wrap">{quote.notes || '—'}</p></div>
             {quote.confirmed_at && <div className="col-span-2"><p className="text-xs text-fu-muted">確定</p><p>{when(quote.confirmed_at)} · バージョン {quote.version} / 内容版 {quote.content_revision}</p></div>}
           </div>
-          <section><h3 className="mb-2 text-sm font-medium">明細</h3><LinesTable lines={quote.lines} /><div className="mt-2 flex flex-wrap justify-end gap-4 text-[13px] tabular-nums"><span className="text-fu-muted">定価合計 {money(quote.subtotal)}</span><span className="text-fu-muted">値引き合計 −{money(quote.discount_total)}</span><span className="font-medium">実売合計 {money(quote.total)}</span></div></section>
+          <section><h3 className="mb-2 text-sm font-medium">明細</h3><LinesTable lines={quote.lines} /><div className="mt-2 flex flex-col items-end gap-1 text-[13px] tabular-nums"><div className="flex flex-wrap justify-end gap-4"><span className="text-fu-muted">定価合計 {money(quote.subtotal)}</span><span className="text-fu-muted">値引き合計 −{money(quote.discount_total)}</span><span>税抜合計 {money(quote.total)}</span></div>{(quote.tax_breakdown ?? []).map((b) => <div key={b.tax_rate_bp} className="text-xs text-fu-muted">税率 {Math.round(b.tax_rate_bp / 100)}%（対象 {money(b.taxable_amount)}）: {money(b.tax_amount)}</div>)}<div className="flex flex-wrap justify-end gap-4"><span className="text-fu-muted">消費税（{TAX_ROUNDING_LABEL[quote.tax_rounding ?? 'floor']}）{money(quote.tax_total ?? 0)}</span><span className="font-medium">税込合計 {money(quote.grand_total ?? quote.total)}</span></div></div></section>
           <section><h3 className="mb-2 text-sm font-medium">操作</h3>
             <div className="flex flex-wrap items-center gap-2">
+              {canManage && <Button disabled={busy} onClick={() => {
+                setBusy(true); setError('');
+                const u = currentUser();
+                fetch(`/api/quotes/${quote.id}/pdf`, { credentials: 'include', headers: u ? { 'x-rock-user': u } : {} })
+                  .then(async (res) => {
+                    if (!res.ok) throw new Error('PDFの出力に失敗しました。');
+                    const blob = await res.blob();
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `${quote.quote_number.replace(/[^A-Za-z0-9._-]/g, '_') || 'quote'}.pdf`;
+                    document.body.appendChild(a); a.click(); a.remove();
+                    URL.revokeObjectURL(url);
+                  })
+                  .catch((e) => setError((e as Error).message))
+                  .finally(() => setBusy(false));
+              }}>PDFダウンロード</Button>}
               {quote.status === 'draft' && <Button onClick={() => onEdit(quote)}>編集する</Button>}
               {quote.status === 'rejected' && <Button onClick={() => onEdit(quote)}>修正して下書きに戻す</Button>}
               {quote.status === 'draft' && quote.requires_approval && <Button variant="primary" disabled={busy} onClick={() => void act('POST', `/quotes/${quote.id}/submit`, { version: quote.version }, '承認を申請しました。')}>承認を申請</Button>}
               {quote.status === 'draft' && !quote.requires_approval && <Button variant="primary" disabled={busy} onClick={() => void act('POST', `/quotes/${quote.id}/confirm`, { version: quote.version }, '見積を確定しました。')}>このまま確定</Button>}
               {quote.status === 'approved' && <Button variant="primary" disabled={busy} onClick={() => void act('POST', `/quotes/${quote.id}/confirm`, { version: quote.version }, '見積を確定しました。')}>確定する</Button>}
+              {quote.status === 'confirmed' && !quote.is_adopted && <Button variant="primary" disabled={busy} onClick={() => void act('POST', `/quotes/${quote.id}/adopt`, { version: quote.version }, '採用見積に設定しました。')}>採用見積にする</Button>}
               {['pending_approval', 'approved', 'rejected'].includes(quote.status) && <Button disabled={busy} onClick={() => void act('POST', `/quotes/${quote.id}/withdraw`, { version: quote.version }, '承認を取り下げ、下書きに戻しました。')}>取り下げて下書きに戻す</Button>}
               {canManage && a?.engine === 'draflow' && ['pending_dispatch', 'approved', 'rejected'].includes(a.status) && <Button disabled={busy} onClick={() => void act('POST', `/quotes/${quote.id}/retry-approval`, {}, 'Draflowへ再送しました。')}>Draflowへ再試行</Button>}
               {quote.status === 'cancelled' && <Button className="text-fu-negative-text" disabled={busy} onClick={() => setShowArchive(true)}>アーカイブ</Button>}
@@ -239,21 +264,23 @@ function QuoteForm({ me, quote, onClose, onSaved }: { me: Me; quote: QuoteDetail
   const [title, setTitle] = useState(quote?.title ?? '');
   const [validUntil, setValidUntil] = useState(quote?.valid_until ?? '');
   const [notes, setNotes] = useState(quote?.notes ?? '');
-  const [lines, setLines] = useState<DraftLine[]>(() => quote ? quote.lines.map((l) => ({ productId: l.product_id ?? '', description: l.description, quantity: String(l.quantity), unitPrice: String(l.unit_price), discountPercent: String(l.discount_bp / 100) })) : [emptyLine()]);
+  const [taxRounding, setTaxRounding] = useState<'floor' | 'round' | 'ceil'>(quote?.tax_rounding ?? 'floor');
+  const [lines, setLines] = useState<DraftLine[]>(() => quote ? quote.lines.map((l) => ({ productId: l.product_id ?? '', description: l.description, quantity: String(l.quantity), unitPrice: String(l.unit_price), discountPercent: String(l.discount_bp / 100), taxRatePercent: String(Math.round((l.tax_rate_bp ?? 0) / 100)) })) : [emptyLine()]);
   const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
   const update = (i: number, patch: Partial<DraftLine>) => setLines((xs) => xs.map((x, j) => (j === i ? { ...x, ...patch } : x)));
   const submit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault(); if (!formOk(e.currentTarget)) return;
     const bodyLines = lines.map((l) => {
       const quantity = Number(l.quantity); const dp = l.discountPercent.trim() === '' ? undefined : Number(l.discountPercent);
+      const taxRatePercent = Number(l.taxRatePercent);
       if (l.productId) {
-        return { productId: l.productId, ...(l.description.trim() ? { description: l.description.trim() } : {}), quantity, ...(l.unitPrice.trim() !== '' ? { unitPrice: Number(l.unitPrice) } : {}), ...(dp !== undefined ? { discountPercent: dp } : {}) };
+        return { productId: l.productId, ...(l.description.trim() ? { description: l.description.trim() } : {}), quantity, ...(l.unitPrice.trim() !== '' ? { unitPrice: Number(l.unitPrice) } : {}), ...(dp !== undefined ? { discountPercent: dp } : {}), taxRatePercent };
       }
-      return { productId: null, description: l.description.trim(), quantity, unitPrice: Number(l.unitPrice), ...(dp !== undefined ? { discountPercent: dp } : {}) };
+      return { productId: null, description: l.description.trim(), quantity, unitPrice: Number(l.unitPrice), ...(dp !== undefined ? { discountPercent: dp } : {}), taxRatePercent };
     });
     setBusy(true); setError('');
     try {
-      const payload = { ...(quote ? {} : { dealId }), title, validUntil: validUntil || null, notes, lines: bodyLines };
+      const payload = { ...(quote ? {} : { dealId }), title, validUntil: validUntil || null, notes, taxRounding, lines: bodyLines };
       const saved = await (quote ? api<QuoteRow>('PATCH', `/quotes/${quote.id}`, { ...payload, version: quote.version }) : api<QuoteRow>('POST', '/quotes', payload));
       onSaved(saved.id);
     } catch (x) { setError((x as Error).message); } finally { setBusy(false); }
@@ -268,6 +295,7 @@ function QuoteForm({ me, quote, onClose, onSaved }: { me: Me; quote: QuoteDetail
           {!quote && <Field label="商談" error="商談を選んでください。">{(p) => <select {...p} value={dealId} onChange={(e) => setDealId(e.target.value)} required className={inputClass}><option value="">選択してください</option>{openDeals.map((d) => <option key={d.id} value={d.id}>{d.name}（{d.account_name}）</option>)}</select>}</Field>}
           <Field label="件名（任意）">{(p) => <input {...p} value={title} onChange={(e) => setTitle(e.target.value)} maxLength={200} className={inputClass} />}</Field>
           <Field label="有効期限（任意）">{(p) => <input {...p} type="date" value={validUntil} onChange={(e) => setValidUntil(e.target.value)} className={inputClass} />}</Field>
+          <Field label="消費税端数処理">{(p) => <select {...p} value={taxRounding} onChange={(e) => setTaxRounding(e.target.value as 'floor' | 'round' | 'ceil')} className={inputClass}><option value="floor">切り捨て</option><option value="round">四捨五入</option><option value="ceil">切り上げ</option></select>}</Field>
           <div className="sm:col-span-2"><Field label="備考（任意）">{(p) => <NobitaTextInput {...p} name="notes" value={notes} onChange={setNotes} maxLength={4000} placeholder="見積の備考" minHeight="76px" />}</Field></div>
           <div className="sm:col-span-2">
             <div className="mb-2 flex items-center justify-between"><h3 className="text-sm font-medium">明細</h3><Button size="sm" onClick={() => setLines((xs) => [...xs, emptyLine()])}><Plus />行を追加</Button></div>
@@ -278,6 +306,7 @@ function QuoteForm({ me, quote, onClose, onSaved }: { me: Me; quote: QuoteDetail
                 <div className="col-span-3 sm:col-span-1"><label className="text-xs text-fu-muted">数量<input type="number" min={1} max={1_000_000} step={1} value={l.quantity} onChange={(e) => update(i, { quantity: e.target.value })} className={cn(inputClass, 'mt-1')} /></label></div>
                 <div className="col-span-4 sm:col-span-2"><label className="text-xs text-fu-muted">販売単価（円）<input type="number" min={0} max={1_000_000_000_000} step={1} value={l.unitPrice} onChange={(e) => update(i, { unitPrice: e.target.value })} className={cn(inputClass, 'mt-1')} placeholder={l.productId ? '定価を使用' : '必須'} /></label></div>
                 <div className="col-span-4 sm:col-span-1"><label className="text-xs text-fu-muted">値引き%<input type="number" min={0} max={100} step="0.01" value={l.discountPercent} onChange={(e) => update(i, { discountPercent: e.target.value })} className={cn(inputClass, 'mt-1')} /></label></div>
+                <div className="col-span-4 sm:col-span-1"><label className="text-xs text-fu-muted">税率<select value={l.taxRatePercent} onChange={(e) => update(i, { taxRatePercent: e.target.value })} className={cn(inputClass, 'mt-1')}><option value="10">10%</option><option value="8">8%</option><option value="0">0%</option></select></label></div>
                 <div className="col-span-1 flex justify-end"><Button size="sm" aria-label={`明細${i + 1}を削除`} disabled={lines.length <= 1} onClick={() => setLines((xs) => xs.filter((_, j) => j !== i))}>×</Button></div>
               </div>
             ))}</div>
@@ -318,7 +347,7 @@ function ApprovalDrawer({ id, me, say, onClose, onChanged }: { id: string; me: M
             <div><p className="text-xs text-fu-muted">基準</p><p>{rateText(approval.threshold_bp ?? 1000)} 超 / 自由明細を含む場合は常に必要</p></div>
             <div><p className="text-xs text-fu-muted">判断</p><p>{approval.decided_at ? `${approval.decided_by_name ?? approval.decider_name ?? '—'} · ${when(approval.decided_at)}${approval.decision_note ? ` — ${approval.decision_note}` : ''}` : '未判断'}</p></div>
           </div>
-          <section><h3 className="mb-2 text-sm font-medium">見積内容（内容版 {approval.content_revision}）</h3><LinesTable lines={approval.lines ?? []} /><div className="mt-2 text-right text-[13px] tabular-nums"><span className="text-fu-muted">定価合計 {money(approval.subtotal ?? 0)} · 値引き合計 −{money(approval.discount_total ?? 0)} · </span><span className="font-medium">実売合計 {money(approval.total ?? 0)}</span></div></section>
+          <section><h3 className="mb-2 text-sm font-medium">見積内容（内容版 {approval.content_revision}）</h3><LinesTable lines={approval.lines ?? []} /><div className="mt-2 text-right text-[13px] tabular-nums"><span className="text-fu-muted">定価合計 {money(approval.subtotal ?? 0)} · 値引き合計 −{money(approval.discount_total ?? 0)} · 税抜 {money(approval.total ?? 0)} · 税（{TAX_ROUNDING_LABEL[approval.tax_rounding ?? 'floor']}）{money(approval.tax_total ?? 0)} · </span><span className="font-medium">税込合計 {money(approval.grand_total ?? approval.total ?? 0)}</span></div></section>
           <details className="text-xs text-fu-muted"><summary className="cursor-pointer">内容ハッシュ・ポリシー・実行ID</summary><p className="mt-1 break-all">hash {approval.content_hash}</p><p className="break-all">policy {approval.policy_version}</p><p className="break-all">run {approval.run_id ?? '未登録'}</p></details>
           {own && <p className="rounded-fu-md border border-fu-warning/25 bg-fu-warning-soft px-3 py-2 text-[13px] text-fu-warning-text">自分の申請のため、承認・却下はできません。別の上長が判断します。</p>}
           {approval.status === 'pending_dispatch' && <p className="rounded-fu-md border border-fu-warning/25 bg-fu-warning-soft px-3 py-2 text-[13px] text-fu-warning-text">Draflowへの登録待ちです。登録が終わるまで承認・却下はできません（上長は一覧の見積詳細から再試行できます）。</p>}

@@ -47,6 +47,8 @@ jobs:
           done
           echo "mock-idp did not become ready" >&2
           exit 1
+      - name: Install Japanese font for quote PDF tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-ipafont-gothic
       - run: mise exec -- pnpm install --frozen-lockfile
       - run: mise exec -- pnpm typecheck
       # All apps/server/test/*.test.ts, including real OIDC/SAML flows and SCIM conformance against mock-idp.

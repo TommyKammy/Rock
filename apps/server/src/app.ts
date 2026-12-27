@@ -32,6 +32,19 @@ import { mountProposals } from './modules/proposals.ts';
 import { mountAuth } from './modules/auth.ts';
 import { mountScim } from './modules/scim.ts';
 import { mountOpsMonitor } from './modules/ops-monitor.ts';
+import { mountViews } from './modules/views.ts';
+import { mountRelations } from './modules/relations.ts';
+import { mountAttachments } from './modules/attachments.ts';
+import { mountXlsxExport } from './modules/xlsx-export.ts';
+import { mountPipelines } from './modules/pipelines.ts';
+import { mountPublicApi } from './modules/public-api.ts';
+import { mountAutomation } from './modules/automation.ts';
+import { mountExternalSync } from './modules/external-sync.ts';
+import { mountSharing } from './modules/sharing.ts';
+import { mountSemanticReports } from './modules/semantic-reports.ts';
+import { mountAiGovernance } from './modules/ai-governance.ts';
+import { mountI18n } from './i18n.ts';
+import { recordHttpLatencyMs, withHttpSpan } from './observability.ts';
 import { authMiddleware } from './request-auth.ts';
 import { ERROR_ID_HEADER, defaultErrorCode, jsonError, logServerError, newErrorId } from './error-response.ts';
 import { extractRequestTargetIds, recordDenied } from './audit.ts';
@@ -41,31 +54,41 @@ export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean }
   // Every HTTP handler runs on the least-privilege app role; RLS receives the tenant from AsyncLocalStorage.
   const db: Db = ownerDb.app ?? ownerDb;
   const app = new Hono<AppEnv>().basePath('/api');
-  // 1 MiB for JSON payloads (rich notes and CSV imports are larger than the MVP's 64 KiB).
-  app.use(bodyLimit({
-    maxSize: 1024 * 1024,
-    // Format 413 according to the entrypoint protocol (SCIM RFC 7644, MCP JSON-RPC 2.0, or REST).
-    onError: (c) => {
-      const errorId = newErrorId();
-      logServerError(errorId, `${c.req.method} ${c.req.path}`, 'Request payload is too large', { status: 413, code: 'PAYLOAD_TOO_LARGE' });
-      c.header(ERROR_ID_HEADER, errorId);
-      if (c.req.path.startsWith('/api/scim/')) {
-        c.header('Content-Type', 'application/scim+json; charset=utf-8');
-        return c.json({ schemas: ['urn:ietf:params:scim:api:messages:2.0:Error'], status: '413', detail: 'Request payload is too large.' }, 413);
-      }
-      if (c.req.path === '/api/mcp') {
-        return c.json({ jsonrpc: '2.0', id: null, error: { code: -32600, message: '送信データが大きすぎます。', data: { code: 'PAYLOAD_TOO_LARGE', errorId } } }, 413);
-      }
-      return jsonError(c, 413, '送信データが大きすぎます。', 'PAYLOAD_TOO_LARGE', { errorId, alreadyLogged: true });
-    },
-  }));
-  // Record HTTP 5xx responses for the /api/ops/monitor sliding-window metrics (Issue #10).
+  // 1 MiB for JSON payloads (rich notes and CSV imports); 21 MiB only for multipart attachment uploads.
+  const onBodyTooLarge = (c: Context<AppEnv>) => {
+    const errorId = newErrorId();
+    logServerError(errorId, `${c.req.method} ${c.req.path}`, 'Request payload is too large', { status: 413, code: 'PAYLOAD_TOO_LARGE' });
+    c.header(ERROR_ID_HEADER, errorId);
+    if (c.req.path.startsWith('/api/scim/')) {
+      c.header('Content-Type', 'application/scim+json; charset=utf-8');
+      return c.json({ schemas: ['urn:ietf:params:scim:api:messages:2.0:Error'], status: '413', detail: 'Request payload is too large.' }, 413);
+    }
+    if (c.req.path === '/api/mcp') {
+      return c.json({ jsonrpc: '2.0', id: null, error: { code: -32600, message: '送信データが大きすぎます。', data: { code: 'PAYLOAD_TOO_LARGE', errorId } } }, 413);
+    }
+    return jsonError(c, 413, '送信データが大きすぎます。', 'PAYLOAD_TOO_LARGE', { errorId, alreadyLogged: true });
+  };
+  const jsonBodyLimit = bodyLimit({ maxSize: 1024 * 1024, onError: onBodyTooLarge });
+  const uploadBodyLimit = bodyLimit({ maxSize: 21 * 1024 * 1024, onError: onBodyTooLarge });
+  const bodyLimitMiddleware = async (c: Context<AppEnv>, next: () => Promise<void>) => {
+    if (c.req.method === 'POST' && c.req.path === '/api/attachments') {
+      return uploadBodyLimit(c, next);
+    }
+    return jsonBodyLimit(c, next);
+  };
+  // Observability runs BEFORE body limits so early 413 responses still carry X-Rock-Trace-Id and latency metrics.
   app.use(async (c, next) => {
-    await next();
-    if (c.res.status >= 500 && c.req.path !== '/api/ops/monitor') {
-      recordHttp5xx(c.res.status);
+    const start = performance.now();
+    await withHttpSpan(c.req.method, c.req.path, async (traceId) => {
+      c.header('X-Rock-Trace-Id', traceId);
+      await next();
+    });
+    if (c.req.path !== '/api/ops/monitor') {
+      recordHttpLatencyMs(performance.now() - start);
+      if (c.res.status >= 500) recordHttp5xx(c.res.status);
     }
   });
+  app.use(bodyLimitMiddleware);
   app.onError(async (e, c) => {
     if (e instanceof HttpError) {
       const code = e.code || defaultErrorCode(e.status);
@@ -116,6 +139,7 @@ export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean }
     }
   });
   mountOpsMonitor(app, db);
+  mountI18n(app);
 
   // dev: the existing x-rock-user picker. sso: opaque session cookie only (x-rock-user ignored).
   app.use(authMiddleware(db, opts));
@@ -159,5 +183,16 @@ export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean }
   mountAiAssistant(app, db);
   mountRetrieval(app, db);
   mountProposals(app, db);
+  mountViews(app, db);
+  mountRelations(app, db);
+  mountAttachments(app, db);
+  mountXlsxExport(app, db);
+  mountPipelines(app, db);
+  mountPublicApi(app, db);
+  mountAutomation(app, db);
+  mountExternalSync(app, db);
+  mountSharing(app, db);
+  mountSemanticReports(app, db);
+  mountAiGovernance(app, db);
   return app;
 }

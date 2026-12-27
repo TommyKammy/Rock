@@ -208,7 +208,7 @@ export const getAccountDetail = (db: Db, ctx: Ctx, id: string) => readWithDenied
   () => db.read(async (q) => {
   const row = (await q(
     `with ${VISIBLE_DEALS}
-     select a.id, a.name, a.industry, a.website, a.phone, a.address, a.description, a.custom,
+     select a.id, a.name, a.industry, a.website, a.phone, a.address, a.description, a.parent_account_id, a.custom,
        a.owner_id, u.name as owner_name, a.version,
        (a.owner_id in (select user_id from rock.visible_users($1, $2))) as can_edit,
        a.created_at, a.updated_at,
@@ -227,7 +227,7 @@ export const getAccountDetail = (db: Db, ctx: Ctx, id: string) => readWithDenied
     [ctx.tenantId, ctx.userId, id])).rows.map((c) => contactDto(ctx, c));
   return {
     id: row.id, name: row.name, industry: row.industry, website: row.website,
-    phone: row.phone, address: row.address, description: row.description, custom: row.custom ?? {},
+    phone: row.phone, address: row.address, description: row.description, parent_account_id: row.parent_account_id ?? null, custom: row.custom ?? {},
     owner_id: row.owner_id, owner_name: row.owner_name, version: Number(row.version),
     can_edit: Boolean(row.can_edit), created_at: row.created_at, updated_at: row.updated_at,
     open_count: Number(row.open_count), open_amount: Number(row.open_amount), stalled_count: Number(row.stalled_count),

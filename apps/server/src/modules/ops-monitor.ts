@@ -7,6 +7,7 @@ import type { AppEnv } from '../env.ts';
 import { recordUnknownAuthAttempt } from '../audit.ts';
 import { constantTimeEqual } from '../request-auth.ts';
 import { getOpsErrorMetrics } from '../ops-metrics.ts';
+import { getHttpLatencySnapshot } from '../observability.ts';
 import { jsonError } from '../error-response.ts';
 
 function parseBoundInt(raw: string | undefined, fallback: number, min: number, max: number): number {
@@ -143,6 +144,7 @@ export function mountOpsMonitor(app: Hono<AppEnv>, db: Db): void {
         stalePendingCount: outboxStalePending,
         oldestPendingAgeSeconds: outboxOldestPendingAge,
       },
+      latency: getHttpLatencySnapshot(errors.windowSeconds),
     });
   });
 }

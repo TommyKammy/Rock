@@ -5,7 +5,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./setup": "./src/setup.ts",
-    "./seed": "./src/seed.ts"
+    "./seed": "./src/seed.ts",
+    "./pgboss-setup": "./src/pgboss-setup.ts"
   },
   "scripts": {
     "setup-db": "node src/setup.ts",
@@ -14,7 +15,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "pg": "^8.23.1"
+    "pg": "^8.23.1",
+    "pg-boss": "^12.43.0"
   },
   "devDependencies": {
     "@types/pg": "^8.23.1"

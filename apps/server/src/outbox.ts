@@ -13,7 +13,8 @@ const yen = (n: unknown) => Number(n ?? 0).toLocaleString('ja-JP') + '円';
 async function notifyApprovalRequested(q: Q, tenantId: string, ev: OutboxEvent): Promise<number> {
   const approvalId = String(ev.payload?.approvalId ?? '');
   const row = (await q(
-    `select q.id as quote_id, q.quote_number, q.title, q.total, d.owner_id, a.requested_by, a.status, u.name as requester_name
+    `select q.id as quote_id, q.quote_number, q.title, q.total, d.owner_id, a.requested_by, a.status,
+            a.step_no, a.total_steps, a.step1_decided_by, u.name as requester_name
        from rock.quote_approval a
        join rock.quote q on q.id = a.quote_id and q.tenant_id = a.tenant_id
        join rock.deal d on d.id = q.deal_id and d.tenant_id = q.tenant_id
@@ -23,20 +24,28 @@ async function notifyApprovalRequested(q: Q, tenantId: string, ev: OutboxEvent):
   )).rows[0];
   if (!row) return 0;
   if (row.status !== 'pending' && row.status !== 'pending_dispatch') return 0;
+  const stepNo = Number(ev.payload?.stepNo ?? row.step_no ?? 1);
+  const totalSteps = Number(row.total_steps ?? 1);
+  const isFinalStep = stepNo >= 2;
   // Managers/admins who can see the deal owner's rows (same rule as the approval inbox), excluding the requester.
+  // For step >= 2 of multi-step approval, notify only eligible admins who did not approve step 1.
   const recipients = (await q(
     `select u.id from rock.app_user u join rock.sales_role r on r.id = u.role_id and r.tenant_id = u.tenant_id
       where u.tenant_id = $1 and u.active and u.id <> $2
-        and (r.is_admin or exists (select 1 from rock.sales_role c where c.parent_id = u.role_id and c.tenant_id = u.tenant_id))
+        and (
+          ($4::boolean and r.is_admin and ($5::uuid is null or u.id <> $5::uuid))
+          or (not $4::boolean and (r.is_admin or exists (select 1 from rock.sales_role c where c.parent_id = u.role_id and c.tenant_id = u.tenant_id)))
+        )
         and $3::uuid in (select user_id from rock.visible_users($1, u.id))`,
-    [tenantId, row.requested_by, row.owner_id],
+    [tenantId, row.requested_by, row.owner_id, isFinalStep, row.step1_decided_by ?? null],
   )).rows;
+  const stepLabel = totalSteps > 1 ? `（${stepNo}/${totalSteps}段階目）` : '';
   let created = 0;
   for (const u of recipients) {
     if (await createNotification(q, tenantId, {
-      userId: u.id, kind: 'approval_requested', title: '値引き承認の依頼: ' + row.quote_number + ' ' + row.title,
-      body: row.requester_name + 'さんから ' + row.title + '（合計 ' + yen(row.total) + '）の承認依頼が届いています。見積画面の承認待ちから確認してください。',
-      linkType: 'quote', linkId: row.quote_id, dedupeKey: 'approval_requested:' + approvalId,
+      userId: u.id, kind: 'approval_requested', title: `値引き承認の依頼${stepLabel}: ` + row.quote_number + ' ' + row.title,
+      body: row.requester_name + 'さんから ' + row.title + '（合計 ' + yen(row.total) + '）の承認依頼' + stepLabel + 'が届いています。見積画面の承認待ちから確認してください。',
+      linkType: 'quote', linkId: row.quote_id, dedupeKey: 'approval_requested:' + approvalId + ':step' + stepNo,
     })) created += 1;
   }
   return created;
@@ -149,6 +158,7 @@ export async function dispatchOutbox(db: Db, options: { limit?: number } = {}): 
           try {
             n += await handleEvent(q, tenantId, ev);
             await enqueueWebhookDeliveries(q, tenantId, { event_type: ev.event_type, aggregate_type: ev.aggregate_type, aggregate_id: ev.aggregate_id, payload: ev.payload });
+            await evaluateAutomationRules(q, tenantId, ev);
             await q('update rock.outbox_event set processed_at = now(), attempts = attempts + 1, last_error = null, next_attempt_at = null where id = $1 and tenant_id = $2', [ev.id, tenantId]);
             await q('release savepoint outbox_event'); p += 1;
           } catch (e) {
@@ -172,18 +182,41 @@ export async function dispatchOutbox(db: Db, options: { limit?: number } = {}): 
   return { processed, failed, notifications };
 }
 
-/** Starts a background polling worker for the lifetime of the server. Returns a stop function. */
-export function startOutboxWorker(db: Db, options: { intervalMs?: number; limit?: number } = {}): () => void {
+import { deliverExternalNotifications } from './external-notifications.ts';
+import { evaluateAutomationRules } from './modules/automation.ts';
+
+/** Starts a background polling worker for the lifetime of the server. Returns an async stop function that waits for the in-flight tick. */
+export function startOutboxWorker(db: Db, options: { intervalMs?: number; limit?: number; stopTimeoutMs?: number } = {}): () => Promise<void> {
   const intervalMs = Math.max(1000, options.intervalMs ?? 15000);
-  let running = false;
+  const stopTimeoutMs = Math.max(1000, options.stopTimeoutMs ?? 10_000);
+  let stopped = false;
+  let running: Promise<void> | null = null;
   const tick = async () => {
-    if (running) return; running = true;
-    try { await dispatchOutbox(db, { limit: options.limit ?? 100 }); await deliverWebhookDeliveries(db, { limit: 50 }); }
-    catch (e) { logServerError(newErrorId(), 'outbox.worker', e); }
-    finally { running = false; }
+    if (running || stopped) return;
+    running = (async () => {
+      try {
+        await dispatchOutbox(db, { limit: options.limit ?? 100 });
+        await deliverWebhookDeliveries(db, { limit: 50 });
+        await deliverExternalNotifications(db, { limit: 50 });
+      }
+      catch (e) { logServerError(newErrorId(), 'outbox.worker', e); }
+      finally { running = null; }
+    })();
+    await running;
   };
   void tick();
   const timer = setInterval(() => { void tick(); }, intervalMs);
   timer.unref?.();
-  return () => clearInterval(timer);
+  return async () => {
+    stopped = true;
+    clearInterval(timer);
+    if (!running) return;
+    await Promise.race([
+      running,
+      new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, stopTimeoutMs);
+        t.unref?.();
+      }),
+    ]);
+  };
 }

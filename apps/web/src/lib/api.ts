@@ -13,7 +13,7 @@ export type Deal = {
 export type DealEvent = { id: number; kind: string; body: string; old_value: string | null; new_value: string | null; created_at: string; actor: string };
 export type DealDetail = Deal & { events: DealEvent[] };
 export type Account = {
-  id: string; name: string; industry: string; website: string; phone: string; address: string; description: string; custom?: Record<string, unknown>;
+  id: string; name: string; industry: string; website: string; phone: string; address: string; description: string; parent_account_id?: string | null; custom?: Record<string, unknown>;
   owner_id: string; owner_name: string; version: number; can_edit: boolean;
   open_count: number; open_amount: number; stalled_count: number; stalled_amount?: number; last_touched: string | null;
   archived_at?: string | null;

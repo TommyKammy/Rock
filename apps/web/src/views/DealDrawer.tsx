@@ -10,7 +10,9 @@ import { CustomFields, type CustomDef, customFromForm } from '@/ui/CustomFields'
 import { NobitaTextInput } from '@/ui/NobitaField';
 import { ProposalPanel } from '@/ui/ProposalPanel';
 import { ContactRolesPanel } from '@/ui/ContactRolesPanel';
+import { DealTeamPanel } from '@/ui/DealTeamPanel';
 import { AttachmentsPanel } from '@/ui/AttachmentsPanel';
+import type { PipelineConfig } from '@/views/PipelineSettingsPanel';
 import { changedCustomValues } from '@/lib/proposalUi';
 
 const NOTE = { note: ['メモ', StickyNote], call: ['電話', Phone], meeting: ['面談', Users], email: ['メール', Mail] } as const;
@@ -33,6 +35,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
   const [needsReload, setNeedsReload] = useState(false);
   const [parentDirty, setParentDirty] = useState(false);
   const [proposalApplying, setProposalApplying] = useState(false);
+  const [pipeline, setPipeline] = useState<PipelineConfig | null>(null);
   const auxSeq = useRef(0);
   const form = useRef<HTMLFormElement>(null);
   // N1: contacts and custom-field definitions must be in state before the uncontrolled form mounts.
@@ -61,6 +64,19 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
     setError(''); setNeedsReload(false); setDeal(d); setBase(d); setFresh((x) => x + 1); void loadAux(d);
   }, (e) => { setError(e.message); setNeedsReload(true); });
   useEffect(() => { void load(); return () => { auxSeq.current += 1; }; }, []);
+  useEffect(() => {
+    const pid = deal?.pipeline_id;
+    if (!pid) { setPipeline(null); return; }
+    let alive = true;
+    api<{ items: PipelineConfig[] }>('GET', '/pipelines').then(
+      (res) => { if (alive) setPipeline((res.items ?? []).find((p) => p.id === pid) ?? null); },
+      () => { if (alive) setPipeline(null); },
+    );
+    return () => { alive = false; };
+  }, [deal?.pipeline_id]);
+  const stageOptions = pipeline && pipeline.stages.length > 0
+    ? [...pipeline.stages].sort((a, b) => a.sort - b.sort).map((s) => ({ id: s.key, label: s.label }))
+    : STAGES;
 
   const edits = () => {
     const f = form.current; if (!f || !deal || !base) return {};
@@ -133,7 +149,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
       void run(() => api('PATCH', `/deals/${id}`, { version: deal.version, stage, ...(lostReason ? { lostReason } : {}) }), '失注に移しました。');
       return;
     }
-    void run(() => api('PATCH', `/deals/${id}`, { version: deal.version, stage }), `${STAGES.find((s) => s.id === stage)!.label}に移しました。`);
+    void run(() => api('PATCH', `/deals/${id}`, { version: deal.version, stage }), `${stageOptions.find((s) => s.id === stage)?.label ?? stageLabel(stage)}に移しました。`);
   };
   // A note does not bump the deal version and may return a copy containing someone else's edits. Keep the form baseline untouched.
   const addNote = async (e: FormEvent) => { e.preventDefault(); if (!note.trim()) return; if (await run(() => api('POST', `/deals/${id}/notes`, { kind, body: note }), '記録しました。', false)) setNote(''); };
@@ -145,7 +161,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
         <header className="flex items-start gap-3 border-b border-fu-line px-5 py-4">
           <div className="min-w-0 flex-1">
             <p className="text-xs text-fu-muted">{deal?.account_name ?? ' '}</p><h2 className="text-lg leading-6 font-medium tracking-[-0.02em]">{deal?.name ?? '読み込んでいます…'}</h2>
-            {deal && <p className="mt-2 flex flex-wrap items-center gap-2 text-[13px] text-fu-body"><Avatar id={deal.owner_id} name={deal.owner_name} />{deal.owner_name}<span className="font-medium text-fu-ink">{money(deal.amount)}</span>{deal.is_stalled && <Badge tone="red">{deal.quiet_days}日顧客接点なし</Badge>}{deal.is_overdue && <Badge tone="yellow">完了予定日を超過</Badge>}{deal.is_next_step_overdue && <Badge tone="yellow">次の一手の期限超過</Badge>}<span className="text-xs text-fu-muted">最終顧客接点: {deal.last_contact_at ? when(deal.last_contact_at) : '記録なし'}</span></p>}
+            {deal && <p className="mt-2 flex flex-wrap items-center gap-2 text-[13px] text-fu-body"><Avatar id={deal.owner_id} name={deal.owner_name} />{deal.owner_name}<span className="font-medium text-fu-ink">{money(deal.amount)}</span>{pipeline && <Badge tone="plain">{pipeline.name}</Badge>}{deal.is_stalled && <Badge tone="red">{deal.quiet_days}日顧客接点なし</Badge>}{deal.is_overdue && <Badge tone="yellow">完了予定日を超過</Badge>}{deal.is_next_step_overdue && <Badge tone="yellow">次の一手の期限超過</Badge>}<span className="text-xs text-fu-muted">最終顧客接点: {deal.last_contact_at ? when(deal.last_contact_at) : '記録なし'}</span></p>}
           </div>
           <Button size="sm" onClick={() => setShowDocs(true)}><FileText className="size-3.5" />議事録</Button>
           <CloseButton onClick={() => { if (canClose()) onClose(); }} />
@@ -155,7 +171,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
         {deal && auxReady && (
           <div className="flex-1 overflow-y-auto px-5 py-4">
             {auxError && <p role="alert" className="mb-2 rounded-fu-md bg-fu-warning-soft px-3 py-2 text-xs leading-5 text-fu-warning-text">{auxError}入力内容はそのまま保存できます。</p>}
-            <div role="group" aria-label="ステージ" className="grid grid-cols-3 gap-1.5 sm:grid-cols-6">{STAGES.map((s) => (
+            <div role="group" aria-label="ステージ" className="grid grid-cols-3 gap-1.5 sm:grid-cols-6">{stageOptions.map((s) => (
               <button key={s.id} type="button" disabled={busy} aria-pressed={deal.stage === s.id} onClick={() => setStage(s.id)} className={cn('h-8 rounded-full border px-1 text-xs font-medium whitespace-nowrap', deal.stage === s.id ? 'border-fu-accent/50 bg-fu-accent-soft text-fu-accent-text' : 'border-fu-line-strong bg-fu-surface text-fu-body hover:bg-fu-hover')}>{s.label}</button>
             ))}</div>
 
@@ -182,6 +198,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
             </form>
 
             <ContactRolesPanel dealId={deal.id} contacts={contacts} onChanged={() => { changed(); setFeedRev((x) => x + 1); }} />
+            <DealTeamPanel dealId={deal.id} ownerId={deal.owner_id} me={me} onChanged={() => { changed(); setFeedRev((x) => x + 1); }} />
             <AttachmentsPanel objectType="deal" objectId={deal.id} />
             <MinutesAssistant deal={deal} onApplied={(d) => { setDeal(d); setBase(d); setFresh((x) => x + 1); setFeedRev((x) => x + 1); changed(); say('議事録から更新案を反映しました。'); }} />
             <ProposalPanel dealId={deal.id} dealVersion={deal.version} dealName={deal.name} onDirtyChange={setProposalDirty} parentUnsaved={parentDirty} checkParentUnsaved={parentFormDirty} onApplyingChange={setProposalApplying} onApplied={reloadAfterProposalApply} />

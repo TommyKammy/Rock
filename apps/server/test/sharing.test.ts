@@ -131,3 +131,65 @@ test('sharing rules require manager/admin RBAC and grant/revoke cross-team visib
   assert.equal((await api(USER.director, 'PATCH', `/sharing-rules/${rule.body.id}`, { enabled: false })).status, 200);
   assert.equal((await api(USER.aoki, 'GET', `/deals/${saegusaDeal.id}`)).status, 404);
 });
+
+test('Step 1a: sharing-rules/options enforces RBAC/scoping and GET /sharing-rules returns resolved names scoped for managers', async () => {
+  // Rep denied on options.
+  assert.equal((await api(USER.aoki, 'GET', '/sharing-rules/options')).status, 403);
+
+  // Manager gets canCreateGlobal=false and only visible subordinate/self sourceOwners.
+  const eastOpts = await api(USER.east, 'GET', '/sharing-rules/options');
+  assert.equal(eastOpts.status, 200);
+  assert.equal(eastOpts.body.canCreateGlobal, false);
+  const eastSrcIds = eastOpts.body.sourceOwners.map((u: any) => u.id);
+  assert.ok(eastSrcIds.includes(USER.east));
+  assert.ok(eastSrcIds.includes(USER.aoki));
+  assert.equal(eastSrcIds.includes(USER.saegusa), false);
+  assert.ok(eastOpts.body.targetUsers.some((u: any) => u.id === USER.saegusa));
+  assert.ok(eastOpts.body.targetRoles.length > 0);
+
+  // Admin gets canCreateGlobal=true and includes all active users.
+  const adminOpts = await api(USER.director, 'GET', '/sharing-rules/options');
+  assert.equal(adminOpts.status, 200);
+  assert.equal(adminOpts.body.canCreateGlobal, true);
+  assert.ok(adminOpts.body.sourceOwners.some((u: any) => u.id === USER.saegusa));
+  assert.ok(adminOpts.body.sourceOwners.some((u: any) => u.id === USER.aoki));
+
+  // East manager creates a rule for aoki -> targetRole; admin creates a global rule.
+  const roleId = adminOpts.body.targetRoles[0].id;
+  const eastRule = await api(USER.east, 'POST', '/sharing-rules', {
+    name: 'East Aoki Rule',
+    sourceOwnerId: USER.aoki,
+    targetRoleId: roleId,
+    accessLevel: 'read',
+  });
+  assert.equal(eastRule.status, 201);
+  assert.ok(eastRule.body.sourceOwnerName);
+  assert.ok(eastRule.body.targetRoleName);
+
+  const globalRule = await api(USER.director, 'POST', '/sharing-rules', {
+    name: 'Admin Global Rule',
+    targetUserId: USER.aoki,
+    accessLevel: 'read',
+  });
+  assert.equal(globalRule.status, 201);
+  assert.equal(globalRule.body.sourceOwnerId, null);
+  assert.equal(globalRule.body.sourceOwnerName, null);
+  assert.ok(globalRule.body.targetUserName);
+
+  // Manager list contains ONLY rules whose sourceOwnerId is in manager's visible hierarchy (no global or west rules).
+  const eastList = await api(USER.east, 'GET', '/sharing-rules');
+  assert.equal(eastList.status, 200);
+  assert.ok(eastList.body.items.some((r: any) => r.id === eastRule.body.id && r.sourceOwnerName && r.targetRoleName));
+  assert.equal(eastList.body.items.some((r: any) => r.id === globalRule.body.id), false);
+  assert.equal(eastList.body.items.some((r: any) => r.sourceOwnerId === USER.saegusa), false);
+
+  // Admin list sees both.
+  const adminList = await api(USER.director, 'GET', '/sharing-rules');
+  assert.equal(adminList.status, 200);
+  assert.ok(adminList.body.items.some((r: any) => r.id === eastRule.body.id));
+  assert.ok(adminList.body.items.some((r: any) => r.id === globalRule.body.id));
+
+  // Cleanup.
+  assert.equal((await api(USER.director, 'DELETE', `/sharing-rules/${eastRule.body.id}`)).status, 200);
+  assert.equal((await api(USER.director, 'DELETE', `/sharing-rules/${globalRule.body.id}`)).status, 200);
+});

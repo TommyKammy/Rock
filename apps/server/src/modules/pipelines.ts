@@ -71,6 +71,15 @@ async function normalizeStages(q: Q, tenantId: string, raw: unknown) {
       throw new HttpError(422, '確率は0〜100の整数で指定してください。', 'VALIDATION_ERROR');
     }
     const prob = s.probability;
+    if (key === 'won' && (category !== 'won' || prob !== 100)) {
+      throw new HttpError(422, '受注（won）ステージはカテゴリ won・確率 100% 固定である必要があります。', 'VALIDATION_ERROR');
+    }
+    if (key === 'lost' && (category !== 'lost' || prob !== 0)) {
+      throw new HttpError(422, '失注（lost）ステージはカテゴリ lost・確率 0% 固定である必要があります。', 'VALIDATION_ERROR');
+    }
+    if (key !== 'won' && key !== 'lost' && category !== 'open') {
+      throw new HttpError(422, `進行中ステージ（${key}）のカテゴリは open である必要があります。`, 'VALIDATION_ERROR');
+    }
     if (s.stallDays !== undefined && (typeof s.stallDays !== 'number' || !Number.isInteger(s.stallDays) || s.stallDays < 1 || s.stallDays > 365)) {
       throw new HttpError(422, '停滞日数は1〜365の整数で指定してください。', 'VALIDATION_ERROR');
     }
@@ -81,6 +90,9 @@ async function normalizeStages(q: Q, tenantId: string, raw: unknown) {
     const sort = s.sort === undefined ? i : s.sort;
     const exitCriteria = await normalizeExitCriteria(q, tenantId, s.exitCriteria);
     stages.push({ key, label, category, probability: prob, stallDays, sort, exitCriteria });
+  }
+  if (!stages.some((s) => s.category === 'open')) {
+    throw new HttpError(422, '進行中（open）カテゴリのステージを1つ以上含めてください。', 'VALIDATION_ERROR');
   }
   return stages;
 }
@@ -121,6 +133,15 @@ export async function assertStageExitCriteria(
   deal: Record<string, any>,
 ): Promise<void> {
   if (!pipelineId) return;
+  // Lock pipeline row FOR SHARE so concurrent stage removals (FOR UPDATE in PATCH /pipelines/:id) serialize cleanly.
+  // Allow archived pipelines here so existing deals attached to an archived pipeline can still transition stages (new deals reject archived pipelines in createDeal).
+  const pipe = (await q(
+    'select 1 from rock.pipeline where id = $1 and tenant_id = $2 for share',
+    [pipelineId, tenantId],
+  )).rows[0];
+  if (!pipe) {
+    throw new HttpError(422, '指定されたパイプラインが見つかりません。', 'PIPELINE_NOT_FOUND');
+  }
   const st = (await q(
     'select exit_criteria, label from rock.pipeline_stage where tenant_id = $1 and pipeline_id = $2 and key = $3',
     [tenantId, pipelineId, nextStage],
@@ -238,6 +259,20 @@ export function mountPipelines(app: Hono<AppEnv>, db: Db): void {
       let stagesOut: Record<string, any>[];
       if (b.stages !== undefined) {
         const stages = await normalizeStages(q, ctx.tenantId, b.stages);
+        const nextKeys = stages.map((s) => s.key);
+        const inUse = (await q(
+          `select stage, count(*)::int as cnt
+             from rock.deal
+            where tenant_id = $1 and pipeline_id = $2 and archived_at is null
+              and not (stage = any($3::text[]))
+            group by stage
+            order by stage`,
+          [ctx.tenantId, id, nextKeys],
+        )).rows;
+        if (inUse.length > 0) {
+          const summary = inUse.map((r) => `${r.stage}（${r.cnt}件）`).join('、');
+          throw new HttpError(409, `進行中または既存の商談が使用しているステージは除外できません: ${summary}`, 'STAGE_IN_USE');
+        }
         await q('delete from rock.pipeline_stage where tenant_id = $1 and pipeline_id = $2', [ctx.tenantId, id]);
         stagesOut = [];
         for (const s of stages) {

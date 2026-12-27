@@ -1,4 +1,4 @@
-import { Archive, ArrowRightLeft, Bot, Copy, Download, FileSpreadsheet, FileUp, KeyRound, Link2, LockKeyhole, Pencil, RefreshCw, ShieldCheck, SlidersHorizontal, UserPlus, Users, Webhook, Workflow, type LucideIcon } from 'lucide-react';
+import { Archive, ArrowRightLeft, Bot, Copy, Download, FileSpreadsheet, FileUp, KeyRound, Layers, Link2, LockKeyhole, Pencil, RefreshCw, Share2, ShieldCheck, SlidersHorizontal, UserPlus, Users, Webhook, Workflow, type LucideIcon } from 'lucide-react';
 import { type FormEvent, useEffect, useState } from 'react';
 import type { ViewProps } from '@/App';
 import { api, currentUser, useData } from '@/lib/api';
@@ -8,7 +8,9 @@ import { cn } from '@/lib/utils';
 import type { CustomDef } from '@/ui/CustomFields';
 import { SettingsBody, SettingsHeader } from '@/ui/SettingsChrome';
 import { AiGatewayPanel } from './AiGatewayPanel';
+import { PipelineSettingsPanel } from './PipelineSettingsPanel';
 import { ProposalControlPanel } from './ProposalControlPanel';
+import { SharingRulesPanel } from './SharingRulesPanel';
 
 const OBJECT_LABEL: Record<string, string> = { deal: '商談', account: '取引先', contact: '担当者', lead: 'リード' };
 const TYPE_LABEL: Record<string, string> = { text: 'テキスト', textarea: '長文', number: '数値', integer: '整数', date: '日付', boolean: 'はい/いいえ', select: '選択肢' };
@@ -24,6 +26,8 @@ type SettingsGroup = { label: string; items: { id: string; label: string; icon: 
 const SETTINGS_GROUPS: SettingsGroup[] = [
   { label: '営業設定', items: [
     { id: 'sales-process', label: '営業プロセス', icon: Workflow },
+    { id: 'pipelines', label: 'パイプライン設定', icon: Layers },
+    { id: 'sharing-rules', label: '共有ルール', icon: Share2 },
     { id: 'custom-fields', label: 'カスタム項目', icon: SlidersHorizontal },
     { id: 'retention', label: 'データ保持・匿名化', icon: Archive },
   ] },
@@ -50,7 +54,7 @@ export function Settings({ me, rev, changed, say }: ViewProps) {
   const canExport = Boolean(me.capabilities.Deal?.export);
   const canImport = Boolean(me.capabilities.Lead?.import) || Boolean(me.isManager);
   const allowed = new Set<string>();
-  if (me.isManager || me.isAdmin) allowed.add('sales-process');
+  if (me.isManager || me.isAdmin) { allowed.add('sales-process'); allowed.add('pipelines'); allowed.add('sharing-rules'); }
   if (me.isAdmin) { allowed.add('ai-gateway'); allowed.add('proposal-control'); allowed.add('custom-fields'); allowed.add('retention'); allowed.add('webhooks'); allowed.add('tokens'); allowed.add('scim'); allowed.add('users'); allowed.add('handover'); allowed.add('audit'); }
   if (canExport || canImport) allowed.add('data');
   if (canImport) allowed.add('duplicates');
@@ -80,6 +84,8 @@ export function Settings({ me, rev, changed, say }: ViewProps) {
   const panelFor = (id: string) => {
     switch (id) {
       case 'sales-process': return <SalesProcessPanel changed={changed} say={say} />;
+      case 'pipelines': return <PipelineSettingsPanel changed={changed} say={say} />;
+      case 'sharing-rules': return <SharingRulesPanel say={say} />;
       case 'custom-fields': return <CustomFieldsPanel rev={rev} changed={changed} say={say} />;
       case 'ai-gateway': return <AiGatewayPanel />;
       case 'proposal-control': return <ProposalControlPanel />;

@@ -14,6 +14,10 @@ import { readJson, requireId } from '../http.ts';
 import { bool, oneOf, only, text, uuid } from '../validation.ts';
 
 export type SyncProviderKind = 'google' | 'microsoft';
+export type SyncCursorState = {
+  mail?: string | null;
+  calendar?: string | null;
+};
 export type SyncActivityItem = {
   externalId: string;
   kind: 'email' | 'calendar';
@@ -21,6 +25,7 @@ export type SyncActivityItem = {
   snippet: string;
   participants: string[];
   occurredAt: string;
+  deleted?: boolean;
 };
 export type SyncFetchResult = {
   items: SyncActivityItem[];
@@ -111,24 +116,107 @@ function encodeMimeHeader(value: string): string {
   return `=?UTF-8?B?${Buffer.from(safe, 'utf8').toString('base64')}?=`;
 }
 
+function parseCursorState(raw: string | null | undefined): SyncCursorState {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return {
+        mail: typeof parsed.mail === 'string' ? parsed.mail : null,
+        calendar: typeof parsed.calendar === 'string' ? parsed.calendar : null,
+      };
+    }
+  } catch {
+    // Legacy opaque cursor string falls back cleanly to a fresh structured sync.
+  }
+  return {};
+}
+
+function serializeCursorState(state: SyncCursorState): string | null {
+  const out: SyncCursorState = {};
+  if (state.mail) out.mail = state.mail;
+  if (state.calendar) out.calendar = state.calendar;
+  return Object.keys(out).length ? JSON.stringify(out) : null;
+}
+
+function isSafeGraphUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' && parsed.hostname.toLowerCase() === 'graph.microsoft.com';
+  } catch {
+    return false;
+  }
+}
+
+const MAX_SYNC_PAGES = 5;
+
 const googleAdapter: SyncProviderAdapter = {
   async fetchDelta({ accessToken, cursor }) {
     const auth = new google.auth.OAuth2();
     auth.setCredentials({ access_token: accessToken });
+    const state = parseCursorState(cursor);
+    const nextState: SyncCursorState = { ...state };
     const items: SyncActivityItem[] = [];
-    let nextCursor: string | null = cursor;
 
+    // 1. Gmail: independent historyId cursor with pagination.
     const gmail = google.gmail({ version: 'v1', auth });
-    const msgList = await gmail.users.messages.list({ userId: 'me', maxResults: 20, q: cursor ? undefined : undefined });
-    for (const m of msgList.data.messages ?? []) {
-      if (!m.id) continue;
-      const detail = await gmail.users.messages.get({ userId: 'me', id: m.id, format: 'metadata', metadataHeaders: ['Subject', 'From', 'To', 'Date'] });
+    const msgIds = new Set<string>();
+    const deletedMsgIds = new Set<string>();
+    let latestHistoryId: string | null = state.mail ?? null;
+    let mailComplete = false;
+
+    if (state.mail) {
+      let pageToken: string | undefined;
+      try {
+        for (let page = 0; page < MAX_SYNC_PAGES; page += 1) {
+          const hist = await gmail.users.history.list({
+            userId: 'me',
+            startHistoryId: state.mail,
+            historyTypes: ['messageAdded', 'messageDeleted'],
+            maxResults: 50,
+            pageToken,
+          });
+          for (const h of hist.data.history ?? []) {
+            for (const added of h.messagesAdded ?? []) {
+              if (added.message?.id) msgIds.add(added.message.id);
+            }
+            for (const deleted of h.messagesDeleted ?? []) {
+              if (deleted.message?.id) deletedMsgIds.add(deleted.message.id);
+            }
+          }
+          if (hist.data.historyId) latestHistoryId = hist.data.historyId;
+          pageToken = hist.data.nextPageToken ?? undefined;
+          if (!pageToken) {
+            mailComplete = true;
+            break;
+          }
+        }
+      } catch (e: any) {
+        // Gmail returns 404 when historyId is too old; fall back to fresh baseline listing.
+        if (Number(e?.code ?? e?.response?.status) !== 404) throw e;
+        nextState.mail = null;
+      }
+    }
+
+    if (!state.mail || !nextState.mail) {
+      const profile = await gmail.users.getProfile({ userId: 'me' });
+      const msgList = await gmail.users.messages.list({ userId: 'me', maxResults: 50 });
+      for (const m of msgList.data.messages ?? []) {
+        if (m.id) msgIds.add(m.id);
+      }
+      if (profile.data.historyId) latestHistoryId = String(profile.data.historyId);
+      mailComplete = true;
+    }
+
+    for (const id of msgIds) {
+      if (deletedMsgIds.has(id)) continue;
+      const detail = await gmail.users.messages.get({ userId: 'me', id, format: 'metadata', metadataHeaders: ['Subject', 'From', 'To', 'Date'] });
       const headers = detail.data.payload?.headers ?? [];
       const header = (name: string) => headers.find((h) => h.name?.toLowerCase() === name.toLowerCase())?.value ?? '';
       const rawDate = header('Date');
       const parsedDate = rawDate && !Number.isNaN(Date.parse(rawDate)) ? new Date(rawDate).toISOString() : new Date().toISOString();
       items.push({
-        externalId: `gmail:${m.id}`,
+        externalId: `gmail:${id}`,
         kind: 'email',
         subject: header('Subject').slice(0, MAX_SUBJECT_LEN),
         snippet: String(detail.data.snippet ?? '').slice(0, 1000),
@@ -136,30 +224,51 @@ const googleAdapter: SyncProviderAdapter = {
         occurredAt: parsedDate,
       });
     }
-    if (msgList.data.nextPageToken) nextCursor = msgList.data.nextPageToken;
-
-    const cal = google.calendar({ version: 'v3', auth });
-    const evList = await cal.events.list({
-      calendarId: 'primary',
-      maxResults: 20,
-      singleEvents: true,
-      syncToken: cursor && cursor.startsWith('cal:') ? cursor.slice(4) : undefined,
-    });
-    for (const ev of evList.data.items ?? []) {
-      if (!ev.id) continue;
-      const when = ev.start?.dateTime ?? ev.start?.date;
-      const parsedWhen = when && !Number.isNaN(Date.parse(when)) ? new Date(when).toISOString() : new Date().toISOString();
-      items.push({
-        externalId: `gcal:${ev.id}`,
-        kind: 'calendar',
-        subject: String(ev.summary ?? '').slice(0, MAX_SUBJECT_LEN),
-        snippet: String(ev.description ?? '').slice(0, 1000),
-        participants: (ev.attendees ?? []).map((a) => String(a.email ?? '')).filter(Boolean).slice(0, 20),
-        occurredAt: parsedWhen,
-      });
+    for (const id of deletedMsgIds) {
+      items.push({ externalId: `gmail:${id}`, kind: 'email', subject: '', snippet: '', participants: [], occurredAt: new Date().toISOString(), deleted: true });
     }
-    if (evList.data.nextSyncToken) nextCursor = `cal:${evList.data.nextSyncToken}`;
-    return { items, nextCursor };
+    if (mailComplete && latestHistoryId) nextState.mail = latestHistoryId;
+
+    // 2. Calendar: independent syncToken cursor with full nextPageToken iteration.
+    const cal = google.calendar({ version: 'v3', auth });
+    let calPageToken: string | undefined;
+    let nextSyncToken: string | null = null;
+    for (let page = 0; page < MAX_SYNC_PAGES; page += 1) {
+      const evList = await cal.events.list({
+        calendarId: 'primary',
+        maxResults: 50,
+        singleEvents: true,
+        syncToken: state.calendar ?? undefined,
+        pageToken: calPageToken,
+      });
+      for (const ev of evList.data.items ?? []) {
+        if (!ev.id) continue;
+        if (ev.status === 'cancelled') {
+          items.push({ externalId: `gcal:${ev.id}`, kind: 'calendar', subject: '', snippet: '', participants: [], occurredAt: new Date().toISOString(), deleted: true });
+          continue;
+        }
+        const when = ev.start?.dateTime ?? ev.start?.date;
+        const parsedWhen = when && !Number.isNaN(Date.parse(when)) ? new Date(when).toISOString() : new Date().toISOString();
+        items.push({
+          externalId: `gcal:${ev.id}`,
+          kind: 'calendar',
+          subject: String(ev.summary ?? '').slice(0, MAX_SUBJECT_LEN),
+          snippet: String(ev.description ?? '').slice(0, 1000),
+          participants: (ev.attendees ?? []).map((a) => String(a.email ?? '')).filter(Boolean).slice(0, 20),
+          occurredAt: parsedWhen,
+        });
+      }
+      if (evList.data.nextSyncToken) {
+        nextSyncToken = evList.data.nextSyncToken;
+        break;
+      }
+      calPageToken = evList.data.nextPageToken ?? undefined;
+      if (!calPageToken) break;
+    }
+    // Only advance calendar syncToken when the full page series returned nextSyncToken.
+    if (nextSyncToken) nextState.calendar = nextSyncToken;
+
+    return { items, nextCursor: serializeCursorState(nextState) };
   },
   async sendEmail({ to, subject, body, accessToken, fromEmail }) {
     const auth = new google.auth.OAuth2();
@@ -185,35 +294,80 @@ const googleAdapter: SyncProviderAdapter = {
 const microsoftAdapter: SyncProviderAdapter = {
   async fetchDelta({ accessToken, cursor }) {
     const client = Client.init({ authProvider: (done) => done(null, accessToken) });
-    const mailRes = await client.api('/me/messages/delta').top(20).get() as { value?: any[]; '@odata.deltaLink'?: string };
+    const state = parseCursorState(cursor);
+    const nextState: SyncCursorState = { ...state };
     const items: SyncActivityItem[] = [];
-    for (const m of mailRes.value ?? []) {
-      if (!m?.id) continue;
-      items.push({
-        externalId: `m365mail:${m.id}`,
-        kind: 'email',
-        subject: String(m.subject ?? '').slice(0, MAX_SUBJECT_LEN),
-        snippet: String(m.bodyPreview ?? '').slice(0, 1000),
-        participants: [m.from?.emailAddress?.address].filter(Boolean).map(String).slice(0, 20),
-        occurredAt: m.receivedDateTime && !Number.isNaN(Date.parse(String(m.receivedDateTime))) ? new Date(String(m.receivedDateTime)).toISOString() : new Date().toISOString(),
-      });
+
+    // 1. Mail: explicit inbox folder delta with independent deltaLink/nextLink.
+    let mailUrl: string | null = state.mail && isSafeGraphUrl(state.mail) ? state.mail : '/me/mailFolders/inbox/messages/delta';
+    for (let page = 0; page < MAX_SYNC_PAGES && mailUrl; page += 1) {
+      const mailRes = await client.api(mailUrl).top(50).get() as { value?: any[]; '@odata.nextLink'?: string; '@odata.deltaLink'?: string };
+      for (const m of mailRes.value ?? []) {
+        if (!m?.id) continue;
+        if (m['@removed']) {
+          items.push({ externalId: `m365mail:${m.id}`, kind: 'email', subject: '', snippet: '', participants: [], occurredAt: new Date().toISOString(), deleted: true });
+          continue;
+        }
+        items.push({
+          externalId: `m365mail:${m.id}`,
+          kind: 'email',
+          subject: String(m.subject ?? '').slice(0, MAX_SUBJECT_LEN),
+          snippet: String(m.bodyPreview ?? '').slice(0, 1000),
+          participants: [m.from?.emailAddress?.address].filter(Boolean).map(String).slice(0, 20),
+          occurredAt: m.receivedDateTime && !Number.isNaN(Date.parse(String(m.receivedDateTime))) ? new Date(String(m.receivedDateTime)).toISOString() : new Date().toISOString(),
+        });
+      }
+      if (mailRes['@odata.deltaLink'] && isSafeGraphUrl(mailRes['@odata.deltaLink'])) {
+        nextState.mail = mailRes['@odata.deltaLink'];
+        mailUrl = null;
+      } else if (mailRes['@odata.nextLink'] && isSafeGraphUrl(mailRes['@odata.nextLink'])) {
+        mailUrl = mailRes['@odata.nextLink'];
+        nextState.mail = mailUrl;
+      } else {
+        mailUrl = null;
+      }
     }
-    const calUrl = cursor && cursor.startsWith('https://graph.microsoft.com/') ? cursor : '/me/calendarView/delta';
-    const calRes = await client.api(calUrl).top(20).get() as { value?: any[]; '@odata.deltaLink'?: string };
-    for (const ev of calRes.value ?? []) {
-      if (!ev?.id) continue;
-      const start = ev.start?.dateTime;
-      items.push({
-        externalId: `m365cal:${ev.id}`,
-        kind: 'calendar',
-        subject: String(ev.subject ?? '').slice(0, MAX_SUBJECT_LEN),
-        snippet: String(ev.bodyPreview ?? '').slice(0, 1000),
-        participants: (ev.attendees ?? []).map((a: any) => String(a?.emailAddress?.address ?? '')).filter(Boolean).slice(0, 20),
-        occurredAt: start && !Number.isNaN(Date.parse(String(start))) ? new Date(String(start)).toISOString() : new Date().toISOString(),
-      });
+
+    // 2. Calendar: explicit startDateTime/endDateTime on initial calendarView/delta + independent deltaLink.
+    let calUrl: string | null;
+    if (state.calendar && isSafeGraphUrl(state.calendar)) {
+      calUrl = state.calendar;
+    } else {
+      const now = Date.now();
+      const startIso = new Date(now - 30 * 86400_000).toISOString();
+      const endIso = new Date(now + 90 * 86400_000).toISOString();
+      calUrl = `/me/calendarView/delta?startDateTime=${encodeURIComponent(startIso)}&endDateTime=${encodeURIComponent(endIso)}`;
     }
-    const nextCursor = calRes['@odata.deltaLink'] ?? mailRes['@odata.deltaLink'] ?? cursor;
-    return { items, nextCursor };
+    for (let page = 0; page < MAX_SYNC_PAGES && calUrl; page += 1) {
+      const calRes = await client.api(calUrl).top(50).get() as { value?: any[]; '@odata.nextLink'?: string; '@odata.deltaLink'?: string };
+      for (const ev of calRes.value ?? []) {
+        if (!ev?.id) continue;
+        if (ev['@removed'] || ev.isCancelled) {
+          items.push({ externalId: `m365cal:${ev.id}`, kind: 'calendar', subject: '', snippet: '', participants: [], occurredAt: new Date().toISOString(), deleted: true });
+          continue;
+        }
+        const start = ev.start?.dateTime;
+        items.push({
+          externalId: `m365cal:${ev.id}`,
+          kind: 'calendar',
+          subject: String(ev.subject ?? '').slice(0, MAX_SUBJECT_LEN),
+          snippet: String(ev.bodyPreview ?? '').slice(0, 1000),
+          participants: (ev.attendees ?? []).map((a: any) => String(a?.emailAddress?.address ?? '')).filter(Boolean).slice(0, 20),
+          occurredAt: start && !Number.isNaN(Date.parse(String(start))) ? new Date(String(start)).toISOString() : new Date().toISOString(),
+        });
+      }
+      if (calRes['@odata.deltaLink'] && isSafeGraphUrl(calRes['@odata.deltaLink'])) {
+        nextState.calendar = calRes['@odata.deltaLink'];
+        calUrl = null;
+      } else if (calRes['@odata.nextLink'] && isSafeGraphUrl(calRes['@odata.nextLink'])) {
+        calUrl = calRes['@odata.nextLink'];
+        nextState.calendar = calUrl;
+      } else {
+        calUrl = null;
+      }
+    }
+
+    return { items, nextCursor: serializeCursorState(nextState) };
   },
   async sendEmail({ to, subject, body, accessToken }) {
     const client = Client.init({ authProvider: (done) => done(null, accessToken) });
@@ -386,20 +540,38 @@ export function mountExternalSync(app: Hono<AppEnv>, db: Db): void {
 
     const summary = await db.write(async (q) => {
       let inserted = 0;
-      for (const item of res.items.slice(0, 100)) {
+      let updated = 0;
+      let deleted = 0;
+      for (const item of res.items) {
         if (!item.externalId || (item.kind !== 'email' && item.kind !== 'calendar')) continue;
+        const extId = String(item.externalId).slice(0, 255);
+        if (item.deleted) {
+          // Delete only unrecorded activities; preserve CRM audit trail on recorded items.
+          const del = await q(
+            'delete from rock.synced_activity where tenant_id = $1 and connection_id = $2 and external_id = $3 and recorded_deal_id is null',
+            [ctx.tenantId, id, extId],
+          );
+          if (del.rowCount) deleted += 1;
+          continue;
+        }
         const occurredAt = !Number.isNaN(Date.parse(item.occurredAt)) ? new Date(item.occurredAt).toISOString() : new Date().toISOString();
         const r = await q(
           `insert into rock.synced_activity (tenant_id, connection_id, user_id, provider, external_id, kind, subject, snippet, participants_json, occurred_at)
            values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::timestamptz)
-           on conflict (tenant_id, connection_id, external_id) do nothing
-           returning id`,
+           on conflict (tenant_id, connection_id, external_id) do update
+             set subject = excluded.subject,
+                 snippet = excluded.snippet,
+                 participants_json = excluded.participants_json,
+                 occurred_at = excluded.occurred_at
+           where (rock.synced_activity.subject, rock.synced_activity.snippet, rock.synced_activity.participants_json, rock.synced_activity.occurred_at)
+                 is distinct from (excluded.subject, excluded.snippet, excluded.participants_json, excluded.occurred_at)
+           returning (xmax = 0) as is_insert`,
           [
             ctx.tenantId,
             id,
             ctx.userId,
             provider,
-            String(item.externalId).slice(0, 255),
+            extId,
             item.kind,
             String(item.subject ?? '').slice(0, MAX_SUBJECT_LEN),
             String(item.snippet ?? '').slice(0, 1000),
@@ -407,14 +579,17 @@ export function mountExternalSync(app: Hono<AppEnv>, db: Db): void {
             occurredAt,
           ],
         );
-        if (r.rowCount) inserted += 1;
+        if (r.rowCount) {
+          if (r.rows[0]?.is_insert) inserted += 1;
+          else updated += 1;
+        }
       }
       await q(
         'update rock.external_sync_connection set sync_cursor = $2, last_synced_at = now(), updated_at = now() where id = $1 and tenant_id = $3 and user_id = $4',
         [id, res.nextCursor, ctx.tenantId, ctx.userId],
       );
-      await recordAudit(q, ctx, { action: 'sync.run', objectType: 'external_sync_connection', objectId: id, detail: { provider, fetched: res.items.length, inserted } });
-      return { fetched: res.items.length, inserted, nextCursor: res.nextCursor };
+      await recordAudit(q, ctx, { action: 'sync.run', objectType: 'external_sync_connection', objectId: id, detail: { provider, fetched: res.items.length, inserted, updated, deleted } });
+      return { fetched: res.items.length, inserted, updated, deleted, nextCursor: res.nextCursor };
     });
     return c.json(summary);
   });
@@ -522,17 +697,24 @@ export function mountExternalSync(app: Hono<AppEnv>, db: Db): void {
       fromEmail: String(conn.account_email),
     });
 
-    await db.write(async (q) => {
-      if (dealId) {
-        await q(
-          `insert into rock.deal_event (tenant_id, deal_id, actor_id, kind, body)
-           values ($1, $2, $3, 'email', $4)`,
-          [ctx.tenantId, dealId, ctx.userId, `送信メール: ${subject}`.slice(0, 500)],
-        );
-        await q('update rock.deal set touched_at = now(), updated_at = now() where id = $1 and tenant_id = $2', [dealId, ctx.tenantId]);
-      }
-      await recordAudit(q, ctx, { action: 'sync.email.send', objectType: 'external_sync_connection', objectId: connectionId, detail: { provider, dealId, hasMessageId: Boolean(sent.messageId) } });
-    });
-    return c.json({ ok: true, provider, messageId: sent.messageId });
+    let recorded = false;
+    try {
+      await db.write(async (q) => {
+        if (dealId) {
+          await q(
+            `insert into rock.deal_event (tenant_id, deal_id, actor_id, kind, body)
+             values ($1, $2, $3, 'email', $4)`,
+            [ctx.tenantId, dealId, ctx.userId, `送信メール: ${subject}`.slice(0, 500)],
+          );
+          await q('update rock.deal set touched_at = now(), updated_at = now() where id = $1 and tenant_id = $2', [dealId, ctx.tenantId]);
+        }
+        await recordAudit(q, ctx, { action: 'sync.email.send', objectType: 'external_sync_connection', objectId: connectionId, detail: { provider, dealId, hasMessageId: Boolean(sent.messageId) } });
+      });
+      recorded = true;
+    } catch {
+      // Do not return 500 after external SMTP/API send already succeeded (prevents blind duplicate resend).
+      recorded = false;
+    }
+    return c.json({ ok: true, provider, messageId: sent.messageId, recorded });
   });
 }

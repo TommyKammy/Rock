@@ -121,10 +121,74 @@ test('external sync encrypts tokens, enforces opt-in & user isolation, syncs ide
   assert.equal(run1.body.inserted, 2);
   assert.equal(run1.body.nextCursor, 'cursor-v1');
 
-  // Second delta sync with same external_ids is idempotent (inserted = 0).
+  // Second delta sync with updated calendar subject updates in place (updated = 1, inserted = 0).
+  const calSubject = calls === 1 ? '定例MTG（変更後）' : '定例MTG';
+  setSyncProviderForTest({
+    google: {
+      async fetchDelta({ cursor }) {
+        calls += 1;
+        assert.equal(cursor, 'cursor-v1');
+        return {
+          items: [
+            {
+              externalId: 'gmail:msg-1',
+              kind: 'email',
+              subject: 'ご提案について',
+              snippet: '来週火曜にお打ち合わせ可能です。',
+              participants: ['buyer@example.com', 'aoki@example.com'],
+              occurredAt: '2026-12-27T01:00:00Z',
+            },
+            {
+              externalId: 'gcal:ev-1',
+              kind: 'calendar',
+              subject: calSubject,
+              snippet: '進捗確認（更新）',
+              participants: ['buyer@example.com'],
+              occurredAt: '2026-12-28T02:00:00Z',
+            },
+          ],
+          nextCursor: 'cursor-v2',
+        };
+      },
+      async sendEmail(input) {
+        sentEmails.push({ to: input.to, subject: input.subject, body: input.body });
+        return { messageId: 'gmail-sent-1' };
+      },
+    },
+  });
   const run2 = await api(USER.aoki, 'POST', `/sync/connections/${conn.body.id}/run`);
   assert.equal(run2.status, 200);
   assert.equal(run2.body.inserted, 0);
+  assert.equal(run2.body.updated, 1);
+
+  // Third run with same content is a pure no-op (inserted = 0, updated = 0).
+  setSyncProviderForTest({
+    google: {
+      async fetchDelta() {
+        return {
+          items: [
+            {
+              externalId: 'gmail:msg-1',
+              kind: 'email',
+              subject: 'ご提案について',
+              snippet: '来週火曜にお打ち合わせ可能です。',
+              participants: ['buyer@example.com', 'aoki@example.com'],
+              occurredAt: '2026-12-27T01:00:00Z',
+            },
+          ],
+          nextCursor: 'cursor-v2',
+        };
+      },
+      async sendEmail(input) {
+        sentEmails.push({ to: input.to, subject: input.subject, body: input.body });
+        return { messageId: 'gmail-sent-1' };
+      },
+    },
+  });
+  const run3 = await api(USER.aoki, 'POST', `/sync/connections/${conn.body.id}/run`);
+  assert.equal(run3.status, 200);
+  assert.equal(run3.body.inserted, 0);
+  assert.equal(run3.body.updated, 0);
 
   // Activities isolated to caller.
   assert.equal((await api(USER.east, 'GET', '/sync/activities')).body.items.length, 0);

@@ -695,36 +695,62 @@ export function mountAdmin(app: Hono<AppEnv>, db: Db): void {
     // Escape LIKE wildcards (and the escape character itself) so % and _ are matched literally.
     const pattern = '%' + term.replace(/[!%_]/g, '!$&') + '%';
     const result = await db.read(async (q) => {
-      const dealsRaw = (await q(`with ${VISIBLE_DEALS} select * from v where name ilike $3 escape '!' or account_name ilike $3 escape '!' or owner_name ilike $3 escape '!' order by close_date, id limit 20`, [ctx.tenantId, ctx.userId, pattern])).rows;
       const deals: SearchHit[] = [];
-      for (const r of dealsRaw) {
-        const p = projectRow(ctx, 'Deal', { id: String(r.id), version: Number(r.version), tenant_id: ctx.tenantId }, dealAccessValues(r));
-        if (!p || typeof p.name !== 'string') continue;
-        deals.push({ type: 'deal', id: String(p.id ?? r.id), title: p.name, subtitle: [r.account_name, r.owner_name].filter(Boolean).join(' / ') });
+      const dealDec = check(ctx, 'Deal', 'read');
+      if (dealDec.allow && dealDec.fields.includes('name')) {
+        const dealClauses = ['name ilike $3 escape \'!\''];
+        if (dealDec.fields.includes('account_id')) dealClauses.push('account_name ilike $3 escape \'!\'');
+        if (dealDec.fields.includes('owner_id')) dealClauses.push('owner_name ilike $3 escape \'!\'');
+        const dealsRaw = (await q(`with ${VISIBLE_DEALS} select * from v where ${dealClauses.join(' or ')} order by close_date, id limit 20`, [ctx.tenantId, ctx.userId, pattern])).rows;
+        for (const r of dealsRaw) {
+          const p = projectRow(ctx, 'Deal', { id: String(r.id), version: Number(r.version), tenant_id: ctx.tenantId }, dealAccessValues(r));
+          if (!p || typeof p.name !== 'string') continue;
+          const sub = [p.account_id ? r.account_name : '', p.owner_id ? r.owner_name : ''].filter(Boolean).join(' / ');
+          deals.push({ type: 'deal', id: String(p.id ?? r.id), title: p.name, subtitle: sub });
+        }
       }
-      const accountsRaw = (await q(`select a.*, u.name as owner_name from rock.account a join rock.app_user u on u.id = a.owner_id where a.tenant_id = $1 and a.archived_at is null and (a.name ilike $2 escape '!' or a.industry ilike $2 escape '!' or a.website ilike $2 escape '!') order by a.name, a.id limit 20`, [ctx.tenantId, pattern])).rows;
       const accounts: SearchHit[] = [];
-      for (const r of accountsRaw) {
-        const p = projectRow(ctx, 'Account', { id: String(r.id), version: Number(r.version), tenant_id: ctx.tenantId }, { id: String(r.id), name: String(r.name), industry: String(r.industry ?? ''), website: String(r.website ?? ''), phone: String(r.phone ?? ''), address: String(r.address ?? ''), description: String(r.description ?? ''), owner_id: String(r.owner_id) });
-        if (!p || typeof p.name !== 'string') continue;
-        const sub = [typeof p.industry === 'string' ? p.industry : '', 'owner_id' in p ? r.owner_name : ''].filter(Boolean).join(' / ');
-        accounts.push({ type: 'account', id: String(p.id ?? r.id), title: p.name, subtitle: sub });
+      const accountDec = check(ctx, 'Account', 'read');
+      if (accountDec.allow && accountDec.fields.includes('name')) {
+        const accountClauses = ['a.name ilike $2 escape \'!\''];
+        if (accountDec.fields.includes('industry')) accountClauses.push('a.industry ilike $2 escape \'!\'');
+        if (accountDec.fields.includes('website')) accountClauses.push('a.website ilike $2 escape \'!\'');
+        const accountsRaw = (await q(`select a.*, u.name as owner_name from rock.account a join rock.app_user u on u.id = a.owner_id where a.tenant_id = $1 and a.archived_at is null and (${accountClauses.join(' or ')}) order by a.name, a.id limit 20`, [ctx.tenantId, pattern])).rows;
+        for (const r of accountsRaw) {
+          const p = projectRow(ctx, 'Account', { id: String(r.id), version: Number(r.version), tenant_id: ctx.tenantId }, { id: String(r.id), name: String(r.name), industry: String(r.industry ?? ''), website: String(r.website ?? ''), phone: String(r.phone ?? ''), address: String(r.address ?? ''), description: String(r.description ?? ''), owner_id: String(r.owner_id) });
+          if (!p || typeof p.name !== 'string') continue;
+          const sub = [typeof p.industry === 'string' ? p.industry : '', 'owner_id' in p ? r.owner_name : ''].filter(Boolean).join(' / ');
+          accounts.push({ type: 'account', id: String(p.id ?? r.id), title: p.name, subtitle: sub });
+        }
       }
-      const contactsRaw = (await q(`select c.*, a.name as account_name from rock.contact c join rock.account a on a.id = c.account_id where c.tenant_id = $1 and c.archived_at is null and c.owner_id in (select user_id from rock.visible_users($1, $2)) and (c.name ilike $3 escape '!' or c.email ilike $3 escape '!' or c.phone ilike $3 escape '!' or a.name ilike $3 escape '!') order by c.name, c.id limit 20`, [ctx.tenantId, ctx.userId, pattern])).rows;
       const contacts: SearchHit[] = [];
-      for (const r of contactsRaw) {
-        const p = projectRow(ctx, 'Contact', { id: String(r.id), version: Number(r.version), tenant_id: ctx.tenantId }, { id: String(r.id), account_id: String(r.account_id), name: String(r.name), title: String(r.title ?? ''), department: String(r.department ?? ''), email: String(r.email ?? ''), phone: String(r.phone ?? ''), mobile: String(r.mobile ?? ''), is_primary: Boolean(r.is_primary), owner_id: String(r.owner_id) });
-        if (!p || typeof p.name !== 'string') continue;
-        const sub = [p.account_id ? r.account_name : '', typeof p.email === 'string' ? p.email : ''].filter(Boolean).join(' / ');
-        contacts.push({ type: 'contact', id: String(p.id ?? r.id), title: p.name, subtitle: sub });
+      const contactDec = check(ctx, 'Contact', 'read');
+      if (contactDec.allow && contactDec.fields.includes('name')) {
+        const contactClauses = ['c.name ilike $3 escape \'!\''];
+        if (contactDec.fields.includes('email')) contactClauses.push('c.email ilike $3 escape \'!\'');
+        if (contactDec.fields.includes('phone')) contactClauses.push('c.phone ilike $3 escape \'!\'');
+        if (contactDec.fields.includes('account_id')) contactClauses.push('a.name ilike $3 escape \'!\'');
+        const contactsRaw = (await q(`select c.*, a.name as account_name from rock.contact c join rock.account a on a.id = c.account_id where c.tenant_id = $1 and c.archived_at is null and c.owner_id in (select user_id from rock.visible_users($1, $2)) and (${contactClauses.join(' or ')}) order by c.name, c.id limit 20`, [ctx.tenantId, ctx.userId, pattern])).rows;
+        for (const r of contactsRaw) {
+          const p = projectRow(ctx, 'Contact', { id: String(r.id), version: Number(r.version), tenant_id: ctx.tenantId }, { id: String(r.id), account_id: String(r.account_id), name: String(r.name), title: String(r.title ?? ''), department: String(r.department ?? ''), email: String(r.email ?? ''), phone: String(r.phone ?? ''), mobile: String(r.mobile ?? ''), is_primary: Boolean(r.is_primary), owner_id: String(r.owner_id) });
+          if (!p || typeof p.name !== 'string') continue;
+          const sub = [p.account_id ? r.account_name : '', typeof p.email === 'string' ? p.email : ''].filter(Boolean).join(' / ');
+          contacts.push({ type: 'contact', id: String(p.id ?? r.id), title: p.name, subtitle: sub });
+        }
       }
-      const leadsRaw = (await q(`select l.* from rock.lead l where l.tenant_id = $1 and l.archived_at is null and l.owner_id in (select user_id from rock.visible_users($1, $2)) and (l.company_name ilike $3 escape '!' or l.contact_name ilike $3 escape '!' or l.email ilike $3 escape '!') order by l.updated_at desc, l.id limit 20`, [ctx.tenantId, ctx.userId, pattern])).rows;
       const leads: SearchHit[] = [];
-      for (const r of leadsRaw) {
-        const p = projectRow(ctx, 'Lead', { id: String(r.id), version: Number(r.version), tenant_id: ctx.tenantId }, { id: String(r.id), company_name: String(r.company_name), contact_name: String(r.contact_name ?? ''), title: String(r.title ?? ''), email: String(r.email ?? ''), phone: String(r.phone ?? ''), source: String(r.source), status: String(r.status), estimated_amount: Number(r.estimated_amount), notes: String(r.notes ?? ''), owner_id: String(r.owner_id) });
-        if (!p || typeof p.company_name !== 'string') continue;
-        const sub = [typeof p.contact_name === 'string' ? p.contact_name : '', typeof p.email === 'string' ? p.email : ''].filter(Boolean).join(' / ');
-        leads.push({ type: 'lead', id: String(p.id ?? r.id), title: p.company_name, subtitle: sub });
+      const leadDec = check(ctx, 'Lead', 'read');
+      if (leadDec.allow && leadDec.fields.includes('company_name')) {
+        const leadClauses = ['l.company_name ilike $3 escape \'!\''];
+        if (leadDec.fields.includes('contact_name')) leadClauses.push('l.contact_name ilike $3 escape \'!\'');
+        if (leadDec.fields.includes('email')) leadClauses.push('l.email ilike $3 escape \'!\'');
+        const leadsRaw = (await q(`select l.* from rock.lead l where l.tenant_id = $1 and l.archived_at is null and l.owner_id in (select user_id from rock.visible_users($1, $2)) and (${leadClauses.join(' or ')}) order by l.updated_at desc, l.id limit 20`, [ctx.tenantId, ctx.userId, pattern])).rows;
+        for (const r of leadsRaw) {
+          const p = projectRow(ctx, 'Lead', { id: String(r.id), version: Number(r.version), tenant_id: ctx.tenantId }, { id: String(r.id), company_name: String(r.company_name), contact_name: String(r.contact_name ?? ''), title: String(r.title ?? ''), email: String(r.email ?? ''), phone: String(r.phone ?? ''), source: String(r.source), status: String(r.status), estimated_amount: Number(r.estimated_amount), notes: String(r.notes ?? ''), owner_id: String(r.owner_id) });
+          if (!p || typeof p.company_name !== 'string') continue;
+          const sub = [typeof p.contact_name === 'string' ? p.contact_name : '', typeof p.email === 'string' ? p.email : ''].filter(Boolean).join(' / ');
+          leads.push({ type: 'lead', id: String(p.id ?? r.id), title: p.company_name, subtitle: sub });
+        }
       }
       return { deals, accounts, contacts, leads };
     });

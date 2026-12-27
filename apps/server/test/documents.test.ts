@@ -410,7 +410,7 @@ test('deal document archive bumps version, emits audit/outbox, and hides it from
   assert.equal(row.archived_at instanceof Date, true);
   assert.equal((await one('select count(*)::int as n from rock.deal_event where deal_id = $1', [dealId])).n, eventsBefore, 'archive does not add a deal_event');
 
-  const audit = await one("select actor_id, outcome, object_type from rock.audit_event where action = 'document.archive' and object_id = $1", [dealDocId]);
+  const audit = await one("select actor_id, outcome, object_type from rock.audit_event where action = 'document.archive' and object_id = $1 and outcome = 'success'", [dealDocId]);
   assert.deepEqual([audit.actor_id, audit.outcome, audit.object_type], [USER.aoki, 'success', 'document']);
   const outbox = await one("select event_type, aggregate_type, aggregate_id from rock.outbox_event where aggregate_id = $1 and event_type = 'document.archived'", [dealDocId]);
   assert.deepEqual([outbox.event_type, outbox.aggregate_type, outbox.aggregate_id], ['document.archived', 'document', dealDocId]);

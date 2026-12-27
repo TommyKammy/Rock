@@ -20,7 +20,8 @@ const SNAPSHOT_ACTION = 'forecast.snapshot';
  * so the exact bigint form of Math.round is floor((amount * probability + 50) / 100).
  */
 const SCORED_CTE = `scored as (
-  select v.*, (((v.amount * v.probability) + 50) / 100)::bigint as weighted_amount
+  select v.id, v.owner_id, v.owner_name, v.stage, v.amount, v.close_date, v.is_open, v.probability,
+    (((v.amount * v.probability) + 50) / 100)::bigint as weighted_amount
   from v
 )`;
 
@@ -33,7 +34,7 @@ function canReadAmount(ctx: Ctx): boolean {
 /** Totals are SQL bigint sums, which pg returns as numbers; reject anything outside the safe-integer range. */
 function safeInt(value: unknown, label: string): number {
   const n = typeof value === 'number' ? value : Number(value);
-  if (!Number.isSafeInteger(n)) throw new HttpError(500, `予測の集計値（${label}）が安全な整数の範囲を超えました。`);
+  if (!Number.isSafeInteger(n)) throw new HttpError(500, '予測の集計値が安全な整数の範囲を超えました。', 'INTERNAL_ERROR');
   return n;
 }
 

@@ -218,7 +218,14 @@ export const getAccountDetail = (db: Db, ctx: Ctx, id: string) => db.read(async 
   const contacts = (await q(
     `${CONTACT_SELECT} where ${VISIBLE_CONTACT} and c.account_id = $3 order by c.is_primary desc, c.name, c.id`,
     [ctx.tenantId, ctx.userId, id])).rows.map((c) => contactDto(ctx, c));
-  return { ...row, contacts };
+  return {
+    id: row.id, name: row.name, industry: row.industry, website: row.website,
+    phone: row.phone, address: row.address, description: row.description, custom: row.custom ?? {},
+    owner_id: row.owner_id, owner_name: row.owner_name, version: Number(row.version),
+    can_edit: Boolean(row.can_edit), created_at: row.created_at, updated_at: row.updated_at,
+    open_count: Number(row.open_count), open_amount: Number(row.open_amount), stalled_count: Number(row.stalled_count),
+    contacts,
+  };
 });
 
 export const archiveAccount = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'account.archive', objectType: 'account', objectId: id }, async (q) => {

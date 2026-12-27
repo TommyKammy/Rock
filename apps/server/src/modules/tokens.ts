@@ -10,6 +10,12 @@ import { sha256Hex } from '../request-auth.ts';
 import { getDeal, listAccounts, listDeals, me, overview } from '../usecases.ts';
 import { only, text, uuid } from '../validation.ts';
 import { evaluateMcpGate } from '../data-policy.ts';
+import { ERROR_ID_HEADER, defaultErrorCode, logServerError, newErrorId } from '../error-response.ts';
+
+class McpToolInputError extends Error {
+  readonly code: string;
+  constructor(message: string, code = 'MCP_INVALID_ARGS') { super(message); this.code = code; }
+}
 
 // Admin-issued, read-only bearer tokens for MCP agents. Every tool call runs through the same
 // least-privilege app-role/RLS context and AccessKit projection as the linked human user.
@@ -49,17 +55,17 @@ async function resolveToken(db: Db, raw: string | undefined): Promise<TokenCtx |
 
 function argObject(args: unknown): Record<string, any> {
   if (args === undefined || args === null) return {};
-  if (typeof args !== 'object' || Array.isArray(args)) throw new Error('引数はオブジェクトで指定してください。');
+  if (typeof args !== 'object' || Array.isArray(args)) throw new McpToolInputError('引数はオブジェクトで指定してください。');
   return args as Record<string, any>;
 }
 function argLimit(v: unknown): number {
   if (v === undefined) return 20;
-  if (typeof v !== 'number' || !Number.isInteger(v) || v < 1 || v > 50) throw new Error('limitは1〜50の整数で指定してください。');
+  if (typeof v !== 'number' || !Number.isInteger(v) || v < 1 || v > 50) throw new McpToolInputError('limitは1〜50の整数で指定してください。');
   return v;
 }
 function argString(v: unknown, name: string, max = 100): string {
-  if (typeof v !== 'string') throw new Error(name + 'は文字列で指定してください。');
-  if (v.length > max) throw new Error(name + 'は' + max + '文字以内で指定してください。');
+  if (typeof v !== 'string') throw new McpToolInputError(name + 'は文字列で指定してください。');
+  if (v.length > max) throw new McpToolInputError(name + 'は' + max + '文字以内で指定してください。');
   return v;
 }
 
@@ -67,9 +73,9 @@ async function callTool(db: Db, ctx: TokenCtx, name: string, rawArgs: unknown): 
   const args = argObject(rawArgs);
   if (name === 'get_current_user') return me(db, ctx);
   if (name === 'list_deals') {
-    if (args.stage !== undefined && !['contact', 'discovery', 'proposal', 'negotiation', 'won', 'lost'].includes(args.stage)) throw new Error('stageが正しくありません。');
-    if (args.ownerId !== undefined && (typeof args.ownerId !== 'string' || !UUID_RE.test(args.ownerId))) throw new Error('ownerIdが正しくありません。');
-    if (args.openOnly !== undefined && typeof args.openOnly !== 'boolean') throw new Error('openOnlyは真偽値で指定してください。');
+    if (args.stage !== undefined && !['contact', 'discovery', 'proposal', 'negotiation', 'won', 'lost'].includes(args.stage)) throw new McpToolInputError('stageが正しくありません。');
+    if (args.ownerId !== undefined && (typeof args.ownerId !== 'string' || !UUID_RE.test(args.ownerId))) throw new McpToolInputError('ownerIdが正しくありません。');
+    if (args.openOnly !== undefined && typeof args.openOnly !== 'boolean') throw new McpToolInputError('openOnlyは真偽値で指定してください。');
     const q = args.q === undefined ? '' : argString(args.q, 'q').trim().toLowerCase();
     const limit = argLimit(args.limit); const openOnly = args.openOnly !== false;
     const all = await listDeals(db, ctx);
@@ -80,7 +86,7 @@ async function callTool(db: Db, ctx: TokenCtx, name: string, rawArgs: unknown): 
     return { total: matched.length, returned: Math.min(matched.length, limit), truncated: matched.length > limit, items: matched.slice(0, limit) };
   }
   if (name === 'get_deal') {
-    const id = argString(args.id, 'id', 64); if (!UUID_RE.test(id)) throw new Error('idは商談のUUIDで指定してください。');
+    const id = argString(args.id, 'id', 64); if (!UUID_RE.test(id)) throw new McpToolInputError('idは商談のUUIDで指定してください。');
     return getDeal(db, ctx, id);
   }
   if (name === 'get_overview') return overview(db, ctx);
@@ -106,7 +112,7 @@ async function callTool(db: Db, ctx: TokenCtx, name: string, rawArgs: unknown): 
       };
     });
   }
-  throw new Error('ツール「' + name.slice(0, 80) + '」はありません。読み取り専用ツールのみ利用できます。');
+  throw new McpToolInputError('指定されたツールは利用できません。読み取り専用ツールのみ利用できます。', 'MCP_TOOL_NOT_FOUND');
 }
 
 export function mountTokens(app: Hono<AppEnv>, db: Db): void {
@@ -119,7 +125,13 @@ export function mountTokens(app: Hono<AppEnv>, db: Db): void {
     const items = await db.read(async (q) => (await q(
       `select t.id, t.name, t.user_id, u.name as user_name, t.token_prefix, t.scopes, t.expires_at, t.revoked_at, t.last_used_at, t.created_at, cu.name as created_by_name
          from rock.api_token t join rock.app_user u on u.id = t.user_id and u.tenant_id = t.tenant_id left join rock.app_user cu on cu.id = t.created_by and cu.tenant_id = t.tenant_id
-        where t.tenant_id = $1 order by t.created_at desc, t.id desc limit 200`, [ctx.tenantId])).rows.map((r) => ({ ...r, expired: new Date(r.expires_at).getTime() <= Date.now(), active: !r.revoked_at && new Date(r.expires_at).getTime() > Date.now() })));
+        where t.tenant_id = $1 order by t.created_at desc, t.id desc limit 200`, [ctx.tenantId])).rows.map((r) => ({
+      id: r.id, name: r.name, user_id: r.user_id, user_name: r.user_name, token_prefix: r.token_prefix,
+      scopes: r.scopes, expires_at: r.expires_at, revoked_at: r.revoked_at, last_used_at: r.last_used_at,
+      created_at: r.created_at, created_by_name: r.created_by_name,
+      expired: new Date(r.expires_at).getTime() <= Date.now(),
+      active: !r.revoked_at && new Date(r.expires_at).getTime() > Date.now(),
+    })));
     const gate = await evaluateMcpGate(db);
     return c.json({ items, mcp: { available: gate.allowed, reason: gate.reason, message: gate.message } });
   });
@@ -142,7 +154,7 @@ export function mountTokens(app: Hono<AppEnv>, db: Db): void {
       if (!target) throw new HttpError(422, '有効な利用者を指定してください。');
       const r = (await q('insert into rock.api_token (tenant_id, user_id, name, token_hash, token_prefix, scopes, expires_at, created_by) values ($1,$2,$3,$4,$5,$6::jsonb, now() + make_interval(days => $7::int), $8) returning id, name, user_id, token_prefix, scopes, expires_at, created_at', [ctx.tenantId, userId, name, hash, prefix, JSON.stringify(['mcp:read']), days, ctx.userId])).rows[0];
       await recordAudit(q, ctx, { action: 'api_token.create', objectType: 'api_token', objectId: r.id, detail: { name, userId, expiresInDays: days, scopes: ['mcp:read'] } });
-      return { ...r, userId };
+      return { id: r.id, name: r.name, user_id: r.user_id, token_prefix: r.token_prefix, scopes: r.scopes, expires_at: r.expires_at, created_at: r.created_at, userId };
     });
     // The raw token is returned exactly once; only its SHA-256 hash is stored.
     return c.json({ id: row.id, name: row.name, user_id: userId, token_prefix: prefix, scopes: ['mcp:read'], expires_at: row.expires_at, created_at: row.created_at, token: raw }, 201);
@@ -160,41 +172,74 @@ export function mountTokens(app: Hono<AppEnv>, db: Db): void {
 
   // ---- Read-only MCP over HTTP (JSON-RPC 2.0). Reachable without a session only with a valid bearer token.
   app.post('/mcp', async (c) => {
-    const auth = c.req.header('authorization') ?? '';
-    const m = /^Bearer\s+(.+)$/i.exec(auth);
-    const token = await resolveToken(db, m?.[1]);
-    if (!token) return c.json({ jsonrpc: '2.0', id: null, error: { code: -32001, message: '有効なAPIトークンが必要です。' } }, 401);
-    // ADR-0006 Issue #2: MCP is permitted only in an explicitly declared synthetic-only environment with ROCK_MCP_ENABLED=true, and never while the environment emergency stop is active.
-    const gate = await evaluateMcpGate(db);
-    if (!gate.allowed) {
-      await recordDenied(db, token, 'mcp.request', 'api_token', token.tokenId, { reason: gate.reason });
-      return c.json({ jsonrpc: '2.0', id: null, error: { code: -32003, message: gate.message ?? 'MCPは現在無効です。' } }, 403);
-    }
-    const raw = await c.req.text(); if (Buffer.byteLength(raw, 'utf8') > MAX_BODY) return c.json({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'リクエストが大きすぎます。' } }, 413);
-    let req: any; try { req = JSON.parse(raw); } catch { return c.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'JSONを読み取れません。' } }, 400); }
-    if (!req || typeof req !== 'object' || Array.isArray(req) || req.jsonrpc !== '2.0' || typeof req.method !== 'string') return c.json({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'JSON-RPC 2.0のリクエストが正しくありません。' } }, 400);
-    const id = Object.prototype.hasOwnProperty.call(req, 'id') ? req.id : null; const isNotification = !Object.prototype.hasOwnProperty.call(req, 'id');
-    await runWithTenant(token.tenantId, () => db.write((q) => q('update rock.api_token set last_used_at = now() where id = $1 and tenant_id = $2', [token.tokenId, token.tenantId])));
-    const reply = (result: unknown) => isNotification ? c.body(null, 202) : c.json({ jsonrpc: '2.0', id, result });
-    const rpcError = (code: number, message: string) => isNotification ? c.body(null, 202) : c.json({ jsonrpc: '2.0', id, error: { code, message } });
-    if (req.method === 'initialize') return reply({ protocolVersion: '2024-11-05', serverInfo: { name: 'rock-readonly', version: '0.1.0' }, capabilities: { tools: { listChanged: false } } });
-    if (req.method === 'notifications/initialized' || req.method === 'notifications/cancelled') return c.body(null, 202);
-    if (req.method === 'ping') return reply({});
-    if (req.method === 'tools/list') return reply({ tools: TOOLS });
-    if (req.method !== 'tools/call') return rpcError(-32601, 'method not found: ' + req.method.slice(0, 80));
-    const p = req.params; if (!p || typeof p !== 'object' || typeof p.name !== 'string') return rpcError(-32602, 'params.name を指定してください。');
-    let isError = false; let textOut = '';
+    const rpcErr = (status: number, jsonrpcId: unknown, code: number, message: string, errorCode: string, errorId = newErrorId(), opts: { cause?: unknown; alreadyLogged?: boolean } = {}) => {
+      if (!opts.alreadyLogged) {
+        logServerError(errorId, 'POST /api/mcp', opts.cause ?? message, { status, rpcCode: code, errorCode });
+      }
+      c.header(ERROR_ID_HEADER, errorId);
+      return c.json({ jsonrpc: '2.0', id: jsonrpcId, error: { code, message, data: { code: errorCode, errorId } } }, status as any);
+    };
     try {
-      const result = await runWithTenant(token.tenantId, () => callTool(db, token, p.name, p.arguments));
-      textOut = JSON.stringify(result);
+      const auth = c.req.header('authorization') ?? '';
+      const m = /^Bearer\s+(.+)$/i.exec(auth);
+      const token = await resolveToken(db, m?.[1]);
+      if (!token) return rpcErr(401, null, -32001, '有効なAPIトークンが必要です。', 'UNAUTHORIZED');
+      // ADR-0006 Issue #2: MCP is permitted only in an explicitly declared synthetic-only environment with ROCK_MCP_ENABLED=true, and never while the environment emergency stop is active.
+      const gate = await evaluateMcpGate(db);
+      if (!gate.allowed) {
+        await recordDenied(db, token, 'mcp.request', 'api_token', token.tokenId, { reason: gate.reason });
+        return rpcErr(403, null, -32003, gate.message ?? 'MCPは現在無効です。', 'MCP_DISABLED');
+      }
+      const raw = await c.req.text();
+      if (Buffer.byteLength(raw, 'utf8') > MAX_BODY) return rpcErr(413, null, -32600, 'リクエストが大きすぎます。', 'PAYLOAD_TOO_LARGE');
+      let req: any;
+      try { req = JSON.parse(raw); } catch { return rpcErr(400, null, -32700, 'JSONを読み取れません。', 'PARSE_ERROR'); }
+      if (!req || typeof req !== 'object' || Array.isArray(req) || req.jsonrpc !== '2.0' || typeof req.method !== 'string') {
+        return rpcErr(400, null, -32600, 'JSON-RPC 2.0のリクエストが正しくありません。', 'INVALID_REQUEST');
+      }
+      const id = Object.prototype.hasOwnProperty.call(req, 'id') ? req.id : null;
+      const isNotification = !Object.prototype.hasOwnProperty.call(req, 'id');
+      await runWithTenant(token.tenantId, () => db.write((q) => q('update rock.api_token set last_used_at = now() where id = $1 and tenant_id = $2', [token.tokenId, token.tenantId])));
+      const reply = (result: unknown) => isNotification ? c.body(null, 202) : c.json({ jsonrpc: '2.0', id, result });
+      const rpcError = (code: number, message: string, errorCode: string) => isNotification ? c.body(null, 202) : rpcErr(200, id, code, message, errorCode);
+      if (req.method === 'initialize') return reply({ protocolVersion: '2024-11-05', serverInfo: { name: 'rock-readonly', version: '0.1.0' }, capabilities: { tools: { listChanged: false } } });
+      if (req.method === 'notifications/initialized' || req.method === 'notifications/cancelled') return c.body(null, 202);
+      if (req.method === 'ping') return reply({});
+      if (req.method === 'tools/list') return reply({ tools: TOOLS });
+      if (req.method !== 'tools/call') return rpcError(-32601, '指定されたメソッドは利用できません。', 'METHOD_NOT_FOUND');
+      const p = req.params;
+      if (!p || typeof p !== 'object' || typeof p.name !== 'string') return rpcError(-32602, 'params.name を指定してください。', 'INVALID_PARAMS');
+      let isError = false; let textOut = ''; let responseErrorId: string | undefined;
+      try {
+        const result = await runWithTenant(token.tenantId, () => callTool(db, token, p.name, p.arguments));
+        textOut = JSON.stringify(result);
+      } catch (e) {
+        isError = true;
+        if (e instanceof McpToolInputError) {
+          responseErrorId = newErrorId();
+          logServerError(responseErrorId, 'mcp.tool_call', e, { tool: p.name.slice(0, 80), tokenId: token.tokenId, code: e.code });
+          textOut = JSON.stringify({ error: e.message, code: e.code, errorId: responseErrorId });
+        } else if (e instanceof HttpError) {
+          responseErrorId = e.errorId ?? newErrorId();
+          const code = e.code || defaultErrorCode(e.status);
+          if (!e.errorId) logServerError(responseErrorId, 'mcp.tool_call', e, { tool: p.name.slice(0, 80), tokenId: token.tokenId, code });
+          textOut = JSON.stringify({ error: e.status >= 500 ? 'ツールの実行中に問題が起きました。' : e.message, code, errorId: responseErrorId });
+        } else {
+          responseErrorId = newErrorId();
+          logServerError(responseErrorId, 'mcp.tool_call', e, { tool: p.name.slice(0, 80), tokenId: token.tokenId });
+          textOut = JSON.stringify({ error: 'ツールの実行中に問題が起きました。', code: 'MCP_TOOL_ERROR', errorId: responseErrorId });
+        }
+      }
+      try {
+        await runWithTenant(token.tenantId, () => db.write((q) => recordAudit(q, token, { action: 'mcp.tool_call', objectType: 'api_token', objectId: token.tokenId, outcome: isError ? 'failure' : 'success', detail: { tool: p.name.slice(0, 80), tokenId: token.tokenId, isError, ...(responseErrorId ? { errorId: responseErrorId } : {}) } })));
+      } catch (e) { logServerError(responseErrorId ?? newErrorId(), 'mcp.audit_write', e, { tokenId: token.tokenId }); }
+      if (isNotification) return c.body(null, 202);
+      if (responseErrorId) c.header(ERROR_ID_HEADER, responseErrorId);
+      return c.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: textOut }], isError } });
     } catch (e) {
-      isError = true;
-      textOut = e instanceof HttpError ? e.message : String((e as Error).message ?? e).slice(0, 500);
+      const errorId = newErrorId();
+      logServerError(errorId, 'mcp.request', e);
+      return rpcErr(500, null, -32603, 'サーバーで問題が起きました。', 'INTERNAL_ERROR', errorId, { alreadyLogged: true });
     }
-    try {
-      await runWithTenant(token.tenantId, () => db.write((q) => recordAudit(q, token, { action: 'mcp.tool_call', objectType: 'api_token', objectId: token.tokenId, outcome: isError ? 'failure' : 'success', detail: { tool: p.name.slice(0, 80), tokenId: token.tokenId, isError } })));
-    } catch (e) { console.error('MCP audit write failed:', (e as Error).message); }
-    if (isNotification) return c.body(null, 202);
-    return c.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: textOut }], isError } });
   });
 }

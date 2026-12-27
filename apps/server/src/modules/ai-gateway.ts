@@ -7,6 +7,7 @@ import { recordAudit, recordDenied, type AuditEntry } from '../audit.ts';
 import { readJson } from '../http.ts';
 import { isUuid, only } from '../validation.ts';
 import { safeRequest, UnsafeProviderHostError, ResponseTooLargeError } from '../ai-safe-http.ts';
+import { defaultErrorCode, jsonError, logServerError, newErrorId } from '../error-response.ts';
 import { isProduction } from '../runtime-config.ts';
 import { evaluateExternalAiGate, readAiPolicyStatus, setEmergencyStop, setExternalAiEnabled } from '../data-policy.ts';
 import { isLoopbackHostname, isPrivateHostname } from '../host-policy.ts';
@@ -264,10 +265,10 @@ async function providerFetchModels(provider: ProviderKind, rawBaseUrl: unknown, 
   }
   if (response.status >= 300 && response.status < 400) throw new HttpError(502, 'プロバイダーがリダイレクトを返しました。接続先URLを確認してください。');
   if (response.status < 200 || response.status >= 300) {
-    if (response.status === 401 || response.status === 403) throw new HttpError(422, 'APIキーが無効か、モデル一覧を取得する権限がありません（HTTP ' + response.status + '）。');
+    if (response.status === 401 || response.status === 403) throw new HttpError(422, 'APIキーが無効か、モデル一覧を取得する権限がありません。');
     if (response.status === 429) throw new HttpError(429, 'プロバイダーのレート制限に達しました。時間をおいて再度お試しください。');
     if (response.status === 404) throw new HttpError(422, 'モデル一覧のエンドポイントが見つかりません。接続先URLを確認してください。');
-    throw new HttpError(502, 'プロバイダーがエラーを返しました（HTTP ' + response.status + '）。');
+    throw new HttpError(502, 'プロバイダーがエラーを返しました。', 'AI_GATEWAY_ERROR');
   }
   let parsed: any; try { parsed = response.body ? JSON.parse(response.body) : {}; } catch { throw new HttpError(502, 'プロバイダーの応答を読み取れませんでした。'); }
   const data = Array.isArray(parsed?.data) ? parsed.data : [];
@@ -290,10 +291,17 @@ function providerView(row: ProviderRow, config: AssistantConfigRow | null): Prov
   };
 }
 
+const AI_GATEWAY_SETTINGS_COLS = `s.tenant_id, s.base_url, s.admin_key_cipher, s.admin_key_last4, s.monthly_budget_usd,
+  s.updated_at, s.updated_by, s.assistant_model, s.assistant_key_cipher, s.assistant_key_token_cipher,
+  s.assistant_key_last4, s.assistant_key_alias, s.assistant_key_created_at, s.assistant_updated_at`;
+const AI_PROVIDER_COLS = `p.id, p.tenant_id, p.provider, p.label, p.base_url, p.api_key_cipher, p.api_key_last4,
+  p.models, p.models_fetched_at, p.created_at, p.updated_at, p.updated_by`;
+const AI_ASSISTANT_CONFIG_COLS = `c.tenant_id, c.route, c.provider_id, c.model, c.effort, c.updated_at, c.updated_by`;
+
 async function readProviderExtra(db: Db, ctx: Pick<Ctx, 'tenantId'>): Promise<ProviderExtra> {
   return db.read(async (q) => {
-    const rows = (await q('select p.*, u.name as updated_by_name from rock.ai_provider_connection p left join rock.app_user u on u.id = p.updated_by where p.tenant_id = $1 order by p.created_at, p.id', [ctx.tenantId])).rows as ProviderRow[];
-    const config = (await q('select c.*, u.name as updated_by_name from rock.ai_assistant_config c left join rock.app_user u on u.id = c.updated_by where c.tenant_id = $1', [ctx.tenantId])).rows[0] as AssistantConfigRow | undefined;
+    const rows = (await q(`select ${AI_PROVIDER_COLS}, u.name as updated_by_name from rock.ai_provider_connection p left join rock.app_user u on u.id = p.updated_by where p.tenant_id = $1 order by p.created_at, p.id`, [ctx.tenantId])).rows as ProviderRow[];
+    const config = (await q(`select ${AI_ASSISTANT_CONFIG_COLS}, u.name as updated_by_name from rock.ai_assistant_config c left join rock.app_user u on u.id = c.updated_by where c.tenant_id = $1`, [ctx.tenantId])).rows[0] as AssistantConfigRow | undefined;
     const cfg = config ?? null;
     return { rows, providers: rows.map((r) => providerView(r, cfg)), config: cfg };
   });
@@ -364,12 +372,18 @@ const EMPTY_ASSISTANT = (): AssistantView => legacyAssistantView(null);
 
 async function readConfig(db: Db, ctx: Ctx): Promise<{ row: SettingsRow | null; config: GatewayConfig | null; adminKeyError: string | null }> {
   return db.read(async (q) => {
-    const row = (await q('select s.*, u.name as updated_by_name, au.name as assistant_updated_by_name from rock.ai_gateway_settings s left join rock.app_user u on u.id = s.updated_by left join rock.app_user au on au.id = s.assistant_updated_by where s.tenant_id = $1', [ctx.tenantId])).rows[0] as SettingsRow | undefined;
+    const row = (await q(`select ${AI_GATEWAY_SETTINGS_COLS}, u.name as updated_by_name, au.name as assistant_updated_by_name from rock.ai_gateway_settings s left join rock.app_user u on u.id = s.updated_by left join rock.app_user au on au.id = s.assistant_updated_by where s.tenant_id = $1`, [ctx.tenantId])).rows[0] as SettingsRow | undefined;
     if (!row) return { row: null, config: null, adminKeyError: null };
     let adminKey: string | null = null; let adminKeyError: string | null = null;
     if (row.admin_key_cipher) {
       try { adminKey = decryptSecret(row.admin_key_cipher); }
-      catch (e) { adminKeyError = e instanceof Error ? e.message : '保存された管理者キーを復号できませんでした。管理者キーを再入力してください。'; }
+      catch (e) {
+        if (e instanceof HttpError) adminKeyError = e.message;
+        else {
+          logServerError(newErrorId(), 'ai_gateway.decrypt_admin_key', e, { tenantId: ctx.tenantId });
+          adminKeyError = '保存された管理者キーを復号できませんでした。管理者キーを再入力してください。';
+        }
+      }
     }
     const config: GatewayConfig = { baseUrl: row.base_url, adminKey, monthlyBudgetUsd: row.monthly_budget_usd === null ? null : Number(row.monthly_budget_usd) };
     return { row, config, adminKeyError };
@@ -401,8 +415,8 @@ async function remoteFetch<T = unknown>(config: GatewayConfig, method: string, p
     if (response.status === 401 || response.status === 403) throw new HttpError(502, 'LiteLLMの認証に失敗しました。管理者キーを確認してください。');
     if (response.status === 404) throw new HttpError(404, 'LiteLLMのAPIエンドポイントまたは対象リソースが見つかりません。接続先URLと対象を確認してください。');
     if (response.status === 429) throw new HttpError(429, 'LiteLLMのレート制限または予算上限に達しました。');
-    if (response.status === 400 || response.status === 409 || response.status === 422) throw new HttpError(422, 'LiteLLMがリクエストを拒否しました（HTTP ' + response.status + '）。入力内容やキー名の重複を確認してください。');
-    throw new HttpError(502, 'LiteLLMがエラーを返しました（HTTP ' + response.status + '）。');
+    if (response.status === 400 || response.status === 409 || response.status === 422) throw new HttpError(422, 'LiteLLMがリクエストを拒否しました。入力内容やキー名の重複を確認してください。');
+    throw new HttpError(502, 'LiteLLMがエラーを返しました。', 'AI_GATEWAY_ERROR');
   }
   try { return (response.body ? JSON.parse(response.body) : {}) as T; } catch { throw new HttpError(502, 'LiteLLMの応答を読み取れませんでした。'); }
 }
@@ -410,7 +424,11 @@ async function remoteFetch<T = unknown>(config: GatewayConfig, method: string, p
 async function tryRun<T>(fn: () => Promise<T>): Promise<{ ok: true; data: T; ms: number } | { ok: false; error: string; ms: number }> {
   const started = Date.now();
   try { return { ok: true, data: await fn(), ms: Date.now() - started }; }
-  catch (e) { return { ok: false, error: e instanceof Error ? e.message : 'LiteLLMとの通信に失敗しました。', ms: Date.now() - started }; }
+  catch (e) {
+    if (e instanceof HttpError) return { ok: false, error: e.message, ms: Date.now() - started };
+    logServerError(newErrorId(), 'ai_gateway.remote', e);
+    return { ok: false, error: 'LiteLLMとの通信に失敗しました。', ms: Date.now() - started };
+  }
 }
 
 async function loadModels(config: GatewayConfig): Promise<ModelRow[]> {
@@ -571,7 +589,7 @@ function parseKeyBudget(raw: unknown): number | null {
 
 async function bestEffortAudit(db: Db, ctx: Ctx, entry: AuditEntry): Promise<void> {
   try { await db.write((q) => recordAudit(q, ctx, entry)); }
-  catch (e) { console.error('ai gateway audit write failed:', (e as Error).message); }
+  catch (e) { logServerError(newErrorId(), 'ai_gateway.audit', e, { action: entry.action, outcome: entry.outcome }); }
 }
 
 async function buildOverview(db: Db, ctx: Ctx) {
@@ -617,7 +635,7 @@ async function buildOverview(db: Db, ctx: Ctx) {
 async function requireGateway(db: Db, ctx: Ctx): Promise<GatewayConfig> {
   const { row, config, adminKeyError } = await readConfig(db, ctx);
   if (!row || !config) throw new HttpError(409, '先にLiteLLMの接続設定を保存してください。');
-  if (adminKeyError) throw new HttpError(503, adminKeyError + ' 接続設定から管理者キーを再入力して保存してください。');
+  if (adminKeyError) throw new HttpError(503, '保存された管理者キーを復号できませんでした。接続設定から管理者キーを再入力して保存してください。', 'AI_CONFIG_UNAVAILABLE');
   if (!config.adminKey) throw new HttpError(409, 'LiteLLMの管理者キーを設定してください。');
   return config;
 }
@@ -630,10 +648,10 @@ export async function loadAssistantRuntime(db: Db, ctx: Ctx): Promise<{ ok: true
   const gate = await evaluateExternalAiGate(db);
   if (!gate.allowed) return { ok: false, reason: 'policy_blocked' as const, message: gate.message ?? '環境の外部送信ポリシーによりAIアシスタントは無効です。' };
   return db.read(async (q) => {
-    const cfg = (await q('select c.* from rock.ai_assistant_config c where c.tenant_id = $1', [ctx.tenantId])).rows[0] as AssistantConfigRow | undefined;
+    const cfg = (await q(`select ${AI_ASSISTANT_CONFIG_COLS} from rock.ai_assistant_config c where c.tenant_id = $1`, [ctx.tenantId])).rows[0] as AssistantConfigRow | undefined;
     if (cfg?.route === 'provider') {
       if (!cfg.provider_id || !cfg.model) return { ok: false, reason: 'unavailable' as const };
-      const provider = (await q('select p.* from rock.ai_provider_connection p where p.tenant_id = $1 and p.id = $2', [ctx.tenantId, cfg.provider_id])).rows[0] as ProviderRow | undefined;
+      const provider = (await q(`select ${AI_PROVIDER_COLS} from rock.ai_provider_connection p where p.tenant_id = $1 and p.id = $2`, [ctx.tenantId, cfg.provider_id])).rows[0] as ProviderRow | undefined;
       if (!provider) return { ok: false, reason: 'unavailable' as const };
       try {
         const endpoints = providerEndpoints(provider.provider, provider.base_url);
@@ -644,7 +662,7 @@ export async function loadAssistantRuntime(db: Db, ctx: Ctx): Promise<{ ok: true
         return { ok: true as const, runtime: { kind: 'provider' as const, chatUrl: endpoints.chatUrl, apiKey, model: cfg.model, effort: cfg.effort, provider: provider.provider, providerId: provider.id, providerLabel: provider.label, useResponsesApi: provider.provider === 'openai' && model.efforts.length > 0 } };
       } catch { return { ok: false, reason: 'unavailable' as const }; }
     }
-    const row = (await q('select s.* from rock.ai_gateway_settings s where s.tenant_id = $1', [ctx.tenantId])).rows[0] as SettingsRow | undefined;
+    const row = (await q(`select ${AI_GATEWAY_SETTINGS_COLS} from rock.ai_gateway_settings s where s.tenant_id = $1`, [ctx.tenantId])).rows[0] as SettingsRow | undefined;
     if (!row || !row.assistant_model || !hasAssistantKey(row)) return { ok: false, reason: 'not_configured' as const };
     if (!row.admin_key_cipher) return { ok: false, reason: 'unavailable' as const };
     try {
@@ -725,9 +743,8 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
       return c.json(await readAiPolicyStatus(db));
     } catch (e) {
       if (e instanceof HttpError) {
-        const body: Record<string, unknown> = { error: e.message };
-        if (e.code && PUBLIC_CODES.has(e.code)) body.code = e.code;
-        return c.json(body, e.status as any);
+        const code = e.code && PUBLIC_CODES.has(e.code) ? e.code : defaultErrorCode(e.status);
+        return jsonError(c, e.status, e.message, code, { errorId: e.errorId, cause: e, alreadyLogged: Boolean(e.errorId), preserveMessage: true });
       }
       throw e;
     }
@@ -771,7 +788,7 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
         await q('update rock.ai_gateway_settings set assistant_model = null, assistant_key_cipher = null, assistant_key_token_cipher = null, assistant_key_last4 = null, assistant_key_alias = null, assistant_key_created_at = null, assistant_updated_by = $2, assistant_updated_at = now() where tenant_id = $1', [ctx.tenantId, ctx.userId]);
       }
       await recordAudit(q, ctx, { action: 'ai_gateway.settings_update', objectType: 'ai_gateway', objectId: 'settings', detail: { baseUrl, adminKeyChanged: Boolean(newCipher), adminKeyCleared: clear, monthlyBudgetUsd: budget, assistantInvalidated: invalidateAssistant } });
-      const savedRow = (await q('select s.*, u.name as updated_by_name, au.name as assistant_updated_by_name from rock.ai_gateway_settings s left join rock.app_user u on u.id = s.updated_by left join rock.app_user au on au.id = s.assistant_updated_by where s.tenant_id = $1', [ctx.tenantId])).rows[0] as SettingsRow;
+      const savedRow = (await q(`select ${AI_GATEWAY_SETTINGS_COLS}, u.name as updated_by_name, au.name as assistant_updated_by_name from rock.ai_gateway_settings s left join rock.app_user u on u.id = s.updated_by left join rock.app_user au on au.id = s.assistant_updated_by where s.tenant_id = $1`, [ctx.tenantId])).rows[0] as SettingsRow;
       return { row: savedRow, invalidateAssistant, previous };
     });
     if (saved.invalidateAssistant && saved.previous && saved.previous.adminKeyCipher && (saved.previous.assistantKeyCipher || saved.previous.assistantTokenCipher)) {
@@ -870,12 +887,12 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
     return c.json({ revoked: true });
   });
 
-  const readAssistantRow = (tenantId: string) => db.read(async (q) => (await q('select s.*, u.name as updated_by_name, au.name as assistant_updated_by_name from rock.ai_gateway_settings s left join rock.app_user u on u.id = s.updated_by left join rock.app_user au on au.id = s.assistant_updated_by where s.tenant_id = $1', [tenantId])).rows[0] as SettingsRow | undefined);
-  const readAssistantConfig = (tenantId: string) => db.read(async (q) => ((await q('select c.*, u.name as updated_by_name from rock.ai_assistant_config c left join rock.app_user u on u.id = c.updated_by where c.tenant_id = $1', [tenantId])).rows[0] ?? null) as AssistantConfigRow | null);
+  const readAssistantRow = (tenantId: string) => db.read(async (q) => (await q(`select ${AI_GATEWAY_SETTINGS_COLS}, u.name as updated_by_name, au.name as assistant_updated_by_name from rock.ai_gateway_settings s left join rock.app_user u on u.id = s.updated_by left join rock.app_user au on au.id = s.assistant_updated_by where s.tenant_id = $1`, [tenantId])).rows[0] as SettingsRow | undefined);
+  const readAssistantConfig = (tenantId: string) => db.read(async (q) => ((await q(`select ${AI_ASSISTANT_CONFIG_COLS}, u.name as updated_by_name from rock.ai_assistant_config c left join rock.app_user u on u.id = c.updated_by where c.tenant_id = $1`, [tenantId])).rows[0] ?? null) as AssistantConfigRow | null);
   const requireProviderRow = (tenantId: string, rawId: string) => {
     if (!isUuid(rawId)) throw new HttpError(404, '接続先プロバイダーが見つかりません。');
     return db.read(async (q) => {
-      const row = (await q('select p.* from rock.ai_provider_connection p where p.tenant_id = $1 and p.id = $2', [tenantId, rawId])).rows[0] as ProviderRow | undefined;
+      const row = (await q(`select ${AI_PROVIDER_COLS} from rock.ai_provider_connection p where p.tenant_id = $1 and p.id = $2`, [tenantId, rawId])).rows[0] as ProviderRow | undefined;
       if (!row) throw new HttpError(404, '接続先プロバイダーが見つかりません。');
       return row;
     });
@@ -1136,7 +1153,7 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
         await q('update rock.ai_gateway_settings set assistant_model = $2, assistant_key_cipher = $3, assistant_key_token_cipher = $4, assistant_key_last4 = $5, assistant_key_alias = $6, assistant_key_created_at = now(), assistant_updated_by = $7, assistant_updated_at = now() where tenant_id = $1', [ctx.tenantId, model, keyCipher, tokenCipher, last4, alias, ctx.userId]);
         await q('insert into rock.ai_assistant_config (tenant_id, route, provider_id, model, effort, updated_by, updated_at) values ($1,$2,null,$3,$4,$5,now()) on conflict (tenant_id) do update set route=excluded.route, provider_id=null, model=excluded.model, effort=excluded.effort, updated_by=excluded.updated_by, updated_at=now()', [ctx.tenantId, 'litellm', model, effort, ctx.userId]);
         await recordAudit(q, ctx, { action: hadLockedKey ? 'ai_gateway.assistant_key_rotated' : 'ai_gateway.assistant_enabled', objectType: 'ai_gateway_assistant', objectId: 'assistant', detail: { model, alias, effort, hadKey: hadLockedKey } });
-        return { row: (await q('select s.*, u.name as updated_by_name, au.name as assistant_updated_by_name from rock.ai_gateway_settings s left join rock.app_user u on u.id = s.updated_by left join rock.app_user au on au.id = s.assistant_updated_by where s.tenant_id = $1', [ctx.tenantId])).rows[0] as SettingsRow, previous };
+        return { row: (await q(`select ${AI_GATEWAY_SETTINGS_COLS}, u.name as updated_by_name, au.name as assistant_updated_by_name from rock.ai_gateway_settings s left join rock.app_user u on u.id = s.updated_by left join rock.app_user au on au.id = s.assistant_updated_by where s.tenant_id = $1`, [ctx.tenantId])).rows[0] as SettingsRow, previous };
       });
       savedRow = saved.row; previousAssistant = saved.previous;
     } catch (e) {
@@ -1212,7 +1229,7 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
       savedRow = await db.write(async (q) => {
         const locked = (await q('select s.assistant_key_cipher, s.assistant_key_token_cipher, s.assistant_key_alias from rock.ai_gateway_settings s where s.tenant_id = $1 for update', [ctx.tenantId])).rows[0] as { assistant_key_cipher: string | null; assistant_key_token_cipher: string | null; assistant_key_alias: string | null } | undefined;
         if (!locked || (!locked.assistant_key_cipher && !locked.assistant_key_token_cipher)) {
-          return (await q('select s.*, u.name as updated_by_name, au.name as assistant_updated_by_name from rock.ai_gateway_settings s left join rock.app_user u on u.id = s.updated_by left join rock.app_user au on au.id = s.assistant_updated_by where s.tenant_id = $1', [ctx.tenantId])).rows[0] as SettingsRow;
+          return (await q(`select ${AI_GATEWAY_SETTINGS_COLS}, u.name as updated_by_name, au.name as assistant_updated_by_name from rock.ai_gateway_settings s left join rock.app_user u on u.id = s.updated_by left join rock.app_user au on au.id = s.assistant_updated_by where s.tenant_id = $1`, [ctx.tenantId])).rows[0] as SettingsRow;
         }
         if (locked.assistant_key_cipher !== snapshotRaw || locked.assistant_key_token_cipher !== snapshotToken || locked.assistant_key_alias !== alias) {
           throw new HttpError(409, 'AIアシスタントの設定が別の操作で更新されました。状態を更新して確認してください。');
@@ -1220,7 +1237,7 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
         await q('update rock.ai_gateway_settings set assistant_model = null, assistant_key_cipher = null, assistant_key_token_cipher = null, assistant_key_last4 = null, assistant_key_alias = null, assistant_key_created_at = null, assistant_updated_by = $2, assistant_updated_at = now() where tenant_id = $1', [ctx.tenantId, ctx.userId]);
         await q('delete from rock.ai_assistant_config where tenant_id = $1', [ctx.tenantId]);
         await recordAudit(q, ctx, { action: 'ai_gateway.assistant_disabled', objectType: 'ai_gateway_assistant', objectId: 'assistant', detail: { alias } });
-        return (await q('select s.*, u.name as updated_by_name, au.name as assistant_updated_by_name from rock.ai_gateway_settings s left join rock.app_user u on u.id = s.updated_by left join rock.app_user au on au.id = s.assistant_updated_by where s.tenant_id = $1', [ctx.tenantId])).rows[0] as SettingsRow;
+        return (await q(`select ${AI_GATEWAY_SETTINGS_COLS}, u.name as updated_by_name, au.name as assistant_updated_by_name from rock.ai_gateway_settings s left join rock.app_user u on u.id = s.updated_by left join rock.app_user au on au.id = s.assistant_updated_by where s.tenant_id = $1`, [ctx.tenantId])).rows[0] as SettingsRow;
       });
     } catch (e) {
       if (e instanceof HttpError && e.status === 409) throw e;

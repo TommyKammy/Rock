@@ -2,6 +2,7 @@ import { createHmac, randomBytes } from 'node:crypto';
 import type { Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
 import { runWithTenant } from '@rock/db';
+import { logServerError, newErrorId } from '../error-response.ts';
 import { HttpError, type Ctx } from '../access.ts';
 import { emitEvent, recordAudit, recordDenied } from '../audit.ts';
 import type { AppEnv } from '../env.ts';
@@ -41,8 +42,8 @@ function parseEvents(raw: unknown): string[] {
   if (!Array.isArray(raw) || raw.length === 0 || raw.length > 40) throw new HttpError(422, 'イベントを1つ以上指定してください（最大40件）。');
   const out: string[] = [];
   for (const e of raw) {
-    if (typeof e !== 'string' || !(WEBHOOK_EVENTS as readonly string[]).includes(e)) throw new HttpError(422, '未対応のイベント種別です: ' + String(e).slice(0, 80));
-    if (out.includes(e)) throw new HttpError(422, 'イベントが重複しています: ' + e);
+    if (typeof e !== 'string' || !(WEBHOOK_EVENTS as readonly string[]).includes(e)) throw new HttpError(422, '未対応のイベント種別が含まれています。');
+    if (out.includes(e)) throw new HttpError(422, 'イベント種別が重複しています。');
     if (e === '*' && raw.length > 1) throw new HttpError(422, '「*」を指定する場合は他のイベントと併用できません。');
     out.push(e);
   }
@@ -86,7 +87,7 @@ export async function deliverWebhookDeliveries(db: Db, options: { limit?: number
         if (due.length) await q("update rock.webhook_delivery set status = 'processing', claimed_at = now() where tenant_id = $1 and id = any($2::bigint[])", [tenantId, due.map((r) => r.id)]);
         return due;
       }));
-    } catch (e) { console.error('webhook worker claim failed for tenant ' + tenantId + ':', (e as Error).message); failed += 1; continue; }
+    } catch (e) { logServerError(newErrorId(), 'webhook.worker.claim', e, { tenantId }); failed += 1; continue; }
     for (const row of claimed) {
       const attempt = row.attempts + 1;
       const body = JSON.stringify({ id: Number(row.id), type: row.event_type, createdAt: row.created_at, attempt, data: row.payload });
@@ -100,8 +101,19 @@ export async function deliverWebhookDeliveries(db: Db, options: { limit?: number
         });
         responseStatus = res.status;
         await res.body?.cancel().catch(() => undefined);
-        if (res.status < 200 || res.status >= 300) error = 'HTTP ' + res.status;
-      } catch (e) { error = (e as Error).name === 'TimeoutError' ? 'タイムアウト（5秒）' : String((e as Error).message ?? e).slice(0, 300); }
+        if (res.status < 200 || res.status >= 300) {
+          const errorId = newErrorId();
+          logServerError(errorId, 'webhook.deliver', `HTTP ${res.status}`, { deliveryId: row.id, attempt, responseStatus: res.status });
+          error = `配信先がエラー応答を返しました（WEBHOOK_HTTP_ERROR HTTP ${res.status} / ${errorId}）`;
+        }
+      } catch (e) {
+        const errorId = newErrorId();
+        const isTimeout = e instanceof Error && e.name === 'TimeoutError';
+        logServerError(errorId, 'webhook.deliver', e, { deliveryId: row.id, attempt, reason: isTimeout ? 'timeout' : 'network_error' });
+        error = isTimeout
+          ? `配信がタイムアウトしました（WEBHOOK_TIMEOUT / ${errorId}）`
+          : `配信に失敗しました（WEBHOOK_DELIVERY_FAILED / ${errorId}）`;
+      }
       try {
         await runWithTenant(tenantId, () => db.write(async (q) => {
           if (!error) {
@@ -115,13 +127,49 @@ export async function deliverWebhookDeliveries(db: Db, options: { limit?: number
             if (permanent) failed += 1; else pending += 1;
           }
         }));
-      } catch (e) { console.error('webhook worker result recording failed for delivery ' + row.id + ':', (e as Error).message); failed += 1; }
+      } catch (e) { logServerError(newErrorId(), 'webhook.worker.record_result', e, { deliveryId: row.id }); failed += 1; }
     }
   }
   return { delivered, failed, pending };
 }
+
+const FIXED_WEBHOOK_LAST_ERROR_RE = /^配信(?:に失敗しました|がタイムアウトしました|先がエラー応答を返しました)（[A-Z0-9_]+(?: HTTP \d{3})? \/ err_[0-9a-f]{16}）$/;
+function sanitizeWebhookLastError(raw: unknown): string | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'string' && FIXED_WEBHOOK_LAST_ERROR_RE.test(raw)) return raw;
+  return '配信に失敗しました（WEBHOOK_DELIVERY_FAILED）';
+}
+
+function deliverySummaryDto(raw: any) {
+  if (!raw || typeof raw !== 'object') return null;
+  return {
+    id: raw.id,
+    event_type: raw.event_type,
+    status: raw.status,
+    attempts: Number(raw.attempts),
+    response_status: raw.response_status ?? null,
+    last_error: sanitizeWebhookLastError(raw.last_error),
+    delivered_at: raw.delivered_at ?? null,
+    created_at: raw.created_at,
+  };
+}
+
+function deliveryDto(row: any) {
+  return {
+    id: row.id,
+    event_type: row.event_type,
+    status: row.status,
+    attempts: Number(row.attempts),
+    response_status: row.response_status ?? null,
+    last_error: sanitizeWebhookLastError(row.last_error),
+    next_attempt_at: row.next_attempt_at ?? null,
+    delivered_at: row.delivered_at ?? null,
+    created_at: row.created_at,
+  };
+}
+
 function endpointDto(row: any) {
-  return { id: row.id, name: row.name, url: row.url, events: row.events, active: row.active, created_at: row.created_at, updated_at: row.updated_at, created_by_name: row.created_by_name ?? null, last_delivery: row.last_delivery ?? null };
+  return { id: row.id, name: row.name, url: row.url, events: row.events, active: row.active, created_at: row.created_at, updated_at: row.updated_at, created_by_name: row.created_by_name ?? null, last_delivery: deliverySummaryDto(row.last_delivery) };
 }
 
 export function mountWebhooks(app: Hono<AppEnv>, db: Db): void {
@@ -222,7 +270,7 @@ export function mountWebhooks(app: Hono<AppEnv>, db: Db): void {
       const ep = (await q('select id from rock.webhook_endpoint where id = $1 and tenant_id = $2', [id, ctx.tenantId])).rows[0];
       if (!ep) throw new HttpError(404, 'Webhookが見つかりません。');
       const rows = (await q('select id, event_type, status, attempts, response_status, last_error, next_attempt_at, delivered_at, created_at from rock.webhook_delivery where tenant_id = $1 and endpoint_id = $2 order by id desc limit $3', [ctx.tenantId, id, limit])).rows;
-      return rows;
+      return rows.map(deliveryDto);
     });
     return c.json({ deliveries: data });
   });

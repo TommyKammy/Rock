@@ -4,6 +4,7 @@ import { type Db, type Q, runWithTenant } from '@rock/db';
 import { emitEvent, recordAudit, type AuditOutcome } from '../audit.ts';
 import type { AppEnv } from '../env.ts';
 import { constantTimeEqual, publicUrl } from '../request-auth.ts';
+import { ERROR_ID_HEADER, logServerError, newErrorId } from '../error-response.ts';
 import { isUuid } from '../validation.ts';
 import { syncUserRolesFromScimGroups } from './scim-roles.ts';
 
@@ -29,8 +30,11 @@ function scimResponse(status: number, body: unknown, headers: Record<string, str
   });
 }
 
-function scimError(status: number, detail: string, scimType?: string, headers: Record<string, string> = {}): Response {
-  return scimResponse(status, { schemas: [SCHEMA_ERROR], status: String(status), ...(scimType ? { scimType } : {}), detail }, headers);
+function scimError(status: number, detail: string, scimType?: string, headers: Record<string, string> = {}, errorId = newErrorId(), opts: { cause?: unknown; context?: string; alreadyLogged?: boolean } = {}): Response {
+  if (!opts.alreadyLogged) {
+    logServerError(errorId, opts.context ?? 'scim', opts.cause ?? detail, { status, ...(scimType ? { scimType } : {}) });
+  }
+  return scimResponse(status, { schemas: [SCHEMA_ERROR], status: String(status), ...(scimType ? { scimType } : {}), detail }, { [ERROR_ID_HEADER]: errorId, ...headers });
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -58,7 +62,7 @@ async function auditScimFailure(db: Db, tenantId: string, action: string, outcom
   try {
     await db.write((q) => recordAudit(q, actorFor(tenantId), { actorLabel: 'scim', action, objectType, objectId, outcome, detail }));
   } catch (e) {
-    console.error('SCIM audit write failed:', (e as Error).message);
+    logServerError(newErrorId(), 'scim.audit', e, { action, outcome, objectType });
   }
 }
 
@@ -66,7 +70,7 @@ async function auditScimRead(db: Db, tenantId: string, action: string, objectTyp
   try {
     await db.write((q) => recordAudit(q, actorFor(tenantId), { actorLabel: 'scim', action, objectType, objectId, outcome: 'success', detail }));
   } catch (e) {
-    console.error('SCIM read audit write failed:', (e as Error).message);
+    logServerError(newErrorId(), 'scim.read_audit', e, { action, objectType });
   }
 }
 
@@ -579,7 +583,12 @@ async function createUser(c: Context<AppEnv>, db: Db, tenantId: string): Promise
          returning id, tenant_id, role_id, name, sort, email, title, active, external_id, user_name, created_at`,
         [tenantId, roleId, fields.name, sort, fields.email, fields.title, fields.active, fields.externalId, fields.userName, randomUUID()],
       );
-      const created = { ...r.rows[0], role_is_admin: false } as UserRow;
+      const created: UserRow = {
+        id: r.rows[0].id, tenant_id: r.rows[0].tenant_id, role_id: r.rows[0].role_id, name: r.rows[0].name,
+        sort: r.rows[0].sort, email: r.rows[0].email, title: r.rows[0].title, active: r.rows[0].active,
+        external_id: r.rows[0].external_id, user_name: r.rows[0].user_name, created_at: r.rows[0].created_at,
+        role_is_admin: false,
+      };
       await recordAudit(q, actorFor(tenantId), {
         actorLabel: 'scim', action: 'scim.user.create', objectType: 'app_user', objectId: created.id, outcome: 'success',
         detail: { userName: created.user_name, externalId: created.external_id, active: created.active },
@@ -628,7 +637,12 @@ async function replaceUser(c: Context<AppEnv>, db: Db, tenantId: string, id: str
       );
       if (!r.rows[0]) throw new ScimProblem(404, 'User not found');
       if (!fields.active) await revokeUserSessions(q, tenantId, id);
-      const updated = { ...r.rows[0], role_is_admin: existing.role_is_admin } as UserRow;
+      const updated: UserRow = {
+        id: r.rows[0].id, tenant_id: r.rows[0].tenant_id, role_id: r.rows[0].role_id, name: r.rows[0].name,
+        sort: r.rows[0].sort, email: r.rows[0].email, title: r.rows[0].title, active: r.rows[0].active,
+        external_id: r.rows[0].external_id, user_name: r.rows[0].user_name, created_at: r.rows[0].created_at,
+        role_is_admin: existing.role_is_admin,
+      };
       await recordAudit(q, actorFor(tenantId), {
         actorLabel: 'scim', action: 'scim.user.update', objectType: 'app_user', objectId: id, outcome: 'success',
         detail: { userName: updated.user_name, externalId: updated.external_id, active: updated.active, sessionsRevoked: !fields.active },
@@ -671,7 +685,12 @@ async function patchUser(c: Context<AppEnv>, db: Db, tenantId: string, id: strin
       );
       if (!r.rows[0]) throw new ScimProblem(404, 'User not found');
       if (!next.active) await revokeUserSessions(q, tenantId, id);
-      const updated = { ...r.rows[0], role_is_admin: existing.role_is_admin } as UserRow;
+      const updated: UserRow = {
+        id: r.rows[0].id, tenant_id: r.rows[0].tenant_id, role_id: r.rows[0].role_id, name: r.rows[0].name,
+        sort: r.rows[0].sort, email: r.rows[0].email, title: r.rows[0].title, active: r.rows[0].active,
+        external_id: r.rows[0].external_id, user_name: r.rows[0].user_name, created_at: r.rows[0].created_at,
+        role_is_admin: existing.role_is_admin,
+      };
       await recordAudit(q, actorFor(tenantId), {
         actorLabel: 'scim', action: 'scim.user.update', objectType: 'app_user', objectId: id, outcome: 'success',
         detail: { userName: updated.user_name, externalId: updated.external_id, active: updated.active, sessionsRevoked: !next.active },
@@ -919,11 +938,12 @@ export function mountScim(app: Hono<AppEnv>, db: Db): void {
       const tenant = tenantId; return await runWithTenant(tenant, () => fn(c, tenant));
     } catch (e) {
       if (e instanceof ScimProblem) {
-        return scimError(e.status, e.message, e.scimType, e.status === 401 ? { 'www-authenticate': 'Bearer' } : {});
+        return scimError(e.status, e.message, e.scimType, e.status === 401 ? { 'www-authenticate': 'Bearer' } : {}, undefined, { cause: e, context: `${c.req.method} ${c.req.path}` });
       }
-      if (isUniqueViolation(e)) return scimError(409, 'Resource already exists', 'uniqueness');
-      console.error('SCIM handler failed:', e);
-      return scimError(500, 'Internal SCIM error');
+      if (isUniqueViolation(e)) return scimError(409, 'Resource already exists', 'uniqueness', {}, undefined, { cause: e, context: `${c.req.method} ${c.req.path}` });
+      const errorId = newErrorId();
+      logServerError(errorId, `${c.req.method} ${c.req.path}`, e, { status: 500 });
+      return scimError(500, 'Internal SCIM error', undefined, {}, errorId, { alreadyLogged: true });
     }
   };
 

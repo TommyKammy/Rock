@@ -130,7 +130,7 @@ export function normalizeCustomValues(
   const supplied = new Map<string, unknown>();
   for (const k of Object.keys(input)) {
     const d = byKey.get(k);
-    if (!d) throw new HttpError(422, `カスタム項目「${k}」は指定できません。`);
+    if (!d) throw new HttpError(422, '指定できないカスタム項目が含まれています。');
     if (!d.active) throw new HttpError(422, `カスタム項目「${d.label}」は現在使用できません。`);
     if (input[k] === undefined) continue;
     const norm = normalizeCustomValue(d, input[k]);
@@ -166,7 +166,7 @@ function parseOptions(v: unknown, type: CustomFieldType, requiredForSelect: bool
     const s = raw.trim();
     if (!s) throw new HttpError(422, '選択肢に空の項目は指定できません。');
     if (s.length > 100) throw new HttpError(422, '選択肢は1件100文字までです。');
-    if (seen.has(s)) throw new HttpError(422, `選択肢が重複しています: ${s}`);
+    if (seen.has(s)) throw new HttpError(422, '選択肢が重複しています。');
     seen.add(s); out.push(s);
   }
   return out;
@@ -263,7 +263,7 @@ async function exportDeals(q: Q, ctx: Ctx) {
   add('primary_contact_id', readable.has('primary_contact_id'));
   add('lost_reason', readable.has('lost_reason'));
   add('management_note', readable.has('management_note'));
-  const raw = (await q(`with ${VISIBLE_DEALS} select * from v order by close_date, id`, [ctx.tenantId, ctx.userId])).rows;
+  const raw = (await q(`with ${VISIBLE_DEALS} select id, version, tenant_id, name, account_id, account_name, owner_id, owner_name, stage, amount, close_date, next_step, primary_contact_id, lost_reason, management_note from v order by close_date, id`, [ctx.tenantId, ctx.userId])).rows;
   const rows = raw.map((r) => {
     const p = projectExportRow(ctx, 'Deal', r, dealAccessValues(r));
     if (!p) throw new HttpError(403, 'この商談を読む権限がありません。', 'NO_GRANT');
@@ -283,7 +283,7 @@ async function exportAccounts(q: Q, ctx: Ctx) {
   const columns: ExportColumn[] = [];
   for (const k of ['id', 'name', 'industry', 'website', 'phone', 'address', 'description']) if (readable.has(k)) columns.push({ key: k });
   if (readable.has('owner_id')) columns.push({ key: 'owner_name' });
-  const raw = (await q(`select a.*, u.name as owner_name from rock.account a join rock.app_user u on u.id = a.owner_id where a.tenant_id = $1 and a.archived_at is null order by a.name, a.id`, [ctx.tenantId])).rows;
+  const raw = (await q(`select a.id, a.tenant_id, a.version, a.name, a.industry, a.website, a.phone, a.address, a.description, a.owner_id, u.name as owner_name from rock.account a join rock.app_user u on u.id = a.owner_id where a.tenant_id = $1 and a.archived_at is null order by a.name, a.id`, [ctx.tenantId])).rows;
   const rows = raw.map((r) => {
     const values = { id: str(r.id), name: str(r.name), industry: str(r.industry), website: str(r.website), phone: str(r.phone), address: str(r.address), description: str(r.description), owner_id: str(r.owner_id) };
     const p = projectExportRow(ctx, 'Account', r, values);
@@ -307,7 +307,7 @@ async function exportContacts(q: Q, ctx: Ctx) {
   add('mobile', readable.has('mobile'));
   add('is_primary', readable.has('is_primary'));
   add('owner_name', readable.has('owner_id'));
-  const raw = (await q(`select c.*, a.name as account_name, u.name as owner_name from rock.contact c join rock.account a on a.id = c.account_id join rock.app_user u on u.id = c.owner_id where c.tenant_id = $1 and c.archived_at is null and c.owner_id in (select user_id from rock.visible_users($1, $2)) order by c.created_at, c.id`, [ctx.tenantId, ctx.userId])).rows;
+  const raw = (await q(`select c.id, c.tenant_id, c.version, c.account_id, c.name, c.title, c.department, c.email, c.phone, c.mobile, c.is_primary, c.owner_id, a.name as account_name, u.name as owner_name from rock.contact c join rock.account a on a.id = c.account_id join rock.app_user u on u.id = c.owner_id where c.tenant_id = $1 and c.archived_at is null and c.owner_id in (select user_id from rock.visible_users($1, $2)) order by c.created_at, c.id`, [ctx.tenantId, ctx.userId])).rows;
   const rows = raw.map((r) => {
     const values = { id: str(r.id), account_id: str(r.account_id), name: str(r.name), title: str(r.title), department: str(r.department), email: str(r.email), phone: str(r.phone), mobile: str(r.mobile), is_primary: Boolean(r.is_primary), owner_id: str(r.owner_id) };
     const p = projectExportRow(ctx, 'Contact', r, values);
@@ -332,7 +332,7 @@ async function exportLeads(q: Q, ctx: Ctx) {
   add('estimated_amount', readable.has('estimated_amount'), true);
   add('notes', readable.has('notes'));
   add('owner_name', readable.has('owner_id'));
-  const raw = (await q(`select l.*, u.name as owner_name from rock.lead l join rock.app_user u on u.id = l.owner_id where l.tenant_id = $1 and l.archived_at is null and l.owner_id in (select user_id from rock.visible_users($1, $2)) order by l.created_at, l.id`, [ctx.tenantId, ctx.userId])).rows;
+  const raw = (await q(`select l.id, l.tenant_id, l.version, l.company_name, l.contact_name, l.title, l.email, l.phone, l.source, l.status, l.estimated_amount, l.notes, l.owner_id, u.name as owner_name from rock.lead l join rock.app_user u on u.id = l.owner_id where l.tenant_id = $1 and l.archived_at is null and l.owner_id in (select user_id from rock.visible_users($1, $2)) order by l.created_at, l.id`, [ctx.tenantId, ctx.userId])).rows;
   const rows = raw.map((r) => {
     const values = { id: str(r.id), company_name: str(r.company_name), contact_name: str(r.contact_name), title: str(r.title), email: str(r.email), phone: str(r.phone), source: str(r.source), status: str(r.status), estimated_amount: num(r.estimated_amount), notes: str(r.notes), owner_id: str(r.owner_id) };
     const p = projectExportRow(ctx, 'Lead', r, values);
@@ -358,7 +358,7 @@ async function exportQuotes(q: Q, ctx: Ctx) {
   add('total', readable.has('total'), true);
   add('requires_approval', readable.has('requires_approval'));
   add('content_revision', readable.has('content_revision'));
-  const raw = (await q(`with ${VISIBLE_DEALS} select q.*, v.name as deal_name from rock.quote q join v on v.id = q.deal_id where q.tenant_id = $1 order by q.created_at, q.id`, [ctx.tenantId, ctx.userId])).rows;
+  const raw = (await q(`with ${VISIBLE_DEALS} select q.id, q.tenant_id, q.version, q.deal_id, q.quote_number, q.title, q.status, q.valid_until, q.notes, q.subtotal, q.discount_total, q.total, q.requires_approval, q.content_revision, q.created_by, v.name as deal_name from rock.quote q join v on v.id = q.deal_id where q.tenant_id = $1 order by q.created_at, q.id`, [ctx.tenantId, ctx.userId])).rows;
   const rows = raw.map((r) => {
     const values = { id: str(r.id), deal_id: str(r.deal_id), quote_number: str(r.quote_number), title: str(r.title), status: str(r.status), valid_until: r.valid_until ? String(r.valid_until) : '', notes: str(r.notes), subtotal: num(r.subtotal), discount_total: num(r.discount_total), total: num(r.total), requires_approval: Boolean(r.requires_approval), content_revision: num(r.content_revision), created_by: str(r.created_by) };
     const p = projectExportRow(ctx, 'Quote', r, values);
@@ -461,7 +461,7 @@ function parseLeadCsv(csv: string): { columns: ImportHeader[]; rows: { row: numb
   let records: { line: number; fields: string[] }[];
   try { records = parseCsvRecords(csv); }
   catch (e) {
-    if (e instanceof CsvFormatError) throw new HttpError(422, `CSVの形式が正しくありません（${e.line}行目付近）: ${e.message}`);
+    if (e instanceof CsvFormatError) throw new HttpError(422, 'CSVの形式が正しくありません。');
     throw e;
   }
   // Blank lines carry no data; everything else is a record (header first).
@@ -474,8 +474,8 @@ function parseLeadCsv(csv: string): { columns: ImportHeader[]; rows: { row: numb
   for (let i = 0; i < header.length; i++) {
     const raw = header[i];
     const canon = HEADER_LOOKUP.get(raw.toLowerCase());
-    if (!canon) throw new HttpError(422, `CSVのヘッダー「${raw || `${i + 1}列目`}」は使用できません。使用できる項目は ${IMPORT_HEADERS.join(', ')} です。`);
-    if (seen.has(canon)) throw new HttpError(422, `CSVのヘッダーが重複しています: ${canon}`);
+    if (!canon) throw new HttpError(422, 'CSVのヘッダーに使用できない項目が含まれています。');
+    if (seen.has(canon)) throw new HttpError(422, 'CSVのヘッダーが重複しています。');
     seen.add(canon); columns.push(canon);
   }
   if (!seen.has('companyName')) throw new HttpError(422, 'CSVに必須のヘッダー companyName がありません。');
@@ -701,7 +701,7 @@ export function mountAdmin(app: Hono<AppEnv>, db: Db): void {
         const dealClauses = ['name ilike $3 escape \'!\''];
         if (dealDec.fields.includes('account_id')) dealClauses.push('account_name ilike $3 escape \'!\'');
         if (dealDec.fields.includes('owner_id')) dealClauses.push('owner_name ilike $3 escape \'!\'');
-        const dealsRaw = (await q(`with ${VISIBLE_DEALS} select * from v where ${dealClauses.join(' or ')} order by close_date, id limit 20`, [ctx.tenantId, ctx.userId, pattern])).rows;
+        const dealsRaw = (await q(`with ${VISIBLE_DEALS} select id, version, name, account_id, account_name, owner_id, owner_name, stage, amount, close_date, next_step, primary_contact_id, lost_reason, management_note from v where ${dealClauses.join(' or ')} order by close_date, id limit 20`, [ctx.tenantId, ctx.userId, pattern])).rows;
         for (const r of dealsRaw) {
           const p = projectRow(ctx, 'Deal', { id: String(r.id), version: Number(r.version), tenant_id: ctx.tenantId }, dealAccessValues(r));
           if (!p || typeof p.name !== 'string') continue;
@@ -715,7 +715,7 @@ export function mountAdmin(app: Hono<AppEnv>, db: Db): void {
         const accountClauses = ['a.name ilike $2 escape \'!\''];
         if (accountDec.fields.includes('industry')) accountClauses.push('a.industry ilike $2 escape \'!\'');
         if (accountDec.fields.includes('website')) accountClauses.push('a.website ilike $2 escape \'!\'');
-        const accountsRaw = (await q(`select a.*, u.name as owner_name from rock.account a join rock.app_user u on u.id = a.owner_id where a.tenant_id = $1 and a.archived_at is null and (${accountClauses.join(' or ')}) order by a.name, a.id limit 20`, [ctx.tenantId, pattern])).rows;
+        const accountsRaw = (await q(`select a.id, a.version, a.name, a.industry, a.website, a.phone, a.address, a.description, a.owner_id, u.name as owner_name from rock.account a join rock.app_user u on u.id = a.owner_id where a.tenant_id = $1 and a.archived_at is null and (${accountClauses.join(' or ')}) order by a.name, a.id limit 20`, [ctx.tenantId, pattern])).rows;
         for (const r of accountsRaw) {
           const p = projectRow(ctx, 'Account', { id: String(r.id), version: Number(r.version), tenant_id: ctx.tenantId }, { id: String(r.id), name: String(r.name), industry: String(r.industry ?? ''), website: String(r.website ?? ''), phone: String(r.phone ?? ''), address: String(r.address ?? ''), description: String(r.description ?? ''), owner_id: String(r.owner_id) });
           if (!p || typeof p.name !== 'string') continue;
@@ -730,7 +730,7 @@ export function mountAdmin(app: Hono<AppEnv>, db: Db): void {
         if (contactDec.fields.includes('email')) contactClauses.push('c.email ilike $3 escape \'!\'');
         if (contactDec.fields.includes('phone')) contactClauses.push('c.phone ilike $3 escape \'!\'');
         if (contactDec.fields.includes('account_id')) contactClauses.push('a.name ilike $3 escape \'!\'');
-        const contactsRaw = (await q(`select c.*, a.name as account_name from rock.contact c join rock.account a on a.id = c.account_id where c.tenant_id = $1 and c.archived_at is null and c.owner_id in (select user_id from rock.visible_users($1, $2)) and (${contactClauses.join(' or ')}) order by c.name, c.id limit 20`, [ctx.tenantId, ctx.userId, pattern])).rows;
+        const contactsRaw = (await q(`select c.id, c.version, c.account_id, c.name, c.title, c.department, c.email, c.phone, c.mobile, c.is_primary, c.owner_id, a.name as account_name from rock.contact c join rock.account a on a.id = c.account_id where c.tenant_id = $1 and c.archived_at is null and c.owner_id in (select user_id from rock.visible_users($1, $2)) and (${contactClauses.join(' or ')}) order by c.name, c.id limit 20`, [ctx.tenantId, ctx.userId, pattern])).rows;
         for (const r of contactsRaw) {
           const p = projectRow(ctx, 'Contact', { id: String(r.id), version: Number(r.version), tenant_id: ctx.tenantId }, { id: String(r.id), account_id: String(r.account_id), name: String(r.name), title: String(r.title ?? ''), department: String(r.department ?? ''), email: String(r.email ?? ''), phone: String(r.phone ?? ''), mobile: String(r.mobile ?? ''), is_primary: Boolean(r.is_primary), owner_id: String(r.owner_id) });
           if (!p || typeof p.name !== 'string') continue;
@@ -744,7 +744,7 @@ export function mountAdmin(app: Hono<AppEnv>, db: Db): void {
         const leadClauses = ['l.company_name ilike $3 escape \'!\''];
         if (leadDec.fields.includes('contact_name')) leadClauses.push('l.contact_name ilike $3 escape \'!\'');
         if (leadDec.fields.includes('email')) leadClauses.push('l.email ilike $3 escape \'!\'');
-        const leadsRaw = (await q(`select l.* from rock.lead l where l.tenant_id = $1 and l.archived_at is null and l.owner_id in (select user_id from rock.visible_users($1, $2)) and (${leadClauses.join(' or ')}) order by l.updated_at desc, l.id limit 20`, [ctx.tenantId, ctx.userId, pattern])).rows;
+        const leadsRaw = (await q(`select l.id, l.version, l.company_name, l.contact_name, l.title, l.email, l.phone, l.source, l.status, l.estimated_amount, l.notes, l.owner_id from rock.lead l where l.tenant_id = $1 and l.archived_at is null and l.owner_id in (select user_id from rock.visible_users($1, $2)) and (${leadClauses.join(' or ')}) order by l.updated_at desc, l.id limit 20`, [ctx.tenantId, ctx.userId, pattern])).rows;
         for (const r of leadsRaw) {
           const p = projectRow(ctx, 'Lead', { id: String(r.id), version: Number(r.version), tenant_id: ctx.tenantId }, { id: String(r.id), company_name: String(r.company_name), contact_name: String(r.contact_name ?? ''), title: String(r.title ?? ''), email: String(r.email ?? ''), phone: String(r.phone ?? ''), source: String(r.source), status: String(r.status), estimated_amount: Number(r.estimated_amount), notes: String(r.notes ?? ''), owner_id: String(r.owner_id) });
           if (!p || typeof p.company_name !== 'string') continue;

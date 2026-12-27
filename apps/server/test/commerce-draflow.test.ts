@@ -257,7 +257,10 @@ test('Draflow outage: pending_dispatch blocks confirmation while below-threshold
   try {
     const approved2 = await ok(USER.east, 'POST', `/approvals/${a2.id}/decide`, { decision: 'approved', note: '停止中の承認確定' });
     assert.deepEqual([approved2.status, approved2.quote_status, approved2.draflow_delivery.delivered], ['approved', 'approved', false]);
-    assert.match(String(approved2.draflow_delivery.error), /disabled/i);
+    assert.equal(approved2.draflow_delivery.code, 'DRAFLOW_DELIVERY_FAILED');
+    assert.equal(approved2.draflow_delivery.error, 'Draflowへの承認結果の配送に失敗しました。');
+    assert.match(String(approved2.draflow_delivery.errorId), /^err_[0-9a-f]{16}$/);
+    assert.equal(String(approved2.draflow_delivery.error).toLowerCase().includes('disabled'), false);
     const rockQuote = await ok(USER.aoki, 'GET', `/quotes/${q2.id}`);
     assert.deepEqual([rockQuote.status, rockQuote.version, rockQuote.latest_approval.status, rockQuote.latest_approval.run_id], ['approved', 3, 'approved', runId2]);
     // Confirmation is decided by Rock's own approval record and recomputation, not by Draflow availability.

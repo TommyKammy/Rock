@@ -11,6 +11,7 @@ import { recordAudit, recordDenied } from '../audit.ts';
 import { resolveDataPolicy } from '../data-policy.ts';
 import { p03ApplyEnabled, p03ProposalsEnabled } from '../features.ts';
 import { readJson, requireId } from '../http.ts';
+import { defaultErrorCode, jsonError } from '../error-response.ts';
 import { enterProposalApply } from '../proposal-apply-entry.ts';
 import { bool, isUuid, only } from '../validation.ts';
 import {
@@ -81,10 +82,20 @@ async function lockOwnedProposal(q: Q, ctx: Ctx, id: string): Promise<Record<str
   return row;
 }
 
+const PROPOSAL_SELECT_COLS = `p.id, p.tenant_id, p.target_type, p.target_id, p.effect_kind, p.base_version,
+  p.base_values, p.proposed_values, p.evidence, p.field_names, p.generator, p.origin_kind,
+  p.derived_from_id, p.human_edited_fields, p.status, p.decision_reason_code, p.decided_by, p.decided_at,
+  p.applied_at, p.applied_by, p.expires_at, p.payload_purged_at, p.retention_until, p.created_by, p.created_at, p.updated_at`;
+const PROPOSAL_RETURN_COLS = `id, tenant_id, target_type, target_id, effect_kind, base_version,
+  base_values, proposed_values, evidence, field_names, generator, origin_kind,
+  derived_from_id, human_edited_fields, status, decision_reason_code, decided_by, decided_at,
+  applied_at, applied_by, expires_at, payload_purged_at, retention_until, created_by, created_at, updated_at`;
+const APPLY_SELECT_COLS = `proposal_id, applied_by, applied_at, base_version, result_version, result_ref, result, idempotency_key`;
+
 async function readOwnedProposal(q: Q, ctx: Ctx, id: string): Promise<Record<string, any> | undefined> {
   if (!isUuid(id)) return undefined;
   return (await q(
-    `select p.* from rock.ai_change_proposal p
+    `select ${PROPOSAL_SELECT_COLS} from rock.ai_change_proposal p
        join rock.deal d on d.id = p.target_id and d.tenant_id = p.tenant_id
       where p.id = $3 and p.tenant_id = $1 and p.created_by = $2 and d.archived_at is null
         and d.owner_id in (select user_id from rock.visible_users($1, $2))`,
@@ -280,7 +291,7 @@ export async function listDealProposals(db: Db, ctx: Ctx, dealId: string) {
     if (!deal) throw new HttpError(404, '商談が見つかりません。');
     const nowMs = await dbNowMs(q);
     const rows = (await q(
-      `select p.* from rock.ai_change_proposal p
+      `select ${PROPOSAL_SELECT_COLS} from rock.ai_change_proposal p
         where p.tenant_id = $1 and p.target_id = $3 and p.created_by = $2
         order by p.created_at desc, p.id desc limit 50`,
       [ctx.tenantId, ctx.userId, dealId],
@@ -333,7 +344,7 @@ function sameDraft(row: Record<string, any>, draft: { proposedValues: Record<str
 
 async function openProposalsFor(q: Q, ctx: Ctx, dealId: string, nowMs: number): Promise<ProposalDto[]> {
   const rows = (await q(
-    `select p.* from rock.ai_change_proposal p
+    `select ${PROPOSAL_SELECT_COLS} from rock.ai_change_proposal p
       where p.tenant_id = $1 and p.target_id = $3 and p.created_by = $2 and p.status = 'open'
       order by p.created_at asc, p.id asc limit 2`,
     [ctx.tenantId, ctx.userId, dealId],
@@ -359,6 +370,104 @@ async function auditProposalDenial<T>(db: Db, ctx: Ctx, meta: { action: string; 
     if (code && PROPOSAL_DENIAL_CODES.has(code)) await recordDenied(db, ctx, meta.action, meta.objectType, meta.objectId, { reason: code });
     throw e;
   }
+}
+
+async function computeCandidateConflicts(
+  q: Q,
+  ctx: Ctx,
+  deal: { id: string; version: number; next_step: string | null; next_step_due_date: string | null },
+  text: string,
+  replaceRevisionIds: string[],
+  openProposalRows: Record<string, any>[],
+  nowMs: number,
+  today: string,
+  canUpdateDeal: boolean,
+  canCreateTask: boolean,
+) {
+  const lockedOpenByEffect = new Map(openProposalRows.map((r: any) => [String(r.effect_kind), r]));
+  const openNextSteps = (await q(
+    `select proposed_values->>'next_step' as next_step from rock.ai_change_proposal
+      where tenant_id = $1 and created_by = $2 and target_id = $3 and effect_kind = 'deal.update'
+        and status = 'open' and expires_at > clock_timestamp()`,
+    [ctx.tenantId, ctx.userId, deal.id],
+  )).rows.map((r: any) => String(r.next_step ?? '')).filter(Boolean);
+
+  // Normalized text is used only in memory for rule extraction and its hash; it is never persisted.
+  const normalizedText = normalizeText(text);
+  const generatedCandidates = generateRuleCandidates({
+    deal: { id: deal.id, version: Number(deal.version), next_step: deal.next_step ?? '', next_step_due_date: deal.next_step_due_date ?? null },
+    text: normalizedText, today, canUpdateDeal, canCreateTask, pendingNextSteps: openNextSteps,
+  }).slice(0, PROPOSAL_MAX_PER_GENERATION);
+
+  // D5/N5: compare existing unfinished task titles with the same NFKC + whitespace normalization used by the rules.
+  const openTasks = (await q(
+    `select title from rock.task t
+      where t.tenant_id = $1 and t.deal_id = $2 and t.assignee_id = $3
+        and t.status = 'open' and t.archived_at is null`,
+    [ctx.tenantId, deal.id, ctx.userId],
+  )).rows;
+  const existingTaskKeys = new Set(openTasks.map((r: any) => normalizeComparableText(String(r.title ?? ''))));
+  const candidates: typeof generatedCandidates = [];
+  for (const candidate of generatedCandidates) {
+    if (candidate.effectKind === 'task.create') {
+      const titleKey = normalizeComparableText(String(candidate.proposedValues.title ?? ''));
+      if (existingTaskKeys.has(titleKey)) continue;
+    }
+    candidates.push(candidate);
+  }
+  const evidence = buildEvidence(text, Number(deal.version));
+
+  type Prepared = {
+    candidate: (typeof candidates)[number];
+    proposedValues: Record<string, unknown>;
+    fieldNames: string[];
+    baseValues: Record<string, unknown>;
+    draft: { proposedValues: Record<string, unknown>; baseValues: Record<string, unknown>; baseVersion: number; evidence: Record<string, unknown>; generator: Record<string, unknown> };
+    existingRow: Record<string, any> | undefined;
+    previous: Record<string, any> | undefined;
+  };
+  const prepared: Prepared[] = [];
+  const revisionConflicts: string[] = [];
+  const replaceSet = new Set(replaceRevisionIds);
+  for (const candidate of candidates) {
+    const proposedValues = validateProposalValues(candidate.effectKind, candidate.proposedValues, today);
+    const fieldNames = candidate.fieldNames;
+    const baseValues = candidate.baseValues;
+    const generator = buildGenerator(candidate.ruleIds);
+    const draft = { proposedValues, baseValues, baseVersion: Number(deal.version), evidence, generator };
+    const existingRow = lockedOpenByEffect.get(candidate.effectKind);
+    const previous = existingRow && new Date(existingRow.expires_at).getTime() > nowMs ? existingRow : undefined;
+    const isHumanRevision = !!previous && (previous.derived_from_id !== null || [...(previous.human_edited_fields ?? [])].length > 0);
+    if (previous && isHumanRevision && !sameDraft(previous, draft) && !replaceSet.has(String(previous.id))) revisionConflicts.push(String(previous.id));
+    prepared.push({ candidate, proposedValues, fieldNames, baseValues, draft, existingRow, previous });
+  }
+  return { candidates, evidence, prepared, revisionConflicts };
+}
+
+export async function previewProposalConflicts(db: Db, ctx: Ctx, dealId: string, body: unknown): Promise<{ conflictingRevisionIds: string[] }> {
+  if (!isUuid(dealId)) throw new HttpError(404, '商談が見つかりません。');
+  assertSyntheticProposalEnvironment();
+  const { text, replaceRevisionIds } = parseProposalText(body);
+  return db.read(async (q) => {
+    const deal = await visibleDeal(q, ctx, dealId, { requireOpen: true });
+    const dealDecision = check(ctx, 'Deal', 'update', { id: deal.id, version: Number(deal.version), tenant_id: ctx.tenantId });
+    const canUpdateDeal = dealDecision.allow && dealDecision.fields.includes('next_step');
+    const taskDecision = check(ctx, 'Task', 'create');
+    const canCreateTask = taskDecision.allow && ['title', 'kind', 'priority', 'due_date', 'assignee_id', 'deal_id'].every((f) => taskDecision.fields.includes(f));
+    if (!canUpdateDeal && !canCreateTask) throw new HttpError(403, '提案を作成する権限がありません。', 'NO_GRANT');
+    const openRows = (await q(
+      `select ${PROPOSAL_SELECT_COLS} from rock.ai_change_proposal p
+        where p.tenant_id = $1 and p.created_by = $2 and p.target_id = $3 and p.status = 'open'
+        order by p.id`,
+      [ctx.tenantId, ctx.userId, dealId],
+    )).rows;
+    const today = (await q('select current_date::text as d')).rows[0].d as string;
+    const nowMs = await dbNowMs(q);
+    const { revisionConflicts } = await computeCandidateConflicts(
+      q, ctx, deal, text, replaceRevisionIds, openRows, nowMs, today, canUpdateDeal, canCreateTask,
+    );
+    return { conflictingRevisionIds: revisionConflicts };
+  });
 }
 
 export async function generateProposals(db: Db, ctx: Ctx, dealId: string, body: unknown) {
@@ -398,68 +507,12 @@ export async function generateProposals(db: Db, ctx: Ctx, dealId: string, body: 
       )).rows[0].n);
       if (used >= PROPOSAL_DAILY_GENERATION_LIMIT) throw new HttpError(429, '本日の提案生成の上限（' + PROPOSAL_DAILY_GENERATION_LIMIT + '回）に達しました。明日もう一度お試しください。', 'GENERATION_LIMIT_REACHED');
 
-      // D25: a saved unexpired open next-step proposal counts as pending when this generation does not create a new next step.
-      const openNextSteps = (await q(
-        `select proposed_values->>'next_step' as next_step from rock.ai_change_proposal
-          where tenant_id = $1 and created_by = $2 and target_id = $3 and effect_kind = 'deal.update'
-            and status = 'open' and expires_at > clock_timestamp()`,
-        [ctx.tenantId, ctx.userId, dealId],
-      )).rows.map((r: any) => String(r.next_step ?? '')).filter(Boolean);
-
-      // Normalized text is used only in memory for rule extraction and its hash; it is never persisted.
-      const normalizedText = normalizeText(text);
-      const generatedCandidates = generateRuleCandidates({
-        deal: { id: deal.id, version: Number(deal.version), next_step: deal.next_step ?? '', next_step_due_date: deal.next_step_due_date ?? null },
-        text: normalizedText, today, canUpdateDeal, canCreateTask, pendingNextSteps: openNextSteps,
-      }).slice(0, PROPOSAL_MAX_PER_GENERATION);
-
-      // D5/N5: compare existing unfinished task titles with the same NFKC + whitespace normalization used by the rules.
-      const openTasks = (await q(
-        `select title from rock.task t
-          where t.tenant_id = $1 and t.deal_id = $2 and t.assignee_id = $3
-            and t.status = 'open' and t.archived_at is null`,
-        [ctx.tenantId, dealId, ctx.userId],
-      )).rows;
-      const existingTaskKeys = new Set(openTasks.map((r: any) => normalizeComparableText(String(r.title ?? ''))));
-      const candidates: typeof generatedCandidates = [];
-      for (const candidate of generatedCandidates) {
-        if (candidate.effectKind === 'task.create') {
-          const titleKey = normalizeComparableText(String(candidate.proposedValues.title ?? ''));
-          if (existingTaskKeys.has(titleKey)) continue;
-        }
-        candidates.push(candidate);
-      }
-      const evidence = buildEvidence(text, Number(deal.version));
       const created: ProposalDto[] = []; const replaced: ProposalDto[] = []; const unchanged: ProposalDto[] = [];
-
-      type Prepared = {
-        candidate: (typeof candidates)[number];
-        proposedValues: Record<string, unknown>;
-        fieldNames: string[];
-        baseValues: Record<string, unknown>;
-        draft: { proposedValues: Record<string, unknown>; baseValues: Record<string, unknown>; baseVersion: number; evidence: Record<string, unknown>; generator: Record<string, unknown> };
-        existingRow: Record<string, any> | undefined;
-        previous: Record<string, any> | undefined;
-      };
-      const prepared: Prepared[] = [];
-      const revisionConflicts: string[] = [];
-      const replaceSet = new Set(replaceRevisionIds);
-      // F7: inspect every candidate before any write (including expiry and the generated count audit). A different open human revision needs explicit confirmation.
-      for (const candidate of candidates) {
-        const proposedValues = validateProposalValues(candidate.effectKind, candidate.proposedValues, today);
-        const fieldNames = candidate.fieldNames;
-        const baseValues = candidate.baseValues;
-        const generator = buildGenerator(candidate.ruleIds);
-        const draft = { proposedValues, baseValues, baseVersion: Number(deal.version), evidence, generator };
-        // M2: these rows were already locked in id order above; never take a new per-effect lock here.
-        const existingRow = lockedOpenByEffect.get(candidate.effectKind);
-        const previous = existingRow && new Date(existingRow.expires_at).getTime() > nowMs ? existingRow : undefined;
-        const isHumanRevision = !!previous && (previous.derived_from_id !== null || [...(previous.human_edited_fields ?? [])].length > 0);
-        if (previous && isHumanRevision && !sameDraft(previous, draft) && !replaceSet.has(String(previous.id))) revisionConflicts.push(String(previous.id));
-        prepared.push({ candidate, proposedValues, fieldNames, baseValues, draft, existingRow, previous });
-      }
+      const { candidates, evidence, prepared, revisionConflicts } = await computeCandidateConflicts(
+        q, ctx, deal, text, replaceRevisionIds, lockedOpenRows, nowMs, today, canUpdateDeal, canCreateTask,
+      );
       if (revisionConflicts.length > 0) {
-        throw new HttpError(409, '人間修正版があります。内容を確認してから、置き換える修正版を指定して再生成してください。', 'HUMAN_REVISION_EXISTS', { conflictingRevisionIds: revisionConflicts });
+        throw new HttpError(409, '人間修正版があります。内容を確認してから、置き換える修正版を指定して再生成してください。', 'HUMAN_REVISION_EXISTS');
       }
 
       for (const item of prepared) {
@@ -478,7 +531,7 @@ export async function generateProposals(db: Db, ctx: Ctx, dealId: string, body: 
             `update rock.ai_change_proposal
                 set status = 'rejected', decision_reason_code = 'REGENERATED', decided_by = $3, decided_at = clock_timestamp(), updated_at = clock_timestamp(),
                     retention_until = clock_timestamp() + make_interval(days => $4::int)
-              where tenant_id = $1 and id = $2 and status = 'open' returning *`,
+              where tenant_id = $1 and id = $2 and status = 'open' returning ${PROPOSAL_RETURN_COLS}`,
             [ctx.tenantId, previousRow.id, ctx.userId, PROPOSAL_UNJUDGED_RETENTION_DAYS],
           )).rows[0];
           await auditProposalState(q, ctx, upd, 'ai_proposal.rejected', 'rejected', { decisionReasonCode: 'REGENERATED', humanEditedFields });
@@ -488,7 +541,7 @@ export async function generateProposals(db: Db, ctx: Ctx, dealId: string, body: 
           `insert into rock.ai_change_proposal
             (tenant_id, target_type, target_id, effect_kind, base_version, base_values, proposed_values, evidence, field_names, generator, origin_kind, human_edited_fields, status, expires_at, created_by)
            values ($1, 'deal', $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::text[], $9::jsonb, 'rule', '{}'::text[], 'open', clock_timestamp() + make_interval(days => $10::int), $11)
-           returning *`,
+           returning ${PROPOSAL_RETURN_COLS}`,
           [ctx.tenantId, dealId, item.candidate.effectKind, Number(deal.version), JSON.stringify(item.baseValues), JSON.stringify(item.proposedValues), JSON.stringify(evidence), item.fieldNames, JSON.stringify(item.draft.generator), PROPOSAL_EXPIRY_DAYS, ctx.userId],
         )).rows[0];
         await recordAudit(q, ctx, { action: 'ai_proposal.created', objectType: 'ai_proposal', objectId: String(inserted.id), detail: { effectKind: item.candidate.effectKind, fields: item.fieldNames, originKind: 'rule', result: 'created' } });
@@ -516,7 +569,7 @@ export async function rejectProposal(db: Db, ctx: Ctx, id: string): Promise<Reje
       `update rock.ai_change_proposal
           set status = 'rejected', decision_reason_code = 'HUMAN_REJECTED', decided_by = $3, decided_at = clock_timestamp(), updated_at = clock_timestamp(),
               retention_until = clock_timestamp() + make_interval(days => $4::int)
-        where tenant_id = $1 and id = $2 and status = 'open' returning *`,
+        where tenant_id = $1 and id = $2 and status = 'open' returning ${PROPOSAL_RETURN_COLS}`,
       [ctx.tenantId, id, ctx.userId, PROPOSAL_UNJUDGED_RETENTION_DAYS],
     )).rows[0];
     await auditProposalState(q, ctx, updated, 'ai_proposal.rejected', 'rejected', { decisionReasonCode: 'HUMAN_REJECTED' });
@@ -575,7 +628,7 @@ export async function reviseProposal(db: Db, ctx: Ctx, id: string, body: unknown
     const inheritedEvidence = { ...(parent.evidence ?? {}), inheritedFromProposalId: String(parent.id), originalEvidenceDigest: sha256Hex(canonicalJson(parent.evidence ?? {})), basis: 'original_proposal_evidence' };
     const superseded = (await q(
       `update rock.ai_change_proposal set status = 'superseded', decided_by = $3, decided_at = clock_timestamp(), updated_at = clock_timestamp()
-       where tenant_id = $1 and id = $2 and status = 'open' returning *`,
+       where tenant_id = $1 and id = $2 and status = 'open' returning ${PROPOSAL_RETURN_COLS}`,
       [ctx.tenantId, parent.id, ctx.userId],
     )).rows[0];
     await auditProposalState(q, ctx, superseded, 'ai_proposal.superseded', 'superseded');
@@ -583,7 +636,7 @@ export async function reviseProposal(db: Db, ctx: Ctx, id: string, body: unknown
       `insert into rock.ai_change_proposal
         (tenant_id, target_type, target_id, effect_kind, base_version, base_values, proposed_values, evidence, field_names, generator, origin_kind, derived_from_id, human_edited_fields, status, expires_at, created_by)
        values ($1, 'deal', $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::text[], $9::jsonb, 'rule', $10, $11::text[], 'open', $12, $13)
-       returning *`,
+       returning ${PROPOSAL_RETURN_COLS}`,
       [ctx.tenantId, parent.target_id, parent.effect_kind, Number(parent.base_version), JSON.stringify(parent.base_values), JSON.stringify(normalized), JSON.stringify(inheritedEvidence), parent.field_names, JSON.stringify(parent.generator), String(parent.id), humanEditedFields, parent.expires_at, ctx.userId],
     )).rows[0];
     await recordAudit(q, ctx, {
@@ -695,7 +748,7 @@ async function markApplyConflict(q: Q, ctx: Ctx, row: Record<string, any>): Prom
     `update rock.ai_change_proposal
         set status = 'conflict', decided_by = $3, decided_at = clock_timestamp(), updated_at = clock_timestamp(),
             retention_until = clock_timestamp() + make_interval(days => $4::int)
-      where tenant_id = $1 and id = $2 and status = 'open' returning *`,
+      where tenant_id = $1 and id = $2 and status = 'open' returning ${PROPOSAL_RETURN_COLS}`,
     [ctx.tenantId, row.id, ctx.userId, PROPOSAL_UNJUDGED_RETENTION_DAYS],
   )).rows[0];
   if (!updated) throw new Error('proposal conflict transition failed');
@@ -704,11 +757,17 @@ async function markApplyConflict(q: Q, ctx: Ctx, row: Record<string, any>): Prom
 }
 
 function applyResponse(row: Record<string, any>, applyRow: Record<string, any>, resultPayload: Record<string, unknown>, replay: boolean, nowMs: number): Record<string, unknown> {
+  const safeResult: Record<string, unknown> = {
+    effectKind: typeof resultPayload.effectKind === 'string' ? resultPayload.effectKind : String(row.effect_kind),
+    status: typeof resultPayload.status === 'string' ? resultPayload.status : 'applied',
+    resultVersion: resultPayload.resultVersion === null || resultPayload.resultVersion === undefined ? null : Number(resultPayload.resultVersion),
+    resultRef: resultPayload.resultRef === null || resultPayload.resultRef === undefined ? null : String(resultPayload.resultRef),
+  };
   return {
     applied: true, status: 'applied', proposalId: String(row.id), effectKind: row.effect_kind,
     appliedAt: iso(applyRow.applied_at), appliedBy: String(applyRow.applied_by),
     resultVersion: applyRow.result_version === null || applyRow.result_version === undefined ? null : Number(applyRow.result_version),
-    resultRef: applyRow.result_ref ?? null, result: resultPayload, idempotentReplay: replay,
+    resultRef: applyRow.result_ref ?? null, result: safeResult, idempotentReplay: replay,
     proposal: dto(row, nowMs),
   };
 }
@@ -742,7 +801,7 @@ export async function applyProposal(db: Db, ctx: Ctx, id: string, rawBody: unkno
       const row = await lockOwnedProposal(q, ctx, idLower);
       const nowMs = await dbNowMs(q);
       // 3. Idempotency: existing key on the same proposal is a replay; same key on another proposal is a conflict.
-      const existingApply = (await q('select * from rock.ai_proposal_apply where tenant_id = $1 and idempotency_key = $2', [ctx.tenantId, idempotencyKey])).rows[0];
+      const existingApply = (await q(`select ${APPLY_SELECT_COLS} from rock.ai_proposal_apply where tenant_id = $1 and idempotency_key = $2`, [ctx.tenantId, idempotencyKey])).rows[0];
       if (existingApply) {
         if (String(existingApply.proposal_id).toLowerCase() !== idLower) throw new HttpError(409, 'この冪等キーは別の提案の適用に使用されています。', 'IDEMPOTENCY_KEY_CONFLICT');
         assertApplyPermissions(ctx, row);
@@ -851,14 +910,14 @@ export async function applyProposal(db: Db, ctx: Ctx, id: string, rawBody: unkno
         `insert into rock.ai_proposal_apply
            (tenant_id, proposal_id, applied_by, applied_at, base_version, result_version, result_ref, result, idempotency_key, human_edited_fields, stale_evidence_applied)
          values ($1, $2, $3, now(), $4, $5, $6, $7::jsonb, $8, $9::text[], false)
-         returning *`,
+         returning ${APPLY_SELECT_COLS}`,
         [ctx.tenantId, row.id, ctx.userId, Number(row.base_version), resultVersion, resultRef, JSON.stringify(resultPayload), idempotencyKey, [...(row.human_edited_fields ?? [])].map(String)],
       )).rows[0];
       const appliedRow = (await q(
         `update rock.ai_change_proposal
             set status = 'applied', decided_by = $3, decided_at = clock_timestamp(), applied_at = now(), applied_by = $3, updated_at = clock_timestamp(),
                 retention_until = now() + make_interval(days => $4::int)
-          where tenant_id = $1 and id = $2 and status = 'open' returning *`,
+          where tenant_id = $1 and id = $2 and status = 'open' returning ${PROPOSAL_RETURN_COLS}`,
         [ctx.tenantId, row.id, ctx.userId, PROPOSAL_APPLIED_RETENTION_DAYS],
       )).rows[0];
       if (!appliedRow) throw new Error('proposal applied transition failed');
@@ -899,8 +958,8 @@ function proposalRoute(fn: (c: Context<AppEnv>) => Promise<Response>) {
   return async (c: Context<AppEnv>) => {
     try { return await fn(c); } catch (e) {
       if (e instanceof HttpError) {
-        const body: Record<string, unknown> = { error: e.message }; if (e.code) body.code = e.code; if (e.details) body.details = e.details;
-        return c.json(body, e.status as any);
+        const code = e.code || defaultErrorCode(e.status);
+        return jsonError(c, e.status, e.message, code, { errorId: e.errorId, cause: e, alreadyLogged: Boolean(e.errorId), preserveMessage: true });
       }
       throw e;
     }
@@ -917,6 +976,7 @@ export function mountProposals(app: Hono<AppEnv>, db: Db): void {
   app.get('/proposals/availability', proposalRoute(async (c) => c.json(await availability(db, c.var.ctx))));
 
   app.get('/deals/:id/proposals', gated(async (c) => c.json(await listDealProposals(db, c.var.ctx, requireId(c.req.param('id') ?? '', '商談が見つかりません。')))));
+  app.post('/deals/:id/proposals/conflicts', gated(async (c) => c.json(await previewProposalConflicts(db, c.var.ctx, requireId(c.req.param('id') ?? '', '商談が見つかりません。'), await readJson(c)))));
   app.post('/deals/:id/proposals', gated(async (c) => c.json(await generateProposals(db, c.var.ctx, requireId(c.req.param('id') ?? '', '商談が見つかりません。'), await readJson(c)), 201)));
 
   app.get('/proposal-control', gated(async (c) => c.json(await readControl(db, c.var.ctx))));
@@ -927,7 +987,7 @@ export function mountProposals(app: Hono<AppEnv>, db: Db): void {
     await enterProposalApply(db, c);
     const body = await readJson(c);
     const r = await applyProposal(db, c.var.ctx, c.req.param('id') ?? '', body);
-    if (!r.ok) return c.json({ error: r.error, code: r.code }, r.status as any);
+    if (!r.ok) return jsonError(c, r.status, r.error, r.code);
     return c.json(r.body);
   }));
 
@@ -941,12 +1001,12 @@ export function mountProposals(app: Hono<AppEnv>, db: Db): void {
   app.post('/proposals/:id/reject', gated(async (c) => {
     only(await readOptionalJson(c), []);
     const r = await rejectProposal(db, c.var.ctx, requireId(c.req.param('id') ?? '', '提案が見つかりません。'));
-    if (!r.ok) return c.json({ error: r.error, code: r.code }, r.status as any);
+    if (!r.ok) return jsonError(c, r.status, r.error, r.code);
     return c.json({ proposal: r.proposal });
   }));
   app.post('/proposals/:id/revision', gated(async (c) => {
     const r = await reviseProposal(db, c.var.ctx, requireId(c.req.param('id') ?? '', '提案が見つかりません。'), await readJson(c));
-    if (!r.ok) return c.json({ error: r.error, code: r.code }, r.status as any);
+    if (!r.ok) return jsonError(c, r.status, r.error, r.code);
     return c.json({ proposal: r.proposal, supersededProposalId: r.supersededProposalId }, 201);
   }));
   app.get('/proposals/:id', gated(async (c) => c.json(await getProposal(db, c.var.ctx, requireId(c.req.param('id') ?? '', '提案が見つかりません。')))));

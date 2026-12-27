@@ -7,6 +7,7 @@ import { NodeRegistry } from '@draflow/core';
 import { standardNodes } from '@draflow/nodes';
 import { approvalNode, type ApprovalCreateRequest, type ApprovalDecision, type ApprovalPort } from '@draflow/human-task';
 import type { Db, Q } from '@rock/db';
+import { logServerError, newErrorId } from './error-response.ts';
 
 export const DRAFLOW_WORKFLOW_ID = 'quote-discount-approval';
 export const DRAFLOW_TRIGGER_NODE_ID = 'quote-submitted';
@@ -160,9 +161,9 @@ export async function startDraflowApproval(db: Db, tenantId: string, approval: A
 }
 
 /** Delivers Rock's committed approval decision to Draflow's trusted host API. Never used as business authority. */
-export async function deliverDraflowDecision(db: Db, tenantId: string, approval: ApprovalRow): Promise<{ delivered: boolean; outcome?: unknown; error?: string }> {
+export async function deliverDraflowDecision(db: Db, tenantId: string, approval: ApprovalRow): Promise<{ delivered: boolean; outcome?: unknown; error?: string; code?: string; errorId?: string }> {
   if (approval.engine !== 'draflow' || (approval.status !== 'approved' && approval.status !== 'rejected')) {
-    return { delivered: false, error: 'approval is not a terminal draflow decision' };
+    return { delivered: false, code: 'DRAFLOW_INVALID_APPROVAL', error: 'Draflowへの配送対象として無効な承認状態です。' };
   }
   try {
     const svc = ensureDraflowHost(db, tenantId);
@@ -177,19 +178,23 @@ export async function deliverDraflowDecision(db: Db, tenantId: string, approval:
     });
     return { delivered: true, outcome };
   } catch (e) {
-    return { delivered: false, error: (e as Error).message };
+    const errorId = newErrorId();
+    logServerError(errorId, 'draflow.deliver_decision', e, { approvalId: approval.id });
+    return { delivered: false, code: 'DRAFLOW_DELIVERY_FAILED', error: 'Draflowへの承認結果の配送に失敗しました。', errorId };
   }
 }
 
 /** Asks Draflow to cancel a run (used by withdraw/cancel). Failures never roll back Rock state. */
-export async function cancelDraflowRun(db: Db, tenantId: string, runId: string | null | undefined): Promise<{ canceled: boolean; error?: string }> {
+export async function cancelDraflowRun(db: Db, tenantId: string, runId: string | null | undefined): Promise<{ canceled: boolean; error?: string; code?: string; errorId?: string }> {
   if (!runId) return { canceled: false };
   try {
     const svc = ensureDraflowHost(db, tenantId);
     const changed = svc.host.cancel(runId);
     return { canceled: Boolean(changed) };
   } catch (e) {
-    return { canceled: false, error: (e as Error).message };
+    const errorId = newErrorId();
+    logServerError(errorId, 'draflow.cancel_run', e, { runId });
+    return { canceled: false, code: 'DRAFLOW_CANCEL_FAILED', error: 'Draflowの承認実行の取消に失敗しました。', errorId };
   }
 }
 

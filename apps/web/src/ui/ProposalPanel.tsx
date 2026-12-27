@@ -249,8 +249,8 @@ function ProposalWorkspace({ dealId, dealVersion, dealName, availability, onDirt
     const replacing = options.replaceRevisionIds !== undefined;
     setPending({ kind: mode }); setInputError(''); setNotice('');
     if (!replacing) setRevisionConfirm(null);
+    const payload = replacing ? { text: submitted, replaceRevisionIds: options.replaceRevisionIds } : { text: submitted };
     try {
-      const payload = replacing ? { text: submitted, replaceRevisionIds: options.replaceRevisionIds } : { text: submitted };
       const r = await api<ProposalGenerationResponse>('POST', `/deals/${encodeURIComponent(dealId)}/proposals`, payload);
       if (!alive.current) return;
       setRevisionConfirm(null);
@@ -259,15 +259,17 @@ function ProposalWorkspace({ dealId, dealVersion, dealName, availability, onDirt
     } catch (e) {
       if (!alive.current) return;
       if (e instanceof ApiError && e.code === 'HUMAN_REVISION_EXISTS') {
-        // F7: show the exact human revisions currently on the server. Confirmation sends only the IDs shown on screen;
-        // if another revision appears meanwhile, the server returns 409 again and this list is refreshed before retry.
-        const latest = await api<ProposalListResponse>('GET', `/deals/${encodeURIComponent(dealId)}/proposals`).catch(() => null);
+        // F7/R7: keep error bodies strictly fixed (error/code/errorId) and re-fetch ALL current conflicting IDs
+        // without replaceRevisionIds so a newly added revision cannot drop previously confirmed IDs and ping-pong.
+        const [latest, conflicts] = await Promise.all([
+          api<ProposalListResponse>('GET', `/deals/${encodeURIComponent(dealId)}/proposals`).catch(() => null),
+          api<{ conflictingRevisionIds: string[] }>('POST', `/deals/${encodeURIComponent(dealId)}/proposals/conflicts`, { text: submitted }).catch(() => null),
+        ]);
         if (!alive.current) return;
         if (latest) setList(latest);
         const openHumanRevisions = (latest?.proposals ?? []).filter(isOpenHumanRevision);
-        // R7: show only the revisions the server says must be confirmed/replaced, not every open human revision of another effect kind.
-        const conflictIds = Array.isArray(e.details?.conflictingRevisionIds) ? new Set(e.details.conflictingRevisionIds.map(String)) : null;
-        const revisions = conflictIds ? openHumanRevisions.filter((r) => conflictIds.has(r.id)) : openHumanRevisions;
+        const conflictIds = Array.isArray(conflicts?.conflictingRevisionIds) ? new Set(conflicts.conflictingRevisionIds.map(String)) : null;
+        const revisions = conflictIds ? openHumanRevisions.filter((r) => conflictIds.has(r.id)) : [];
         if (revisions.length > 0) {
           setRevisionConfirm({ mode, text: submitted, revisions, changed: replacing });
           setInputError('');

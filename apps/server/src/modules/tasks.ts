@@ -88,11 +88,25 @@ async function assertLinksForAssignee(q: Q, ctx: Ctx, assigneeId: string, links:
   if (links.leadId) await assertLinkVisibleToAssignee(q, ctx, assigneeId, 'lead', links.leadId);
 }
 
+function taskDto(row: Record<string, any>, includeArchived = false): Record<string, any> {
+  return {
+    id: row.id, title: row.title, kind: row.kind, status: row.status, priority: row.priority,
+    due_date: row.due_date ?? null, notes: row.notes, assignee_id: row.assignee_id, assignee_name: row.assignee_name,
+    created_by: row.created_by, deal_id: row.deal_id ?? null, deal_name: row.deal_name ?? null,
+    account_id: row.account_id ?? null, account_name: row.account_name ?? null,
+    contact_id: row.contact_id ?? null, contact_name: row.contact_name ?? null,
+    lead_id: row.lead_id ?? null, lead_company: row.lead_company ?? null,
+    completed_at: row.completed_at ?? null, version: Number(row.version),
+    created_at: row.created_at, updated_at: row.updated_at,
+    ...(includeArchived ? { archived_at: row.archived_at ?? null } : {}),
+  };
+}
+
 async function readTask(q: Q, ctx: Ctx, id: string) {
   if (!isUuid(id)) throw new HttpError(404, TASK_NOT_FOUND);
   const row = (await q(`${TASK_SELECT} where ${VISIBLE_TASK} and t.id = $3`, [ctx.tenantId, ctx.userId, id])).rows[0];
   if (!row) throw new HttpError(404, TASK_NOT_FOUND);
-  return row;
+  return taskDto(row);
 }
 
 /** Locks one visible task for writing. Invisible, archived and missing tasks give the same 404. */
@@ -143,7 +157,7 @@ export const listTasks = (db: Db, ctx: Ctx, query: TaskQuery = {}) => db.read(as
   const select = archived ? TASK_SELECT.replace('t.version, t.created_at', 't.version, t.archived_at, t.created_at') : TASK_SELECT;
   const order = archived ? 'order by t.archived_at desc, t.id' : TASK_ORDER;
   const rows = (await q(`${select} where ${where.join(' and ')} ${order}`, params)).rows;
-  return rows;
+  return rows.map((row) => taskDto(row, archived));
 });
 
 export const getTask = (db: Db, ctx: Ctx, id: string) => db.read((q) => readTask(q, ctx, id));

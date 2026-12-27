@@ -7,6 +7,7 @@ import { check } from '../authz.ts';
 import type { AppEnv } from '../env.ts';
 import { legacyMinutesAssistantEnabled } from '../features.ts';
 import { readJson, requireId } from '../http.ts';
+import { jsonError } from '../error-response.ts';
 import { getDeal, updateDeal } from '../usecases.ts';
 import { isUuid, only } from '../validation.ts';
 
@@ -129,7 +130,7 @@ export function mountAssistant(app: Hono<AppEnv>, db: Db): void {
     if (legacyMinutesAssistantEnabled()) return null;
     const rawId = c.req.param('id') ?? '';
     await recordDenied(db, c.var.ctx, 'deal.assistant_blocked', 'deal', isUuid(rawId) ? rawId : '', { reason: LEGACY_ASSISTANT_DISABLED_CODE });
-    return c.json({ error: '旧議事録アシスタントは停止しています。', code: LEGACY_ASSISTANT_DISABLED_CODE }, 410);
+    return jsonError(c, 410, '旧議事録アシスタントは停止しています。', LEGACY_ASSISTANT_DISABLED_CODE);
   };
 
   app.post('/deals/:id/assistant/suggestions', async (c) => {
@@ -162,7 +163,7 @@ export function mountAssistant(app: Hono<AppEnv>, db: Db): void {
     const suggestions = propose(deal, text, today, writable);
     if (fingerprintOf(suggestions) !== b.fingerprint) throw new HttpError(409, '表示した更新案と内容が一致しません。議事録を確認して更新案を作成し直してください。');
     const accepted = Array.from(new Set(b.accept.map(String)));
-    for (const field of accepted) if (!suggestions.some((s) => s.field === field)) throw new HttpError(422, '選択された項目「' + field.slice(0, 40) + '」に適用できる更新案がありません。');
+    for (const field of accepted) if (!suggestions.some((s) => s.field === field)) throw new HttpError(422, '選択された項目に適用できる更新案がありません。');
     const map: Record<string, string> = { stage: 'stage', amount: 'amount', closeDate: 'closeDate', nextStep: 'nextStep', nextStepDueDate: 'nextStepDueDate', lostReason: 'lostReason' };
     const patch: Record<string, unknown> = { version: b.version };
     const applied: string[] = [];

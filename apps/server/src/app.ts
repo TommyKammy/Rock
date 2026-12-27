@@ -32,6 +32,7 @@ import { mountProposals } from './modules/proposals.ts';
 import { mountAuth } from './modules/auth.ts';
 import { mountScim } from './modules/scim.ts';
 import { authMiddleware } from './request-auth.ts';
+import { ERROR_ID_HEADER, defaultErrorCode, jsonError, logServerError, newErrorId } from './error-response.ts';
 
 export function createApp(ownerDb: Db) {
   // Every HTTP handler runs on the least-privilege app role; RLS receives the tenant from AsyncLocalStorage.
@@ -40,28 +41,51 @@ export function createApp(ownerDb: Db) {
   // 1 MiB for JSON payloads (rich notes and CSV imports are larger than the MVP's 64 KiB).
   app.use(bodyLimit({
     maxSize: 1024 * 1024,
-    // Hono's HTTPException would otherwise be caught by the generic 500 handler (Opus review W1).
-    onError: (c) => c.json({ error: '送信データが大きすぎます。', code: 'PAYLOAD_TOO_LARGE' }, 413),
+    // Format 413 according to the entrypoint protocol (SCIM RFC 7644, MCP JSON-RPC 2.0, or REST).
+    onError: (c) => {
+      const errorId = newErrorId();
+      logServerError(errorId, `${c.req.method} ${c.req.path}`, 'Request payload is too large', { status: 413, code: 'PAYLOAD_TOO_LARGE' });
+      c.header(ERROR_ID_HEADER, errorId);
+      if (c.req.path.startsWith('/api/scim/')) {
+        c.header('Content-Type', 'application/scim+json; charset=utf-8');
+        return c.json({ schemas: ['urn:ietf:params:scim:api:messages:2.0:Error'], status: '413', detail: 'Request payload is too large.' }, 413);
+      }
+      if (c.req.path === '/api/mcp') {
+        return c.json({ jsonrpc: '2.0', id: null, error: { code: -32600, message: '送信データが大きすぎます。', data: { code: 'PAYLOAD_TOO_LARGE', errorId } } }, 413);
+      }
+      return jsonError(c, 413, '送信データが大きすぎます。', 'PAYLOAD_TOO_LARGE', { errorId, alreadyLogged: true });
+    },
   }));
   app.onError((e, c) => {
-    if (e instanceof HttpError) return c.json({ error: e.message }, e.status as 400);
-    console.error(e);
-    return c.json({ error: 'サーバーで問題が起きました。もう一度お試しください。' }, 500);
+    if (e instanceof HttpError) {
+      const errorId = e.errorId ?? newErrorId();
+      const code = e.code || defaultErrorCode(e.status);
+      const alreadyLogged = Boolean(e.errorId);
+      return jsonError(c, e.status, e.message, code, { errorId, cause: e, alreadyLogged, preserveMessage: true });
+    }
+    const errorId = newErrorId();
+    logServerError(errorId, `${c.req.method} ${c.req.path}`, e);
+    return jsonError(c, 500, 'サーバーで問題が起きました。もう一度お試しください。', 'INTERNAL_ERROR', { errorId, alreadyLogged: true });
   });
-  app.notFound((c) => c.json({ error: '見つかりません。' }, 404));
+  app.notFound((c) => jsonError(c, 404, '見つかりません。', 'NOT_FOUND'));
   const json = async (c: Context) => { try { return await c.req.json(); } catch { throw new HttpError(400, '入力を読み取れません。'); } };
 
   // Unauthenticated liveness/readiness probe for a reverse proxy or orchestrator. No tenant data is returned.
   app.get('/healthz', async (c) => {
     try { await db.read((q) => q('select 1')); return c.json({ ok: true, db: 'ok', time: new Date().toISOString() }); }
-    catch { return c.json({ ok: false, db: 'error' }, 503); }
+    catch (e) {
+      const errorId = newErrorId();
+      logServerError(errorId, 'GET /api/healthz', e, { status: 503, code: 'DB_UNAVAILABLE' });
+      c.header(ERROR_ID_HEADER, errorId);
+      return c.json({ ok: false, db: 'error', error: 'データベースに接続できません。', code: 'DB_UNAVAILABLE', errorId }, 503);
+    }
   });
 
   // dev: the existing x-rock-user picker. sso: opaque session cookie only (x-rock-user ignored).
   app.use(authMiddleware(db));
   mountAuth(app, db);
   mountScim(app, db);
-  app.get('/users', async (c) => c.json((await uc.listUsers(db, c.get('ctx'))).map(({ tenant_id: _, ...u }) => u)));
+  app.get('/users', async (c) => c.json((await uc.listUsers(db, c.get('ctx'))).map((u) => ({ id: u.id, name: u.name, role: u.role }))));
 
   app.get('/me', async (c) => c.json(await uc.me(db, c.var.ctx)));
   app.get('/members/:id', async (c) => c.json(await uc.getMemberProfile(db, c.var.ctx, c.req.param('id'))));

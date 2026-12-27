@@ -5,6 +5,7 @@ import { type Db, type Q, runWithTenant } from '@rock/db';
 import { TENANT } from '@rock/db/seed';
 import { type Ctx, HttpError } from './access.ts';
 import { recordAudit } from './audit.ts';
+import { logServerError, newErrorId } from './error-response.ts';
 import type { AppEnv } from './env.ts';
 import { resolveUser } from './usecases.ts';
 import { isUuid } from './validation.ts';
@@ -209,7 +210,7 @@ export function authMiddleware(db: Db): MiddlewareHandler<AppEnv> {
               actorLabel: 'auth', action: 'auth.csrf_rejected', objectType: 'http_request', outcome: 'denied',
               detail: { method: c.req.method, path: c.req.path },
             }));
-          } catch (auditErr) { console.error('CSRF audit write failed:', (auditErr as Error).message); }
+          } catch (auditErr) { logServerError(newErrorId(), 'auth.csrf_audit', auditErr); }
           throw err;
         }
       }

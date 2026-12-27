@@ -34,14 +34,16 @@ test('neutralizeExcelCell prefixes formula-injection characters while preserving
 });
 
 test('xlsx export enforces export RBAC, neutralizes formulas, includes Japanese headers & custom fields, and audits', async () => {
-  // Rep denied with 403 + denied audit.
-  const repRes = await app.request('/api/export/xlsx?entity=deals', { headers: { 'x-rock-user': USER.aoki } });
-  assert.equal(repRes.status, 403);
+  // Rep denied with 403 + denied audit across ALL 5 entities.
+  for (const entity of ['deals', 'accounts', 'contacts', 'leads', 'quotes'] as const) {
+    const repRes = await app.request(`/api/export/xlsx?entity=${entity}`, { headers: { 'x-rock-user': USER.aoki } });
+    assert.equal(repRes.status, 403, `rep should be denied ${entity}`);
+  }
   const deniedAudit = (await runWithTenant(TENANT, () => db.read((q) => q(
     "select count(*)::int as n from rock.audit_event where tenant_id = $1 and action = 'export.xlsx' and outcome = 'denied'",
     [TENANT],
   )))).rows[0].n;
-  assert.equal(deniedAudit, 1);
+  assert.equal(deniedAudit, 5);
 
   // Add custom field and seed a formula-like deal name.
   await app.request('/api/custom-fields', {

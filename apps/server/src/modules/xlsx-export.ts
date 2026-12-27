@@ -1,19 +1,20 @@
 // Phase B4: Excel (.xlsx) export powered by ExcelJS (MIT).
 // Enforces AccessKit export grants (with denied audit on 403), Layer-2 visibility + RLS,
-// AccessKit projectRow field redaction (never exports unauthorized fields like management_note),
-// and spreadsheet formula injection neutralization on all text cells.
+// AccessKit projectRow field redaction across ALL 5 entities (incl. related-ID gating),
+// row cap (10,000), and spreadsheet formula injection neutralization on headers and data cells.
 import ExcelJS from 'exceljs';
 import type { Hono } from 'hono';
 import type { Db } from '@rock/db';
 import type { AppEnv } from '../env.ts';
 import { HttpError, VISIBLE_DEALS } from '../access.ts';
 import { recordAudit, throwDenied } from '../audit.ts';
-import { assertAllowed, dealAccessValues, projectRow, type AccessType } from '../authz.ts';
+import { assertAllowed, check, dealAccessValues, projectRow, type AccessType } from '../authz.ts';
 import { oneOf } from '../validation.ts';
 import { customFieldDefs, type CustomObjectType } from './admin.ts';
 
 const ENTITIES = ['deals', 'accounts', 'contacts', 'leads', 'quotes'] as const;
 type ExportEntity = (typeof ENTITIES)[number];
+const MAX_EXPORT_ROWS = 10_000;
 
 const ENTITY_META: Record<ExportEntity, { access: AccessType; label: string; customType?: CustomObjectType }> = {
   deals: { access: 'Deal', label: '商談', customType: 'deal' },
@@ -42,6 +43,12 @@ function jstDateStamp(): string {
 
 type ColumnSpec = { key: string; header: string; width: number };
 
+function assertWithinRowLimit(count: number): void {
+  if (count > MAX_EXPORT_ROWS) {
+    throw new HttpError(422, `出力件数が上限（${MAX_EXPORT_ROWS.toLocaleString('en-US')}件）を超えています。絞り込んでから出力してください。`, 'EXPORT_TOO_LARGE');
+  }
+}
+
 export function mountXlsxExport(app: Hono<AppEnv>, db: Db): void {
   app.get('/export/xlsx', async (c) => {
     const ctx = c.var.ctx;
@@ -61,41 +68,48 @@ export function mountXlsxExport(app: Hono<AppEnv>, db: Db): void {
       throw e;
     }
 
+    const readFields = new Set(check(ctx, meta.access, 'read').fields);
+
     const { columns, rows } = await db.read(async (q) => {
       const customDefs = meta.customType ? (await customFieldDefs(q, ctx.tenantId, meta.customType)).filter((d) => d.active) : [];
-      const customCols: ColumnSpec[] = customDefs.map((d) => ({ key: `custom.${d.key}`, header: d.label, width: 18 }));
+      const customCols: ColumnSpec[] = customDefs.map((d) => ({ key: `custom.${d.key}`, header: String(neutralizeExcelCell(d.label)), width: 18 }));
 
       if (entity === 'deals') {
         const rawRows = (await q(
           `with ${VISIBLE_DEALS}
            select id, name, account_name, owner_name, stage, amount, close_date, next_step,
                   lost_reason, management_note, primary_contact_id, owner_id, account_id, custom, version, tenant_id
-             from v order by close_date asc, id asc`,
-          [ctx.tenantId, ctx.userId],
+             from v order by close_date asc, id asc limit $3`,
+          [ctx.tenantId, ctx.userId, MAX_EXPORT_ROWS + 1],
         )).rows;
+        assertWithinRowLimit(rawRows.length);
         const projected = rawRows.map((r) => {
           const dto = projectRow(ctx, 'Deal', { id: r.id, version: r.version, tenant_id: r.tenant_id ?? ctx.tenantId }, dealAccessValues(r));
           if (!dto) return null;
           const out: Record<string, unknown> = {
-            name: dto.name, account_name: r.account_name, owner_name: r.owner_name,
-            stage: dto.stage, amount: dto.amount !== undefined ? Number(dto.amount) : undefined,
-            close_date: dto.close_date, next_step: dto.next_step, lost_reason: dto.lost_reason,
+            name: dto.name,
+            ...(dto.account_id !== undefined ? { account_name: r.account_name } : {}),
+            ...(dto.owner_id !== undefined ? { owner_name: r.owner_name } : {}),
+            stage: dto.stage,
+            amount: dto.amount !== undefined ? Number(dto.amount) : undefined,
+            close_date: dto.close_date,
+            next_step: dto.next_step,
+            lost_reason: dto.lost_reason,
+            ...(dto.management_note !== undefined ? { management_note: dto.management_note } : {}),
           };
-          if (dto.management_note !== undefined) out.management_note = dto.management_note;
           for (const d of customDefs) out[`custom.${d.key}`] = (r.custom ?? {})[d.key] ?? '';
           return out;
         }).filter(Boolean) as Record<string, unknown>[];
-        const hasMgmtNote = projected.some((p) => 'management_note' in p);
         const cols: ColumnSpec[] = [
           { key: 'name', header: '商談名', width: 28 },
-          { key: 'account_name', header: '取引先名', width: 24 },
-          { key: 'owner_name', header: '担当者', width: 16 },
+          ...(readFields.has('account_id') ? [{ key: 'account_name', header: '取引先名', width: 24 }] : []),
+          ...(readFields.has('owner_id') ? [{ key: 'owner_name', header: '担当者', width: 16 }] : []),
           { key: 'stage', header: 'ステージ', width: 14 },
-          { key: 'amount', header: '金額（円）', width: 16 },
+          ...(readFields.has('amount') ? [{ key: 'amount', header: '金額（円）', width: 16 }] : []),
           { key: 'close_date', header: '完了予定日', width: 14 },
           { key: 'next_step', header: '次の一手', width: 28 },
           { key: 'lost_reason', header: '失注理由', width: 22 },
-          ...(hasMgmtNote ? [{ key: 'management_note', header: '上長メモ', width: 26 }] : []),
+          ...(readFields.has('management_note') ? [{ key: 'management_note', header: '上長メモ', width: 26 }] : []),
           ...customCols,
         ];
         return { columns: cols, rows: projected };
@@ -105,28 +119,35 @@ export function mountXlsxExport(app: Hono<AppEnv>, db: Db): void {
         const rawRows = (await q(
           `select a.id, a.name, a.industry, a.website, a.phone, a.address, a.description, a.owner_id, u.name as owner_name, a.custom, a.version, a.tenant_id
              from rock.account a join rock.app_user u on u.id = a.owner_id and u.tenant_id = a.tenant_id
-            where a.tenant_id = $1 and a.archived_at is null order by a.name asc, a.id asc`,
-          [ctx.tenantId],
+            where a.tenant_id = $1 and a.archived_at is null order by a.name asc, a.id asc limit $2`,
+          [ctx.tenantId, MAX_EXPORT_ROWS + 1],
         )).rows;
-        const rows = rawRows.map((r) => {
+        assertWithinRowLimit(rawRows.length);
+        const projected = rawRows.map((r) => {
+          const dto = projectRow(ctx, 'Account', { id: r.id, version: r.version, tenant_id: r.tenant_id ?? ctx.tenantId }, {
+            id: String(r.id), name: String(r.name), industry: String(r.industry ?? ''), website: String(r.website ?? ''),
+            phone: String(r.phone ?? ''), address: String(r.address ?? ''), description: String(r.description ?? ''), owner_id: String(r.owner_id),
+          });
+          if (!dto) return null;
           const out: Record<string, unknown> = {
-            name: r.name, industry: r.industry, website: r.website, phone: r.phone,
-            address: r.address, description: r.description, owner_name: r.owner_name,
+            name: dto.name, industry: dto.industry,
+            ...(dto.owner_id !== undefined ? { owner_name: r.owner_name } : {}),
+            website: dto.website, phone: dto.phone, address: dto.address, description: dto.description,
           };
           for (const d of customDefs) out[`custom.${d.key}`] = (r.custom ?? {})[d.key] ?? '';
           return out;
-        });
+        }).filter(Boolean) as Record<string, unknown>[];
         const cols: ColumnSpec[] = [
           { key: 'name', header: '取引先名', width: 28 },
           { key: 'industry', header: '業種', width: 16 },
-          { key: 'owner_name', header: '担当者', width: 16 },
+          ...(readFields.has('owner_id') ? [{ key: 'owner_name', header: '担当者', width: 16 }] : []),
           { key: 'website', header: 'Webサイト', width: 24 },
           { key: 'phone', header: '電話番号', width: 16 },
           { key: 'address', header: '所在地', width: 28 },
           { key: 'description', header: '説明', width: 32 },
           ...customCols,
         ];
-        return { columns: cols, rows };
+        return { columns: cols, rows: projected };
       }
 
       if (entity === 'contacts') {
@@ -136,10 +157,11 @@ export function mountXlsxExport(app: Hono<AppEnv>, db: Db): void {
              join rock.account a on a.id = c.account_id and a.tenant_id = c.tenant_id
              join rock.app_user u on u.id = c.owner_id and u.tenant_id = c.tenant_id
             where c.tenant_id = $1 and c.archived_at is null and c.owner_id in (select user_id from rock.visible_users($1, $2))
-            order by a.name asc, c.name asc, c.id asc`,
-          [ctx.tenantId, ctx.userId],
+            order by a.name asc, c.name asc, c.id asc limit $3`,
+          [ctx.tenantId, ctx.userId, MAX_EXPORT_ROWS + 1],
         )).rows;
-        const rows = rawRows.map((r) => {
+        assertWithinRowLimit(rawRows.length);
+        const projected = rawRows.map((r) => {
           const dto = projectRow(ctx, 'Contact', { id: r.id, version: r.version, tenant_id: r.tenant_id ?? ctx.tenantId }, {
             id: String(r.id), account_id: String(r.account_id), name: String(r.name),
             title: String(r.title ?? ''), department: String(r.department ?? ''), email: String(r.email ?? ''),
@@ -147,44 +169,58 @@ export function mountXlsxExport(app: Hono<AppEnv>, db: Db): void {
           });
           if (!dto) return null;
           const out: Record<string, unknown> = {
-            name: dto.name, account_name: r.account_name, title: dto.title, department: dto.department,
-            email: dto.email, phone: dto.phone, mobile: dto.mobile, is_primary: Boolean(dto.is_primary), owner_name: r.owner_name,
+            name: dto.name,
+            ...(dto.account_id !== undefined ? { account_name: r.account_name } : {}),
+            title: dto.title, department: dto.department, email: dto.email, phone: dto.phone, mobile: dto.mobile,
+            is_primary: Boolean(dto.is_primary),
+            ...(dto.owner_id !== undefined ? { owner_name: r.owner_name } : {}),
           };
           for (const d of customDefs) out[`custom.${d.key}`] = (r.custom ?? {})[d.key] ?? '';
           return out;
         }).filter(Boolean) as Record<string, unknown>[];
         const cols: ColumnSpec[] = [
           { key: 'name', header: '氏名', width: 20 },
-          { key: 'account_name', header: '取引先名', width: 24 },
+          ...(readFields.has('account_id') ? [{ key: 'account_name', header: '取引先名', width: 24 }] : []),
           { key: 'department', header: '部署', width: 18 },
           { key: 'title', header: '役職', width: 16 },
           { key: 'email', header: 'メール', width: 26 },
           { key: 'phone', header: '電話番号', width: 16 },
           { key: 'mobile', header: '携帯電話', width: 16 },
           { key: 'is_primary', header: '主担当', width: 10 },
-          { key: 'owner_name', header: '担当者', width: 16 },
+          ...(readFields.has('owner_id') ? [{ key: 'owner_name', header: '担当者', width: 16 }] : []),
           ...customCols,
         ];
-        return { columns: cols, rows };
+        return { columns: cols, rows: projected };
       }
 
       if (entity === 'leads') {
         const rawRows = (await q(
-          `select l.company_name, l.contact_name, l.title, l.email, l.phone, l.source, l.status, l.estimated_amount, l.notes, u.name as owner_name, l.custom
+          `select l.id, l.tenant_id, l.version, l.owner_id, l.company_name, l.contact_name, l.title, l.email, l.phone,
+                  l.source, l.status, l.estimated_amount, l.notes, u.name as owner_name, l.custom
              from rock.lead l join rock.app_user u on u.id = l.owner_id and u.tenant_id = l.tenant_id
             where l.tenant_id = $1 and l.archived_at is null and l.owner_id in (select user_id from rock.visible_users($1, $2))
-            order by l.touched_at desc, l.id asc`,
-          [ctx.tenantId, ctx.userId],
+            order by l.touched_at desc, l.id asc limit $3`,
+          [ctx.tenantId, ctx.userId, MAX_EXPORT_ROWS + 1],
         )).rows;
-        const rows = rawRows.map((r) => {
+        assertWithinRowLimit(rawRows.length);
+        const projected = rawRows.map((r) => {
+          const dto = projectRow(ctx, 'Lead', { id: r.id, version: r.version, tenant_id: r.tenant_id ?? ctx.tenantId }, {
+            id: String(r.id), company_name: String(r.company_name), contact_name: String(r.contact_name ?? ''),
+            title: String(r.title ?? ''), email: String(r.email ?? ''), phone: String(r.phone ?? ''),
+            source: String(r.source), status: String(r.status), estimated_amount: Number(r.estimated_amount ?? 0),
+            notes: String(r.notes ?? ''), owner_id: String(r.owner_id),
+          });
+          if (!dto) return null;
           const out: Record<string, unknown> = {
-            company_name: r.company_name, contact_name: r.contact_name, title: r.title, email: r.email,
-            phone: r.phone, source: r.source, status: r.status, estimated_amount: Number(r.estimated_amount ?? 0),
-            notes: r.notes, owner_name: r.owner_name,
+            company_name: dto.company_name, contact_name: dto.contact_name, title: dto.title, email: dto.email,
+            phone: dto.phone, source: dto.source, status: dto.status,
+            estimated_amount: dto.estimated_amount !== undefined ? Number(dto.estimated_amount) : undefined,
+            notes: dto.notes,
+            ...(dto.owner_id !== undefined ? { owner_name: r.owner_name } : {}),
           };
           for (const d of customDefs) out[`custom.${d.key}`] = (r.custom ?? {})[d.key] ?? '';
           return out;
-        });
+        }).filter(Boolean) as Record<string, unknown>[];
         const cols: ColumnSpec[] = [
           { key: 'company_name', header: '会社名', width: 24 },
           { key: 'contact_name', header: '担当者名', width: 18 },
@@ -193,45 +229,60 @@ export function mountXlsxExport(app: Hono<AppEnv>, db: Db): void {
           { key: 'phone', header: '電話', width: 16 },
           { key: 'source', header: '流入元', width: 14 },
           { key: 'status', header: '状態', width: 14 },
-          { key: 'estimated_amount', header: '見込金額（円）', width: 16 },
-          { key: 'owner_name', header: '担当者', width: 16 },
+          ...(readFields.has('estimated_amount') ? [{ key: 'estimated_amount', header: '見込金額（円）', width: 16 }] : []),
+          ...(readFields.has('owner_id') ? [{ key: 'owner_name', header: '担当者', width: 16 }] : []),
           { key: 'notes', header: 'メモ', width: 28 },
           ...customCols,
         ];
-        return { columns: cols, rows };
+        return { columns: cols, rows: projected };
       }
 
-      // quotes
+      // quotes: project core AccessKit fields; tax_total/grand_total follow Quote.total grant, is_adopted follows Quote.status grant.
       const rawRows = (await q(
         `with ${VISIBLE_DEALS}
-         select q.quote_number, q.title, v.name as deal_name, v.owner_name, q.status, q.valid_until,
-                q.subtotal, q.discount_total, q.total, q.tax_total, q.grand_total, q.is_adopted
+         select q.id, q.tenant_id, q.version, q.deal_id, q.quote_number, q.title, v.name as deal_name, v.owner_name,
+                q.status, q.valid_until, q.notes, q.subtotal, q.discount_total, q.total, q.tax_total, q.grand_total,
+                q.is_adopted, q.requires_approval, q.content_revision, q.created_by
            from rock.quote q join v on v.id = q.deal_id
           where q.tenant_id = $1 and q.archived_at is null
-          order by q.created_at desc, q.id desc`,
-        [ctx.tenantId, ctx.userId],
+          order by q.created_at desc, q.id desc limit $3`,
+        [ctx.tenantId, ctx.userId, MAX_EXPORT_ROWS + 1],
       )).rows;
-      const rows = rawRows.map((r) => ({
-        quote_number: r.quote_number, title: r.title, deal_name: r.deal_name, owner_name: r.owner_name,
-        status: r.status, valid_until: r.valid_until ?? '', subtotal: Number(r.subtotal ?? 0),
-        discount_total: Number(r.discount_total ?? 0), total: Number(r.total ?? 0),
-        tax_total: Number(r.tax_total ?? 0), grand_total: Number(r.grand_total ?? 0), is_adopted: Boolean(r.is_adopted),
-      }));
+      assertWithinRowLimit(rawRows.length);
+      const projected = rawRows.map((r) => {
+        const dto = projectRow(ctx, 'Quote', { id: r.id, version: r.version, tenant_id: r.tenant_id ?? ctx.tenantId }, {
+          id: String(r.id), deal_id: String(r.deal_id), quote_number: String(r.quote_number),
+          title: String(r.title ?? ''), status: String(r.status), valid_until: String(r.valid_until ?? ''),
+          notes: String(r.notes ?? ''), subtotal: Number(r.subtotal ?? 0), discount_total: Number(r.discount_total ?? 0),
+          total: Number(r.total ?? 0), requires_approval: Boolean(r.requires_approval),
+          content_revision: Number(r.content_revision ?? 1), created_by: String(r.created_by),
+        });
+        if (!dto) return null;
+        return {
+          quote_number: dto.quote_number,
+          title: dto.title,
+          ...(dto.deal_id !== undefined ? { deal_name: r.deal_name, owner_name: r.owner_name } : {}),
+          status: dto.status,
+          valid_until: dto.valid_until,
+          subtotal: dto.subtotal !== undefined ? Number(dto.subtotal) : undefined,
+          discount_total: dto.discount_total !== undefined ? Number(dto.discount_total) : undefined,
+          total: dto.total !== undefined ? Number(dto.total) : undefined,
+          ...(dto.total !== undefined ? { tax_total: Number(r.tax_total ?? 0), grand_total: Number(r.grand_total ?? 0) } : {}),
+          ...(dto.status !== undefined ? { is_adopted: Boolean(r.is_adopted) } : {}),
+        };
+      }).filter(Boolean) as Record<string, unknown>[];
       const cols: ColumnSpec[] = [
         { key: 'quote_number', header: '見積番号', width: 18 },
         { key: 'title', header: '件名', width: 26 },
-        { key: 'deal_name', header: '商談名', width: 26 },
-        { key: 'owner_name', header: '担当者', width: 16 },
+        ...(readFields.has('deal_id') ? [{ key: 'deal_name', header: '商談名', width: 26 }, { key: 'owner_name', header: '担当者', width: 16 }] : []),
         { key: 'status', header: '状態', width: 14 },
         { key: 'valid_until', header: '有効期限', width: 14 },
-        { key: 'subtotal', header: '定価小計（円）', width: 16 },
-        { key: 'discount_total', header: '値引き（円）', width: 14 },
-        { key: 'total', header: '税抜合計（円）', width: 16 },
-        { key: 'tax_total', header: '消費税（円）', width: 14 },
-        { key: 'grand_total', header: '税込合計（円）', width: 16 },
-        { key: 'is_adopted', header: '採用見積', width: 10 },
+        ...(readFields.has('subtotal') ? [{ key: 'subtotal', header: '定価小計（円）', width: 16 }] : []),
+        ...(readFields.has('discount_total') ? [{ key: 'discount_total', header: '値引き（円）', width: 14 }] : []),
+        ...(readFields.has('total') ? [{ key: 'total', header: '税抜合計（円）', width: 16 }, { key: 'tax_total', header: '消費税（円）', width: 14 }, { key: 'grand_total', header: '税込合計（円）', width: 16 }] : []),
+        ...(readFields.has('status') ? [{ key: 'is_adopted', header: '採用見積', width: 10 }] : []),
       ];
-      return { columns: cols, rows };
+      return { columns: cols, rows: projected };
     });
 
     const wb = new ExcelJS.Workbook();

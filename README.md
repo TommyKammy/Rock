@@ -5,7 +5,7 @@
 *Rock is a small CRM/SFA experiment (UI and docs in Japanese). It runs on synthetic data only by default and is not production-hardened.*
 
 > [!WARNING]
- > **合成データ専用です。既定の `dev` 認証は、ブラウザが名乗った利用者をそのまま信じる仮のログインです。** `ROCK_ENV` / `NODE_ENV` が未設定または不正な場合は本番として扱われ、`dev` 認証・開発用設定・弱い秘密・試験用IdPでは起動しません。`dev` 認証は `ROCK_ENV=development`（または `test`）に加えて、**有効な合成データ専用宣言（承認者・用途・有効期限）と手元のループバック限定（`ROCK_HOST=127.0.0.1` / `localhost` / `::1`、`ROCK_PUBLIC_URL` もループバック）** の両方を満たすときだけ利用できます（`./scripts/start.sh` が手元用の既定値を設定します）。共有の試用環境では `dev` 認証を使わず、`ROCK_AUTH_MODE=sso`（企業 IdP、または結合試験なら `ROCK_ENV=test` + `mock-idp`）を使用してください。実顧客データの投入は、実 IdP での通し確認、クラウド環境での運用検証、オフサイトバックアップ等を終えるまで行わないでください（[docs/operations.md](docs/operations.md)）。
+ > **合成データ専用です。既定の `dev` 認証は、ブラウザが名乗った利用者をそのまま信じる仮のログインです。** `ROCK_ENV` / `NODE_ENV` が両方未設定の場合は本番として扱われ、不明・不正な環境名は設定エラーとして起動を拒否します（`dev` 認証・開発用設定・弱い秘密・試験用IdPでは起動しません）。`dev` 認証は `ROCK_ENV=development`（または `test`）に加えて、**有効な合成データ専用宣言（承認者・用途・有効期限）と手元のループバック限定（`ROCK_HOST=127.0.0.1` / `localhost` / `::1`、`ROCK_PUBLIC_URL` もループバック）** の両方を満たすときだけ利用できます（`./scripts/start.sh` が手元用の既定値を設定します）。共有の試用環境では `dev` 認証を使わず、`ROCK_AUTH_MODE=sso`（企業 IdP、または結合試験なら `ROCK_ENV=test` + `mock-idp`）を使用してください。実顧客データの投入は、実 IdP での通し確認、クラウド環境での運用検証、オフサイトバックアップ等を終えるまで行わないでください（[docs/operations.md](docs/operations.md)）。
 
 ## できること
 
@@ -43,7 +43,7 @@ http://127.0.0.1:8790 を開き、使う人を選びます（`dev` モード）�
 `ROCK_AUTH_MODE=sso` と `ROCK_PUBLIC_URL`、プロバイダー別の環境変数を設定します。例（mock-idp の Okta テナントを使う場合は [docs/identity.md](docs/identity.md) の設定例を参照）：
 
 ```bash
-ROCK_AUTH_MODE=sso ROCK_PUBLIC_URL=http://127.0.0.1:8790 \
+ROCK_ENV=test ROCK_AUTH_MODE=sso ROCK_PUBLIC_URL=http://127.0.0.1:8790 \
 ROCK_OIDC_ISSUER=http://127.0.0.1:7070/t/okta ROCK_OIDC_CLIENT_ID=... \
 node apps/server/src/main.ts
 ```

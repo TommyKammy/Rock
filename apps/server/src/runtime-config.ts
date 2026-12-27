@@ -115,6 +115,11 @@ export function isTestEnv(env: RuntimeEnv = process.env): boolean {
   return resolveRuntimeEnv(env).mode === 'test';
 }
 
+/** Test/mock/loopback/HTTP IdP endpoints require explicit ROCK_ENV=test and must not be paired with production or invalid env. */
+export function testIdpAllowed(env: RuntimeEnv = process.env): boolean {
+  return (env.ROCK_ENV ?? '').trim().toLowerCase() === 'test' && resolveRuntimeEnv(env).mode === 'test';
+}
+
 /** True when a URL points to a test/mock/loopback/non-HTTPS IdP endpoint (allowed only in ROCK_ENV=test). */
 export function isTestIdpUrl(rawUrl: string): boolean {
   let u: URL;
@@ -228,8 +233,8 @@ export function validateRuntimeConfig(env: RuntimeEnv = process.env, now: Date =
     }
   }
 
-  // Test/mock/loopback/HTTP IdP endpoints are restricted exclusively to integration test environments (ROCK_ENV=test).
-  if (runtimeMode !== 'test') {
+  // Test/mock/loopback/HTTP IdP endpoints are restricted exclusively to integration test environments (explicit ROCK_ENV=test).
+  if (!testIdpAllowed(env)) {
     const oidcIssuer = env.ROCK_OIDC_ISSUER?.trim();
     if (oidcIssuer && isTestIdpUrl(oidcIssuer)) {
       errors.push('試験用・ローカル・非HTTPSの OIDC IdP（ROCK_OIDC_ISSUER）は ROCK_ENV=test の結合試験環境でのみ使用できます。');

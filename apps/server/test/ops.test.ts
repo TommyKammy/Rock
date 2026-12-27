@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
 import { openDb } from '@rock/db';
-import { TENANT, USER } from '@rock/db/seed';
+import { USER } from '@rock/db/seed';
 import { setup } from '@rock/db/setup';
 import { createApp } from '../src/app.ts';
 import {
@@ -153,6 +153,9 @@ test('test/mock/loopback/HTTP IdP endpoints are allowed only in ROCK_ENV=test', 
     assert.deepEqual(validateRuntimeConfig({ ROCK_ENV: 'test', ROCK_AUTH_MODE: 'sso', ROCK_OIDC_ISSUER: url, ROCK_OIDC_CLIENT_ID: 'c' }), [], `test OIDC ${url}`);
   }
   assert.equal(isTestIdpUrl('https://idp.corp.jp/oauth2/default'), false);
+  // NODE_ENV=test alone (or ROCK_ENV=test paired with NODE_ENV=production) must NOT allow test IdPs.
+  assert.ok(validateRuntimeConfig({ NODE_ENV: 'test', ROCK_AUTH_MODE: 'sso', ROCK_OIDC_ISSUER: 'http://127.0.0.1:7070/t/okta', ROCK_OIDC_CLIENT_ID: 'c' }).some((e) => e.includes('ROCK_ENV=test')));
+  assert.ok(validateRuntimeConfig({ ROCK_ENV: 'test', NODE_ENV: 'production', ROCK_AUTH_MODE: 'sso', ROCK_OIDC_ISSUER: 'http://127.0.0.1:7070/t/okta', ROCK_OIDC_CLIENT_ID: 'c' }).some((e) => e.includes('ROCK_ENV=test')));
   assert.ok(validateRuntimeConfig({ ...validProduction(), ROCK_SAML_ENTRY_POINT: 'http://127.0.0.1:7070/saml' }).some((e) => e.includes('ROCK_ENV=test')));
 });
 
@@ -243,19 +246,52 @@ test('Issue #8 runtime gate blocks expired declaration mid-run and ignores spoof
     process.env.ROCK_SYNTHETIC_ONLY_EXPIRES_AT = '2099-12-31T23:59:59Z';
 
     // Valid synthetic + loopback works, and spoofed tenant/admin/role headers are ignored (DB decides).
-    const okRes = await gatedApp.request('/api/me', {
-      headers: {
+    const otherTenant = '99999999-9999-4999-8999-999999999999';
+    const otherAccount = '99999999-9999-4999-8999-999999990001';
+    const otherRole = '99999999-9999-4999-8999-999999990002';
+    const otherUser = '99999999-9999-4999-8999-999999990003';
+    const otherDeal = '99999999-9999-4999-8999-999999990004';
+    await db.write(async (q) => {
+      await q(`insert into rock.tenant (id, name) values ($1, '他社テストテナント') on conflict (id) do nothing`, [otherTenant]);
+      await q(`insert into rock.sales_role (id, tenant_id, name, is_admin) values ($1, $2, '他社営業', false) on conflict (id) do nothing`, [otherRole, otherTenant]);
+      await q(`insert into rock.app_user (id, tenant_id, role_id, name, sort, active) values ($1, $2, $3, '他社担当', 1, true) on conflict (id) do nothing`, [otherUser, otherTenant, otherRole]);
+      await q(`insert into rock.account (id, tenant_id, name, owner_id) values ($1, $2, '他社取引先', $3) on conflict (id) do nothing`, [otherAccount, otherTenant, otherUser]);
+      await q(`insert into rock.deal (id, tenant_id, account_id, name, stage, amount, close_date, owner_id) values ($1, $2, $3, '他社秘密商談', 'proposal', 5000000, '2027-06-01', $4) on conflict (id) do nothing`, [otherDeal, otherTenant, otherAccount, otherUser]);
+    });
+    try {
+      const spoofHeaders = {
         'x-rock-user': USER.aoki,
-        'x-rock-tenant': '99999999-9999-4999-8999-999999999999',
+        'x-rock-tenant': otherTenant,
         'x-rock-admin': 'true',
         'x-rock-role': 'admin',
-      },
-    });
-    assert.equal(okRes.status, 200);
-    const me = await okRes.json() as any;
-    assert.equal(me.user.id, USER.aoki);
-    assert.equal(me.isAdmin, false, 'server must ignore spoofed admin header');
-    assert.equal(TENANT.length, 36);
+      };
+      const okRes = await gatedApp.request('/api/me', { headers: spoofHeaders });
+      assert.equal(okRes.status, 200);
+      const me = await okRes.json() as any;
+      assert.equal(me.user.id, USER.aoki);
+      assert.equal(me.user.role, '東日本担当');
+      assert.equal(me.isAdmin, false, 'server must ignore spoofed admin header');
+      assert.equal(me.isManager, false, 'server must resolve manager flag from DB');
+
+      // Spoofed admin/role header must not grant admin endpoints.
+      const adminRes = await gatedApp.request('/api/admin/org/users', { headers: spoofHeaders });
+      assert.equal(adminRes.status, 403);
+
+      // Spoofed tenant header must not expose another tenant's deals.
+      const dealsRes = await gatedApp.request('/api/deals', { headers: spoofHeaders });
+      assert.equal(dealsRes.status, 200);
+      const deals = await dealsRes.json() as any[];
+      assert.ok(deals.length > 0 && deals.every((d) => d.owner_id === USER.aoki));
+      assert.equal(deals.some((d) => d.id === otherDeal || d.name === '他社秘密商談'), false);
+    } finally {
+      await db.write(async (q) => {
+        await q('delete from rock.deal where tenant_id = $1', [otherTenant]);
+        await q('delete from rock.account where tenant_id = $1', [otherTenant]);
+        await q('delete from rock.app_user where tenant_id = $1', [otherTenant]);
+        await q('delete from rock.sales_role where tenant_id = $1', [otherTenant]);
+        await q('delete from rock.tenant where id = $1', [otherTenant]);
+      });
+    }
 
     // Expiring the declaration immediately disables dev login at runtime (403 DEV_AUTH_DISABLED).
     process.env.ROCK_SYNTHETIC_ONLY_EXPIRES_AT = '2020-01-01T00:00:00Z';

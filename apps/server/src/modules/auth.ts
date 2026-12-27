@@ -13,7 +13,7 @@ import {
   type SessionRecord,
 } from '../request-auth.ts';
 import { jsonError, logServerError, newErrorId } from '../error-response.ts';
-import { isTestEnv, isTestIdpUrl } from '../runtime-config.ts';
+import { isTestIdpUrl, testIdpAllowed } from '../runtime-config.ts';
 
 function authError(c: Context<AppEnv>, status: number, error: string, code: string, cause?: unknown, context?: string): Response {
   const errorId = newErrorId();
@@ -80,7 +80,7 @@ function oidcConfig(): OidcConfig {
   if (issuerUrl.protocol !== 'https:' && !(issuerUrl.protocol === 'http:' && isLoopbackHost(issuerUrl.hostname))) {
     throw new Error('ROCK_OIDC_ISSUER must be HTTPS (loopback HTTP is allowed for tests)');
   }
-  if (isTestIdpUrl(issuerRaw) && !isTestEnv()) {
+  if (isTestIdpUrl(issuerRaw) && !testIdpAllowed()) {
     throw new Error('Test/local/non-HTTPS OIDC IdP is allowed only when ROCK_ENV=test');
   }
   const issuer = issuerRaw.replace(/\/+$/, '');
@@ -176,7 +176,7 @@ function samlConfig(): SamlConfig {
   const entryPoint = env('ROCK_SAML_ENTRY_POINT');
   const idpIssuer = env('ROCK_SAML_IDP_ISSUER');
   if (!entryPoint || !idpIssuer) throw new Error('ROCK_SAML_ENTRY_POINT and ROCK_SAML_IDP_ISSUER are required');
-  if (!isTestEnv() && (isTestIdpUrl(entryPoint) || (/^https?:\/\//i.test(idpIssuer) && isTestIdpUrl(idpIssuer)))) {
+  if (!testIdpAllowed() && (isTestIdpUrl(entryPoint) || (/^https?:\/\//i.test(idpIssuer) && isTestIdpUrl(idpIssuer)))) {
     throw new Error('Test/local/non-HTTPS SAML IdP is allowed only when ROCK_ENV=test');
   }
   let idpCert = process.env.ROCK_SAML_IDP_CERT ?? '';

@@ -68,6 +68,11 @@ test('AI governance enforces approved route, purpose policy, quota 429, Presidio
     routeKey: 'zdr-main', provider: 'openai', endpointOrigin: 'https://api.openai.com', zdrAttested: true, expiresAt: '2099-01-01T00:00:00Z', enabled: true,
   })).status, 201);
 
+  // Invalid integer cap rejected cleanly (422).
+  assert.equal((await api(USER.director, 'POST', '/ai/governance/policies', {
+    purpose: 'qa_assistant', allowedFields: ['name'], maxTokensPerReq: -5, enabled: true,
+  })).status, 422);
+
   // Admin configures purpose policy with tight daily cap.
   assert.equal((await api(USER.director, 'POST', '/ai/governance/policies', {
     purpose: 'qa_assistant',

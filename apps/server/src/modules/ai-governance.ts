@@ -264,9 +264,16 @@ export function mountAiGovernance(app: Hono<AppEnv>, db: Db): void {
     if (!Array.isArray(b.allowedFields)) throw new HttpError(422, 'allowedFields は配列で指定してください。', 'VALIDATION_ERROR');
     const allowedFields = b.allowedFields.map((f) => text(f, '許可項目', 64, true)).filter((f) => !FORBIDDEN_FIELDS.has(f));
     const allowFreeText = b.allowFreeText === undefined ? false : bool(b.allowFreeText, '自由記述許可');
-    const maxTokensPerReq = b.maxTokensPerReq === undefined ? 2000 : Number(b.maxTokensPerReq);
-    const dailyUserTokenCap = b.dailyUserTokenCap === undefined ? 20000 : Number(b.dailyUserTokenCap);
-    const dailyTenantTokenCap = b.dailyTenantTokenCap === undefined ? 200000 : Number(b.dailyTenantTokenCap);
+    const parseCap = (raw: unknown, fallback: number, min: number, max: number, label: string): number => {
+      if (raw === undefined) return fallback;
+      if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < min || raw > max) {
+        throw new HttpError(422, `${label} は ${min}〜${max} の整数で指定してください。`, 'VALIDATION_ERROR');
+      }
+      return raw;
+    };
+    const maxTokensPerReq = parseCap(b.maxTokensPerReq, 2000, 1, 32000, 'maxTokensPerReq');
+    const dailyUserTokenCap = parseCap(b.dailyUserTokenCap, 20000, 0, 10_000_000, 'dailyUserTokenCap');
+    const dailyTenantTokenCap = parseCap(b.dailyTenantTokenCap, 200000, 0, 100_000_000, 'dailyTenantTokenCap');
     const enabled = b.enabled === undefined ? false : bool(b.enabled, '有効');
 
     const saved = await db.write(async (q) => {
@@ -361,7 +368,16 @@ export function mountAiGovernance(app: Hono<AppEnv>, db: Db): void {
       const own = await q('select 1 from rock.ai_conversation where id = $1 and tenant_id = $2 and user_id = $3', [id, ctx.tenantId, ctx.userId]);
       if (!own.rowCount) throw new HttpError(404, CONV_NOT_FOUND);
       return (await q(
-        'select id, conversation_id, role, content_redacted, token_count, created_at from rock.ai_message where tenant_id = $1 and conversation_id = $2 order by created_at asc, id asc limit 200',
+        `select id, conversation_id, role, content_redacted, token_count, created_at
+           from (
+             select id, conversation_id, role, content_redacted, token_count, created_at,
+                    case role when 'user' then 0 when 'system' then 1 else 2 end as role_ord
+               from rock.ai_message
+              where tenant_id = $1 and conversation_id = $2
+              order by created_at desc, role_ord desc, id desc
+              limit 200
+           ) latest
+          order by created_at asc, role_ord asc, id asc`,
         [ctx.tenantId, id],
       )).rows.map((r) => messageDto(r));
     });

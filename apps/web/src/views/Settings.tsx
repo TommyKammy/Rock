@@ -172,6 +172,15 @@ function DataPanel({ canExport, canImport, changed, say }: { canExport: boolean;
       say(label + 'のCSV（日本語見出し・BOM付き・カスタム項目含む）を出力しました。');
     } catch (e) { setError((e as Error).message); say((e as Error).message, true); } finally { setBusy(''); }
   };
+  const downloadXlsx = async (resource: string, label: string) => {
+    setBusy('xlsx:' + resource); setError('');
+    try {
+      const r = await fetch('/api/export/xlsx?entity=' + encodeURIComponent(resource), { headers: { 'x-rock-user': currentUser() ?? '' }, credentials: 'include' });
+      if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error((j as { error?: string }).error ?? 'Excelを出力できませんでした。'); }
+      const blob = await r.blob(); const url = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = url; a.download = resource + '.xlsx'; document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+      say(label + 'のExcel（.xlsx・日本語見出し・カスタム項目含む）を出力しました。');
+    } catch (e) { setError((e as Error).message); say((e as Error).message, true); } finally { setBusy(''); }
+  };
   const pick = async (file: File | undefined) => {
     setPreview(null); setResult(null); setError('');
     if (!file) { setCsv(''); setFileName(''); return; }
@@ -198,10 +207,17 @@ function DataPanel({ canExport, canImport, changed, say }: { canExport: boolean;
               <h3 className="text-sm font-medium">エクスポート</h3>
               <p className="mt-1 text-xs leading-5 text-fu-muted">Excel向け・日本語見出し・BOM付き。カスタム項目も含まれます。</p>
             </div>
-            <div className="flex flex-wrap content-start gap-2">
-              {([['deals', '商談'], ['accounts', '取引先'], ['contacts', '担当者'], ['leads', 'リード']] as const).map(([res, label]) => (
-                <Button key={res} size="sm" disabled={Boolean(busy)} onClick={() => void download(res, label)}><Download className="size-3.5" />{label}</Button>
-              ))}
+            <div className="space-y-2">
+              <div className="flex flex-wrap content-start gap-2">
+                {([['deals', '商談'], ['accounts', '取引先'], ['contacts', '担当者'], ['leads', 'リード']] as const).map(([res, label]) => (
+                  <Button key={res} size="sm" disabled={Boolean(busy)} onClick={() => void download(res, label)}><Download className="size-3.5" />{label} CSV</Button>
+                ))}
+              </div>
+              <div className="flex flex-wrap content-start gap-2">
+                {([['deals', '商談'], ['accounts', '取引先'], ['contacts', '担当者'], ['leads', 'リード'], ['quotes', '見積']] as const).map(([res, label]) => (
+                  <Button key={res} size="sm" disabled={Boolean(busy)} onClick={() => void downloadXlsx(res, label)}><FileSpreadsheet className="size-3.5" />{label} Excel (.xlsx)</Button>
+                ))}
+              </div>
             </div>
           </section>
         )}

@@ -30,6 +30,7 @@
     "@sinclair/typebox": "0.34.52",
     "@slack/web-api": "^8.10.0",
     "decimal.js": "^10.6.0",
+    "exceljs": "^4.4.0",
     "hono": "^5.0.4",
     "nodemailer": "^7.0.13",
     "openid-client": "6.9.1",

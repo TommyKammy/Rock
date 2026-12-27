@@ -1,5 +1,14 @@
 import type { Db, Q } from '@rock/db';
+import { HttpError } from './access.ts';
 import { logServerError, newErrorId } from './error-response.ts';
+import { isUuid } from './validation.ts';
+
+export const AUDIT_WRITE_FAILED_CODE = 'AUDIT_WRITE_FAILED';
+export const AUDIT_WRITE_FAILED_MESSAGES = {
+  generic: '監査ログを記録できないため、処理を中止しました。',
+  mcp: '監査ログを記録できないため、データの返却を中止しました。',
+  aiAssistant: '監査ログを記録できないため、外部AIへの送信を中止しました。',
+} as const;
 
 export type AuditOutcome = 'success' | 'denied' | 'failure';
 export type Actor = { tenantId: string; userId?: string | null };
@@ -7,6 +16,155 @@ export type AuditEntry = {
   action: string; objectType?: string; objectId?: string | null; outcome?: AuditOutcome;
   detail?: Record<string, unknown>; actorLabel?: string;
 };
+
+export type DisclosureActor = { userId: string; tokenId?: string };
+export type DisclosureToolTarget = {
+  tool: string;
+  kind: string;
+  objectType: string;
+  ids: string[];
+  count: number;
+  filterKinds: string[];
+  status: 'ok' | 'error';
+  truncated: boolean;
+  total?: number;
+  attentionCount?: number;
+  movesCount?: number;
+  stageCount?: number;
+  eventCount?: number;
+};
+export type DisclosureTarget = {
+  kind: string;
+  objectType: string;
+  ids: string[];
+  count: number;
+  total?: number;
+  filterKinds?: string[];
+  attentionCount?: number;
+  movesCount?: number;
+  stageCount?: number;
+  messageCount?: number;
+  userMessageCount?: number;
+  assistantMessageCount?: number;
+  toolCount?: number;
+  roundIds?: string[];
+  tools?: DisclosureToolTarget[];
+};
+export type McpDisclosureDestination = {
+  kind: 'mcp_client';
+  channel: 'mcp_http';
+  client: string;
+  tokenId: string;
+  tokenName: string;
+  clientHint?: string;
+  userAgent?: string;
+  origin?: string;
+};
+export type AiDisclosureDestination = {
+  kind: 'ai_service';
+  route: 'litellm' | 'provider';
+  provider: string;
+  providerId: string | null;
+  providerLabel: string | null;
+  endpoint: string;
+  host: string;
+  model: string;
+  effort: string | null;
+  apiStyle: 'chat' | 'responses';
+};
+export type DisclosureDestination = McpDisclosureDestination | AiDisclosureDestination;
+export type PreDisclosureAuditInput = {
+  action: string;
+  objectType: string;
+  objectId: string;
+  actor: DisclosureActor;
+  target: DisclosureTarget;
+  purpose: string;
+  destination: DisclosureDestination;
+  extra?: Record<string, unknown>;
+  failureMessage?: string;
+  logContext?: string;
+};
+
+const hasText = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0;
+
+/** Keeps only valid lowercase UUIDs, deduplicated in insertion order and capped at `max`. */
+export function collectUniqueUuids(values: Iterable<unknown>, max = 100): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const value of values) {
+    if (!isUuid(value)) continue;
+    const normalized = value.toLowerCase();
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized);
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+function validatePreDisclosureAudit(input: PreDisclosureAuditInput): void {
+  if (!hasText(input.actor?.userId)) throw new Error('pre_disclosure_audit_missing_actor');
+  if (input.destination?.kind === 'mcp_client' && !hasText(input.actor.tokenId)) {
+    throw new Error('pre_disclosure_audit_missing_token_id');
+  }
+  if (!hasText(input.target?.kind)) throw new Error('pre_disclosure_audit_missing_target_kind');
+  if (!Number.isInteger(input.target.count) || input.target.count < 0) throw new Error('pre_disclosure_audit_invalid_target_count');
+  if (!Array.isArray(input.target.ids) || input.target.ids.some((id) => !isUuid(id))) {
+    throw new Error('pre_disclosure_audit_invalid_target_ids');
+  }
+  if (!hasText(input.purpose)) throw new Error('pre_disclosure_audit_missing_purpose');
+  if (input.destination?.kind === 'mcp_client') {
+    if (!hasText(input.destination.client) || !hasText(input.destination.tokenId) || !hasText(input.destination.tokenName) || !hasText(input.destination.channel)) {
+      throw new Error('pre_disclosure_audit_missing_mcp_destination');
+    }
+    return;
+  }
+  if (input.destination?.kind === 'ai_service') {
+    if (!hasText(input.destination.route) || !hasText(input.destination.provider) || !hasText(input.destination.endpoint) || !hasText(input.destination.host) || !hasText(input.destination.model) || !hasText(input.destination.apiStyle)) {
+      throw new Error('pre_disclosure_audit_missing_ai_destination');
+    }
+    return;
+  }
+  throw new Error('pre_disclosure_audit_invalid_destination');
+}
+
+/**
+ * Commits a mandatory pre-disclosure audit record in its own short write transaction before data leaves Rock.
+ * Fails closed: if any required field is missing or the audit write fails, throws HTTP 503 AUDIT_WRITE_FAILED.
+ */
+export async function recordPreDisclosureAudit(db: Db, actorCtx: Actor, input: PreDisclosureAuditInput): Promise<void> {
+  const failureMessage = input.failureMessage ?? AUDIT_WRITE_FAILED_MESSAGES.generic;
+  const logContext = input.logContext ?? 'audit.pre_disclosure_write';
+  try {
+    validatePreDisclosureAudit(input);
+    const actor: DisclosureActor = input.actor.tokenId
+      ? { userId: input.actor.userId, tokenId: input.actor.tokenId }
+      : { userId: input.actor.userId };
+    const detail: Record<string, unknown> = {
+      ...(input.extra ?? {}),
+      actor,
+      target: input.target,
+      purpose: input.purpose,
+      destination: input.destination,
+    };
+    await db.write((q) => recordAudit(q, actorCtx, {
+      action: input.action,
+      objectType: input.objectType,
+      objectId: input.objectId,
+      outcome: 'success',
+      detail,
+    }));
+  } catch (e) {
+    const errorId = newErrorId();
+    logServerError(errorId, logContext, e, {
+      action: input.action,
+      objectType: input.objectType,
+      ...(input.actor?.tokenId ? { tokenId: input.actor.tokenId } : {}),
+    });
+    throw new HttpError(503, failureMessage, AUDIT_WRITE_FAILED_CODE, errorId);
+  }
+}
 
 /** Append one audit event. Call inside the same db.write transaction as the business change. */
 export async function recordAudit(q: Q, actor: Actor, e: AuditEntry): Promise<void> {

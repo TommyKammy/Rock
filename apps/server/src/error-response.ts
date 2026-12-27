@@ -45,6 +45,7 @@ const PUBLIC_5XX_MESSAGE_BY_CODE: Record<string, string> = {
   AI_CONFIG_UNAVAILABLE: 'AI設定を読み込めませんでした。時間をおいて再度お試しください。',
   AI_GATEWAY_ERROR: 'AIプロバイダー／ゲートウェイでエラーが起きました。時間をおいて再度お試しください。',
   AI_GATEWAY_TIMEOUT: 'AIプロバイダー／ゲートウェイへの接続がタイムアウトしました。',
+  AUDIT_WRITE_FAILED: '監査ログを記録できないため、処理を中止しました。',
 };
 
 export function defaultErrorCode(status: number): string {

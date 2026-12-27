@@ -7,6 +7,7 @@
     "proposals:purge": "node src/proposal-purge-cli.ts",
     "proposals:investigate": "node src/proposal-investigate-cli.ts",
     "proposals:reconcile": "node src/proposal-reconcile-cli.ts",
+    "monitor": "node src/monitor-cli.ts",
     "typecheck": "tsc --noEmit",
     "test": "ROCK_ENV=test node --test --test-concurrency=1 --test-reporter=spec 'test/*.test.ts'"
   },

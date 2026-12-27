@@ -31,9 +31,11 @@ import { mountRetrieval } from './modules/retrieval.ts';
 import { mountProposals } from './modules/proposals.ts';
 import { mountAuth } from './modules/auth.ts';
 import { mountScim } from './modules/scim.ts';
+import { mountOpsMonitor } from './modules/ops-monitor.ts';
 import { authMiddleware } from './request-auth.ts';
 import { ERROR_ID_HEADER, defaultErrorCode, jsonError, logServerError, newErrorId } from './error-response.ts';
 import { extractRequestTargetIds, recordDenied } from './audit.ts';
+import { recordHttp5xx } from './ops-metrics.ts';
 
 export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean } = {}) {
   // Every HTTP handler runs on the least-privilege app role; RLS receives the tenant from AsyncLocalStorage.
@@ -57,6 +59,13 @@ export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean }
       return jsonError(c, 413, '送信データが大きすぎます。', 'PAYLOAD_TOO_LARGE', { errorId, alreadyLogged: true });
     },
   }));
+  // Record HTTP 5xx responses for the /api/ops/monitor sliding-window metrics (Issue #10).
+  app.use(async (c, next) => {
+    await next();
+    if (c.res.status >= 500 && c.req.path !== '/api/ops/monitor') {
+      recordHttp5xx(c.res.status);
+    }
+  });
   app.onError(async (e, c) => {
     if (e instanceof HttpError) {
       const code = e.code || defaultErrorCode(e.status);
@@ -106,6 +115,7 @@ export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean }
       return c.json({ ok: false, db: 'error', error: 'データベースに接続できません。', code: 'DB_UNAVAILABLE', errorId }, 503);
     }
   });
+  mountOpsMonitor(app, db);
 
   // dev: the existing x-rock-user picker. sso: opaque session cookie only (x-rock-user ignored).
   app.use(authMiddleware(db, opts));

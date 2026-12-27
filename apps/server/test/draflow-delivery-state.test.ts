@@ -1,0 +1,267 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, test } from 'node:test';
+import { openDb } from '@rock/db';
+import { TENANT, USER } from '@rock/db/seed';
+import { setup } from '@rock/db/setup';
+import { createApp } from '../src/app.ts';
+import {
+  draflowRunSnapshot, executeDraflowDelivery, setDraflowDeliveryHookForTest, stopDraflowHost,
+} from '../src/draflow.ts';
+
+const ledgerDir = mkdtempSync(join(tmpdir(), 'rock-draflow-delivery-test-'));
+process.env.ROCK_APPROVAL_ENGINE = 'draflow';
+process.env.ROCK_DISCOUNT_APPROVAL_THRESHOLD_BP = '1000';
+process.env.ROCK_DRAFLOW_LEDGER = join(ledgerDir, 'ledger.sqlite');
+delete process.env.ROCK_DRAFLOW_DISABLED;
+
+const DB = 'rock_mvp_test_draflow_delivery';
+process.env.ROCK_DB = DB;
+
+let db: ReturnType<typeof openDb>;
+let app: ReturnType<typeof createApp>;
+
+before(async () => {
+  await setup(DB, true);
+  db = openDb(DB);
+  app = createApp(db);
+});
+
+after(async () => {
+  setDraflowDeliveryHookForTest(undefined);
+  await stopDraflowHost();
+  await db.close();
+  rmSync(ledgerDir, { recursive: true, force: true });
+  delete process.env.ROCK_DRAFLOW_DISABLED;
+});
+
+async function call(user: string | null, method: string, path: string, body?: unknown): Promise<{ status: number; body: any }> {
+  const r = await app.request(`/api${path}`, {
+    method,
+    headers: { 'content-type': 'application/json', ...(user ? { 'x-rock-user': user } : {}) },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  return { status: r.status, body: await r.json() };
+}
+
+async function ok(user: string, method: string, path: string, body?: unknown, status = 200): Promise<any> {
+  const r = await call(user, method, path, body);
+  assert.equal(r.status, status, `${method} ${path} -> ${r.status} ${JSON.stringify(r.body)}`);
+  return r.body;
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+async function waitFor<T>(fn: () => Promise<T | null | undefined | false>, label: string, timeoutMs = 8000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const val = await fn();
+    if (val) return val as T;
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
+    await sleep(20);
+  }
+}
+
+async function createWaitingApproval(dealIndex: number, title: string) {
+  const deals = (await ok(USER.aoki, 'GET', '/deals')).filter((d: any) => ['contact', 'discovery', 'proposal', 'negotiation'].includes(d.stage));
+  const deal = deals[dealIndex];
+  const catalog = await ok(USER.aoki, 'GET', '/products');
+  const ins = catalog.find((p: any) => p.code === 'SRV-INS');
+  assert.ok(deal && ins);
+  const quote = await ok(USER.aoki, 'POST', '/quotes', {
+    dealId: deal.id, title, lines: [{ productId: ins.id, quantity: 1, discountPercent: 20 }],
+  }, 201);
+  const submitted = await ok(USER.aoki, 'POST', `/quotes/${quote.id}/submit`, { version: 1 });
+  const approvalId = submitted.latest_approval.id as string;
+  const ready = await waitFor(async () => {
+    const q = await ok(USER.aoki, 'GET', `/quotes/${quote.id}`);
+    const a = q.latest_approval;
+    if (!a || a.status !== 'pending' || !a.run_id) return null;
+    const snap = await draflowRunSnapshot(db, TENANT, a.run_id);
+    return snap?.binding?.createState === 'confirmed' ? { quote: q, approval: a, snap } : null;
+  }, `waiting approval ${title}`);
+  return ready;
+}
+
+async function deliveryRow(approvalId: string, kind: 'decision' | 'cancel') {
+  return (await db.read((q) => q(
+    'select id, status, attempt_seq, attempts, delivered_at, last_error_code, last_error_id, run_id, decision from rock.quote_approval_delivery where approval_id = $1 and kind = $2',
+    [approvalId, kind],
+  ))).rows[0];
+}
+
+test('outage persists pending delivery across host stop, lists it, and safe retry delivers idempotently with auth/visibility isolation', async () => {
+  const { quote, approval } = await createWaitingApproval(0, '停止→永続pending→再試行');
+  await stopDraflowHost();
+  process.env.ROCK_DRAFLOW_DISABLED = '1';
+  try {
+    const decided = await ok(USER.east, 'POST', `/approvals/${approval.id}/decide`, { decision: 'approved', note: '停止中承認' });
+    assert.equal(decided.draflow_delivery.delivered, false);
+    assert.equal(decided.draflow_delivery.status, 'pending');
+    const row = await deliveryRow(approval.id, 'decision');
+    assert.ok(row);
+    assert.equal(row.status, 'pending');
+    assert.equal(Number(row.attempts), 1);
+    assert.equal(row.delivered_at, null);
+    assert.equal(row.last_error_code, 'DRAFLOW_DELIVERY_FAILED');
+
+    // Auth & visibility isolation: rep is 403; west manager cannot see or retry east's delivery.
+    assert.equal((await call(USER.aoki, 'GET', '/approvals/deliveries')).status, 403);
+    assert.equal((await call(USER.aoki, 'POST', `/approvals/deliveries/${row.id}/retry`)).status, 403);
+    const westList = await ok(USER.west, 'GET', '/approvals/deliveries?status=all');
+    assert.equal(westList.some((d: any) => d.id === row.id), false);
+    assert.equal((await call(USER.west, 'POST', `/approvals/deliveries/${row.id}/retry`)).status, 404);
+
+    // East manager sees it in open list.
+    const eastList = await ok(USER.east, 'GET', '/approvals/deliveries');
+    assert.ok(eastList.some((d: any) => d.id === row.id && d.status === 'pending' && d.quote_id === quote.id));
+  } finally {
+    delete process.env.ROCK_DRAFLOW_DISABLED;
+  }
+
+  const row = await deliveryRow(approval.id, 'decision');
+  const retried = await ok(USER.east, 'POST', `/approvals/deliveries/${row.id}/retry`);
+  assert.equal(retried.status, 'delivered');
+  assert.equal(retried.draflow_delivery.delivered, true);
+  assert.ok(retried.delivered_at);
+  assert.equal(Number(retried.attempts), 2);
+
+  // Re-retrying an already delivered row is idempotent and does not bump attempts.
+  const retriedAgain = await ok(USER.east, 'POST', `/approvals/deliveries/${row.id}/retry`);
+  assert.equal(retriedAgain.status, 'delivered');
+  assert.equal(Number(retriedAgain.attempts), 2);
+
+  const snap = await waitFor(async () => {
+    const s = await draflowRunSnapshot(db, TENANT, approval.run_id);
+    return s?.receipt?.state === 'finished' ? s : null;
+  }, 'finished after retry');
+  assert.equal(snap.branch, 'approved');
+});
+
+test('ambiguous timeout stays unknown (never demoted to pending), and post-apply disconnect reconciles directly to delivered', async () => {
+  // 1. Timeout before apply -> unknown (and non-ambiguous failure afterward must NOT demote unknown -> pending).
+  const first = await createWaitingApproval(1, '曖昧タイムアウト→unknown維持');
+  try {
+    setDraflowDeliveryHookForTest(async () => {
+      const err = new Error('connection timeout');
+      err.name = 'TimeoutError';
+      throw err;
+    });
+    const decided = await ok(USER.east, 'POST', `/approvals/${first.approval.id}/decide`, { decision: 'approved' });
+    assert.equal(decided.draflow_delivery.status, 'unknown');
+    assert.equal(decided.draflow_delivery.code, 'DRAFLOW_DELIVERY_UNKNOWN');
+    const afterUnknown = await deliveryRow(first.approval.id, 'decision');
+    assert.equal(afterUnknown.status, 'unknown');
+
+    // A later definite failure must NEVER demote 'unknown' back to 'pending'.
+    setDraflowDeliveryHookForTest(async () => ({ status: 'pending', error: new Error('temp unavailable') }));
+    const retryFail = await ok(USER.east, 'POST', `/approvals/deliveries/${afterUnknown.id}/retry`);
+    assert.equal(retryFail.status, 'unknown', 'unknown must never be demoted to pending');
+  } finally {
+    setDraflowDeliveryHookForTest(undefined);
+  }
+
+  // Normal retry reconciles (not_delivered) and delivers.
+  const afterRow = await deliveryRow(first.approval.id, 'decision');
+  const recovered = await ok(USER.east, 'POST', `/approvals/deliveries/${afterRow.id}/retry`);
+  assert.equal(recovered.status, 'delivered');
+
+  // 2. Post-apply disconnect -> Draflow applied the decision, caller threw ECONNRESET -> reconciles directly to 'delivered'.
+  const second = await createWaitingApproval(2, '適用後切断→delivered照合');
+  try {
+    setDraflowDeliveryHookForTest(async (_d, _seq, defaults) => {
+      await defaults.send();
+      throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+    });
+    const decided2 = await ok(USER.east, 'POST', `/approvals/${second.approval.id}/decide`, { decision: 'approved' });
+    assert.equal(decided2.draflow_delivery.delivered, true);
+    assert.equal(decided2.draflow_delivery.status, 'delivered');
+    assert.equal((await deliveryRow(second.approval.id, 'decision')).status, 'delivered');
+  } finally {
+    setDraflowDeliveryHookForTest(undefined);
+  }
+});
+
+test('stale attempt_seq=1 failing late after attempt_seq=2 delivered or marked unknown never overwrites state', async () => {
+  const target = await createWaitingApproval(0, '遅延attempt上書き防止');
+  let releaseFirst!: () => void;
+  let firstStarted!: () => void;
+  const firstStartedP = new Promise<void>((r) => { firstStarted = r; });
+  const releaseFirstP = new Promise<void>((r) => { releaseFirst = r; });
+
+  try {
+    setDraflowDeliveryHookForTest(async (_d, seq, defaults) => {
+      if (seq === 1) {
+        firstStarted();
+        await releaseFirstP;
+        return { status: 'pending', error: new Error('stale failure from seq 1') };
+      }
+      const res = await defaults.send();
+      return { status: 'delivered', outcome: res.outcome };
+    });
+    const firstDecideP = ok(USER.east, 'POST', `/approvals/${target.approval.id}/decide`, { decision: 'approved' });
+    await firstStartedP;
+    const dRow = await deliveryRow(target.approval.id, 'decision');
+    // Second attempt delivers cleanly while first is still paused.
+    const secondRes = await executeDraflowDelivery(db, TENANT, dRow.id);
+    assert.equal(secondRes.status, 'delivered');
+    // Now release the stale first attempt: it MUST NOT overwrite 'delivered' back to 'pending'.
+    releaseFirst();
+    await firstDecideP;
+    assert.equal((await deliveryRow(target.approval.id, 'decision')).status, 'delivered');
+  } finally {
+    setDraflowDeliveryHookForTest(undefined);
+  }
+
+  // Same race when seq 2 finishes as 'unknown' and stale seq 1 tries to write 'pending'.
+  const target2 = await createWaitingApproval(1, '遅延attempt→unknown上書き防止');
+  let release1!: () => void;
+  let started1!: () => void;
+  const started1P = new Promise<void>((r) => { started1 = r; });
+  const release1P = new Promise<void>((r) => { release1 = r; });
+  try {
+    setDraflowDeliveryHookForTest(async (_d, seq) => {
+      if (seq === 1) {
+        started1();
+        await release1P;
+        return { status: 'pending', error: new Error('stale failure') };
+      }
+      return { status: 'unknown', error: new Error('ambiguous timeout') };
+    });
+    const p1 = ok(USER.east, 'POST', `/approvals/${target2.approval.id}/decide`, { decision: 'approved' });
+    await started1P;
+    const dRow2 = await deliveryRow(target2.approval.id, 'decision');
+    const r2 = await executeDraflowDelivery(db, TENANT, dRow2.id);
+    assert.equal(r2.status, 'unknown');
+    release1();
+    await p1;
+    assert.equal((await deliveryRow(target2.approval.id, 'decision')).status, 'unknown');
+  } finally {
+    setDraflowDeliveryHookForTest(undefined);
+  }
+});
+
+test('withdraw persists cancel delivery state across outage and retry cancels the Draflow run', async () => {
+  const { quote, approval } = await createWaitingApproval(2, '取下げcancel永続化');
+  await stopDraflowHost();
+  process.env.ROCK_DRAFLOW_DISABLED = '1';
+  try {
+    await ok(USER.aoki, 'POST', `/quotes/${quote.id}/withdraw`, { version: 2 });
+    const row = await deliveryRow(approval.id, 'cancel');
+    assert.ok(row);
+    assert.equal(row.status, 'pending');
+    assert.equal(row.decision, null);
+  } finally {
+    delete process.env.ROCK_DRAFLOW_DISABLED;
+  }
+
+  const row = await deliveryRow(approval.id, 'cancel');
+  const retried = await ok(USER.east, 'POST', `/approvals/deliveries/${row.id}/retry`);
+  assert.equal(retried.status, 'delivered');
+  const snap = await waitFor(async () => {
+    const s = await draflowRunSnapshot(db, TENANT, approval.run_id);
+    return s?.receipt?.state === 'finished' ? s : null;
+  }, 'canceled after retry');
+  assert.equal(snap.receipt.outcome, 'canceled');
+});

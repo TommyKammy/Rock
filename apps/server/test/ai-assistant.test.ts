@@ -218,7 +218,7 @@ test('AI assistant: upstream HTTP errors, timeouts and malformed responses are m
     const rejected = await chat(USER.aoki, '400 を返して');
     assert.equal(rejected.status, 502); assert.ok(!rejected.text.includes('secret upstream validation details'));
     const serverError = await chat(USER.aoki, '500 を返して');
-    assert.equal(serverError.status, 502); assert.match(serverError.body.error, /HTTP 500/); assert.ok(!serverError.text.includes('secret upstream stack trace'));
+    assert.equal(serverError.status, 502); assert.equal(serverError.body.code, 'AI_GATEWAY_ERROR'); assert.ok(!serverError.text.includes('secret upstream stack trace'));
     const badJson = await chat(USER.aoki, 'badjson を返して');
     assert.equal(badJson.status, 502); assert.ok(!badJson.text.includes('secret upstream html'));
 

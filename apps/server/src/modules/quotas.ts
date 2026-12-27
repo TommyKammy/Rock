@@ -21,7 +21,7 @@ function parseMonth(raw: unknown): string {
   return raw;
 }
 function safeInt(v: unknown, label: string): number {
-  const n = Number(v); if (!Number.isSafeInteger(n)) throw new HttpError(500, '集計値（' + label + '）が安全な整数の範囲を超えました。'); return n;
+  const n = Number(v); if (!Number.isSafeInteger(n)) throw new HttpError(500, '集計値が安全な整数の範囲を超えました。', 'INTERNAL_ERROR'); return n;
 }
 
 export function mountQuotas(app: Hono<AppEnv>, db: Db): void {

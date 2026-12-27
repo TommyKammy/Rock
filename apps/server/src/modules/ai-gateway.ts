@@ -265,10 +265,10 @@ async function providerFetchModels(provider: ProviderKind, rawBaseUrl: unknown, 
   }
   if (response.status >= 300 && response.status < 400) throw new HttpError(502, 'プロバイダーがリダイレクトを返しました。接続先URLを確認してください。');
   if (response.status < 200 || response.status >= 300) {
-    if (response.status === 401 || response.status === 403) throw new HttpError(422, 'APIキーが無効か、モデル一覧を取得する権限がありません（HTTP ' + response.status + '）。');
+    if (response.status === 401 || response.status === 403) throw new HttpError(422, 'APIキーが無効か、モデル一覧を取得する権限がありません。');
     if (response.status === 429) throw new HttpError(429, 'プロバイダーのレート制限に達しました。時間をおいて再度お試しください。');
     if (response.status === 404) throw new HttpError(422, 'モデル一覧のエンドポイントが見つかりません。接続先URLを確認してください。');
-    throw new HttpError(502, 'プロバイダーがエラーを返しました（HTTP ' + response.status + '）。');
+    throw new HttpError(502, 'プロバイダーがエラーを返しました。', 'AI_GATEWAY_ERROR');
   }
   let parsed: any; try { parsed = response.body ? JSON.parse(response.body) : {}; } catch { throw new HttpError(502, 'プロバイダーの応答を読み取れませんでした。'); }
   const data = Array.isArray(parsed?.data) ? parsed.data : [];
@@ -415,8 +415,8 @@ async function remoteFetch<T = unknown>(config: GatewayConfig, method: string, p
     if (response.status === 401 || response.status === 403) throw new HttpError(502, 'LiteLLMの認証に失敗しました。管理者キーを確認してください。');
     if (response.status === 404) throw new HttpError(404, 'LiteLLMのAPIエンドポイントまたは対象リソースが見つかりません。接続先URLと対象を確認してください。');
     if (response.status === 429) throw new HttpError(429, 'LiteLLMのレート制限または予算上限に達しました。');
-    if (response.status === 400 || response.status === 409 || response.status === 422) throw new HttpError(422, 'LiteLLMがリクエストを拒否しました（HTTP ' + response.status + '）。入力内容やキー名の重複を確認してください。');
-    throw new HttpError(502, 'LiteLLMがエラーを返しました（HTTP ' + response.status + '）。');
+    if (response.status === 400 || response.status === 409 || response.status === 422) throw new HttpError(422, 'LiteLLMがリクエストを拒否しました。入力内容やキー名の重複を確認してください。');
+    throw new HttpError(502, 'LiteLLMがエラーを返しました。', 'AI_GATEWAY_ERROR');
   }
   try { return (response.body ? JSON.parse(response.body) : {}) as T; } catch { throw new HttpError(502, 'LiteLLMの応答を読み取れませんでした。'); }
 }
@@ -589,7 +589,7 @@ function parseKeyBudget(raw: unknown): number | null {
 
 async function bestEffortAudit(db: Db, ctx: Ctx, entry: AuditEntry): Promise<void> {
   try { await db.write((q) => recordAudit(q, ctx, entry)); }
-  catch (e) { console.error('ai gateway audit write failed:', (e as Error).message); }
+  catch (e) { logServerError(newErrorId(), 'ai_gateway.audit', e, { action: entry.action, outcome: entry.outcome }); }
 }
 
 async function buildOverview(db: Db, ctx: Ctx) {
@@ -635,7 +635,7 @@ async function buildOverview(db: Db, ctx: Ctx) {
 async function requireGateway(db: Db, ctx: Ctx): Promise<GatewayConfig> {
   const { row, config, adminKeyError } = await readConfig(db, ctx);
   if (!row || !config) throw new HttpError(409, '先にLiteLLMの接続設定を保存してください。');
-  if (adminKeyError) throw new HttpError(503, adminKeyError + ' 接続設定から管理者キーを再入力して保存してください。');
+  if (adminKeyError) throw new HttpError(503, '保存された管理者キーを復号できませんでした。接続設定から管理者キーを再入力して保存してください。', 'AI_CONFIG_UNAVAILABLE');
   if (!config.adminKey) throw new HttpError(409, 'LiteLLMの管理者キーを設定してください。');
   return config;
 }
@@ -744,7 +744,7 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
     } catch (e) {
       if (e instanceof HttpError) {
         const code = e.code && PUBLIC_CODES.has(e.code) ? e.code : defaultErrorCode(e.status);
-        return jsonError(c, e.status, e.message, code, { errorId: e.errorId });
+        return jsonError(c, e.status, e.message, code, { errorId: e.errorId, cause: e, alreadyLogged: Boolean(e.errorId), preserveMessage: true });
       }
       throw e;
     }

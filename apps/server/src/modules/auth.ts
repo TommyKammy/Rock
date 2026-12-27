@@ -16,8 +16,8 @@ import { jsonError, logServerError, newErrorId } from '../error-response.ts';
 
 function authError(c: Context<AppEnv>, status: number, error: string, code: string, cause?: unknown, context?: string): Response {
   const errorId = newErrorId();
-  if (cause !== undefined || status >= 500) logServerError(errorId, context ?? `auth ${c.req.path}`, cause ?? new Error(code));
-  return jsonError(c, status, error, code, { errorId });
+  logServerError(errorId, context ?? `auth ${c.req.method} ${c.req.path}`, cause ?? error, { status, code });
+  return jsonError(c, status, error, code, { errorId, alreadyLogged: true });
 }
 
 const OIDC_TX_TTL_MINUTES = 10;
@@ -58,7 +58,7 @@ async function auditAuthFailure(db: Db, tenantId: string, action: string, outcom
   try {
     await db.write((q) => recordAudit(q, { tenantId, userId: null }, { actorLabel: 'auth', action, objectType: 'auth', outcome, detail }));
   } catch (e) {
-    console.error('auth audit write failed:', (e as Error).message);
+    logServerError(newErrorId(), 'auth.audit', e, { action, outcome });
   }
 }
 
@@ -712,7 +712,9 @@ export function mountAuth(app: Hono<AppEnv>, db: Db): void {
           }
         });
       } catch (err) {
-        console.error('logout failed:', (err as Error).message);
+        clearSessionCookie(c);
+        c.header('Cache-Control', 'no-store');
+        return authError(c, 500, 'ログアウト処理で問題が起きました。もう一度お試しください。', 'LOGOUT_FAILED', err, 'auth.logout');
       }
     }
     clearSessionCookie(c);

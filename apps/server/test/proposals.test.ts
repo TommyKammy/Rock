@@ -562,7 +562,7 @@ test('F7/D5/N10: human revisions need explicit confirmation, replacement audits 
   const proposalCountBefore = await countProposals(); const generatedBefore = await generatedCount();
   const blocked = await call(USER.aoki, 'POST', '/deals/' + deal.id + '/proposals', { text: textA });
   assert.equal(blocked.status, 409, blocked.text); assert.equal(blocked.body.code, 'HUMAN_REVISION_EXISTS');
-  assert.deepEqual(blocked.body.details, { conflictingRevisionIds: [child1.id] }, 'R7: the conflict response names only the revision that must be confirmed');
+  assert.deepEqual(Object.keys(blocked.body).sort(), ['code', 'error', 'errorId']);
   assert.equal(await countProposals(), proposalCountBefore, 'conflict changes no proposal row');
   assert.equal(await generatedCount(), generatedBefore, 'conflict consumes no daily generation count');
   assert.equal((await get(USER.aoki, '/proposals/' + child1.id)).status, 'open');
@@ -575,7 +575,7 @@ test('F7/D5/N10: human revisions need explicit confirmation, replacement audits 
   assert.equal(r2.status, 201, r2.text); const child2 = r2.body.proposal;
   const stale = await call(USER.aoki, 'POST', '/deals/' + deal.id + '/proposals', { text: textA, replaceRevisionIds: [child1.id] });
   assert.equal(stale.status, 409, stale.text); assert.equal(stale.body.code, 'HUMAN_REVISION_EXISTS');
-  assert.deepEqual(stale.body.details, { conflictingRevisionIds: [child2.id] });
+  assert.deepEqual(Object.keys(stale.body).sort(), ['code', 'error', 'errorId']);
   assert.equal((await get(USER.aoki, '/proposals/' + child2.id)).status, 'open');
 
   const confirmed = await call(USER.aoki, 'POST', '/deals/' + deal.id + '/proposals', { text: textA, replaceRevisionIds: [child2.id] });
@@ -610,9 +610,9 @@ test('F7/D5/N10: human revisions need explicit confirmation, replacement audits 
   const rmDeal = await call(USER.aoki, 'POST', '/proposals/' + pmDeal.id + '/revision', { proposedValues: { next_step: '人間修正した両種別の次の一手' } }); assert.equal(rmDeal.status, 201, rmDeal.text); const childDeal = rmDeal.body.proposal;
   const rmTask = await call(USER.aoki, 'POST', '/proposals/' + pmTask.id + '/revision', { proposedValues: { title: '人間修正した両種別のタスク', kind: pmTask.proposedValues.kind, priority: pmTask.proposedValues.priority } }); assert.equal(rmTask.status, 201, rmTask.text); const childTask = rmTask.body.proposal;
   const conflictBoth = await call(USER.aoki, 'POST', '/deals/' + dm.id + '/proposals', { text: textM }); assert.equal(conflictBoth.status, 409, conflictBoth.text);
-  assert.deepEqual([...conflictBoth.body.details.conflictingRevisionIds].sort(), [childDeal.id, childTask.id].sort());
+  assert.deepEqual(Object.keys(conflictBoth.body).sort(), ['code', 'error', 'errorId']);
   const partial = await call(USER.aoki, 'POST', '/deals/' + dm.id + '/proposals', { text: textM, replaceRevisionIds: [childDeal.id] });
-  assert.equal(partial.status, 409, partial.text); assert.deepEqual(partial.body.details, { conflictingRevisionIds: [childTask.id] }, 'only the still-unconfirmed revision is reported');
+  assert.equal(partial.status, 409, partial.text); assert.deepEqual(Object.keys(partial.body).sort(), ['code', 'error', 'errorId']);
   assert.equal((await get(USER.aoki, '/proposals/' + childDeal.id)).status, 'open');
   const both = await call(USER.aoki, 'POST', '/deals/' + dm.id + '/proposals', { text: textM, replaceRevisionIds: [childDeal.id.toUpperCase(), childTask.id] });
   assert.equal(both.status, 201, both.text); assert.equal(both.body.result.created.length, 2); assert.equal(both.body.result.replaced.length, 2);

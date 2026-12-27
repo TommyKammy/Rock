@@ -8,7 +8,9 @@ import { TENANT, USER } from '@rock/db/seed';
 import { setup } from '@rock/db/setup';
 import { createApp } from '../src/app.ts';
 import { stopDraflowHost } from '../src/draflow.ts';
-import { ERROR_ID_HEADER, ERROR_ID_RE, redactSecrets } from '../src/error-response.ts';
+import { recordDenied } from '../src/audit.ts';
+import { ERROR_ID_HEADER, ERROR_ID_RE, logServerError, redactSecrets } from '../src/error-response.ts';
+import { deliverWebhookDeliveries } from '../src/modules/webhooks.ts';
 import { enableSyntheticTestPolicy } from './helpers/data-policy-env.ts';
 
 const DB = 'rock_mvp_test_errors';
@@ -313,5 +315,213 @@ test('Draflow retry-approval failure returns fixed 503 message, code, errorId, a
     if (prevLedger === undefined) delete process.env.ROCK_DRAFLOW_LEDGER; else process.env.ROCK_DRAFLOW_LEDGER = prevLedger;
     if (prevDisabled === undefined) delete process.env.ROCK_DRAFLOW_DISABLED; else process.env.ROCK_DRAFLOW_DISABLED = prevDisabled;
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('redactSecrets and logServerError scrub JSON secrets, PEM keys, JWTs, Basic auth, and secrets in err.name/err.code', async () => {
+  const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig_secret_value_123';
+  const pem = '-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAsecretkeybody\n-----END RSA PRIVATE KEY-----';
+  const raw = JSON.stringify({
+    apiKey: 'secret_json_apikey_111',
+    client_secret: 'secret_json_client_222',
+    auth: 'Basic dXNlcjpzZWNyZXQ=',
+    jwt,
+    pem,
+  });
+  const cleaned = redactSecrets(raw);
+  for (const leak of ['secret_json_apikey_111', 'secret_json_client_222', 'dXNlcjpzZWNyZXQ=', jwt, 'secretkeybody']) {
+    assert.equal(cleaned.includes(leak), false, `should redact ${leak}`);
+  }
+
+  const sneakyErr = Object.assign(new Error('msg Bearer secret_msg_tok'), {
+    name: 'Err Bearer secret_name_tok',
+    code: 'password=secret_code_pw',
+  });
+  const { logs } = await captureConsoleError(() => {
+    logServerError('err_0123456789abcdef', 'ctx apiKey=secret_ctx_key', sneakyErr, {
+      apiKey: 'secret_extra_key',
+      detail: 'Bearer secret_extra_bearer',
+    });
+  });
+  const logLine = logs.join('\n');
+  for (const leak of ['secret_msg_tok', 'secret_name_tok', 'secret_code_pw', 'secret_ctx_key', 'secret_extra_key', 'secret_extra_bearer']) {
+    assert.equal(logLine.includes(leak), false, `logServerError leaked ${leak}`);
+  }
+  assert.ok(logLine.includes('err_0123456789abcdef'));
+});
+
+test('logout DB failure clears cookie and returns 500 fixed error with matching errorId and redacted log', async () => {
+  const prevAuthMode = process.env.ROCK_AUTH_MODE;
+  process.env.ROCK_AUTH_MODE = 'sso';
+  try {
+    const brokenApp = createApp(failingDb(db, (kind) => kind === 'write', new Error('session revoke failed password=logout_secret_pw')));
+    const { value: res, logs } = await captureConsoleError(() =>
+      brokenApp.request('/api/auth/logout', {
+        method: 'POST',
+        headers: {
+          cookie: 'rock_session=dummy_session_token_for_logout_test',
+          origin: 'http://127.0.0.1:8790',
+          'x-rock-csrf': '1',
+        },
+      }),
+    );
+    assert.equal(res.status, 500);
+    const body = await res.json() as Record<string, any>;
+    assert.deepEqual(Object.keys(body).sort(), ['code', 'error', 'errorId']);
+    assert.equal(body.code, 'LOGOUT_FAILED');
+    assert.match(String(body.errorId), ERROR_ID_RE);
+    assert.equal(res.headers.get(ERROR_ID_HEADER), body.errorId);
+    assert.ok((res.headers.get('set-cookie') ?? '').includes('Max-Age=0'));
+    assert.equal(JSON.stringify(body).includes('logout_secret_pw'), false);
+    assert.ok(logs.join('\n').includes(body.errorId));
+    assert.equal(logs.join('\n').includes('logout_secret_pw'), false);
+  } finally {
+    if (prevAuthMode === undefined) delete process.env.ROCK_AUTH_MODE; else process.env.ROCK_AUTH_MODE = prevAuthMode;
+  }
+});
+
+test('audit write failure logs via redacted [rock-error] instead of raw console.error', async () => {
+  const broken = failingDb(db, () => true, new Error('audit insert failed Bearer audit_secret_tok'));
+  const { logs } = await captureConsoleError(() =>
+    recordDenied(broken, { tenantId: TENANT, userId: USER.aoki }, 'deal.update', 'deal', 'x'),
+  );
+  const logLine = logs.join('\n');
+  assert.ok(logLine.includes('[rock-error]'));
+  assert.ok(logLine.includes('audit.denied_write'));
+  assert.equal(logLine.includes('audit_secret_tok'), false);
+});
+
+test('healthz DB outage returns 503 with code, errorId header, and matching redacted log', async () => {
+  const brokenApp = createApp(failingDb(db, () => true, new Error('pg down password=health_secret_pw')));
+  const { value: res, logs } = await captureConsoleError(() =>
+    brokenApp.request('/api/healthz', { method: 'GET' }),
+  );
+  assert.equal(res.status, 503);
+  const body = await res.json() as Record<string, any>;
+  assert.deepEqual(Object.keys(body).sort(), ['code', 'db', 'error', 'errorId', 'ok']);
+  assert.equal(body.ok, false);
+  assert.equal(body.db, 'error');
+  assert.equal(body.code, 'DB_UNAVAILABLE');
+  assert.match(String(body.errorId), ERROR_ID_RE);
+  assert.equal(res.headers.get(ERROR_ID_HEADER), body.errorId);
+  assert.equal(JSON.stringify(body).includes('health_secret_pw'), false);
+  assert.ok(logs.join('\n').includes(body.errorId));
+  assert.equal(logs.join('\n').includes('health_secret_pw'), false);
+});
+
+test('bodyLimit 413 formats response per protocol (REST, SCIM RFC 7644, MCP JSON-RPC 2.0) with searchable errorId', async () => {
+  const huge = 'x'.repeat(1024 * 1024 + 64);
+
+  const rest = await captureConsoleError(() =>
+    app.request('/api/deals', { method: 'POST', headers: { 'content-type': 'application/json', 'x-rock-user': USER.aoki }, body: JSON.stringify({ name: huge }) }),
+  );
+  assert.equal(rest.value.status, 413);
+  const restBody = await rest.value.json() as Record<string, any>;
+  assert.deepEqual(Object.keys(restBody).sort(), ['code', 'error', 'errorId']);
+  assert.equal(restBody.code, 'PAYLOAD_TOO_LARGE');
+  assert.equal(rest.value.headers.get(ERROR_ID_HEADER), restBody.errorId);
+  assert.ok(rest.logs.join('\n').includes(restBody.errorId));
+
+  const scim = await captureConsoleError(() =>
+    app.request('/api/scim/v2/Users', { method: 'POST', headers: { 'content-type': 'application/scim+json' }, body: huge }),
+  );
+  assert.equal(scim.value.status, 413);
+  const scimBody = await scim.value.json() as Record<string, any>;
+  assert.deepEqual(scimBody.schemas, ['urn:ietf:params:scim:api:messages:2.0:Error']);
+  assert.equal(scimBody.status, '413');
+  const scimId = scim.value.headers.get(ERROR_ID_HEADER);
+  assert.match(String(scimId), ERROR_ID_RE);
+  assert.ok(scim.logs.join('\n').includes(String(scimId)));
+
+  const mcp = await captureConsoleError(() =>
+    app.request('/api/mcp', { method: 'POST', headers: { 'content-type': 'application/json' }, body: huge }),
+  );
+  assert.equal(mcp.value.status, 413);
+  const mcpBody = await mcp.value.json() as Record<string, any>;
+  assert.equal(mcpBody.jsonrpc, '2.0');
+  assert.equal(mcpBody.error.code, -32600);
+  assert.equal(mcpBody.error.data.code, 'PAYLOAD_TOO_LARGE');
+  assert.equal(mcp.value.headers.get(ERROR_ID_HEADER), mcpBody.error.data.errorId);
+  assert.ok(mcp.logs.join('\n').includes(mcpBody.error.data.errorId));
+});
+
+test('webhook delivery failures and legacy polluted last_error values return fixed message, code, and errorId', async () => {
+  const createRes = await app.request('/api/webhooks', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-rock-user': USER.director },
+    body: JSON.stringify({ name: 'Err Hook', url: 'http://127.0.0.1:1/unreachable-hook', events: ['webhook.ping'] }),
+  });
+  assert.equal(createRes.status, 201);
+  const ep = await createRes.json() as any;
+
+  // 1. Live unreachable endpoint delivery failure records fixed last_error + matching log errorId.
+  const pingRes = await app.request(`/api/webhooks/${ep.id}/test`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-rock-user': USER.director },
+    body: '{}',
+  });
+  assert.equal(pingRes.status, 202);
+  const { logs } = await captureConsoleError(() => deliverWebhookDeliveries(db.app!));
+  const delivRes = await app.request(`/api/webhooks/${ep.id}/deliveries`, { headers: { 'x-rock-user': USER.director } });
+  assert.equal(delivRes.status, 200);
+  const delivBody = await delivRes.json() as any;
+  const lastErr = String(delivBody.deliveries[0].last_error ?? '');
+  assert.match(lastErr, /WEBHOOK_DELIVERY_FAILED \/ err_[0-9a-f]{16}/);
+  assert.equal(lastErr.includes('ECONNREFUSED'), false);
+  const matchId = /err_[0-9a-f]{16}/.exec(lastErr)?.[0];
+  assert.ok(matchId && logs.join('\n').includes(matchId));
+
+  // 2. Pre-existing polluted last_error stored in DB is masked at read time in both list and history.
+  await db.write(async (q) => {
+    await q(
+      `update rock.webhook_delivery set last_error = 'connect ECONNREFUSED internal-secret-host:9999 Bearer leak_wh_tok'
+        where endpoint_id = $1`,
+      [ep.id],
+    );
+  });
+  const listRes = await app.request('/api/webhooks', { headers: { 'x-rock-user': USER.director } });
+  const listText = await listRes.text();
+  assert.equal(listText.includes('internal-secret-host'), false);
+  assert.equal(listText.includes('leak_wh_tok'), false);
+  const histRes = await app.request(`/api/webhooks/${ep.id}/deliveries`, { headers: { 'x-rock-user': USER.director } });
+  const histText = await histRes.text();
+  assert.equal(histText.includes('internal-secret-host'), false);
+  assert.equal(histText.includes('leak_wh_tok'), false);
+  assert.ok(histText.includes('WEBHOOK_DELIVERY_FAILED'));
+});
+
+test('OIDC callback DB failure returns 500 fixed error with matching errorId and redacted log', async () => {
+  const keys = ['ROCK_AUTH_MODE', 'ROCK_OIDC_ISSUER', 'ROCK_OIDC_CLIENT_ID', 'ROCK_OIDC_CLIENT_SECRET', 'ROCK_OIDC_REDIRECT_URI'] as const;
+  const prev = new Map(keys.map((k) => [k, process.env[k]]));
+  process.env.ROCK_AUTH_MODE = 'sso';
+  process.env.ROCK_OIDC_ISSUER = 'http://127.0.0.1:9999';
+  process.env.ROCK_OIDC_CLIENT_ID = 'test';
+  process.env.ROCK_OIDC_CLIENT_SECRET = 'test_oidc_secret_999';
+  process.env.ROCK_OIDC_REDIRECT_URI = 'http://127.0.0.1:8790/api/auth/oidc/callback';
+  try {
+    const brokenApp = createApp(failingDb(db, () => true, new Error('oidc tx db down password=oidc_db_pw')));
+    const { value: res, logs } = await captureConsoleError(() =>
+      brokenApp.request('/api/auth/oidc/callback?state=abc&code=xyz', { method: 'GET' }),
+    );
+    assert.equal(res.status, 500);
+    const body = await res.json() as Record<string, any>;
+    assert.deepEqual(Object.keys(body).sort(), ['code', 'error', 'errorId']);
+    assert.equal(body.code, 'OIDC_LOGIN_FAILED');
+    assert.equal(body.error, 'ログインに失敗しました。');
+    assert.match(String(body.errorId), ERROR_ID_RE);
+    assert.equal(res.headers.get(ERROR_ID_HEADER), body.errorId);
+    const text = JSON.stringify(body);
+    assert.equal(text.includes('oidc_db_pw'), false);
+    assert.equal(text.includes('test_oidc_secret_999'), false);
+    const logText = logs.join('\n');
+    assert.ok(logText.includes(body.errorId));
+    assert.equal(logText.includes('oidc_db_pw'), false);
+    assert.equal(logText.includes('test_oidc_secret_999'), false);
+  } finally {
+    for (const k of keys) {
+      const val = prev.get(k);
+      if (val === undefined) delete process.env[k];
+      else process.env[k] = val;
+    }
   }
 });

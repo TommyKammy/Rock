@@ -548,13 +548,15 @@ export async function submitQuote(db: Db, ctx: Ctx, id: string, body: unknown): 
     if (open.rowCount) throw new HttpError(409, 'この見積には未完了の承認申請があります。');
     const updated = (await q(
       `update rock.quote set status = 'pending_approval', version = version + 1, updated_at = now(),
-         subtotal = $2, discount_total = $3, total = $4, requires_approval = true where id = $1 returning *`,
+         subtotal = $2, discount_total = $3, total = $4, requires_approval = true where id = $1
+       returning id, deal_id, quote_number, title, status, valid_until, notes, subtotal, discount_total, total, requires_approval, content_revision, version`,
       [id, summary.subtotal, summary.discount_total, summary.total],
     )).rows[0];
     const approvalStatus = engine === 'host' ? 'pending' : 'pending_dispatch';
     const approval = (await q(
       `insert into rock.quote_approval (tenant_id, quote_id, content_revision, content_hash, policy_version, engine, status, requested_by, requested_at, updated_at)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,now(),now()) returning *`,
+       values ($1,$2,$3,$4,$5,$6,$7,$8,now(),now())
+       returning id, tenant_id, quote_id, content_revision, content_hash, policy_version, engine, run_id, status, requested_by, requested_at, decided_by, decided_at, decision_note, updated_at`,
       [ctx.tenantId, id, updated.content_revision, summary.content_hash, summary.policy_version, engine, approvalStatus, ctx.userId],
     )).rows[0] as ApprovalRow;
     await recordAudit(q, ctx, { action: 'quote.submit', objectType: 'quote', objectId: id, detail: { approvalId: approval.id, engine } });
@@ -566,7 +568,7 @@ export async function submitQuote(db: Db, ctx: Ctx, id: string, body: unknown): 
       await startDraflowApproval(db, ctx.tenantId, result.approval);
       await waitForApprovalStatus(db, result.approval.id, ['pending'], 500);
     } catch (e) {
-      console.error('draflow approval start failed:', (e as Error).message);
+      logServerError(newErrorId(), 'draflow.start_approval', e, { quoteId: id, approvalId: result.approval.id });
     }
     return db.read((q) => readQuote(q, ctx, id));
   }
@@ -693,7 +695,8 @@ export async function confirmQuote(db: Db, ctx: Ctx, id: string, body: unknown):
     }
     const updated = (await q(
       `update rock.quote set status = 'confirmed', confirmed_by = $2, confirmed_at = now(), version = version + 1, updated_at = now(),
-         subtotal = $3, discount_total = $4, total = $5, requires_approval = $6 where id = $1 returning *`,
+         subtotal = $3, discount_total = $4, total = $5, requires_approval = $6 where id = $1
+       returning id, deal_id, quote_number, status, total, version`,
       [id, ctx.userId, summary.subtotal, summary.discount_total, summary.total, summary.requires_approval],
     )).rows[0];
     // Keep an open deal's amount in sync with the confirmed quote total.
@@ -825,7 +828,8 @@ export async function decideApproval(db: Db, ctx: Ctx, id: string, body: unknown
         throw new HttpError(409, '見積の内容が承認申請時と一致しないため、この申請では判断できません。', 'STALE_CONTENT');
       }
       const updated = (await q(
-        `update rock.quote_approval set status = $2, decided_by = $3, decided_at = now(), decision_note = $4, updated_at = now() where id = $1 returning *`,
+        `update rock.quote_approval set status = $2, decided_by = $3, decided_at = now(), decision_note = $4, updated_at = now() where id = $1
+         returning id, tenant_id, quote_id, content_revision, content_hash, policy_version, engine, run_id, status, requested_by, requested_at, decided_by, decided_at, decision_note, updated_at`,
         [approval.id, decision, ctx.userId, note],
       )).rows[0] as ApprovalRow;
       await q('update rock.quote set status = $2, version = version + 1, updated_at = now() where id = $1', [quote.id, decision]);
@@ -866,13 +870,13 @@ export async function retryApproval(db: Db, ctx: Ctx, id: string): Promise<Dto> 
       } catch (e) {
         const errorId = newErrorId();
         logServerError(errorId, 'draflow.start_approval', e, { quoteId: id, approvalId: target.approval.id });
-        throw new HttpError(503, 'Draflow承認サービスを起動できませんでした。', 'DRAFLOW_START_FAILED', undefined, errorId);
+        throw new HttpError(503, 'Draflow承認サービスを起動できませんでした。', 'DRAFLOW_START_FAILED', errorId);
       }
     } else if (target.mode === 'deliver') {
       const delivery = await deliverDraflowDecision(db, ctx.tenantId, target.approval);
       if (!delivery.delivered) {
         const errorId = delivery.errorId ?? newErrorId();
-        throw new HttpError(503, 'Draflowへの承認結果の配送に失敗しました。', delivery.code ?? 'DRAFLOW_DELIVERY_FAILED', undefined, errorId);
+        throw new HttpError(503, 'Draflowへの承認結果の配送に失敗しました。', delivery.code ?? 'DRAFLOW_DELIVERY_FAILED', errorId);
       }
     }
     return db.read((q) => readQuote(q, ctx, id));

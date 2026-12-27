@@ -172,7 +172,10 @@ export function mountTokens(app: Hono<AppEnv>, db: Db): void {
 
   // ---- Read-only MCP over HTTP (JSON-RPC 2.0). Reachable without a session only with a valid bearer token.
   app.post('/mcp', async (c) => {
-    const rpcErr = (status: number, jsonrpcId: unknown, code: number, message: string, errorCode: string, errorId = newErrorId()) => {
+    const rpcErr = (status: number, jsonrpcId: unknown, code: number, message: string, errorCode: string, errorId = newErrorId(), opts: { cause?: unknown; alreadyLogged?: boolean } = {}) => {
+      if (!opts.alreadyLogged) {
+        logServerError(errorId, 'POST /api/mcp', opts.cause ?? message, { status, rpcCode: code, errorCode });
+      }
       c.header(ERROR_ID_HEADER, errorId);
       return c.json({ jsonrpc: '2.0', id: jsonrpcId, error: { code, message, data: { code: errorCode, errorId } } }, status as any);
     };
@@ -214,12 +217,13 @@ export function mountTokens(app: Hono<AppEnv>, db: Db): void {
         isError = true;
         if (e instanceof McpToolInputError) {
           responseErrorId = newErrorId();
+          logServerError(responseErrorId, 'mcp.tool_call', e, { tool: p.name.slice(0, 80), tokenId: token.tokenId, code: e.code });
           textOut = JSON.stringify({ error: e.message, code: e.code, errorId: responseErrorId });
         } else if (e instanceof HttpError) {
           responseErrorId = e.errorId ?? newErrorId();
           const code = e.code || defaultErrorCode(e.status);
-          if (e.status >= 500) logServerError(responseErrorId, 'mcp.tool_call', e, { tool: p.name.slice(0, 80), tokenId: token.tokenId });
-          textOut = JSON.stringify({ error: e.message, code, errorId: responseErrorId });
+          if (!e.errorId) logServerError(responseErrorId, 'mcp.tool_call', e, { tool: p.name.slice(0, 80), tokenId: token.tokenId, code });
+          textOut = JSON.stringify({ error: e.status >= 500 ? 'ツールの実行中に問題が起きました。' : e.message, code, errorId: responseErrorId });
         } else {
           responseErrorId = newErrorId();
           logServerError(responseErrorId, 'mcp.tool_call', e, { tool: p.name.slice(0, 80), tokenId: token.tokenId });
@@ -235,7 +239,7 @@ export function mountTokens(app: Hono<AppEnv>, db: Db): void {
     } catch (e) {
       const errorId = newErrorId();
       logServerError(errorId, 'mcp.request', e);
-      return rpcErr(500, null, -32603, 'サーバーで問題が起きました。', 'INTERNAL_ERROR', errorId);
+      return rpcErr(500, null, -32603, 'サーバーで問題が起きました。', 'INTERNAL_ERROR', errorId, { alreadyLogged: true });
     }
   });
 }

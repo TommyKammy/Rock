@@ -61,6 +61,15 @@ function findForbiddenKeys(value: unknown, forbidden: Set<string>, trail = '$'):
   return hits;
 }
 
+function assertExactKeys(label: string, obj: unknown, expected: readonly string[]): void {
+  assert.ok(obj && typeof obj === 'object' && !Array.isArray(obj), `${label} should be a plain object`);
+  assert.deepEqual(
+    Object.keys(obj as Record<string, unknown>).sort(),
+    [...expected].sort(),
+    `${label} keys mismatch`,
+  );
+}
+
 function assertCleanPayload(label: string, rawText: string, json?: unknown): void {
   assert.equal(rawText.includes(EXTRA_COL), false, `${label} leaked ${EXTRA_COL}: ${rawText.slice(0, 300)}`);
   assert.equal(rawText.includes(EXTRA_VAL), false, `${label} leaked ${EXTRA_VAL}: ${rawText.slice(0, 300)}`);
@@ -69,6 +78,24 @@ function assertCleanPayload(label: string, rawText: string, json?: unknown): voi
     assert.deepEqual(keyHits, [], `${label} leaked forbidden JSON keys: ${keyHits.join(', ')}`);
   }
 }
+
+const PRODUCT_KEYS = ['id', 'code', 'name', 'category', 'unit', 'unit_price', 'description', 'active', 'version', 'created_at', 'updated_at'] as const;
+const QUOTE_LINE_KEYS = ['id', 'line_no', 'product_id', 'description', 'quantity', 'list_unit_price', 'unit_price', 'discount_bp', 'discount_amount', 'gross_amount', 'net_amount'] as const;
+const QUOTE_APPROVAL_SUMMARY_KEYS = ['id', 'quote_id', 'content_revision', 'content_hash', 'policy_version', 'engine', 'run_id', 'status', 'requested_by', 'requested_by_name', 'requested_at', 'decided_by', 'decided_by_name', 'decided_at', 'decision_note', 'updated_at'] as const;
+const QUOTE_BASE_KEYS = ['id', 'deal_id', 'quote_number', 'title', 'status', 'valid_until', 'notes', 'subtotal', 'discount_total', 'total', 'requires_approval', 'content_revision', 'version', 'confirmed_by', 'confirmed_at', 'created_by', 'created_at', 'updated_at', 'archived_at', 'deal_name', 'deal_owner_id', 'owner_name', 'creator_name'] as const;
+const QUOTE_LIST_KEYS = [...QUOTE_BASE_KEYS, 'linesCount', 'lines_count', 'latest_approval'] as const;
+const QUOTE_DETAIL_KEYS = [...QUOTE_BASE_KEYS, 'deal_stage', 'lines', 'approvals', 'approval_history', 'latest_approval', 'linesCount', 'lines_count'] as const;
+const APPROVAL_KEYS = ['id', 'quote_id', 'content_revision', 'content_hash', 'policy_version', 'engine', 'run_id', 'status', 'requested_by', 'requester_name', 'requested_at', 'decided_by', 'decider_name', 'decided_at', 'decision_note', 'updated_at', 'quote_number', 'quote_title', 'quote_status', 'subtotal', 'discount_total', 'total', 'requires_approval', 'valid_until', 'deal_id', 'quote_content_revision', 'quote_version', 'deal_name', 'deal_owner_id', 'deal_stage', 'deal_owner_name', 'line_count', 'effective_discount_bp', 'threshold_bp'] as const;
+const APPROVAL_DETAIL_KEYS = [...APPROVAL_KEYS, 'lines'] as const;
+const APPROVAL_DECIDE_KEYS = [...APPROVAL_DETAIL_KEYS, 'draflow_delivery'] as const;
+const DEAL_KEYS = ['id', 'version', 'account_id', 'account_name', 'name', 'stage', 'amount', 'close_date', 'next_step', 'next_step_due_date', 'owner_id', 'owner_name', 'primary_contact_id', 'lost_reason', 'custom', 'stage_since', 'touched_at', 'last_contact_at', 'is_open', 'quiet_days', 'is_stalled', 'is_overdue', 'is_next_step_overdue'] as const;
+const ACCOUNT_KEYS = ['id', 'name', 'industry', 'website', 'phone', 'address', 'description', 'custom', 'owner_id', 'owner_name', 'version', 'created_at', 'updated_at', 'can_edit', 'open_count', 'open_amount', 'stalled_count', 'contacts'] as const;
+const NOTIFICATION_KEYS = ['id', 'kind', 'title', 'body', 'link_type', 'link_id', 'read_at', 'created_at'] as const;
+const PROPOSAL_KEYS = ['id', 'dealId', 'effectKind', 'originKind', 'status', 'decisionReasonCode', 'baseVersion', 'fieldNames', 'baseValues', 'proposedValues', 'reasons', 'derivedFromId', 'humanEditedFields', 'expiresAt', 'createdAt', 'updatedAt', 'payloadPurgedAt', 'isExpired'] as const;
+const APPLY_RESPONSE_KEYS = ['applied', 'status', 'proposalId', 'effectKind', 'appliedAt', 'appliedBy', 'resultVersion', 'resultRef', 'result', 'idempotentReplay', 'proposal'] as const;
+const APPLY_RESULT_KEYS = ['effectKind', 'status', 'resultVersion', 'resultRef'] as const;
+const WEBHOOK_ENDPOINT_KEYS = ['id', 'name', 'url', 'events', 'active', 'created_at', 'updated_at', 'created_by_name', 'last_delivery'] as const;
+const WEBHOOK_DELIVERY_KEYS = ['id', 'event_type', 'status', 'attempts', 'response_status', 'last_error', 'next_attempt_at', 'delivered_at', 'created_at'] as const;
 
 async function req(
   user: string | null,
@@ -116,35 +143,45 @@ after(async () => {
   restoreEnv();
 });
 
-test('dto-guard detects non-locking wildcard selects and raw row spreads, while allowing locking queries and count(*)', () => {
+test('dto-guard detects wildcard SELECT/RETURNING, arbitrary variable spreads, destructured rest, and direct raw row returns', () => {
   const bad = [
     "const r = await q('select q.* from rock.quote q where q.id = $1', [id]);",
     "const r = await q(`select * from rock.deal where id = $1`, [id]);",
-    'return { ...row, lines };',
-    'const out = rows.map((r) => ({ ...r, extra: 1 }));',
-    'return c.json({ ...row });',
+    "const ins = await q('insert into rock.quote (title) values ($1) returning *', [t]);",
+    'return ins.rows[0];',
+    'const quote = (await q("select id from rock.quote where id = $1", [id])).rows[0];',
+    'const payload = { ...quote, lines };',
+    'return c.json(payload);',
+    'const cleaned = rows.map(({ tenant_id: _, ...u }) => u);',
+    'return c.json(cleaned);',
   ].join('\n');
 
   const violations = findResponseDtoViolations('sample.ts', bad);
-  assert.deepEqual(
-    violations.map((v) => ({ line: v.line, rule: v.rule })),
-    [
-      { line: 1, rule: 'wildcard-select' },
-      { line: 2, rule: 'wildcard-select' },
-      { line: 3, rule: 'raw-row-spread' },
-      { line: 4, rule: 'raw-row-spread' },
-      { line: 5, rule: 'raw-row-spread' },
-    ],
+  assert.ok(violations.some((v) => v.line === 1 && v.rule === 'wildcard-select'), JSON.stringify(violations));
+  assert.ok(violations.some((v) => v.line === 2 && v.rule === 'wildcard-select'), JSON.stringify(violations));
+  assert.ok(violations.some((v) => v.line === 3 && v.rule === 'wildcard-returning'), JSON.stringify(violations));
+  assert.ok(violations.some((v) => v.line === 4 && v.rule === 'raw-row-return'), JSON.stringify(violations));
+  assert.ok(violations.some((v) => v.line === 7 && v.rule === 'raw-row-spread'), JSON.stringify(violations));
+  assert.ok(violations.some((v) => v.line === 8 && v.rule === 'raw-row-spread'), JSON.stringify(violations));
+
+  const badDirectJson = "const qRes = await q('select id from rock.deal');\nreturn c.json(qRes.rows[0]);";
+  assert.ok(
+    findResponseDtoViolations('direct.ts', badDirectJson).some((v) => v.rule === 'raw-row-return'),
+  );
+
+  const badArrowSpread = "const list = (await q('select id from rock.deal')).rows;\nreturn list.map((entity) => ({ ...entity, extra: 1 }));";
+  assert.ok(
+    findResponseDtoViolations('arrow.ts', badArrowSpread).some((v) => v.rule === 'raw-row-spread'),
   );
 
   const good = [
     "const r = await q('select q.* from rock.quote q where q.id = $1 for update', [id]);",
     "const r2 = await q('select p.* from rock.ai_provider_connection p where p.id = $1 for share', [id]);",
     "const cnt = await q('select count(*)::int as n from rock.deal');",
-    "const ins = await q('insert into rock.quote (title) values ($1) returning *', [title]);",
-    "// select * from rock.deal (comment should be ignored)",
+    "const ins = await q('insert into rock.quote (title) values ($1) returning id, title', [title]);",
+    "// select * from rock.deal returning * (comment should be ignored)",
     "return { ...req, counts: moved };",
-    "const mapped = rows.map((row) => toEntry({ ...row, old_value: row.resolved_old }, scope));",
+    "const mapped = list.map((item) => ({ id: item.id, name: item.name }));",
   ].join('\n');
 
   assert.deepEqual(findResponseDtoViolations('good.ts', good), []);
@@ -155,25 +192,27 @@ test('dto-guard passes across apps/server/src (access.ts, app.ts, usecases.ts, m
   assert.deepEqual(scanServerDtoViolations(srcDir), []);
 });
 
-test('live API, export, MCP, and proposal replay responses drop unexpected DB columns and tenant_id', async () => {
+test('live API, export, MCP, webhook, and proposal replay responses match exact allowlists and drop unexpected DB columns', async () => {
   // 1. Catalog / Products
   const productsRes = await req(USER.aoki, 'GET', '/api/products');
   assert.equal(productsRes.status, 200);
   assert.ok(Array.isArray(productsRes.json) && productsRes.json.length > 0);
   assertCleanPayload('GET /api/products', productsRes.text, productsRes.json);
-  assert.equal('tenant_id' in productsRes.json[0], false);
+  assertExactKeys('GET /api/products[0]', productsRes.json[0], PRODUCT_KEYS);
 
   // 2. Deals & Accounts & Contacts & Leads & Tasks
   const dealsRes = await req(USER.aoki, 'GET', '/api/deals');
   assert.equal(dealsRes.status, 200);
   assert.ok(Array.isArray(dealsRes.json) && dealsRes.json.length > 0);
   assertCleanPayload('GET /api/deals', dealsRes.text, dealsRes.json);
+  assertExactKeys('GET /api/deals[0]', dealsRes.json[0], DEAL_KEYS);
   const openDeal = dealsRes.json.find((d: any) => ['contact', 'discovery', 'proposal', 'negotiation'].includes(d.stage));
   assert.ok(openDeal, 'expected an open deal for aoki');
 
   const dealDetailRes = await req(USER.aoki, 'GET', `/api/deals/${openDeal.id}`);
   assert.equal(dealDetailRes.status, 200);
   assertCleanPayload('GET /api/deals/:id', dealDetailRes.text, dealDetailRes.json);
+  assertExactKeys('GET /api/deals/:id', dealDetailRes.json, [...DEAL_KEYS, 'events']);
 
   const accountsRes = await req(USER.aoki, 'GET', '/api/accounts');
   assert.equal(accountsRes.status, 200);
@@ -183,6 +222,7 @@ test('live API, export, MCP, and proposal replay responses drop unexpected DB co
   const accountDetailRes = await req(USER.aoki, 'GET', `/api/accounts/${accountsRes.json[0].id}`);
   assert.equal(accountDetailRes.status, 200);
   assertCleanPayload('GET /api/accounts/:id', accountDetailRes.text, accountDetailRes.json);
+  assertExactKeys('GET /api/accounts/:id', accountDetailRes.json, ACCOUNT_KEYS);
 
   for (const endpoint of ['/api/contacts', '/api/leads', '/api/tasks']) {
     const res = await req(USER.aoki, 'GET', endpoint);
@@ -202,8 +242,9 @@ test('live API, export, MCP, and proposal replay responses drop unexpected DB co
   assert.equal(notifRes.status, 200);
   assert.ok(Array.isArray(notifRes.json.items) && notifRes.json.items.length > 0);
   assertCleanPayload('GET /api/notifications', notifRes.text, notifRes.json);
+  assertExactKeys('GET /api/notifications.items[0]', notifRes.json.items[0], NOTIFICATION_KEYS);
 
-  // 4. Quotes & Approvals (submit + approve, checking Quotes.tsx fields remain)
+  // 4. Quotes & Approvals (submit + approve, strict nested allowlist + Quotes.tsx fields)
   const product = productsRes.json[0];
   const createdQuote = await req(USER.aoki, 'POST', '/api/quotes', {
     body: {
@@ -216,48 +257,53 @@ test('live API, export, MCP, and proposal replay responses drop unexpected DB co
   });
   assert.equal(createdQuote.status, 201, createdQuote.text);
   assertCleanPayload('POST /api/quotes', createdQuote.text, createdQuote.json);
-  assert.equal(createdQuote.json.status, 'draft');
-
-  const quotesList = await req(USER.aoki, 'GET', '/api/quotes');
-  assert.equal(quotesList.status, 200);
-  assertCleanPayload('GET /api/quotes', quotesList.text, quotesList.json);
-
-  const quoteDetail = await req(USER.aoki, 'GET', `/api/quotes/${createdQuote.json.id}`);
-  assert.equal(quoteDetail.status, 200);
-  assertCleanPayload('GET /api/quotes/:id', quoteDetail.text, quoteDetail.json);
+  assertExactKeys('POST /api/quotes', createdQuote.json, QUOTE_DETAIL_KEYS);
+  assertExactKeys('POST /api/quotes.lines[0]', createdQuote.json.lines[0], QUOTE_LINE_KEYS);
 
   const submitted = await req(USER.aoki, 'POST', `/api/quotes/${createdQuote.json.id}/submit`, {
     body: { version: createdQuote.json.version },
   });
   assert.equal(submitted.status, 200, submitted.text);
   assertCleanPayload('POST /api/quotes/:id/submit', submitted.text, submitted.json);
-  assert.equal(typeof submitted.json.latest_approval?.content_hash, 'string');
-  assert.equal('policy_version' in (submitted.json.latest_approval ?? {}), true);
-  assert.equal('run_id' in (submitted.json.latest_approval ?? {}), true);
+  assertExactKeys('POST /api/quotes/:id/submit.latest_approval', submitted.json.latest_approval, QUOTE_APPROVAL_SUMMARY_KEYS);
+  assert.equal(typeof submitted.json.latest_approval.content_hash, 'string');
+
+  const quotesList = await req(USER.aoki, 'GET', '/api/quotes');
+  assert.equal(quotesList.status, 200);
+  assertCleanPayload('GET /api/quotes', quotesList.text, quotesList.json);
+  const listedQuote = quotesList.json.find((q: any) => q.id === createdQuote.json.id);
+  assert.ok(listedQuote);
+  assertExactKeys('GET /api/quotes item', listedQuote, QUOTE_LIST_KEYS);
+  assertExactKeys('GET /api/quotes item.latest_approval', listedQuote.latest_approval, QUOTE_APPROVAL_SUMMARY_KEYS);
+
+  const quoteDetail = await req(USER.aoki, 'GET', `/api/quotes/${createdQuote.json.id}`);
+  assert.equal(quoteDetail.status, 200);
+  assertCleanPayload('GET /api/quotes/:id', quoteDetail.text, quoteDetail.json);
+  assertExactKeys('GET /api/quotes/:id', quoteDetail.json, QUOTE_DETAIL_KEYS);
+  assertExactKeys('GET /api/quotes/:id.lines[0]', quoteDetail.json.lines[0], QUOTE_LINE_KEYS);
+  assertExactKeys('GET /api/quotes/:id.approvals[0]', quoteDetail.json.approvals[0], QUOTE_APPROVAL_SUMMARY_KEYS);
 
   const approvalsList = await req(USER.director, 'GET', '/api/approvals');
   assert.equal(approvalsList.status, 200);
   assert.ok(Array.isArray(approvalsList.json) && approvalsList.json.length > 0);
   assertCleanPayload('GET /api/approvals', approvalsList.text, approvalsList.json);
-  const approvalId = approvalsList.json.find((a: any) => a.quote_id === createdQuote.json.id)?.id;
-  assert.ok(approvalId, 'expected pending approval for created quote');
-  const approvalItem = approvalsList.json.find((a: any) => a.id === approvalId);
-  assert.equal('policy_version' in approvalItem, true);
-  assert.equal('run_id' in approvalItem, true);
-  assert.equal('content_hash' in approvalItem, true);
+  const approvalItem = approvalsList.json.find((a: any) => a.quote_id === createdQuote.json.id);
+  assert.ok(approvalItem, 'expected pending approval for created quote');
+  assertExactKeys('GET /api/approvals item', approvalItem, APPROVAL_KEYS);
 
-  const approvalDetail = await req(USER.director, 'GET', `/api/approvals/${approvalId}`);
+  const approvalDetail = await req(USER.director, 'GET', `/api/approvals/${approvalItem.id}`);
   assert.equal(approvalDetail.status, 200);
   assertCleanPayload('GET /api/approvals/:id', approvalDetail.text, approvalDetail.json);
-  assert.equal('policy_version' in approvalDetail.json, true);
-  assert.equal('run_id' in approvalDetail.json, true);
-  assert.equal('content_hash' in approvalDetail.json, true);
+  assertExactKeys('GET /api/approvals/:id', approvalDetail.json, APPROVAL_DETAIL_KEYS);
+  assertExactKeys('GET /api/approvals/:id.lines[0]', approvalDetail.json.lines[0], QUOTE_LINE_KEYS);
 
-  const decided = await req(USER.director, 'POST', `/api/approvals/${approvalId}/decide`, {
+  const decided = await req(USER.director, 'POST', `/api/approvals/${approvalItem.id}/decide`, {
     body: { decision: 'approved', note: '合成承認' },
   });
   assert.equal(decided.status, 200, decided.text);
   assertCleanPayload('POST /api/approvals/:id/decide', decided.text, decided.json);
+  assertExactKeys('POST /api/approvals/:id/decide', decided.json, APPROVAL_DECIDE_KEYS);
+  assertExactKeys('POST /api/approvals/:id/decide.lines[0]', decided.json.lines[0], QUOTE_LINE_KEYS);
 
   // 5. Exports (CSV / JSON)
   for (const exportPath of ['/api/exports/quotes', '/api/exports/deals']) {
@@ -290,7 +336,23 @@ test('live API, export, MCP, and proposal replay responses drop unexpected DB co
   assert.equal(mcpGet.json.error, undefined, mcpGet.text);
   assertCleanPayload('MCP get_deal', mcpGet.text, mcpGet.json);
 
-  // 7. Proposal apply idempotent replay strips unexpected keys from stored result JSONB
+  // 7. Webhooks & deliveries DTO keys
+  const whCreate = await req(USER.director, 'POST', '/api/webhooks', {
+    body: { name: 'DTO Guard Hook', url: 'http://127.0.0.1:19999/hook', events: ['webhook.ping'] },
+  });
+  assert.equal(whCreate.status, 201, whCreate.text);
+  const whPing = await req(USER.director, 'POST', `/api/webhooks/${whCreate.json.id}/test`, { body: {} });
+  assert.equal(whPing.status, 202, whPing.text);
+  const whList = await req(USER.director, 'GET', '/api/webhooks');
+  assert.equal(whList.status, 200);
+  const whItem = whList.json.endpoints.find((e: any) => e.id === whCreate.json.id);
+  assert.ok(whItem);
+  assertExactKeys('GET /api/webhooks endpoint', whItem, WEBHOOK_ENDPOINT_KEYS);
+  const whDeliveries = await req(USER.director, 'GET', `/api/webhooks/${whCreate.json.id}/deliveries`);
+  assert.equal(whDeliveries.status, 200);
+  assertExactKeys('GET /api/webhooks/:id/deliveries[0]', whDeliveries.json.deliveries[0], WEBHOOK_DELIVERY_KEYS);
+
+  // 8. Proposal apply idempotent replay matches exact nested allowlists and strips extra keys
   const idempotencyKey = 'dto-guard-replay-key-1';
   const proposalId = await db.write(async (q) => {
     await q(
@@ -349,5 +411,8 @@ test('live API, export, MCP, and proposal replay responses drop unexpected DB co
   if (replay.ok) {
     assert.equal(replay.body.idempotentReplay, true);
     assertCleanPayload('applyProposal replay', JSON.stringify(replay.body), replay.body);
+    assertExactKeys('applyProposal replay', replay.body, APPLY_RESPONSE_KEYS);
+    assertExactKeys('applyProposal replay.result', replay.body.result, APPLY_RESULT_KEYS);
+    assertExactKeys('applyProposal replay.proposal', replay.body.proposal, PROPOSAL_KEYS);
   }
 });

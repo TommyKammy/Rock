@@ -1,4 +1,5 @@
 import type { Db, Q } from '@rock/db';
+import { logServerError, newErrorId } from './error-response.ts';
 
 export type AuditOutcome = 'success' | 'denied' | 'failure';
 export type Actor = { tenantId: string; userId?: string | null };
@@ -34,7 +35,7 @@ export async function recordDenied(db: Db, actor: Actor, action: string, objectT
   try {
     await db.write((q) => recordAudit(q, actor, { action, objectType, objectId, outcome: 'denied', detail }));
   } catch (e) {
-    console.error('audit write failed:', (e as Error).message);
+    logServerError(newErrorId(), 'audit.denied_write', e, { action, objectType });
   }
 }
 

@@ -1,6 +1,7 @@
 import { type Db, type Q, runWithTenant } from '@rock/db';
 import { createNotification } from './modules/notifications.ts';
 import { deliverWebhookDeliveries, enqueueWebhookDeliveries } from './modules/webhooks.ts';
+import { logServerError, newErrorId } from './error-response.ts';
 
 // Durable outbox dispatcher. Runs inside the least-privilege app role and processes each tenant inside its
 // RLS context. Unknown event types are acknowledged (future workers may handle them); handler errors retry with backoff.
@@ -165,7 +166,7 @@ export async function dispatchOutbox(db: Db, options: { limit?: number } = {}): 
       });
     } catch (e) {
       failed += 1;
-      console.error('outbox worker tenant ' + tenantId + ':', (e as Error).message);
+      logServerError(newErrorId(), 'outbox.worker.tenant', e, { tenantId });
     }
   }
   return { processed, failed, notifications };
@@ -178,7 +179,7 @@ export function startOutboxWorker(db: Db, options: { intervalMs?: number; limit?
   const tick = async () => {
     if (running) return; running = true;
     try { await dispatchOutbox(db, { limit: options.limit ?? 100 }); await deliverWebhookDeliveries(db, { limit: 50 }); }
-    catch (e) { console.error('outbox worker:', (e as Error).message); }
+    catch (e) { logServerError(newErrorId(), 'outbox.worker', e); }
     finally { running = false; }
   };
   void tick();

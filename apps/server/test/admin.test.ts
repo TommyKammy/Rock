@@ -376,7 +376,7 @@ test('normalizeCustomValues: plain-object input, required fields, all scalar typ
   assert.equal('rank' in norm({ ...BASE, rank: null }), false);
 
   // Unknown keys are rejected; inactive keys reject new input.
-  expect422(() => norm({ ...BASE, unknown_key: 'x' }), 'unknown_key');
+  expect422(() => norm({ ...BASE, unknown_key: 'x' }), '指定できないカスタム項目');
   expect422(() => norm({ ...BASE, legacy: 'new value' }), '旧項目');
   expect422(() => norm({ ...BASE, legacy: null }), '旧項目');
 });

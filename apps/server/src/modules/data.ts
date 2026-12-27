@@ -37,7 +37,7 @@ function parseImportCsv(csvRaw: string, defs: ColumnDef[]): Parsed {
   if (!csv.trim()) throw new HttpError(422, 'CSVデータを入力してください。');
   let records: { line: number; fields: string[] }[];
   try { records = parseCsvRecords(csv); } catch (e) {
-    if (e instanceof CsvFormatError) throw new HttpError(422, 'CSVの形式が正しくありません（' + e.line + '行目付近）: ' + e.message);
+    if (e instanceof CsvFormatError) throw new HttpError(422, 'CSVの形式が正しくありません。');
     throw e;
   }
   const nonEmpty = records.filter((r) => !(r.fields.length === 1 && r.fields[0].trim() === ''));
@@ -50,8 +50,8 @@ function parseImportCsv(csvRaw: string, defs: ColumnDef[]): Parsed {
   const header = nonEmpty[0].fields;
   for (let i = 0; i < header.length; i++) {
     const def = lookup.get(norm(header[i]));
-    if (!def) throw new HttpError(422, 'CSVのヘッダー「' + (header[i].trim() || (i + 1) + '列目') + '」は使用できません。使用できる項目は ' + defs.map((d) => d.key).join(', ') + ' です。');
-    if (seen.has(def.key)) throw new HttpError(422, 'CSVのヘッダーが重複しています: ' + def.key);
+    if (!def) throw new HttpError(422, 'CSVのヘッダーに使用できない項目が含まれています。');
+    if (seen.has(def.key)) throw new HttpError(422, 'CSVのヘッダーが重複しています。');
     seen.add(def.key); columns.push(def);
   }
   const rows = nonEmpty.slice(1).map((r, i) => ({ row: i + 2, fields: r.fields }));

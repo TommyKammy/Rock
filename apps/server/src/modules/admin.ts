@@ -130,7 +130,7 @@ export function normalizeCustomValues(
   const supplied = new Map<string, unknown>();
   for (const k of Object.keys(input)) {
     const d = byKey.get(k);
-    if (!d) throw new HttpError(422, `カスタム項目「${k}」は指定できません。`);
+    if (!d) throw new HttpError(422, '指定できないカスタム項目が含まれています。');
     if (!d.active) throw new HttpError(422, `カスタム項目「${d.label}」は現在使用できません。`);
     if (input[k] === undefined) continue;
     const norm = normalizeCustomValue(d, input[k]);
@@ -166,7 +166,7 @@ function parseOptions(v: unknown, type: CustomFieldType, requiredForSelect: bool
     const s = raw.trim();
     if (!s) throw new HttpError(422, '選択肢に空の項目は指定できません。');
     if (s.length > 100) throw new HttpError(422, '選択肢は1件100文字までです。');
-    if (seen.has(s)) throw new HttpError(422, `選択肢が重複しています: ${s}`);
+    if (seen.has(s)) throw new HttpError(422, '選択肢が重複しています。');
     seen.add(s); out.push(s);
   }
   return out;
@@ -461,7 +461,7 @@ function parseLeadCsv(csv: string): { columns: ImportHeader[]; rows: { row: numb
   let records: { line: number; fields: string[] }[];
   try { records = parseCsvRecords(csv); }
   catch (e) {
-    if (e instanceof CsvFormatError) throw new HttpError(422, `CSVの形式が正しくありません（${e.line}行目付近）: ${e.message}`);
+    if (e instanceof CsvFormatError) throw new HttpError(422, 'CSVの形式が正しくありません。');
     throw e;
   }
   // Blank lines carry no data; everything else is a record (header first).
@@ -474,8 +474,8 @@ function parseLeadCsv(csv: string): { columns: ImportHeader[]; rows: { row: numb
   for (let i = 0; i < header.length; i++) {
     const raw = header[i];
     const canon = HEADER_LOOKUP.get(raw.toLowerCase());
-    if (!canon) throw new HttpError(422, `CSVのヘッダー「${raw || `${i + 1}列目`}」は使用できません。使用できる項目は ${IMPORT_HEADERS.join(', ')} です。`);
-    if (seen.has(canon)) throw new HttpError(422, `CSVのヘッダーが重複しています: ${canon}`);
+    if (!canon) throw new HttpError(422, 'CSVのヘッダーに使用できない項目が含まれています。');
+    if (seen.has(canon)) throw new HttpError(422, 'CSVのヘッダーが重複しています。');
     seen.add(canon); columns.push(canon);
   }
   if (!seen.has('companyName')) throw new HttpError(422, 'CSVに必須のヘッダー companyName がありません。');

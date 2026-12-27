@@ -86,6 +86,10 @@ const PROPOSAL_SELECT_COLS = `p.id, p.tenant_id, p.target_type, p.target_id, p.e
   p.base_values, p.proposed_values, p.evidence, p.field_names, p.generator, p.origin_kind,
   p.derived_from_id, p.human_edited_fields, p.status, p.decision_reason_code, p.decided_by, p.decided_at,
   p.applied_at, p.applied_by, p.expires_at, p.payload_purged_at, p.retention_until, p.created_by, p.created_at, p.updated_at`;
+const PROPOSAL_RETURN_COLS = `id, tenant_id, target_type, target_id, effect_kind, base_version,
+  base_values, proposed_values, evidence, field_names, generator, origin_kind,
+  derived_from_id, human_edited_fields, status, decision_reason_code, decided_by, decided_at,
+  applied_at, applied_by, expires_at, payload_purged_at, retention_until, created_by, created_at, updated_at`;
 const APPLY_SELECT_COLS = `proposal_id, applied_by, applied_at, base_version, result_version, result_ref, result, idempotency_key`;
 
 async function readOwnedProposal(q: Q, ctx: Ctx, id: string): Promise<Record<string, any> | undefined> {
@@ -466,7 +470,7 @@ export async function generateProposals(db: Db, ctx: Ctx, dealId: string, body: 
         prepared.push({ candidate, proposedValues, fieldNames, baseValues, draft, existingRow, previous });
       }
       if (revisionConflicts.length > 0) {
-        throw new HttpError(409, '人間修正版があります。内容を確認してから、置き換える修正版を指定して再生成してください。', 'HUMAN_REVISION_EXISTS', { conflictingRevisionIds: revisionConflicts });
+        throw new HttpError(409, '人間修正版があります。内容を確認してから、置き換える修正版を指定して再生成してください。', 'HUMAN_REVISION_EXISTS');
       }
 
       for (const item of prepared) {
@@ -485,7 +489,7 @@ export async function generateProposals(db: Db, ctx: Ctx, dealId: string, body: 
             `update rock.ai_change_proposal
                 set status = 'rejected', decision_reason_code = 'REGENERATED', decided_by = $3, decided_at = clock_timestamp(), updated_at = clock_timestamp(),
                     retention_until = clock_timestamp() + make_interval(days => $4::int)
-              where tenant_id = $1 and id = $2 and status = 'open' returning *`,
+              where tenant_id = $1 and id = $2 and status = 'open' returning ${PROPOSAL_RETURN_COLS}`,
             [ctx.tenantId, previousRow.id, ctx.userId, PROPOSAL_UNJUDGED_RETENTION_DAYS],
           )).rows[0];
           await auditProposalState(q, ctx, upd, 'ai_proposal.rejected', 'rejected', { decisionReasonCode: 'REGENERATED', humanEditedFields });
@@ -495,7 +499,7 @@ export async function generateProposals(db: Db, ctx: Ctx, dealId: string, body: 
           `insert into rock.ai_change_proposal
             (tenant_id, target_type, target_id, effect_kind, base_version, base_values, proposed_values, evidence, field_names, generator, origin_kind, human_edited_fields, status, expires_at, created_by)
            values ($1, 'deal', $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::text[], $9::jsonb, 'rule', '{}'::text[], 'open', clock_timestamp() + make_interval(days => $10::int), $11)
-           returning *`,
+           returning ${PROPOSAL_RETURN_COLS}`,
           [ctx.tenantId, dealId, item.candidate.effectKind, Number(deal.version), JSON.stringify(item.baseValues), JSON.stringify(item.proposedValues), JSON.stringify(evidence), item.fieldNames, JSON.stringify(item.draft.generator), PROPOSAL_EXPIRY_DAYS, ctx.userId],
         )).rows[0];
         await recordAudit(q, ctx, { action: 'ai_proposal.created', objectType: 'ai_proposal', objectId: String(inserted.id), detail: { effectKind: item.candidate.effectKind, fields: item.fieldNames, originKind: 'rule', result: 'created' } });
@@ -523,7 +527,7 @@ export async function rejectProposal(db: Db, ctx: Ctx, id: string): Promise<Reje
       `update rock.ai_change_proposal
           set status = 'rejected', decision_reason_code = 'HUMAN_REJECTED', decided_by = $3, decided_at = clock_timestamp(), updated_at = clock_timestamp(),
               retention_until = clock_timestamp() + make_interval(days => $4::int)
-        where tenant_id = $1 and id = $2 and status = 'open' returning *`,
+        where tenant_id = $1 and id = $2 and status = 'open' returning ${PROPOSAL_RETURN_COLS}`,
       [ctx.tenantId, id, ctx.userId, PROPOSAL_UNJUDGED_RETENTION_DAYS],
     )).rows[0];
     await auditProposalState(q, ctx, updated, 'ai_proposal.rejected', 'rejected', { decisionReasonCode: 'HUMAN_REJECTED' });
@@ -582,7 +586,7 @@ export async function reviseProposal(db: Db, ctx: Ctx, id: string, body: unknown
     const inheritedEvidence = { ...(parent.evidence ?? {}), inheritedFromProposalId: String(parent.id), originalEvidenceDigest: sha256Hex(canonicalJson(parent.evidence ?? {})), basis: 'original_proposal_evidence' };
     const superseded = (await q(
       `update rock.ai_change_proposal set status = 'superseded', decided_by = $3, decided_at = clock_timestamp(), updated_at = clock_timestamp()
-       where tenant_id = $1 and id = $2 and status = 'open' returning *`,
+       where tenant_id = $1 and id = $2 and status = 'open' returning ${PROPOSAL_RETURN_COLS}`,
       [ctx.tenantId, parent.id, ctx.userId],
     )).rows[0];
     await auditProposalState(q, ctx, superseded, 'ai_proposal.superseded', 'superseded');
@@ -590,7 +594,7 @@ export async function reviseProposal(db: Db, ctx: Ctx, id: string, body: unknown
       `insert into rock.ai_change_proposal
         (tenant_id, target_type, target_id, effect_kind, base_version, base_values, proposed_values, evidence, field_names, generator, origin_kind, derived_from_id, human_edited_fields, status, expires_at, created_by)
        values ($1, 'deal', $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::text[], $9::jsonb, 'rule', $10, $11::text[], 'open', $12, $13)
-       returning *`,
+       returning ${PROPOSAL_RETURN_COLS}`,
       [ctx.tenantId, parent.target_id, parent.effect_kind, Number(parent.base_version), JSON.stringify(parent.base_values), JSON.stringify(normalized), JSON.stringify(inheritedEvidence), parent.field_names, JSON.stringify(parent.generator), String(parent.id), humanEditedFields, parent.expires_at, ctx.userId],
     )).rows[0];
     await recordAudit(q, ctx, {
@@ -702,7 +706,7 @@ async function markApplyConflict(q: Q, ctx: Ctx, row: Record<string, any>): Prom
     `update rock.ai_change_proposal
         set status = 'conflict', decided_by = $3, decided_at = clock_timestamp(), updated_at = clock_timestamp(),
             retention_until = clock_timestamp() + make_interval(days => $4::int)
-      where tenant_id = $1 and id = $2 and status = 'open' returning *`,
+      where tenant_id = $1 and id = $2 and status = 'open' returning ${PROPOSAL_RETURN_COLS}`,
     [ctx.tenantId, row.id, ctx.userId, PROPOSAL_UNJUDGED_RETENTION_DAYS],
   )).rows[0];
   if (!updated) throw new Error('proposal conflict transition failed');
@@ -864,14 +868,14 @@ export async function applyProposal(db: Db, ctx: Ctx, id: string, rawBody: unkno
         `insert into rock.ai_proposal_apply
            (tenant_id, proposal_id, applied_by, applied_at, base_version, result_version, result_ref, result, idempotency_key, human_edited_fields, stale_evidence_applied)
          values ($1, $2, $3, now(), $4, $5, $6, $7::jsonb, $8, $9::text[], false)
-         returning *`,
+         returning ${APPLY_SELECT_COLS}`,
         [ctx.tenantId, row.id, ctx.userId, Number(row.base_version), resultVersion, resultRef, JSON.stringify(resultPayload), idempotencyKey, [...(row.human_edited_fields ?? [])].map(String)],
       )).rows[0];
       const appliedRow = (await q(
         `update rock.ai_change_proposal
             set status = 'applied', decided_by = $3, decided_at = clock_timestamp(), applied_at = now(), applied_by = $3, updated_at = clock_timestamp(),
                 retention_until = now() + make_interval(days => $4::int)
-          where tenant_id = $1 and id = $2 and status = 'open' returning *`,
+          where tenant_id = $1 and id = $2 and status = 'open' returning ${PROPOSAL_RETURN_COLS}`,
         [ctx.tenantId, row.id, ctx.userId, PROPOSAL_APPLIED_RETENTION_DAYS],
       )).rows[0];
       if (!appliedRow) throw new Error('proposal applied transition failed');
@@ -912,7 +916,8 @@ function proposalRoute(fn: (c: Context<AppEnv>) => Promise<Response>) {
   return async (c: Context<AppEnv>) => {
     try { return await fn(c); } catch (e) {
       if (e instanceof HttpError) {
-        return jsonError(c, e.status, e.message, e.code || defaultErrorCode(e.status), { errorId: e.errorId, details: e.details });
+        const code = e.code || defaultErrorCode(e.status);
+        return jsonError(c, e.status, e.message, code, { errorId: e.errorId, cause: e, alreadyLogged: Boolean(e.errorId), preserveMessage: true });
       }
       throw e;
     }

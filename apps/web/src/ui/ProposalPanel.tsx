@@ -265,9 +265,8 @@ function ProposalWorkspace({ dealId, dealVersion, dealName, availability, onDirt
         if (!alive.current) return;
         if (latest) setList(latest);
         const openHumanRevisions = (latest?.proposals ?? []).filter(isOpenHumanRevision);
-        // R7: show only the revisions the server says must be confirmed/replaced, not every open human revision of another effect kind.
-        const conflictIds = Array.isArray(e.details?.conflictingRevisionIds) ? new Set(e.details.conflictingRevisionIds.map(String)) : null;
-        const revisions = conflictIds ? openHumanRevisions.filter((r) => conflictIds.has(r.id)) : openHumanRevisions;
+        // Refresh open human revisions from the server; error responses carry only fixed text, code and errorId.
+        const revisions = openHumanRevisions;
         if (revisions.length > 0) {
           setRevisionConfirm({ mode, text: submitted, revisions, changed: replacing });
           setInputError('');

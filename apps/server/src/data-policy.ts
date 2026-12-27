@@ -4,6 +4,7 @@
 import type { Db } from '@rock/db';
 import { type Ctx, HttpError } from './access.ts';
 import { recordAudit, recordDenied } from './audit.ts';
+import { logServerError, newErrorId } from './error-response.ts';
 
 export type PolicyEnv = Record<string, string | undefined>;
 export type DataMode = 'synthetic-only' | 'real';
@@ -104,7 +105,7 @@ export async function readRuntimeControl(db: Db): Promise<RuntimeControl> {
       return { ok: true as const, runtimeStopped: row?.runtime_stopped === true, externalAiOverride, stoppedAt: iso(row?.stopped_at), stoppedBy: row?.stopped_by ?? null, updatedAt: iso(row?.updated_at) };
     });
   } catch (e) {
-    console.error('AI policy control read failed:', (e as Error).message);
+    logServerError(newErrorId(), 'data_policy.control_read', e);
     return { ok: false, error: 'policy_store_unavailable' };
   }
 }

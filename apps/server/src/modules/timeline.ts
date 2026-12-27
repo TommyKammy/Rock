@@ -239,10 +239,10 @@ function toEntry(row: Record<string, any>, scope: ScopeDto): Record<string, any>
   }
   const change = CHANGE_META[kind];
   if (change) {
-    let before = displayValue(kind, row.old_value);
-    let after = displayValue(kind, row.new_value);
+    let before = displayValue(kind, row.resolved_old !== undefined ? row.resolved_old : row.old_value);
+    let after = displayValue(kind, row.resolved_new !== undefined ? row.resolved_new : row.new_value);
     if (kind === 'custom') {
-      const delta = customDelta(row.old_value, row.new_value);
+      const delta = customDelta(row.resolved_old !== undefined ? row.resolved_old : row.old_value, row.resolved_new !== undefined ? row.resolved_new : row.new_value);
       if (delta) { before = delta.before; after = delta.after; }
     }
     const summary = kind === 'stage' && before.state === 'value' && after.state === 'value'
@@ -511,7 +511,7 @@ export function mountTimeline(app: Hono<AppEnv>, db: Db): void {
 
         const hasMore = rows.length > limit;
         const pageRows = rows.slice(0, limit);
-        const entries = pageRows.map((row) => toEntry({ ...row, old_value: row.resolved_old, new_value: row.resolved_new }, scope));
+        const entries = pageRows.map((row) => toEntry(row, scope));
         const last = pageRows[pageRows.length - 1];
         const nextCursor = hasMore && last
           ? signCursor({

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Hono } from 'hono';
 import type { Db } from '@rock/db';
+import { logServerError, newErrorId } from '../error-response.ts';
 import { HttpError, type Ctx } from '../access.ts';
 import { recordAudit } from '../audit.ts';
 import type { AppEnv } from '../env.ts';
@@ -252,7 +253,7 @@ async function gatewayRequest(runtime: AssistantRuntime, url: string, payload: R
     if (status === 401 || status === 403) throw new HttpError(502, runtime.kind === 'provider' ? 'AIプロバイダーの認証に失敗しました。APIキーが無効・失効している可能性があるため、管理者にキーの更新を依頼してください。' : 'AIゲートウェイの認証に失敗しました。Rock専用キーが失効している可能性があるため、管理者に再発行を依頼してください。');
     if (status === 429) throw new HttpError(429, 'AIモデルの利用上限または予算上限に達しました。時間をおくか管理者に確認してください。');
     if (status === 400 || status === 404 || status === 405 || status === 422) throw new HttpError(502, upstreamRejectionMessage(status, response.body, runtime));
-    throw new HttpError(502, 'AIプロバイダー／ゲートウェイがエラーを返しました（HTTP ' + status + '）。時間をおいて再度お試しください。');
+    throw new HttpError(502, 'AIプロバイダー／ゲートウェイでエラーが起きました。時間をおいて再度お試しください。', 'AI_GATEWAY_ERROR');
   }
   try { const parsed = response.body ? JSON.parse(response.body) : {}; if (!parsed || typeof parsed !== 'object') throw new Error('bad'); return parsed as Record<string, any>; }
   catch { throw new HttpError(502, 'AIプロバイダー／ゲートウェイの応答を読み取れませんでした。'); }
@@ -421,7 +422,7 @@ async function runAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, history: Ch
 
 async function auditChat(db: Db, ctx: Ctx, detail: Record<string, unknown>, outcome: 'success' | 'failure' = 'success'): Promise<void> {
   try { await db.write((q) => recordAudit(q, ctx, { action: 'ai_assistant.chat', objectType: 'ai_assistant', objectId: 'chat', outcome, detail })); }
-  catch (e) { console.error('ai assistant audit write failed:', (e as Error).message); }
+  catch (e) { logServerError(newErrorId(), 'ai_assistant.audit', e); }
 }
 
 export function mountAiAssistant(app: Hono<AppEnv>, db: Db): void {

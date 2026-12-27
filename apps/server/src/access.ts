@@ -11,12 +11,10 @@ export type Ctx = {
 export class HttpError extends Error {
   status: number;
   code?: string;
-  /** Optional machine-readable details for structured error responses (e.g. conflicting human revision IDs). Never put proposal values or pasted text here. */
-  details?: Record<string, unknown>;
   /** Optional correlation ID when the caller already logged the underlying failure. */
   errorId?: string;
-  constructor(status: number, message: string, code?: string, details?: Record<string, unknown>, errorId?: string) {
-    super(message); this.status = status; this.code = code; this.details = details; this.errorId = errorId;
+  constructor(status: number, message: string, code?: string, errorId?: string) {
+    super(message); this.status = status; this.code = code; this.errorId = errorId;
   }
 }
 export const STALL_DAYS = 14;

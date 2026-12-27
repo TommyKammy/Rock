@@ -144,6 +144,7 @@ async function withIdempotency(
   body: unknown,
   statusOnCreate: 200 | 201,
   exec: (txDb: Db) => Promise<unknown>,
+  onReplay: (cached: Record<string, any>) => Promise<unknown>,
 ) {
   const rawKey = (c.req.header('idempotency-key') ?? '').trim();
   if (!rawKey) {
@@ -205,7 +206,9 @@ async function withIdempotency(
     if (ex.request_hash !== requestHash) {
       throw new HttpError(409, '同じ Idempotency-Key が異なるリクエスト内容で使用されています。', 'IDEMPOTENCY_KEY_CONFLICT');
     }
-    return c.json(ex.response_json, ex.status_code as 200 | 201);
+    // Revalidate live visibility and AccessKit field projection before disclosing cached JSON.
+    const reprojected = await onReplay((ex.response_json ?? {}) as Record<string, any>);
+    return c.json(reprojected, ex.status_code as 200 | 201);
   }
   return c.json(outcome.data, statusOnCreate);
 }
@@ -262,34 +265,60 @@ export function mountPublicApi(app: Hono<AppEnv>, db: Db): void {
     handler: (c) => c.json({ error: 'リクエスト回数の上限を超えました。しばらくしてからお試しください。', code: 'RATE_LIMIT_EXCEEDED' }, 429),
   }));
 
+  const replayDeal = async (ctx: Ctx, cached: Record<string, any>) => {
+    const id = dealId(String(cached.id ?? ''));
+    return getDeal(db, ctx, id);
+  };
+  const replayAccount = async (ctx: Ctx, cached: Record<string, any>) => {
+    const targetId = String(cached.id ?? '');
+    const items = await listAccounts(db, ctx);
+    const found = items.find((item) => String(item.id) === targetId);
+    if (!found) throw new HttpError(404, '取引先が見つかりません。');
+    return found;
+  };
+  const replayContact = async (ctx: Ctx, cached: Record<string, any>) => {
+    const targetId = String(cached.id ?? '');
+    const items = await listContacts(db, ctx, {});
+    const found = items.find((item) => String(item.id) === targetId);
+    if (!found) throw new HttpError(404, '担当者が見つかりません。');
+    return found;
+  };
+  const replayTask = async (ctx: Ctx, cached: Record<string, any>) => {
+    const targetId = String(cached.id ?? '');
+    const items = await listTasks(db, ctx);
+    const found = items.find((item) => String(item.id) === targetId);
+    if (!found) throw new HttpError(404, 'タスクが見つかりません。');
+    return found;
+  };
+
   v1.get('/deals', async (c) => c.json(await listDeals(db, c.var.ctx)));
   v1.post('/deals', async (c) => {
     const body = await readJson(c);
-    return withIdempotency(db, c, c.var.ctx as ApiTokenCtx, body, 201, (txDb) => createDeal(txDb, c.var.ctx, body));
+    return withIdempotency(db, c, c.var.ctx as ApiTokenCtx, body, 201, (txDb) => createDeal(txDb, c.var.ctx, body), (cached) => replayDeal(c.var.ctx, cached));
   });
   v1.get('/deals/:id', async (c) => c.json(await getDeal(db, c.var.ctx, dealId(c.req.param('id')))));
   v1.patch('/deals/:id', async (c) => {
     const id = dealId(c.req.param('id'));
     const body = await readJson(c);
-    return withIdempotency(db, c, c.var.ctx as ApiTokenCtx, body, 200, (txDb) => updateDeal(txDb, c.var.ctx, id, body));
+    return withIdempotency(db, c, c.var.ctx as ApiTokenCtx, body, 200, (txDb) => updateDeal(txDb, c.var.ctx, id, body), (cached) => replayDeal(c.var.ctx, cached));
   });
 
   v1.get('/accounts', async (c) => c.json(await listAccounts(db, c.var.ctx)));
   v1.post('/accounts', async (c) => {
     const body = await readJson(c);
-    return withIdempotency(db, c, c.var.ctx as ApiTokenCtx, body, 201, (txDb) => createAccount(txDb, c.var.ctx, body));
+    return withIdempotency(db, c, c.var.ctx as ApiTokenCtx, body, 201, (txDb) => createAccount(txDb, c.var.ctx, body), (cached) => replayAccount(c.var.ctx, cached));
   });
 
   v1.get('/contacts', async (c) => c.json(await listContacts(db, c.var.ctx, { accountId: c.req.query('accountId'), q: c.req.query('q') })));
   v1.post('/contacts', async (c) => {
     const body = await readJson(c);
-    return withIdempotency(db, c, c.var.ctx as ApiTokenCtx, body, 201, (txDb) => createContact(txDb, c.var.ctx, body));
+    return withIdempotency(db, c, c.var.ctx as ApiTokenCtx, body, 201, (txDb) => createContact(txDb, c.var.ctx, body), (cached) => replayContact(c.var.ctx, cached));
   });
 
   v1.get('/tasks', async (c) => c.json(await listTasks(db, c.var.ctx)));
   v1.post('/tasks', async (c) => {
     const body = await readJson(c);
-    return withIdempotency(db, c, c.var.ctx as ApiTokenCtx, body, 201, (txDb) => createTask(txDb, c.var.ctx, body));
+    return withIdempotency(db, c, c.var.ctx as ApiTokenCtx, body, 201, (txDb) => createTask(txDb, c.var.ctx, body), (cached) => replayTask(c.var.ctx, cached));
   });
 
   app.route('/v1', v1);

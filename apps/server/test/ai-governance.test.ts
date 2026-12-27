@@ -151,6 +151,28 @@ test('AI governance enforces approved route, purpose policy, quota 429, Presidio
   assert.ok(stream.text.includes('[EMAIL_REDACTED]'));
   assert.ok(!stream.text.includes('foo@bar.com'));
 
+  // Concurrent requests sharing remaining daily cap must NOT both succeed when combined usage exceeds cap.
+  const curUsage = Number((await runWithTenant(TENANT, () => db.read((q) => q(
+    "select coalesce(sum(prompt_tokens + completion_tokens), 0)::bigint as total from rock.ai_usage_ledger where tenant_id = $1 and user_id = $2 and created_at >= date_trunc('day', now())",
+    [TENANT, USER.aoki],
+  )))).rows[0]?.total ?? 0);
+  // Each 'b'.repeat(20) stream request uses 5 prompt + 11 completion = 16 tokens; allow 1 (20 < 32) but not 2.
+  assert.equal((await api(USER.director, 'POST', '/ai/governance/policies', {
+    purpose: 'qa_assistant',
+    allowedFields: ['name', 'stage'],
+    allowFreeText: true,
+    maxTokensPerReq: 50,
+    dailyUserTokenCap: curUsage + 20,
+    dailyTenantTokenCap: 5000,
+    enabled: true,
+  })).status, 201);
+  const [raceA, raceB] = await Promise.all([
+    api(USER.aoki, 'POST', `/ai/conversations/${conv.body.id}/stream`, { prompt: 'b'.repeat(20) }),
+    api(USER.aoki, 'POST', `/ai/conversations/${conv.body.id}/stream`, { prompt: 'b'.repeat(20) }),
+  ]);
+  const raceStatuses = [raceA.status, raceB.status].sort((a, b) => a - b);
+  assert.deepEqual(raceStatuses, [200, 429]);
+
   // rock_app cannot DELETE from append-only ai_usage_ledger.
   await assert.rejects(async () => {
     await runWithTenant(TENANT, () => db.app!.write((q) => q('delete from rock.ai_usage_ledger where tenant_id = $1', [TENANT])));

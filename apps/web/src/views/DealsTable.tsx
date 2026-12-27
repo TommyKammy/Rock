@@ -116,6 +116,19 @@ export function DealsTable({ owner, open, rev, me }: ViewProps) {
 
   useEffect(() => { void loadViews(); void loadCustomFields(); }, [loadViews, loadCustomFields]);
   useEffect(() => { void loadPage(); }, [loadPage, rev]);
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void loadPage();
+    }, 15_000);
+    const onVis = () => {
+      if (document.visibilityState === 'visible') void loadPage();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [loadPage]);
   useEffect(() => { setSelectedIds({}); }, [page, text, owner, tab, appliedFilter, sortIdx]);
   useEffect(() => {
     if (!ownerDetail) return;

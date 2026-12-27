@@ -18,6 +18,7 @@ export type SyncCursorState = {
   mail?: string | null;
   mailHistoryPageToken?: string | null;
   mailBaselinePageToken?: string | null;
+  mailBaselineHistoryId?: string | null;
   calendar?: string | null;
   calendarPageToken?: string | null;
 };
@@ -128,6 +129,7 @@ function parseCursorState(raw: string | null | undefined): SyncCursorState {
         mail: typeof parsed.mail === 'string' ? parsed.mail : null,
         mailHistoryPageToken: typeof parsed.mailHistoryPageToken === 'string' ? parsed.mailHistoryPageToken : null,
         mailBaselinePageToken: typeof parsed.mailBaselinePageToken === 'string' ? parsed.mailBaselinePageToken : null,
+        mailBaselineHistoryId: typeof parsed.mailBaselineHistoryId === 'string' ? parsed.mailBaselineHistoryId : null,
         calendar: typeof parsed.calendar === 'string' ? parsed.calendar : null,
         calendarPageToken: typeof parsed.calendarPageToken === 'string' ? parsed.calendarPageToken : null,
       };
@@ -143,6 +145,7 @@ function serializeCursorState(state: SyncCursorState): string | null {
   if (state.mail) out.mail = state.mail;
   if (state.mailHistoryPageToken) out.mailHistoryPageToken = state.mailHistoryPageToken;
   if (state.mailBaselinePageToken) out.mailBaselinePageToken = state.mailBaselinePageToken;
+  if (state.mailBaselineHistoryId) out.mailBaselineHistoryId = state.mailBaselineHistoryId;
   if (state.calendar) out.calendar = state.calendar;
   if (state.calendarPageToken) out.calendarPageToken = state.calendarPageToken;
   return Object.keys(out).length ? JSON.stringify(out) : null;
@@ -210,14 +213,15 @@ const googleAdapter: SyncProviderAdapter = {
         nextState.mail = null;
         nextState.mailHistoryPageToken = null;
         nextState.mailBaselinePageToken = null;
+        nextState.mailBaselineHistoryId = null;
       }
     }
 
     if (!state.mail || !nextState.mail || state.mailBaselinePageToken) {
       let pageToken: string | undefined = state.mailBaselinePageToken ?? undefined;
-      if (!state.mail || !nextState.mail) {
+      if (!nextState.mailBaselineHistoryId) {
         const profile = await gmail.users.getProfile({ userId: 'me' });
-        if (profile.data.historyId) latestHistoryId = String(profile.data.historyId);
+        if (profile.data.historyId) nextState.mailBaselineHistoryId = String(profile.data.historyId);
       }
       for (let page = 0; page < MAX_SYNC_PAGES; page += 1) {
         const msgList = await gmail.users.messages.list({ userId: 'me', maxResults: 50, pageToken });
@@ -226,8 +230,10 @@ const googleAdapter: SyncProviderAdapter = {
         }
         pageToken = msgList.data.nextPageToken ?? undefined;
         if (!pageToken) {
+          latestHistoryId = nextState.mailBaselineHistoryId ?? latestHistoryId;
           mailComplete = true;
           nextState.mailBaselinePageToken = null;
+          nextState.mailBaselineHistoryId = null;
           break;
         }
       }

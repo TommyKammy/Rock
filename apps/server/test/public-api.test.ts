@@ -120,6 +120,35 @@ test('Public API v1 enforces bearer auth, scopes, Idempotency-Key replay/conflic
   }
   assert.equal(hit429, true, 'expected 429 RATE_LIMIT_EXCEEDED');
 
+  // Replaying a cached Idempotency-Key response must recheck live field permissions (demoted manager loses management_note).
+  const mgrToken = await issueToken(USER.east, ['api:read', 'api:write']);
+  const dealPayload = { accountId: b1.id, name: 'Replay Authz Deal', stage: 'contact', amount: 100000, closeDate: '2027-09-01', managementNote: 'secret manager memo' };
+  const d1 = await app.request('/api/v1/deals', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${mgrToken}`, 'content-type': 'application/json', 'idempotency-key': 'idem-deal-demote-1' },
+    body: JSON.stringify(dealPayload),
+  });
+  assert.equal(d1.status, 201);
+  const dj1 = await d1.json() as any;
+  assert.equal(dj1.management_note, 'secret manager memo');
+
+  const origRoleId = (await runWithTenant(TENANT, () => db.read((q) => q('select role_id from rock.app_user where id = $1 and tenant_id = $2', [USER.east, TENANT])))).rows[0].role_id;
+  const repRoleId = (await runWithTenant(TENANT, () => db.read((q) => q('select role_id from rock.app_user where id = $1 and tenant_id = $2', [USER.aoki, TENANT])))).rows[0].role_id;
+  await runWithTenant(TENANT, () => db.write((q) => q('update rock.app_user set role_id = $1 where id = $2 and tenant_id = $3', [repRoleId, USER.east, TENANT])));
+  try {
+    const d2 = await app.request('/api/v1/deals', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${mgrToken}`, 'content-type': 'application/json', 'idempotency-key': 'idem-deal-demote-1' },
+      body: JSON.stringify(dealPayload),
+    });
+    assert.equal(d2.status, 201);
+    const dj2 = await d2.json() as any;
+    assert.equal(dj2.id, dj1.id);
+    assert.equal('management_note' in dj2, false);
+  } finally {
+    await runWithTenant(TENANT, () => db.write((q) => q('update rock.app_user set role_id = $1 where id = $2 and tenant_id = $3', [origRoleId, USER.east, TENANT])));
+  }
+
   // ADR-0006 gate: disabling ROCK_MCP_ENABLED blocks /api/v1/* fail-closed with 403.
   process.env.ROCK_MCP_ENABLED = 'false';
   try {

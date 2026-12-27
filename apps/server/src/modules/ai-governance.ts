@@ -7,7 +7,7 @@
 // All existing ADR-0006 fail-closed gates (evaluateExternalAiGate + pre-send audit) remain strictly enforced.
 import { createTextStreamResponse } from 'ai';
 import type { Hono } from 'hono';
-import type { Db } from '@rock/db';
+import type { Db, Q } from '@rock/db';
 import type { AppEnv } from '../env.ts';
 import { HttpError, type Ctx } from '../access.ts';
 import { recordAudit, throwDenied } from '../audit.ts';
@@ -183,39 +183,40 @@ function requireAdmin(ctx: Ctx, db: Db, action: string, objectType: string): Pro
   return undefined;
 }
 
+async function checkQuotaInTx(q: Q, ctx: Ctx, purpose: AiPurpose, estimatedTokens: number): Promise<{ maxTokensPerReq: number; allowedFields: string[]; allowFreeText: boolean }> {
+  const policy = (await q(
+    'select enabled, allowed_fields, allow_free_text, max_tokens_per_req, daily_user_token_cap, daily_tenant_token_cap from rock.ai_purpose_policy where tenant_id = $1 and purpose = $2',
+    [ctx.tenantId, purpose],
+  )).rows[0];
+  if (!policy || !policy.enabled) {
+    throw new HttpError(403, `この用途（${purpose}）の AI ポリシーが有効ではありません。`, 'AI_PURPOSE_DISABLED');
+  }
+  if (estimatedTokens > Number(policy.max_tokens_per_req)) {
+    throw new HttpError(429, '1リクエストあたりのトークン上限を超えています。', 'AI_QUOTA_EXCEEDED');
+  }
+  const usage = (await q(
+    `select
+       coalesce(sum(prompt_tokens + completion_tokens) filter (where user_id = $2), 0)::bigint as user_tokens,
+       coalesce(sum(prompt_tokens + completion_tokens), 0)::bigint as tenant_tokens
+     from rock.ai_usage_ledger
+     where tenant_id = $1 and created_at >= date_trunc('day', now())`,
+    [ctx.tenantId, ctx.userId],
+  )).rows[0];
+  if (Number(usage?.user_tokens ?? 0) + estimatedTokens > Number(policy.daily_user_token_cap)) {
+    throw new HttpError(429, '本日の利用者別トークン上限を超えています。', 'AI_QUOTA_EXCEEDED');
+  }
+  if (Number(usage?.tenant_tokens ?? 0) + estimatedTokens > Number(policy.daily_tenant_token_cap)) {
+    throw new HttpError(429, '本日のテナント別トークン上限を超えています。', 'AI_QUOTA_EXCEEDED');
+  }
+  return {
+    maxTokensPerReq: Number(policy.max_tokens_per_req),
+    allowedFields: Array.isArray(policy.allowed_fields) ? policy.allowed_fields.map(String) : [],
+    allowFreeText: Boolean(policy.allow_free_text),
+  };
+}
+
 async function checkQuota(db: Db, ctx: Ctx, purpose: AiPurpose, estimatedTokens: number): Promise<{ maxTokensPerReq: number; allowedFields: string[]; allowFreeText: boolean }> {
-  const res = await db.read(async (q) => {
-    const policy = (await q(
-      'select enabled, allowed_fields, allow_free_text, max_tokens_per_req, daily_user_token_cap, daily_tenant_token_cap from rock.ai_purpose_policy where tenant_id = $1 and purpose = $2',
-      [ctx.tenantId, purpose],
-    )).rows[0];
-    if (!policy || !policy.enabled) {
-      throw new HttpError(403, `この用途（${purpose}）の AI ポリシーが有効ではありません。`, 'AI_PURPOSE_DISABLED');
-    }
-    if (estimatedTokens > Number(policy.max_tokens_per_req)) {
-      throw new HttpError(429, '1リクエストあたりのトークン上限を超えています。', 'AI_QUOTA_EXCEEDED');
-    }
-    const usage = (await q(
-      `select
-         coalesce(sum(prompt_tokens + completion_tokens) filter (where user_id = $2), 0)::bigint as user_tokens,
-         coalesce(sum(prompt_tokens + completion_tokens), 0)::bigint as tenant_tokens
-       from rock.ai_usage_ledger
-       where tenant_id = $1 and created_at >= date_trunc('day', now())`,
-      [ctx.tenantId, ctx.userId],
-    )).rows[0];
-    if (Number(usage?.user_tokens ?? 0) + estimatedTokens > Number(policy.daily_user_token_cap)) {
-      throw new HttpError(429, '本日の利用者別トークン上限を超えています。', 'AI_QUOTA_EXCEEDED');
-    }
-    if (Number(usage?.tenant_tokens ?? 0) + estimatedTokens > Number(policy.daily_tenant_token_cap)) {
-      throw new HttpError(429, '本日のテナント別トークン上限を超えています。', 'AI_QUOTA_EXCEEDED');
-    }
-    return {
-      maxTokensPerReq: Number(policy.max_tokens_per_req),
-      allowedFields: Array.isArray(policy.allowed_fields) ? policy.allowed_fields.map(String) : [],
-      allowFreeText: Boolean(policy.allow_free_text),
-    };
-  });
-  return res;
+  return db.read((q) => checkQuotaInTx(q, ctx, purpose, estimatedTokens));
 }
 
 export function mountAiGovernance(app: Hono<AppEnv>, db: Db): void {
@@ -343,7 +344,20 @@ async function assertApprovedRoute(db: Db, tenantId: string, routeKey: string): 
     const est = estimateTokens(JSON.stringify(rawPayload) + rawFree);
     const policy = await checkQuota(db, ctx, purpose, est);
     const projected = projectForAiPurpose(rawPayload, policy.allowedFields);
-    const dlp = policy.allowFreeText && rawFree ? await runDlpScrub(rawFree) : { text: '', redactions: 0, engine: 'deterministic' as const };
+    let dlp: { text: string; redactions: number; engine: 'deterministic' | 'presidio' } = { text: '', redactions: 0, engine: 'deterministic' };
+    if (policy.allowFreeText && rawFree) {
+      // Fail-closed pre-disclosure audit before invoking external DLP (Presidio).
+      try {
+        await db.write((q) => recordAudit(q, ctx, {
+          action: 'ai_governance.preflight_dlp',
+          objectType: 'ai_purpose_policy',
+          detail: { purpose, routeKey, estimatedTokens: est, hasPresidio: Boolean(process.env.ROCK_PRESIDIO_URL?.trim()) },
+        }));
+      } catch {
+        throw new HttpError(503, '事前監査ログを記録できないため送信を停止しました。', 'AUDIT_WRITE_FAILED');
+      }
+      dlp = await runDlpScrub(rawFree);
+    }
 
     return c.json({
       allowed: true,
@@ -453,8 +467,10 @@ async function assertApprovedRoute(db: Db, tenantId: string, routeKey: string): 
 
     const replyText = `[governed:${purpose}] ${dlp.text}`;
     const completionTokens = estimateTokens(replyText);
-    await checkQuota(db, ctx, purpose, promptTokens + completionTokens);
     await db.write(async (q) => {
+      // Serialize daily quota admission and ledger insert per tenant to prevent concurrent cap overshoot.
+      await q("select pg_advisory_xact_lock(hashtext('rock_ai_quota:' || $1))", [ctx.tenantId]);
+      await checkQuotaInTx(q, ctx, purpose, promptTokens + completionTokens);
       await q(
         `insert into rock.ai_message (tenant_id, conversation_id, role, content_redacted, token_count)
          values ($1, $2, 'user', $3, $4), ($1, $2, 'assistant', $5, $6)`,

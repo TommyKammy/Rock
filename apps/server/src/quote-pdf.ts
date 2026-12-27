@@ -43,9 +43,11 @@ export type QuotePdfInput = {
 };
 
 const CANDIDATE_CJK_FONTS = [
+  '/usr/share/fonts/opentype/ipafont-gothic/ipagp.ttf',
+  '/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf',
+  '/usr/share/fonts/truetype/fonts-japanese-gothic.ttf',
   '/usr/share/fonts/opentype/noto/NotoSansJP-Regular.otf',
   '/usr/share/fonts/truetype/noto/NotoSansJP-Regular.ttf',
-  '/usr/share/fonts/truetype/fonts-japanese-gothic.ttf',
   '/System/Library/Fonts/Supplemental/Arial Unicode.ttf',
   '/Library/Fonts/Arial Unicode.ttf',
 ];

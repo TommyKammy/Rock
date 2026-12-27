@@ -147,7 +147,7 @@ test('/api/ops/monitor fails closed when token unset/short, logs unknown bearer 
   assert.equal(ok.status, 200);
   assert.equal(ok.headers.get('cache-control'), 'no-store');
   const body = await ok.json() as any;
-  assert.deepEqual(Object.keys(body).sort(), ['draflow', 'errors', 'observedAt', 'ok', 'outbox', 'webhook', 'windowSeconds']);
+  assert.deepEqual(Object.keys(body).sort(), ['draflow', 'errors', 'latency', 'observedAt', 'ok', 'outbox', 'webhook', 'windowSeconds']);
   assert.equal(body.ok, true);
 });
 

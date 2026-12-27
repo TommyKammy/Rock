@@ -26,6 +26,8 @@
     "@microsoft/microsoft-graph-client": "3.1.0",
     "@node-saml/node-saml": "5.2.0",
     "@openfga/sdk": "0.9.8",
+    "@opentelemetry/api": "1.10.0",
+    "@opentelemetry/sdk-trace-base": "2.12.0",
     "@pdfme/common": "^6.2.8",
     "@pdfme/generator": "^6.2.8",
     "@pdfme/schemas": "^6.2.8",
@@ -41,9 +43,11 @@
     "hono": "^5.0.4",
     "hono-openapi": "^1.7.0",
     "hono-rate-limiter": "^0.5.5",
+    "i18next": "27.2.17",
     "nodemailer": "^7.0.13",
     "openid-client": "6.9.1",
-    "pg-boss": "^12.43.0"
+    "pg-boss": "^12.43.0",
+    "pino": "10.4.0"
   },
   "devDependencies": {
     "@types/nodemailer": "^8.0.2"

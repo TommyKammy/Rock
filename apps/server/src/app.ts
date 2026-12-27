@@ -43,6 +43,8 @@ import { mountExternalSync } from './modules/external-sync.ts';
 import { mountSharing } from './modules/sharing.ts';
 import { mountSemanticReports } from './modules/semantic-reports.ts';
 import { mountAiGovernance } from './modules/ai-governance.ts';
+import { mountI18n } from './i18n.ts';
+import { recordHttpLatencyMs, withHttpSpan } from './observability.ts';
 import { authMiddleware } from './request-auth.ts';
 import { ERROR_ID_HEADER, defaultErrorCode, jsonError, logServerError, newErrorId } from './error-response.ts';
 import { extractRequestTargetIds, recordDenied } from './audit.ts';
@@ -74,11 +76,16 @@ export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean }
     }
     return jsonBodyLimit(c, next);
   });
-  // Record HTTP 5xx responses for the /api/ops/monitor sliding-window metrics (Issue #10).
+  // Record HTTP 5xx responses, OpenTelemetry spans, and sliding-window latency metrics (Issue #10 / Phase D4).
   app.use(async (c, next) => {
-    await next();
-    if (c.res.status >= 500 && c.req.path !== '/api/ops/monitor') {
-      recordHttp5xx(c.res.status);
+    const start = performance.now();
+    await withHttpSpan(c.req.method, c.req.path, async (traceId) => {
+      c.header('X-Rock-Trace-Id', traceId);
+      await next();
+    });
+    if (c.req.path !== '/api/ops/monitor') {
+      recordHttpLatencyMs(performance.now() - start);
+      if (c.res.status >= 500) recordHttp5xx(c.res.status);
     }
   });
   app.onError(async (e, c) => {
@@ -131,6 +138,7 @@ export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean }
     }
   });
   mountOpsMonitor(app, db);
+  mountI18n(app);
 
   // dev: the existing x-rock-user picker. sso: opaque session cookie only (x-rock-user ignored).
   app.use(authMiddleware(db, opts));

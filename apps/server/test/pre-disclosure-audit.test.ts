@@ -195,6 +195,7 @@ test('MCP pre-return audit: all 6 tools, notifications, overview counts, filterK
 
   const { id: repTokenId, token: repToken } = await createToken(tokenNameSecret, USER.aoki);
   const { id: mgrTokenId, token: mgrToken } = await createToken('ManagerTokenForMgmtNote', USER.east);
+  const mcpStartAuditId = Number((await latestAudit('mcp.tool_call'))[0]?.id ?? 0);
   const headers = {
     'x-mcp-client': clientHintSecret,
     'user-agent': `CustomClient/1.0 ${userAgentSecret}`,
@@ -289,12 +290,34 @@ test('MCP pre-return audit: all 6 tools, notifications, overview counts, filterK
   assert.ok(aListAccounts.detail.target.ids.includes(String(s.account.id).toLowerCase()));
   assert.equal(JSON.stringify(aListAccounts).includes(String(s.account.name)), false);
 
-  // 6) get_forecast
+  // 6) get_forecast counts ONLY open deals (excludes won/lost) and matches summary.open_count
+  const wonDeal = await api(USER.aoki, 'POST', '/deals', {
+    accountId: s.account.id,
+    name: 'FORECAST_WON_EXCLUDED',
+    stage: 'won',
+    amount: 100_000,
+    closeDate: '2027-06-30',
+  });
+  assert.equal(wonDeal.status, 201, wonDeal.text);
+  const lostDeal = await api(USER.aoki, 'POST', '/deals', {
+    accountId: s.account.id,
+    name: 'FORECAST_LOST_EXCLUDED',
+    stage: 'lost',
+    amount: 200_000,
+    closeDate: '2027-06-30',
+    lostReason: '価格条件',
+  });
+  assert.equal(lostDeal.status, 201, lostDeal.text);
+  const repDealsAll = await api(USER.aoki, 'GET', '/deals');
+  assert.equal(repDealsAll.status, 200);
+  const expectedOpenCount = (repDealsAll.body as any[]).filter((d) => d.is_open).length;
   const rForecast = await mcpRequest(app, repToken, 'tools/call', { name: 'get_forecast', arguments: {} }, { id: 6, headers });
   assert.equal(rForecast.status, 200);
+  const forecastData = JSON.parse(rForecast.body.result.content[0].text);
   const [aForecast] = await latestAudit('mcp.tool_call');
   assert.equal(aForecast.detail.target.kind, 'forecast');
-  assert.equal(typeof aForecast.detail.target.count, 'number');
+  assert.equal(forecastData.summary.open_count, expectedOpenCount, 'get_forecast summary.open_count must exclude won/lost deals');
+  assert.equal(aForecast.detail.target.count, expectedOpenCount, 'get_forecast audit count must match open deals only');
   assert.equal(typeof aForecast.detail.target.stageCount, 'number');
 
   // 7) Unknown tool name is normalized to 'unknown' in audit (never echoed)
@@ -322,6 +345,26 @@ test('MCP pre-return audit: all 6 tools, notifications, overview counts, filterK
   assert.equal(aNotifList.detail.purpose, 'mcp.tool_call:list_deals');
   assert.equal(aNotifList.detail.destination.client, 'api_token:' + repTokenId);
   assert.equal(JSON.stringify(aNotifList).includes(s.dealQuery), false);
+
+  // Batch zero-leak check across ALL mcp.tool_call audit rows created in this test (both tokens)
+  const allMcpAudits = (await db.read((q) => q(
+    `select id, actor_id, object_id, outcome, detail
+       from rock.audit_event
+      where action = 'mcp.tool_call' and id > $1 and object_id = any($2::text[])
+      order by id asc`,
+    [mcpStartAuditId, [repTokenId, mgrTokenId]],
+  ))).rows;
+  assert.ok(allMcpAudits.length >= 9, `expected all MCP audit rows, got ${allMcpAudits.length}`);
+  const allMcpSerialized = JSON.stringify(allMcpAudits);
+  for (const leak of [
+    tokenNameSecret, clientHintSecret, userAgentSecret, unknownToolSecret,
+    'origin_secret_999', 'ignored-path', repToken, mgrToken,
+    s.dealQuery, s.nextStepSecret, s.mgmtNoteSecret,
+    s.taskQuery, s.taskNoteSecret, String(s.account.name),
+    'FORECAST_WON_EXCLUDED', 'FORECAST_LOST_EXCLUDED',
+  ]) {
+    assert.equal(allMcpSerialized.includes(leak), false, `MCP audit batch leaked ${leak}`);
+  }
 });
 
 test('MCP pre-return audit: fail-closed when audit_event is unwritable (including notifications) and recovers on grant', async () => {

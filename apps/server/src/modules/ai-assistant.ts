@@ -311,23 +311,6 @@ async function gatewayRequest(runtime: AssistantRuntime, url: string, payload: R
 
 type DispatchState = { auditCommittedCount: number; dispatchAttemptCount: number };
 
-function buildAiDestination(runtime: AssistantRuntime, targetUrl: string, apiStyle: 'chat' | 'responses'): AiDisclosureDestination {
-  const parsed = new URL(targetUrl);
-  const endpoint = parsed.origin + parsed.pathname;
-  const host = parsed.host;
-  return {
-    kind: 'ai_service',
-    route: runtime.kind,
-    provider: runtime.kind === 'provider' ? (runtime.provider ?? 'custom') : 'litellm',
-    providerId: runtime.providerId ?? null,
-    endpoint,
-    host,
-    model: runtime.model,
-    effort: runtime.effort,
-    apiStyle,
-  };
-}
-
 function buildAiAuditMetadata(runtime: AssistantRuntime): {
   model: string;
   route: 'litellm' | 'provider';
@@ -343,6 +326,22 @@ function buildAiAuditMetadata(runtime: AssistantRuntime): {
     providerId: runtime.providerId ?? null,
     effort: runtime.effort,
     apiStyle: runtime.kind === 'provider' && runtime.provider === 'openai' && runtime.useResponsesApi ? 'responses' : 'chat',
+  };
+}
+
+function buildAiDestination(runtime: AssistantRuntime, targetUrl: string, apiStyle: 'chat' | 'responses'): AiDisclosureDestination {
+  const parsed = new URL(targetUrl);
+  const meta = buildAiAuditMetadata(runtime);
+  return {
+    kind: 'ai_service',
+    route: meta.route,
+    provider: meta.provider,
+    providerId: meta.providerId,
+    endpoint: parsed.origin + parsed.pathname,
+    host: parsed.host,
+    model: meta.model,
+    effort: meta.effort,
+    apiStyle,
   };
 }
 

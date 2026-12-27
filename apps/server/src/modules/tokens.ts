@@ -183,7 +183,7 @@ async function callTool(db: Db, ctx: TokenCtx, name: string, rawArgs: unknown): 
   if (name === 'get_forecast') {
     return db.read(async (q) => {
       const params = [ctx.tenantId, ctx.userId];
-      const summary = (await q(`with ${VISIBLE_DEALS} select count(*)::int as open_count, coalesce(sum(amount) filter (where is_open), 0)::bigint as open_amount, coalesce(sum(((amount * probability) + 50) / 100) filter (where is_open), 0)::bigint as weighted_amount from v`, params)).rows[0];
+      const summary = (await q(`with ${VISIBLE_DEALS} select count(*) filter (where is_open)::int as open_count, coalesce(sum(amount) filter (where is_open), 0)::bigint as open_amount, coalesce(sum(((amount * probability) + 50) / 100) filter (where is_open), 0)::bigint as weighted_amount from v`, params)).rows[0];
       const byStage = (await q(`with ${VISIBLE_DEALS} select stage, count(*)::int as count, coalesce(sum(amount), 0)::bigint as amount, probability, coalesce(sum(((amount * probability) + 50) / 100), 0)::bigint as weighted_amount from v where is_open group by stage, probability order by case stage when 'contact' then 1 when 'discovery' then 2 when 'proposal' then 3 when 'negotiation' then 4 else 5 end, stage`, params)).rows;
       const cfg = (await q('select probabilities from rock.sales_process where tenant_id = $1', [ctx.tenantId])).rows[0];
       const probabilities = { contact: 10, discovery: 25, proposal: 50, negotiation: 75, ...(cfg?.probabilities ?? {}), won: 100, lost: 0 };

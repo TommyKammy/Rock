@@ -10,6 +10,7 @@ import { CustomFields, type CustomDef, customFromForm } from '@/ui/CustomFields'
 import { NobitaTextInput } from '@/ui/NobitaField';
 import { ProposalPanel } from '@/ui/ProposalPanel';
 import { ContactRolesPanel } from '@/ui/ContactRolesPanel';
+import { AttachmentsPanel } from '@/ui/AttachmentsPanel';
 import { changedCustomValues } from '@/lib/proposalUi';
 
 const NOTE = { note: ['メモ', StickyNote], call: ['電話', Phone], meeting: ['面談', Users], email: ['メール', Mail] } as const;
@@ -181,6 +182,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
             </form>
 
             <ContactRolesPanel dealId={deal.id} contacts={contacts} onChanged={() => { changed(); setFeedRev((x) => x + 1); }} />
+            <AttachmentsPanel objectType="deal" objectId={deal.id} />
             <MinutesAssistant deal={deal} onApplied={(d) => { setDeal(d); setBase(d); setFresh((x) => x + 1); setFeedRev((x) => x + 1); changed(); say('議事録から更新案を反映しました。'); }} />
             <ProposalPanel dealId={deal.id} dealVersion={deal.version} dealName={deal.name} onDirtyChange={setProposalDirty} parentUnsaved={parentDirty} checkParentUnsaved={parentFormDirty} onApplyingChange={setProposalApplying} onApplied={reloadAfterProposalApply} />
 

@@ -66,6 +66,9 @@ Rock を「1顧客1環境」の独立クラウド環境で限定パイロット�
 | `ROCK_SLACK_WEBHOOK_URL` | 任意。Slack Incoming Webhook URL（Bot 未設定時に使用、`safeRequest` で DNS ピン止め・リダイレクト拒否） |
 | `ROCK_NOTIFICATION_ALLOWED_HOSTS` | 任意。外部通知 Webhook の内部ホスト許可リスト（カンマ区切り）。許可リストに一致するホスト以外は非パブリック IP を拒否（非本番の明示 loopback のみ例外） |
 | `ROCK_PDF_FONT_PATH` | 任意。見積 PDF で使用する日本語 TTF/OTF フォントパス。未設定時は OS 既定候補を探索し、日本語本文を含みフォントが見つからない場合は `503 PDF_FONT_UNAVAILABLE` で fail-closed |
+| `ROCK_S3_BUCKET` / `ROCK_S3_REGION` / `ROCK_S3_ENDPOINT` | 任意（添付ファイル利用時は `ROCK_S3_BUCKET` 必須）。S3 互換ストレージ（SeaweedFS / R2 / AWS S3 等）の設定。`ROCK_S3_REGION` 既定 `us-east-1`。未設定時は `503 ATTACHMENT_STORAGE_NOT_CONFIGURED` で fail-closed |
+| `ROCK_S3_ACCESS_KEY_ID` / `ROCK_S3_SECRET_ACCESS_KEY` / `ROCK_S3_FORCE_PATH_STYLE` | 任意。S3 認証情報と path-style 指定（`1`/`true`/`yes`）。未指定時は AWS SDK 標準認証チェーンを利用 |
+| `ROCK_ATTACHMENT_LOCAL_DIR` | 非本番環境専用（本番では拒否）。開発・テスト用のローカル添付保存先ディレクトリ |
 | `ROCK_SCIM_TOKENS` など | SCIM を使う場合のみ。必要最小限のトークンとロールを設定 |
 
 - **ADR-0006 環境ゲート（Issue #1/#2、2026-12-24実装）**：環境は `ROCK_DATA_MODE` と合成データ専用宣言（承認者・用途・有効期限）で判定します。宣言が未設定・不正・期限切れの環境は実データ環境として扱い、`ROCK_EXTERNAL_AI_ENABLED` と `ROCK_MCP_ENABLED` は既定OFFです。AIアシスタントのモデル呼び出しは初回だけでなく各ループの直前にRockのゲートを確認し、外部AI送信が無効（WebUI設定または環境既定値OFF）・緊急停止中・実データ環境ではLiteLLM経由を含めて送信しません。外部AI送信は管理者がWebUIのAIゲートウェイ画面から有効/無効を切り替えられます（合成データ専用宣言が有効で緊急停止中でない環境でのみ有効化可能）。MCPは有効な合成データ専用宣言と `ROCK_MCP_ENABLED=true` の両方が揃い、緊急停止中でないときだけトークン発行と `/api/mcp` を許可します。

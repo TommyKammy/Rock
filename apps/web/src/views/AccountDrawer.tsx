@@ -5,6 +5,7 @@ import { day, money, stageLabel } from '@/lib/format';
 import { Avatar, Badge, Button, CloseButton, Empty, Modal, Tile } from '@/ui/kit';
 import { DocumentsDialog } from '@/ui/DocumentsDialog';
 import { AccountHierarchyPanel } from '@/ui/AccountHierarchyPanel';
+import { AttachmentsPanel } from '@/ui/AttachmentsPanel';
 import { AccountForm } from './AccountForm';
 import type { CustomDef } from '@/ui/CustomFields';
 
@@ -60,6 +61,7 @@ export function AccountDrawer({ accountId, open, onClose, onChanged, me, say }: 
             {defs.filter((d) => d.active && a.custom?.[d.key] !== undefined).length > 0 && <dl className="mt-3 grid grid-cols-2 gap-2 rounded-fu-md border border-fu-line px-3 py-2">{defs.filter((d) => d.active && a.custom?.[d.key] !== undefined).map((d) => { const v = a.custom?.[d.key]; return <div key={d.key}><dt className="text-xs text-fu-muted">{d.label}</dt><dd className="mt-0.5 text-[13px]">{typeof v === 'boolean' ? (v ? 'はい' : 'いいえ') : String(v)}</dd></div>; })}</dl>}
 
             <AccountHierarchyPanel accountId={a.id} refreshKey={reloadKey} />
+            <AttachmentsPanel objectType="account" objectId={a.id} canWrite={a.can_edit} />
             <h3 className="mt-5 flex items-center gap-2 text-sm font-medium"><UsersRound className="size-4" />担当者 <span className="text-xs font-normal text-fu-muted">{a.contacts.length}名（自分に見える範囲）</span></h3>
             {a.contacts.length === 0 ? <div className="mt-2"><Empty>この取引先に、あなたが閲覧できる担当者は登録されていません。</Empty></div> : (
               <ul className="mt-2 overflow-hidden rounded-fu-md border border-fu-line">

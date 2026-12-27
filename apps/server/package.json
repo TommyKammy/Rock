@@ -16,6 +16,8 @@
     "@accesskit/core": "file:../../vendor/accesskit/accesskit-core-0.1.0.tgz",
     "@accesskit/protector-json": "file:../../vendor/accesskit/accesskit-protector-json-0.1.0.tgz",
     "@accesskit/provider-casl": "file:../../vendor/accesskit/accesskit-provider-casl-0.1.0.tgz",
+    "@aws-sdk/client-s3": "^3.1197.0",
+    "@aws-sdk/s3-request-presigner": "^3.1197.0",
     "@draflow/core": "file:../../vendor/draflow/tarballs/draflow-core-0.1.0.tgz",
     "@draflow/human-task": "file:../../vendor/draflow/tarballs/draflow-human-task-0.1.0.tgz",
     "@draflow/nodes": "file:../../vendor/draflow/tarballs/draflow-nodes-0.1.0.tgz",

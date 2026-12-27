@@ -629,8 +629,9 @@ function deliveryDto(row: Row): Dto {
 }
 
 export async function getApprovalEngineStatus(db: Db, ctx: Ctx): Promise<Dto> {
-  if (!isManagerOrAdmin(ctx)) {
-    await throwDenied(db, ctx, { action: 'quote.approval_engine_status', objectType: 'quote_approval', detail: { reason: 'NOT_APPROVER', operation: 'read' } }, new HttpError(403, '承認エンジン状態の確認は上長以上の権限が必要です。', 'NOT_APPROVER'));
+  const isAdmin = ctx.isAdmin === true || (ctx.roles ?? []).includes('admin');
+  if (!isAdmin) {
+    await throwDenied(db, ctx, { action: 'quote.approval_engine_status', objectType: 'quote_approval', detail: { reason: 'NOT_ADMIN', operation: 'read' } }, new HttpError(403, '承認エンジン状態の確認は管理者の権限が必要です。', 'NOT_ADMIN'));
   }
   assertAllowed(ctx, 'Quote', 'approve');
   return db.read(async (q) => {
@@ -840,8 +841,7 @@ export async function confirmQuote(db: Db, ctx: Ctx, id: string, body: unknown):
     } else if (cur.status === 'approved') {
       const latest = (await q(`select ${APPROVAL_SELECT_COLS} from rock.quote_approval a where a.quote_id = $1 and a.tenant_id = $2 order by a.requested_at desc, a.id desc limit 1`, [id, ctx.tenantId])).rows[0] as ApprovalRow | undefined;
       if (!latest || latest.status !== 'approved' || Number(latest.content_revision) !== Number(cur.content_revision)
-        || latest.content_hash !== summary.content_hash || latest.policy_version !== summary.policy_version
-        || latest.engine !== approvalEngine()) {
+        || latest.content_hash !== summary.content_hash || latest.policy_version !== summary.policy_version) {
         throw new HttpError(409, '承認記録が現在の見積内容と一致しないため確定できません。');
       }
       approvalId = latest.id;

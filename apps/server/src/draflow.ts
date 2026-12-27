@@ -25,9 +25,9 @@ export type ApprovalRow = {
 
 export const approvalRecordRef = (approvalId: string) => `rock-quote-approval:${approvalId}`;
 
-/** Selected approval engine for new submissions. Both engines are supported; draflow is the default. */
+/** Selected approval engine for new submissions. Defaults to 'host'; 'draflow' is opt-in. */
 export function approvalEngine(): ApprovalEngine {
-  return (process.env.ROCK_APPROVAL_ENGINE ?? '').trim().toLowerCase() === 'host' ? 'host' : 'draflow';
+  return (process.env.ROCK_APPROVAL_ENGINE ?? '').trim().toLowerCase() === 'draflow' ? 'draflow' : 'host';
 }
 
 function draflowDisabled(): boolean {

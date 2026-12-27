@@ -249,6 +249,12 @@ export function validateRuntimeConfig(env: RuntimeEnv = process.env, now: Date =
     }
   }
 
+  // Validate approval engine selection across all environments (fail-closed on unknown values).
+  const rawEngine = (env.ROCK_APPROVAL_ENGINE ?? '').trim().toLowerCase();
+  if (rawEngine !== '' && rawEngine !== 'host' && rawEngine !== 'draflow') {
+    errors.push('ROCK_APPROVAL_ENGINE は host または draflow を指定してください。');
+  }
+
   // ADR-0007 WP4/D10/D35/D41/D6: the apply flag is a high-risk pilot switch, so its prerequisites are enforced in every environment.
   if (p03ApplyEnabled(env)) {
     if (authMode !== 'sso') errors.push('ROCK_P0_3_APPLY_ENABLED=true では全環境で ROCK_AUTH_MODE=sso が必要です（dev認証では適用できません）。');
@@ -272,9 +278,6 @@ export function validateRuntimeConfig(env: RuntimeEnv = process.env, now: Date =
     if (isTruthy(env[flag])) {
       errors.push(`本番構成では開発・試作用設定 ${flag} を有効にできません。`);
     }
-  }
-  if ((env.ROCK_APPROVAL_ENGINE ?? '').trim().toLowerCase() === 'host') {
-    errors.push('本番構成では開発・試験用の承認エンジン ROCK_APPROVAL_ENGINE=host を使用できません。');
   }
   if ((env.ROCK_DATA_MODE ?? '').trim().toLowerCase() === 'synthetic-only') {
     errors.push('本番構成では ROCK_DATA_MODE=synthetic-only を使用できません。');

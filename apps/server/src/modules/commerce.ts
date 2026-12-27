@@ -628,6 +628,29 @@ function deliveryDto(row: Row): Dto {
   };
 }
 
+export async function getApprovalEngineStatus(db: Db, ctx: Ctx): Promise<Dto> {
+  if (!isManagerOrAdmin(ctx)) {
+    await throwDenied(db, ctx, { action: 'quote.approval_engine_status', objectType: 'quote_approval', detail: { reason: 'NOT_APPROVER', operation: 'read' } }, new HttpError(403, '承認エンジン状態の確認は上長以上の権限が必要です。', 'NOT_APPROVER'));
+  }
+  assertAllowed(ctx, 'Quote', 'approve');
+  return db.read(async (q) => {
+    const counts = (await q(
+      `select
+         (select count(*)::int from rock.quote_approval where tenant_id = $1 and engine = 'draflow' and status in ${OPEN_APPROVAL_SQL}) as open_draflow_approvals,
+         (select count(*)::int from rock.quote_approval_delivery where tenant_id = $1 and status <> 'delivered') as open_draflow_deliveries`,
+      [ctx.tenantId],
+    )).rows[0];
+    const openDraflowApprovals = Number(counts?.open_draflow_approvals ?? 0);
+    const openDraflowDeliveries = Number(counts?.open_draflow_deliveries ?? 0);
+    return {
+      activeEngine: approvalEngine(),
+      openDraflowApprovals,
+      openDraflowDeliveries,
+      readyForHostOnly: openDraflowApprovals === 0 && openDraflowDeliveries === 0,
+    };
+  });
+}
+
 export async function listApprovalDeliveries(db: Db, ctx: Ctx, query: Record<string, string | undefined>): Promise<Dto[]> {
   if (!isManagerOrAdmin(ctx)) {
     await throwDenied(db, ctx, { action: 'quote.approval_delivery_list', objectType: 'quote_approval_delivery', detail: { reason: 'NOT_APPROVER', operation: 'read' } }, new HttpError(403, '承認配送一覧は上長以上の権限が必要です。', 'NOT_APPROVER'));
@@ -1081,6 +1104,7 @@ export function mountCommerce(app: Hono<AppEnv>, db: Db): void {
   app.post('/quotes/:id/retry-approval', async (c) => c.json(await retryApproval(db, c.var.ctx, requireId(c.req.param('id'), '見積が見つかりません。'))));
 
   app.get('/approvals', async (c) => c.json(await listApprovals(db, c.var.ctx, c.req.query())));
+  app.get('/approvals/engine-status', async (c) => c.json(await getApprovalEngineStatus(db, c.var.ctx)));
   app.get('/approvals/deliveries', async (c) => c.json(await listApprovalDeliveries(db, c.var.ctx, c.req.query())));
   app.post('/approvals/deliveries/:id/retry', async (c) => c.json(await retryApprovalDelivery(db, c.var.ctx, requireId(c.req.param('id'), '配送記録が見つかりません。'))));
   app.get('/approvals/:id', async (c) => c.json(await getApproval(db, c.var.ctx, requireId(c.req.param('id'), '承認申請が見つかりません。'))));

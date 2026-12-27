@@ -92,7 +92,7 @@ test('production rejects EVERY single dev/prototype/mock/RLS-bypass setting indi
     ['app url row_security override', { ROCK_APP_URL: 'postgres://rock_app@db:5432/rock_mvp?options=-c%20row_security%3Doff' }, /row_security/],
     ['PGOPTIONS row_security override', { PGOPTIONS: '-c row_security=off' }, /PGOPTIONS.*row_security/],
     ['owner admin url present', { ROCK_ADMIN_URL: 'postgres://postgres:x@db:5432/postgres' }, /ROCK_ADMIN_URL/],
-    ['host approval engine', { ROCK_APPROVAL_ENGINE: 'host' }, /ROCK_APPROVAL_ENGINE/],
+    ['invalid approval engine', { ROCK_APPROVAL_ENGINE: 'invalid-engine' }, /ROCK_APPROVAL_ENGINE/],
     ['synthetic data mode', { ROCK_DATA_MODE: 'synthetic-only' }, /ROCK_DATA_MODE=synthetic-only/],
     ['insecure cookie', { ROCK_SESSION_COOKIE_SECURE: 'false' }, /ROCK_SESSION_COOKIE_SECURE/],
     ['unsigned SAML assertion', { ROCK_SAML_WANT_AUTHN_RESPONSE_SIGNED: 'false' }, /ROCK_SAML_WANT_AUTHN_RESPONSE_SIGNED/],

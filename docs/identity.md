@@ -6,7 +6,7 @@ Rock に本物の OIDC・SAML ログインと SCIM 受信を追加した実装�
 
 | 環境変数 | 既定値 | 説明 |
 |---|---|---|
-| `ROCK_AUTH_MODE` | `dev` | `dev` は既存の `x-rock-user` 動作（`ROCK_ENV=development` または `test` かつ有効な合成データ専用宣言・`ROCK_HOST`/`ROCK_PUBLIC_URL` ループバック限定の場合のみ起動可。共有の試用環境では使用不可）。`sso` は `x-rock-user` を無視し、セッション Cookie のみ受理（環境名未設定・本番では必須）。それ以外の値は 500 |
+| `ROCK_AUTH_MODE` | `dev` | `dev` は既存の `x-rock-user` 動作（`ROCK_ENV` または `NODE_ENV` が `development` / `test` で他方が本番/不正値でない場合、かつ有効な合成データ専用宣言・`ROCK_HOST`/`ROCK_PUBLIC_URL` ループバック限定の場合のみ起動可。共有の試用環境では使用不可。なお試験用IdPは `ROCK_ENV=test` 明示時のみ許可）。`sso` は `x-rock-user` を無視し、セッション Cookie のみ受理（`ROCK_ENV` / `NODE_ENV` が両方未設定・本番では必須）。それ以外の値は 500 |
 | `ROCK_TENANT_ID` | シードのデモテナント | SSO ログイン・セッション・SCIM の対象テナント UUID。SSO は 1 テナント設定 |
 | `ROCK_PUBLIC_URL` | `http://127.0.0.1:8790` | ブラウザから見た Rock のオリジン。OIDC/SAML のコールバック URL、Cookie の `Secure` 判定、CSRF の Origin 期待値、SCIM の `meta.location` に使用。**必ず実際の公開 URL を設定する** |
 | `ROCK_SESSION_COOKIE` | `rock_session` | セッション Cookie 名 |
@@ -271,6 +271,7 @@ docker run -d --name rock-mock-idp \
 
 ```bash
 cd apps/server
+export ROCK_ENV=test
 node --test --test-concurrency=1 --test-reporter=spec test/auth-oidc.test.ts
 node --test --test-concurrency=1 --test-reporter=spec test/auth-saml.test.ts
 node --test --test-concurrency=1 --test-reporter=spec test/scim.test.ts
@@ -309,6 +310,7 @@ jobs:
       - name: Identity tests
         run: |
           cd apps/server
+          export ROCK_ENV=test
           node --test --test-concurrency=1 --test-reporter=spec test/auth-oidc.test.ts
           node --test --test-concurrency=1 --test-reporter=spec test/auth-saml.test.ts
           node --test --test-concurrency=1 --test-reporter=spec test/scim.test.ts

@@ -2,8 +2,8 @@
 // Fail closed: unset/unknown modes are treated as real data; invalid or expired synthetic declarations
 // are not accepted, and an unreadable runtime control table blocks outbound model/MCP calls.
 import type { Db } from '@rock/db';
-import type { Ctx } from './access.ts';
-import { recordAudit } from './audit.ts';
+import { type Ctx, HttpError } from './access.ts';
+import { recordAudit, recordDenied } from './audit.ts';
 
 export type PolicyEnv = Record<string, string | undefined>;
 export type DataMode = 'synthetic-only' | 'real';
@@ -144,7 +144,8 @@ export async function evaluateMcpGate(db: Db, options: { env?: PolicyEnv; now?: 
 
 export type AiPolicyStatus = {
   declaredMode: DeclaredDataMode; effectiveMode: DataMode; syntheticOnly: SyntheticOnlyDeclaration | null;
-  externalAiEnvEnabled: boolean; externalAiOverride: boolean | null; externalAiEnabled: boolean; externalAiSource: 'webui' | 'env';
+  policyStoreAvailable: boolean;
+  externalAiEnvEnabled: boolean; externalAiOverride: boolean | null; externalAiEnabled: boolean; externalAiSource: 'webui' | 'env' | 'unavailable';
   externalAiAllowed: boolean; externalAiReason: ExternalAiReason; externalAiMessage: string | null;
   mcpEnvEnabled: boolean; mcpAllowed: boolean; mcpReason: McpReason; mcpMessage: string | null;
   runtimeStopped: boolean; stoppedAt: string | null; updatedAt: string | null; routeClass: RouteClass; errors: string[];
@@ -155,13 +156,25 @@ export async function readAiPolicyStatus(db: Db, options: { env?: PolicyEnv; now
   const control = await readRuntimeControl(db);
   const external = externalAiGateForPolicy(policy, control);
   const mcp = mcpGateForPolicy(policy, control);
-  const externalAiOverride = control.ok && (control.externalAiOverride === true || control.externalAiOverride === false) ? control.externalAiOverride : null;
+  if (!control.ok) {
+    return {
+      declaredMode: policy.declaredMode, effectiveMode: policy.effectiveMode, syntheticOnly: policy.syntheticOnly,
+      policyStoreAvailable: false,
+      externalAiEnvEnabled: policy.externalAiEnvEnabled, externalAiOverride: null, externalAiEnabled: false, externalAiSource: 'unavailable',
+      externalAiAllowed: external.allowed, externalAiReason: external.reason, externalAiMessage: external.message,
+      mcpEnvEnabled: policy.mcpEnvEnabled, mcpAllowed: mcp.allowed, mcpReason: mcp.reason, mcpMessage: mcp.message,
+      runtimeStopped: true, stoppedAt: null, updatedAt: null,
+      routeClass: 'unknown', errors: policy.errors,
+    };
+  }
+  const externalAiOverride = control.externalAiOverride === true || control.externalAiOverride === false ? control.externalAiOverride : null;
   const externalAiEnabled = externalAiOverride === null ? policy.externalAiEnvEnabled : externalAiOverride;
   return {
     declaredMode: policy.declaredMode, effectiveMode: policy.effectiveMode, syntheticOnly: policy.syntheticOnly,
+    policyStoreAvailable: true,
     externalAiEnvEnabled: policy.externalAiEnvEnabled, externalAiOverride, externalAiEnabled, externalAiSource: externalAiOverride === null ? 'env' : 'webui', externalAiAllowed: external.allowed, externalAiReason: external.reason, externalAiMessage: external.message,
     mcpEnvEnabled: policy.mcpEnvEnabled, mcpAllowed: mcp.allowed, mcpReason: mcp.reason, mcpMessage: mcp.message,
-    runtimeStopped: control.ok ? control.runtimeStopped : true, stoppedAt: control.ok ? control.stoppedAt : null, updatedAt: control.ok ? control.updatedAt : null,
+    runtimeStopped: control.runtimeStopped, stoppedAt: control.stoppedAt, updatedAt: control.updatedAt,
     routeClass: 'unknown', errors: policy.errors,
   };
 }
@@ -170,8 +183,10 @@ export async function readAiPolicyStatus(db: Db, options: { env?: PolicyEnv; now
 export async function setEmergencyStop(db: Db, ctx: Ctx, stopped: boolean, options: { env?: PolicyEnv; now?: Date } = {}): Promise<void> {
   const policy = resolveDataPolicy(options.env ?? process.env, options.now ?? new Date());
   await db.write(async (q) => {
+    await q('insert into rock.ai_environment_control (id) values (1) on conflict (id) do nothing');
+    await q('select runtime_stopped, external_ai_enabled from rock.ai_environment_control where id = 1 for update');
     await q(
-      `insert into rock.ai_environment_control (id, runtime_stopped, stopped_at, stopped_by, updated_at) values (1, $1, case when $1 then now() else null end, $2, now()) on conflict (id) do update set runtime_stopped = excluded.runtime_stopped, stopped_at = excluded.stopped_at, stopped_by = excluded.stopped_by, updated_at = now()`,
+      `update rock.ai_environment_control set runtime_stopped = $1, stopped_at = case when $1 then now() else null end, stopped_by = $2, updated_at = now() where id = 1`,
       [stopped, ctx.userId],
     );
     await recordAudit(q, ctx, {
@@ -182,21 +197,52 @@ export async function setEmergencyStop(db: Db, ctx: Ctx, stopped: boolean, optio
   });
 }
 
-/** Admin WebUI toggle for external AI transmission. Persisted environment-wide and audited atomically; NULL env fallback is left untouched until an admin chooses true/false. */
+/**
+ * Admin WebUI toggle for external AI transmission. Persisted environment-wide and audited atomically;
+ * NULL env fallback is left untouched until an admin chooses true/false.
+ * Enabling requires both an unexpired synthetic-only declaration and runtime_stopped=false under row lock.
+ */
 export async function setExternalAiEnabled(db: Db, ctx: Ctx, enabled: boolean, options: { env?: PolicyEnv; now?: Date } = {}): Promise<void> {
-  const policy = resolveDataPolicy(options.env ?? process.env, options.now ?? new Date());
-  if (enabled && policy.effectiveMode !== 'synthetic-only') throw new Error('外部AI送信は合成データ専用宣言が有効な環境でのみ有効化できます。');
-  await db.write(async (q) => {
-    const before = (await q('select external_ai_enabled from rock.ai_environment_control where id = 1 for update')).rows[0] as { external_ai_enabled?: boolean | null } | undefined;
+  const now = options.now ?? new Date();
+  const policy = resolveDataPolicy(options.env ?? process.env, now);
+  if (enabled && policy.effectiveMode !== 'synthetic-only') {
+    await recordDenied(db, ctx, 'ai_policy.external_ai_update', 'ai_environment_control', 'environment', { reason: 'REAL_DATA_ENV', declaredMode: policy.declaredMode, effectiveMode: policy.effectiveMode });
+    throw new HttpError(409, '合成データ専用宣言が有効な環境でのみ外部AI送信を有効にできます。実データ環境・未宣言・期限切れの環境では有効化できません。', 'EXTERNAL_AI_NOT_ALLOWED');
+  }
+  const outcome = await db.write(async (q) => {
+    await q('insert into rock.ai_environment_control (id) values (1) on conflict (id) do nothing');
+    const before = (await q('select runtime_stopped, external_ai_enabled from rock.ai_environment_control where id = 1 for update')).rows[0] as { runtime_stopped?: boolean; external_ai_enabled?: boolean | null };
+    // N1: re-evaluate declaration expiry AFTER acquiring the row lock so a declaration expiring during lock wait cannot persist enabled=true.
+    const lockedPolicy = resolveDataPolicy(options.env ?? process.env, options.now ?? new Date());
+    if (enabled && lockedPolicy.effectiveMode !== 'synthetic-only') {
+      await recordAudit(q, ctx, {
+        action: 'ai_policy.external_ai_update',
+        objectType: 'ai_environment_control', objectId: 'environment', outcome: 'denied',
+        detail: { reason: 'REAL_DATA_ENV', scope: 'environment', declaredMode: lockedPolicy.declaredMode, effectiveMode: lockedPolicy.effectiveMode },
+      });
+      return { denied: 'EXTERNAL_AI_NOT_ALLOWED' as const };
+    }
+    if (enabled && before?.runtime_stopped === true) {
+      await recordAudit(q, ctx, {
+        action: 'ai_policy.external_ai_update',
+        objectType: 'ai_environment_control', objectId: 'environment', outcome: 'denied',
+        detail: { reason: 'EMERGENCY_STOPPED', scope: 'environment', declaredMode: lockedPolicy.declaredMode, effectiveMode: lockedPolicy.effectiveMode },
+      });
+      return { denied: 'EMERGENCY_STOPPED' as const };
+    }
     const previousOverride = typeof before?.external_ai_enabled === 'boolean' ? before.external_ai_enabled : null;
-    await q(
-      `insert into rock.ai_environment_control (id, external_ai_enabled, updated_at) values (1, $1, now()) on conflict (id) do update set external_ai_enabled = excluded.external_ai_enabled, updated_at = now()`,
-      [enabled],
-    );
+    await q('update rock.ai_environment_control set external_ai_enabled = $1, updated_at = now() where id = 1', [enabled]);
     await recordAudit(q, ctx, {
       action: enabled ? 'ai_policy.external_ai_enabled' : 'ai_policy.external_ai_disabled',
       objectType: 'ai_environment_control', objectId: 'environment', outcome: 'success',
-      detail: { scope: 'environment', enabled, previousOverride, source: 'webui', declaredMode: policy.declaredMode, effectiveMode: policy.effectiveMode, externalAiEnvEnabled: policy.externalAiEnvEnabled },
+      detail: { scope: 'environment', enabled, previousOverride, source: 'webui', declaredMode: lockedPolicy.declaredMode, effectiveMode: lockedPolicy.effectiveMode, externalAiEnvEnabled: lockedPolicy.externalAiEnvEnabled },
     });
+    return { denied: null };
   });
+  if (outcome.denied === 'EXTERNAL_AI_NOT_ALLOWED') {
+    throw new HttpError(409, '合成データ専用宣言が有効な環境でのみ外部AI送信を有効にできます。実データ環境・未宣言・期限切れの環境では有効化できません。', 'EXTERNAL_AI_NOT_ALLOWED');
+  }
+  if (outcome.denied === 'EMERGENCY_STOPPED') {
+    throw new HttpError(409, '環境単位の緊急停止中は外部AI送信を有効にできません。先に緊急停止を解除してください。', 'EMERGENCY_STOPPED');
+  }
 }

@@ -74,6 +74,7 @@ test('stage 1 flag, availability and admin tenant-control API are default-off an
   process.env[FLAG] = 'true';
   const avail = await get(USER.aoki, '/proposals/availability');
   assert.deepEqual(avail, { available: true, tenantEnabled: false, syntheticDeclarationValid: true, applyEnabled: false, maxProposalsPerGeneration: 2, dailyGenerationLimit: 50 });
+  assert.equal('stage' in avail, false);
   const deal = await createDeal(USER.aoki, '制御既定OFF検証');
   const denied = await call(USER.aoki, 'POST', '/deals/' + deal.id + '/proposals', { text: '次回: 電話する' });
   assert.equal(denied.status, 409); assert.equal(denied.body.code, 'PROPOSALS_TENANT_DISABLED');

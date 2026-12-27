@@ -782,11 +782,18 @@ export async function applyProposal(db: Db, ctx: Ctx, id: string, rawBody: unkno
       const base = row.base_values && typeof row.base_values === 'object' && !Array.isArray(row.base_values) ? row.base_values as Record<string, unknown> : null;
       if (!base) throw new HttpError(422, '提案の基準値を検証できませんでした。', 'INVALID_VALUE');
       if (row.effect_kind === 'deal.update') {
-        for (const field of declaredKeys) {
-          if (!Object.hasOwn(base, field)) throw new HttpError(422, '提案の基準値に対象項目がありません。', 'INVALID_VALUE');
-          if (field === 'next_step' && typeof base.next_step !== 'string') throw new HttpError(422, '提案の基準値の型が正しくありません。', 'INVALID_VALUE');
-          if (field === 'next_step_due_date' && base.next_step_due_date !== null && base.next_step_due_date !== undefined && typeof base.next_step_due_date !== 'string') throw new HttpError(422, '提案の基準値の型が正しくありません。', 'INVALID_VALUE');
+        const baseKeys = Object.keys(base).sort();
+        if (baseKeys.length !== declaredKeys.length || baseKeys.some((k, i) => k !== declaredKeys[i])) {
+          throw new HttpError(422, '提案の基準値と対象項目が一致しません。', 'INVALID_VALUE');
         }
+        for (const field of declaredKeys) {
+          if (field === 'next_step' && typeof base.next_step !== 'string') throw new HttpError(422, '提案の基準値の型が正しくありません。', 'INVALID_VALUE');
+          if (field === 'next_step_due_date' && base.next_step_due_date !== null && (typeof base.next_step_due_date !== 'string' || !isRealDay(base.next_step_due_date))) {
+            throw new HttpError(422, '提案の基準値の型が正しくありません。', 'INVALID_VALUE');
+          }
+        }
+      } else if (Object.keys(base).length !== 0) {
+        throw new HttpError(422, '提案の基準値が正しくありません。', 'INVALID_VALUE');
       }
       // Only after full static validation: a valid real date that is now past is a CAS-style conflict.
       const due = row.effect_kind === 'deal.update' ? normalized.next_step_due_date : normalized.due_date;

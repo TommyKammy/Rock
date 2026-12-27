@@ -1,7 +1,7 @@
 # G2（合成データでの限定パイロット）準備手順・訓練計画・証跡台帳
 
-> **状態（2026-12-25更新）：PO指示D44・D45により、ローカル・合成データ専用のG2-local検証を開始済み（formalな自然人指名・模擬誤適用訓練・A7確認はPO判断でスキップ・未実施）。本番・実データ・2bには適用しません。**
-> 実装側（G1）はWP1〜WP7まで完了し、最終実装`7306ad0`は全279件合格・CI成功済みです。再レビュー指摘修正（N1〜N8・L2）後は全302件合格（コミット`bfd5209`、CI成功 run 51712868702）。再々レビュー指摘（Q1〜Q7）修正後は全308件合格（コミット`694d934`、CI成功 run 51715823473）。残実装（**L4**の旧stage撤去・**L5**の不正データ422/非終端化・適用vs却下/修正版/パージおよび担当替え再送の並行回帰）後は全311件合格（コミット`3019281`、CI成功 run 51718345940）。管理者限定の外部AI送信WebUIトグル（DB永続化・監査・合成データ専用環境ガード）追加後は**全313件合格**（server 269・web 32・DB 12、実DOMテスト10件を含む）。修正コミット`ad0560d`、CI成功（run 52030189027）。D44に基づき、下表#2〜#7・#12の自然人指名・訓練・A7は**未実施のままスキップ**し、実施記録を装いません。D45に基づき、専用DB・mock-idp OIDC・合成データ宣言を推奨値で作成し、ローカルサーバーで実測検証しました（詳細は7章、G2-localの位置づけと制限は7.6）。記録テンプレートは将来の正式運用・2b用に残します。
+> **状態（2026-12-27更新）：PO指示D44・D45により、ローカル・合成データ専用のG2-local検証を開始済み（formalな自然人指名・模擬誤適用訓練・A7確認はPO判断でスキップ・未実施）。本番・実データ・2bには適用しません。**
+> 実装側（G1）はWP1〜WP7まで完了し、最終実装`7306ad0`は全279件合格・CI成功済みです。再レビュー指摘修正（N1〜N8・L2）後は全302件合格（コミット`bfd5209`、CI成功 run 51712868702）。再々レビュー指摘（Q1〜Q7）修正後は全308件合格（コミット`694d934`、CI成功 run 51715823473）。残実装（L4・L5・並行回帰）はコミット`3019281`（当時311件合格、CI成功 run 51718345940）、管理者限定の外部AI送信WebUIトグルはコミット`ad0560d`（当時313件合格、CI成功 run 52030189027）。その後のCodex GPT-6.3 Astra Mediumレビュー・再レビュー1〜3回目を受けた修正・回帰テスト追加後のローカル検証は**全322件合格**（server 273・web 37（実DOMテスト15件）・DB 12、未コミット・未push）。D44に基づき、下表#2〜#7・#12の自然人指名・訓練・A7は**未実施のままスキップ**し、実施記録を装いません。D45に基づき、専用DB・mock-idp OIDC・合成データ宣言を推奨値で作成し、ローカルサーバーで実測検証しました（詳細は7章、G2-localの位置づけと制限は7.6）。記録テンプレートは将来の正式運用・2b用に残します。
 
 > 引き継ぎ用の現況・実装履歴・コマンド・残課題は [docs/handoff.md](handoff.md) にまとめています。
 
@@ -212,7 +212,7 @@ ROCK_DB=<専用DB名> pnpm --filter @rock/server proposals:reconcile -- --tenant
 
 - **起動・公開設定**：ローカルサーバーが`http://127.0.0.1:8790`で起動。`GET /api/healthz`は`{ok:true, db:'ok'}`、`GET /api/auth/providers`は`{mode:'sso', oidc:true, saml:false}`。未認証の`GET /api/proposal-control`は401。認証済み`GET /api/assistant/status`は`{enabled:false}`。
 - **OIDCログイン**：mock-idp経由のAuthorization Code＋PKCEで上表5アカウントすべてが`GET /api/me` 200を確認。
-- **テナント制御**：管理者Aが`PUT /api/proposal-control` `{enabled:true, reasonCode:'G2_LOCAL_SYNTHETIC_SETUP'}`→200、`enabled:true, stopKind:null`。取得したavailabilityは`{available:true, tenantEnabled:true, syntheticDeclarationValid:true, applyEnabled:true, maxProposalsPerGeneration:2, dailyGenerationLimit:50}`（当時の実測。L4対応前の旧`stage:'preview-only'`は後に撤去）。
+- **テナント制御**：管理者Aが`PUT /api/proposal-control` `{enabled:true, reasonCode:'G2_LOCAL_SYNTHETIC_SETUP'}`→200、`enabled:true, stopKind:null`。取得したavailabilityは当時の実測（L4対応前）で`{available:true, tenantEnabled:true, syntheticDeclarationValid:true, applyEnabled:true, stage:'preview-only', maxProposalsPerGeneration:2, dailyGenerationLimit:50}`。現在の仕様ではL4により`stage`フィールドを撤去済み。
 - **生成〜原子的適用**：担当者Aが合成商談`00000000-0000-4000-8000-000500000004`（version 1、次の一手「現場ヒアリングの実施」）に対し提案生成→201、提案`4c47f561-7b9e-40ba-8bd7-061f257f71c3`（deal.update・open）を作成。担当者AがOrigin付きで`POST /api/proposals/:id/apply` `{idempotencyKey:'g2-local-smoke-1798159579854'}`→200、`applied:true, resultVersion:2, idempotentReplay:false, proposal.status:'applied'`。再取得した商談はversion 2・次の一手が提案値と一致。
 - **冪等再送**：同じキー・同じ提案で再送→200、`idempotentReplay:true, resultVersion:2`、商談versionは2のまま（追加書き込みなし）。
 - **突合CLI**：初回実行で`DEAL_EVENT_MISSING`を検出した。原因はCLIが`applied_at`をJS Date（ミリ秒精度）経由で`deal_event.created_at`（マイクロ秒精度）と比較していたこと。実DBでは適用記録の`applied_at`と履歴2件の`created_at`が完全一致していた。比較をPostgreSQL内のサブクエリに変更し、回帰テスト「WP6 reconcile matches deal_event by exact PostgreSQL timestamps (microseconds)」を追加。再実行は`{db:'rock_mvp_test_g2_20261225', appliedChecked:1, ok:true, discrepancies:[]}`。

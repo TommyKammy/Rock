@@ -18,16 +18,17 @@ const usd = (v: number | null | undefined): string => {
 const pctText = (v: number) => (v > 0 && v < 0.01 ? v.toFixed(4) + '%' : v.toFixed(1) + '%');
 const BUDGET_LABEL: Record<string, string> = { '30d': '30日ごと', '1mo': '毎月', '7d': '7日ごと', '1d': '毎日', '90d': '90日ごと' };
 
-type EnvironmentPolicyStatus = {
+export type EnvironmentPolicyStatus = {
   declaredMode: string; effectiveMode: 'synthetic-only' | 'real'; syntheticOnly: { approver: string; purpose: string; expiresAt: string } | null;
-  externalAiEnvEnabled: boolean; externalAiOverride: boolean | null; externalAiEnabled: boolean; externalAiSource: 'webui' | 'env';
+  policyStoreAvailable?: boolean;
+  externalAiEnvEnabled: boolean; externalAiOverride: boolean | null; externalAiEnabled: boolean; externalAiSource: 'webui' | 'env' | 'unavailable';
   externalAiAllowed: boolean; externalAiReason: string; externalAiMessage: string | null;
   mcpEnvEnabled: boolean; mcpAllowed: boolean; mcpReason: string; mcpMessage: string | null;
   runtimeStopped: boolean; stoppedAt: string | null; updatedAt: string | null; routeClass: string; errors: string[];
 };
 
 /** Environment-level external transmission gate (ADR-0006). The kill switch is stored in Rock, independent of LiteLLM/provider state. */
-function AiPolicyPanel({ onChanged }: { onChanged: () => void }) {
+export function AiPolicyPanel({ onChanged }: { onChanged: () => void }) {
   const { data, error, reload } = useData<EnvironmentPolicyStatus>('/ai-gateway/policy', { pollMs: null });
   const [busy, setBusy] = useState('');
   const [notice, setNotice] = useState('');
@@ -40,48 +41,78 @@ function AiPolicyPanel({ onChanged }: { onChanged: () => void }) {
   };
   const toggleExternalAi = async (enabled: boolean) => {
     if (!window.confirm(enabled
-      ? '外部AI送信を有効にしますか？合成データ専用環境での評価に限り、選択したプロバイダーへ商談・タスク等のデータが送信されます。'
-      : '外部AI送信を無効にしますか？以後、AIアシスタントのモデル呼び出しは拒否されます。')) return;
+      ? '環境全体（全テナント共通）の外部AI送信を有効にしますか？合成データ専用環境での評価に限り、選択したプロバイダーへ商談・タスク等のデータが送信されます。'
+      : '環境全体（全テナント共通）の外部AI送信を無効にしますか？以後、全テナントのAIアシスタントのモデル呼び出しは拒否されます。')) return;
     setBusy(enabled ? 'external-on' : 'external-off'); setNotice('');
     try { await api('PUT', '/ai-gateway/external-ai', { enabled }); setNotice(enabled ? '外部AI送信を有効にしました。' : '外部AI送信を無効にしました。'); await reload(); onChanged(); }
     catch (e) { setNotice((e as Error).message); }
     finally { setBusy(''); }
   };
-  if (!data) return error ? <p role="alert" className="rounded-fu-md bg-fu-negative-soft px-3 py-2 text-xs text-fu-negative-text">{error}</p> : null;
-  const externalLabel = data.externalAiAllowed ? '有効（合成データ評価）' : data.runtimeStopped ? '緊急停止中' : data.externalAiReason === 'external_ai_disabled' ? (data.externalAiSource === 'webui' ? '無効（WebUI設定）' : '無効（環境変数）') : '停止中（実データ環境または未宣言）';
-  const mcpLabel = data.mcpAllowed ? '有効（合成データ評価）' : data.runtimeStopped ? '緊急停止中' : data.mcpReason === 'mcp_disabled' ? '無効（ROCK_MCP_ENABLED=false）' : '無効（実データ環境または未宣言）';
+  const policyErrorText = error !== undefined ? (error.trim() ? error : 'ポリシー状態を取得できませんでした。') : '';
+  if (!data) return error !== undefined ? <p role="alert" className="rounded-fu-md bg-fu-negative-soft px-3 py-2 text-xs text-fu-negative-text">{policyErrorText}</p> : null;
+  const reloadFailed = error !== undefined;
+  const storeUnavailable = !reloadFailed && (data.policyStoreAvailable === false || data.externalAiReason === 'policy_store_unavailable' || data.mcpReason === 'policy_store_unavailable');
+  if (reloadFailed) {
+    return (
+      <section aria-label="外部送信ポリシー" className="rounded-fu-md border border-fu-line bg-fu-sunken/60 p-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0">
+            <h3 className="flex items-center gap-1.5 text-sm font-medium"><ShieldCheck className="size-4" />外部送信ポリシー（環境ゲート）</h3>
+            <p className="mt-1 text-xs leading-5 text-fu-muted">ADR-0006の環境データモード・外部AI送信の有効/無効・緊急停止です。これらの設定は環境全体（全テナント共通）に適用されます。</p>
+          </div>
+          <Badge tone="red">状態未確認（再取得失敗）</Badge>
+        </div>
+        <p role="alert" className="mt-3 rounded-fu-md bg-fu-negative-soft px-3 py-2 text-xs leading-5 text-fu-negative-text">{policyErrorText}</p>
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <span role="alert" className="text-[11px] text-fu-negative-text">最新のポリシー状態を確認できないため切替・停止解除は実行できません。「ポリシー状態を更新」で再取得してください。</span>
+          <Button type="button" size="sm" disabled={Boolean(busy)} onClick={() => { setNotice(''); void reload(); }}><RefreshCw className="size-3.5" />ポリシー状態を更新</Button>
+        </div>
+      </section>
+    );
+  }
+  const externalLabel = storeUnavailable ? '取得不能（安全のため停止）' : data.externalAiAllowed ? '有効（合成データ評価）' : data.runtimeStopped ? '緊急停止中' : data.externalAiReason === 'external_ai_disabled' ? (data.externalAiSource === 'webui' ? '無効（WebUI設定）' : '無効（環境変数）') : '停止中（実データ環境または未宣言）';
+  const mcpLabel = storeUnavailable ? '取得不能（安全のため停止）' : data.mcpAllowed ? '有効（合成データ評価）' : data.runtimeStopped ? '緊急停止中' : data.mcpReason === 'mcp_disabled' ? '無効（ROCK_MCP_ENABLED=false）' : '無効（実データ環境または未宣言）';
+  const sourceLabel = storeUnavailable || data.externalAiSource === 'unavailable' ? '取得不能' : data.externalAiSource === 'webui' ? 'WebUI（管理者設定）' : '環境変数（既定値）';
   return (
     <section aria-label="外部送信ポリシー" className="rounded-fu-md border border-fu-line bg-fu-sunken/60 p-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
           <h3 className="flex items-center gap-1.5 text-sm font-medium"><ShieldCheck className="size-4" />外部送信ポリシー（環境ゲート）</h3>
-          <p className="mt-1 text-xs leading-5 text-fu-muted">ADR-0006の環境データモード・外部AI送信の有効/無効・緊急停止です。外部AI送信は管理者がここで切り替えられます（合成データ専用宣言が有効な環境のみ）。未宣言・期限切れの環境は実データ環境として扱われ、LiteLLM経由を含むAI呼び出しとMCPが停止します。</p>
+          <p className="mt-1 text-xs leading-5 text-fu-muted">ADR-0006の環境データモード・外部AI送信の有効/無効・緊急停止です。これらの設定は環境全体（全テナント共通）に適用されます。外部AI送信は管理者がここで切り替えられます（合成データ専用宣言が有効かつ緊急停止中でない環境のみ）。未宣言・期限切れの環境は実データ環境として扱われ、LiteLLM経由を含むAI呼び出しとMCPが停止します。</p>
         </div>
         <div className="flex flex-wrap gap-2">
           <Badge tone={data.effectiveMode === 'synthetic-only' ? 'blue' : 'yellow'}>{data.effectiveMode === 'synthetic-only' ? '合成データ専用' : '実データ環境扱い'}</Badge>
-          <Badge tone={data.runtimeStopped ? 'red' : 'plain'}>{data.runtimeStopped ? '緊急停止中' : '緊急停止なし'}</Badge>
+          {storeUnavailable
+            ? <Badge tone="red">状態取得エラー（停止中）</Badge>
+            : <Badge tone={data.runtimeStopped ? 'red' : 'plain'}>{data.runtimeStopped ? '緊急停止中' : '緊急停止なし'}</Badge>}
         </div>
       </div>
       <dl className="mt-3 grid gap-2 text-xs leading-5 sm:grid-cols-2">
         <div className="flex gap-2"><dt className="shrink-0 text-fu-muted">外部AI：</dt><dd>{externalLabel}</dd></div>
         <div className="flex gap-2"><dt className="shrink-0 text-fu-muted">MCP：</dt><dd>{mcpLabel}</dd></div>
-        <div className="flex gap-2"><dt className="shrink-0 text-fu-muted">外部AIの設定元：</dt><dd>{data.externalAiSource === 'webui' ? 'WebUI（管理者設定）' : '環境変数（既定値）'}</dd></div>
+        <div className="flex gap-2"><dt className="shrink-0 text-fu-muted">外部AIの設定元：</dt><dd>{sourceLabel}</dd></div>
         <div className="flex gap-2"><dt className="shrink-0 text-fu-muted">経路区分：</dt><dd>{data.routeClass}（外部扱い）</dd></div>
         <div className="flex gap-2"><dt className="shrink-0 text-fu-muted">宣言の有効期限：</dt><dd>{data.syntheticOnly ? when(data.syntheticOnly.expiresAt) : '—'}</dd></div>
       </dl>
       {data.syntheticOnly && <p className="mt-2 text-[11px] leading-5 text-fu-muted">承認者: {data.syntheticOnly.approver}／用途: {data.syntheticOnly.purpose}</p>}
       {data.errors.length > 0 && <ul role="alert" className="mt-2 list-disc rounded-fu-md bg-fu-warning-soft px-5 py-2 text-xs leading-5 text-fu-warning-text">{data.errors.map((e, i) => <li key={i}>{e}</li>)}</ul>}
       {data.externalAiMessage && !data.externalAiAllowed && <p className="mt-2 rounded-fu-md bg-fu-sunken px-3 py-2 text-xs leading-5 text-fu-body">{data.externalAiMessage}</p>}
-      {notice && <p role="status" className="mt-2 text-xs text-fu-body">{notice}</p>}
+      {!storeUnavailable && notice && <p role="status" className="mt-2 text-xs text-fu-body">{notice}</p>}
       <div className="mt-3 flex flex-wrap items-center gap-2">
-        {data.externalAiEnabled
-          ? <Button type="button" size="sm" variant="outline" disabled={Boolean(busy)} onClick={() => void toggleExternalAi(false)}>{busy === 'external-off' ? '無効化中…' : '外部AI送信を無効にする'}</Button>
-          : data.effectiveMode === 'synthetic-only'
-            ? <Button type="button" size="sm" variant="primary" disabled={Boolean(busy) || data.runtimeStopped} onClick={() => void toggleExternalAi(true)} title={data.runtimeStopped ? '緊急停止を解除してから有効にしてください' : undefined}>{busy === 'external-on' ? '有効化中…' : '外部AI送信を有効にする'}</Button>
-            : <span className="text-[11px] text-fu-muted">実データ環境では外部AI送信を有効化できません</span>}
-        {data.runtimeStopped ? <Button type="button" size="sm" variant="primary" disabled={Boolean(busy)} onClick={() => void toggle(false)}>{busy === 'resume' ? '解除中…' : '緊急停止を解除'}</Button> : <Button type="button" size="sm" variant="outline" disabled={Boolean(busy)} onClick={() => void toggle(true)}>{busy === 'stop' ? '停止中…' : '環境単位の緊急停止'}</Button>}
-        <Button type="button" size="sm" disabled={Boolean(busy)} onClick={() => void reload()}><RefreshCw className="size-3.5" />ポリシー状態を更新</Button>
-        {data.stoppedAt && <span className="text-[11px] text-fu-muted">最終停止: {when(data.stoppedAt)}</span>}
+        {storeUnavailable ? (
+          <span role="alert" className="text-[11px] text-fu-negative-text">ポリシー状態を取得できないため切替・停止解除は実行できません。DB復旧後に「ポリシー状態を更新」を実行してください。</span>
+        ) : (
+          <>
+            {data.externalAiEnabled
+              ? <Button type="button" size="sm" variant="outline" disabled={Boolean(busy)} onClick={() => void toggleExternalAi(false)}>{busy === 'external-off' ? '無効化中…' : '外部AI送信を無効にする'}</Button>
+              : data.effectiveMode === 'synthetic-only'
+                ? <Button type="button" size="sm" variant="primary" disabled={Boolean(busy) || data.runtimeStopped} onClick={() => void toggleExternalAi(true)} title={data.runtimeStopped ? '緊急停止を解除してから有効にしてください' : undefined}>{busy === 'external-on' ? '有効化中…' : '外部AI送信を有効にする'}</Button>
+                : <span className="text-[11px] text-fu-muted">実データ環境では外部AI送信を有効化できません</span>}
+            {data.runtimeStopped ? <Button type="button" size="sm" variant="primary" disabled={Boolean(busy)} onClick={() => void toggle(false)}>{busy === 'resume' ? '解除中…' : '緊急停止を解除'}</Button> : <Button type="button" size="sm" variant="outline" disabled={Boolean(busy)} onClick={() => void toggle(true)}>{busy === 'stop' ? '停止中…' : '環境単位の緊急停止'}</Button>}
+          </>
+        )}
+        <Button type="button" size="sm" disabled={Boolean(busy)} onClick={() => { setNotice(''); void reload(); }}><RefreshCw className="size-3.5" />ポリシー状態を更新</Button>
+        {!storeUnavailable && data.stoppedAt && <span className="text-[11px] text-fu-muted">最終停止: {when(data.stoppedAt)}</span>}
       </div>
     </section>
   );

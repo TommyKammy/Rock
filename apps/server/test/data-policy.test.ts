@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { resolveDataPolicy, externalAiGateForPolicy, mcpGateForPolicy, DATA_POLICY_MESSAGES } from '../src/data-policy.ts';
+import { resolveDataPolicy, externalAiGateForPolicy, mcpGateForPolicy, readAiPolicyStatus, DATA_POLICY_MESSAGES } from '../src/data-policy.ts';
 import { validateRuntimeConfig, type RuntimeEnv } from '../src/runtime-config.ts';
 
 const NOW = new Date('2026-12-24T00:00:00.000Z');
@@ -94,6 +94,25 @@ test('data policy: WebUI external AI override wins over the env default while re
   assert.equal(externalAiGateForPolicy(real, { ...ok, externalAiOverride: true }).reason, 'real_data_policy_not_ready');
   const expired = resolveDataPolicy(synthetic({ ROCK_SYNTHETIC_ONLY_EXPIRES_AT: '2020-01-01T00:00:00Z' }), NOW);
   assert.equal(externalAiGateForPolicy(expired, { ...ok, externalAiOverride: true }).reason, 'real_data_policy_not_ready');
+});
+
+test('data policy: readAiPolicyStatus marks policy store outages as unavailable instead of env fallback', async () => {
+  const failingDb = { read: async () => { throw new Error('db down'); } } as any;
+  const origError = console.error;
+  console.error = () => {};
+  try {
+    const status = await readAiPolicyStatus(failingDb, { env: synthetic({ ROCK_EXTERNAL_AI_ENABLED: 'true', ROCK_MCP_ENABLED: 'true' }), now: NOW });
+    assert.deepEqual([
+      status.policyStoreAvailable, status.externalAiSource, status.externalAiOverride, status.externalAiEnabled,
+      status.externalAiAllowed, status.externalAiReason, status.mcpAllowed, status.mcpReason, status.runtimeStopped,
+    ], [
+      false, 'unavailable', null, false,
+      false, 'policy_store_unavailable', false, 'policy_store_unavailable', true,
+    ]);
+    assert.equal(status.externalAiMessage, DATA_POLICY_MESSAGES.policyStoreUnavailable);
+  } finally {
+    console.error = origError;
+  }
 });
 
 test('startup validation includes data-policy errors in every environment and still accepts safe defaults', () => {

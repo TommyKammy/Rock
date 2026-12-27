@@ -259,10 +259,11 @@ function ProposalWorkspace({ dealId, dealVersion, dealName, availability, onDirt
     } catch (e) {
       if (!alive.current) return;
       if (e instanceof ApiError && e.code === 'HUMAN_REVISION_EXISTS') {
-        // F7/R7: keep error bodies strictly fixed (error/code/errorId) and fetch the exact conflicting IDs from the dedicated read-only preflight endpoint.
+        // F7/R7: keep error bodies strictly fixed (error/code/errorId) and re-fetch ALL current conflicting IDs
+        // without replaceRevisionIds so a newly added revision cannot drop previously confirmed IDs and ping-pong.
         const [latest, conflicts] = await Promise.all([
           api<ProposalListResponse>('GET', `/deals/${encodeURIComponent(dealId)}/proposals`).catch(() => null),
-          api<{ conflictingRevisionIds: string[] }>('POST', `/deals/${encodeURIComponent(dealId)}/proposals/conflicts`, payload).catch(() => null),
+          api<{ conflictingRevisionIds: string[] }>('POST', `/deals/${encodeURIComponent(dealId)}/proposals/conflicts`, { text: submitted }).catch(() => null),
         ]);
         if (!alive.current) return;
         if (latest) setList(latest);

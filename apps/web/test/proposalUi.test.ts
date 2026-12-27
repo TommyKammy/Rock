@@ -41,4 +41,5 @@ test('H3/H4/M7/M8/L3 component wiring remains connected', () => {
   assert.match(panel, /locked=\{confirming\}/, 'L3: card actions are locked while confirmation is open');
   assert.match(drawer, /<ProposalPanel[^>]*onApplied=\{reloadAfterProposalApply\}/, 'DealDrawer passes parent refresh callback');
   assert.match(drawer, /checkParentUnsaved=\{parentFormDirty\}/, 'DealDrawer exposes parent edit/note/comment dirty check');
+  assert.match(panel, /\/proposals\/conflicts`,\s*\{\s*text:\s*submitted\s*\}\)/, 'conflict preflight omits replaceRevisionIds so previously confirmed IDs are preserved on re-confirmation');
 });

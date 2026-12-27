@@ -38,6 +38,7 @@ import { mountAttachments } from './modules/attachments.ts';
 import { mountXlsxExport } from './modules/xlsx-export.ts';
 import { mountPipelines } from './modules/pipelines.ts';
 import { mountPublicApi } from './modules/public-api.ts';
+import { mountAutomation } from './modules/automation.ts';
 import { authMiddleware } from './request-auth.ts';
 import { ERROR_ID_HEADER, defaultErrorCode, jsonError, logServerError, newErrorId } from './error-response.ts';
 import { extractRequestTargetIds, recordDenied } from './audit.ts';
@@ -175,5 +176,6 @@ export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean }
   mountXlsxExport(app, db);
   mountPipelines(app, db);
   mountPublicApi(app, db);
+  mountAutomation(app, db);
   return app;
 }

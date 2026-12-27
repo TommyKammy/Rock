@@ -149,6 +149,7 @@ export async function dispatchOutbox(db: Db, options: { limit?: number } = {}): 
           try {
             n += await handleEvent(q, tenantId, ev);
             await enqueueWebhookDeliveries(q, tenantId, { event_type: ev.event_type, aggregate_type: ev.aggregate_type, aggregate_id: ev.aggregate_id, payload: ev.payload });
+            await evaluateAutomationRules(q, tenantId, ev);
             await q('update rock.outbox_event set processed_at = now(), attempts = attempts + 1, last_error = null, next_attempt_at = null where id = $1 and tenant_id = $2', [ev.id, tenantId]);
             await q('release savepoint outbox_event'); p += 1;
           } catch (e) {
@@ -173,6 +174,7 @@ export async function dispatchOutbox(db: Db, options: { limit?: number } = {}): 
 }
 
 import { deliverExternalNotifications } from './external-notifications.ts';
+import { evaluateAutomationRules } from './modules/automation.ts';
 
 /** Starts a background polling worker for the lifetime of the server. Returns an async stop function that waits for the in-flight tick. */
 export function startOutboxWorker(db: Db, options: { intervalMs?: number; limit?: number; stopTimeoutMs?: number } = {}): () => Promise<void> {

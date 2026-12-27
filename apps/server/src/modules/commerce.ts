@@ -640,11 +640,13 @@ export async function submitQuote(db: Db, ctx: Ctx, id: string, body: unknown): 
       [id, summary.subtotal, summary.discount_total, summary.total],
     )).rows[0];
     const approvalStatus = engine === 'host' ? 'pending' : 'pending_dispatch';
+    const twoStepThreshold = Number(process.env.ROCK_TWO_STEP_APPROVAL_AMOUNT ?? 50_000_000);
+    const totalSteps = engine === 'host' && Number.isFinite(twoStepThreshold) && summary.total >= twoStepThreshold ? 2 : 1;
     const approval = (await q(
-      `insert into rock.quote_approval (tenant_id, quote_id, content_revision, content_hash, policy_version, engine, status, requested_by, requested_at, updated_at)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,now(),now())
+      `insert into rock.quote_approval (tenant_id, quote_id, content_revision, content_hash, policy_version, engine, status, requested_by, requested_at, updated_at, step_no, total_steps)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,now(),now(),1,$9)
        returning id, tenant_id, quote_id, content_revision, content_hash, policy_version, engine, run_id, status, requested_by, requested_at, decided_by, decided_at, decision_note, updated_at`,
-      [ctx.tenantId, id, updated.content_revision, summary.content_hash, summary.policy_version, engine, approvalStatus, ctx.userId],
+      [ctx.tenantId, id, updated.content_revision, summary.content_hash, summary.policy_version, engine, approvalStatus, ctx.userId, totalSteps],
     )).rows[0] as ApprovalRow;
     await recordAudit(q, ctx, { action: 'quote.submit', objectType: 'quote', objectId: id, detail: { approvalId: approval.id, engine } });
     await emitEvent(q, ctx, { type: 'quote.approval_requested', aggregateType: 'quote', aggregateId: id, payload: { approvalId: approval.id, engine } });
@@ -1133,6 +1135,27 @@ export async function decideApproval(db: Db, ctx: Ctx, id: string, body: unknown
         || summary.content_hash !== approval.content_hash || summary.policy_version !== approval.policy_version) {
         throw new HttpError(409, '見積の内容が承認申請時と一致しないため、この申請では判断できません。', 'STALE_CONTENT');
       }
+      const stepNo = Number((approval as any).step_no ?? 1);
+      const totalSteps = Number((approval as any).total_steps ?? 1);
+      const step1DecidedBy = (approval as any).step1_decided_by as string | null | undefined;
+      if (stepNo >= 2) {
+        if (!ctx.isAdmin) throw new HttpError(403, '最終承認（2段階目）は管理者の権限が必要です。', 'ADMIN_REQUIRED_FOR_FINAL_STEP');
+        if (step1DecidedBy && step1DecidedBy === ctx.userId) throw new HttpError(403, '1段階目と同じ承認者は最終承認できません。', 'SEPARATION_OF_DUTIES');
+      }
+
+      // Multi-step approval: approving step 1 of 2 advances to step 2 (requires a different admin).
+      if (decision === 'approved' && stepNo < totalSteps) {
+        const advanced = (await q(
+          `update rock.quote_approval set step_no = $2, step1_decided_by = $3, decision_note = $4, updated_at = now() where id = $1
+           returning id, tenant_id, quote_id, content_revision, content_hash, policy_version, engine, run_id, status, requested_by, requested_at, decided_by, decided_at, decision_note, updated_at`,
+          [approval.id, stepNo + 1, ctx.userId, note],
+        )).rows[0] as ApprovalRow;
+        await recordAudit(q, ctx, { action: 'quote.approve_step', objectType: 'quote', objectId: quote.id, detail: { approvalId: approval.id, stepNo, nextStepNo: stepNo + 1 } });
+        await emitEvent(q, ctx, { type: 'quote.approval_requested', aggregateType: 'quote', aggregateId: quote.id, payload: { approvalId: approval.id, stepNo: stepNo + 1 } });
+        const detail = await readApprovalDetail(q, ctx.tenantId, approval.id);
+        return { approval: advanced, detail, deliveryId: null };
+      }
+
       const updated = (await q(
         `update rock.quote_approval set status = $2, decided_by = $3, decided_at = now(), decision_note = $4, updated_at = now() where id = $1
          returning id, tenant_id, quote_id, content_revision, content_hash, policy_version, engine, run_id, status, requested_by, requested_at, decided_by, decided_at, decision_note, updated_at`,

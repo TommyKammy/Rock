@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { Context } from 'hono';
+import { recordServerErrorMetric } from './ops-metrics.ts';
 
 export const ERROR_ID_HEADER = 'X-Rock-Error-Id';
 export const ERROR_ID_RE = /^err_[0-9a-f]{16}$/;
@@ -48,6 +49,7 @@ const PUBLIC_5XX_MESSAGE_BY_CODE: Record<string, string> = {
   AI_GATEWAY_ERROR: 'AIプロバイダー／ゲートウェイでエラーが起きました。時間をおいて再度お試しください。',
   AI_GATEWAY_TIMEOUT: 'AIプロバイダー／ゲートウェイへの接続がタイムアウトしました。',
   AUDIT_WRITE_FAILED: '監査ログを記録できないため、処理を中止しました。',
+  MONITOR_NOT_CONFIGURED: '監視エンドポイントの設定が不足しています。',
 };
 
 export function defaultErrorCode(status: number): string {
@@ -104,6 +106,9 @@ export function logServerError(errorId: string, context: string, error: unknown,
   };
   const safeExtra = sanitizeExtra(extra);
   if (safeExtra && Object.keys(safeExtra).length > 0) record.extra = safeExtra;
+  if (extra?.status === undefined || Number(extra.status) >= 500) {
+    recordServerErrorMetric();
+  }
   console.error('[rock-error]', JSON.stringify(record));
 }
 

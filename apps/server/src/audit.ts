@@ -2,6 +2,7 @@ import type { Context } from 'hono';
 import type { Db, Q } from '@rock/db';
 import { HttpError } from './access.ts';
 import { logServerError, newErrorId } from './error-response.ts';
+import { recordDeniedAuditWriteFailureMetric } from './ops-metrics.ts';
 import { isUuid } from './validation.ts';
 
 export type ExistenceTable =
@@ -9,7 +10,7 @@ export type ExistenceTable =
   | 'note_document' | 'product' | 'app_user' | 'forecast_snapshot' | 'webhook_endpoint' | 'api_token';
 export type ExistenceScope = 'same_tenant' | 'other_tenant' | 'none';
 export type AuditOperation = 'read' | 'create' | 'update' | 'delete' | 'approve' | 'export' | 'auth' | 'other';
-export type UnknownCredentialKind = 'cookie' | 'dev_header' | 'mcp_bearer' | 'scim_bearer';
+export type UnknownCredentialKind = 'cookie' | 'dev_header' | 'mcp_bearer' | 'scim_bearer' | 'monitor_bearer';
 
 let deniedWriteFailures = 0;
 const unknownAuthAttempts: Record<UnknownCredentialKind, number> = {
@@ -17,6 +18,7 @@ const unknownAuthAttempts: Record<UnknownCredentialKind, number> = {
   dev_header: 0,
   mcp_bearer: 0,
   scim_bearer: 0,
+  monitor_bearer: 0,
 };
 
 /** Operational counters for audit-write alerts and unrecognized-credential attempts (in-process). */
@@ -30,6 +32,7 @@ export function getSecurityAuditMetrics() {
 /** Emits a high-visibility operational alert when an audit write fails (never throws). */
 export function emitAuditWriteAlert(errorId: string, context: string, extra: Record<string, unknown> = {}): void {
   deniedWriteFailures += 1;
+  recordDeniedAuditWriteFailureMetric();
   console.error('[rock-audit-alert]', JSON.stringify({
     event: 'audit_write_failed',
     errorId,
@@ -228,6 +231,10 @@ export async function recordPreDisclosureAudit(db: Db, actorCtx: Actor, input: P
       action: input.action,
       objectType: input.objectType,
       ...(input.actor?.tokenId ? { tokenId: input.actor.tokenId } : {}),
+    });
+    emitAuditWriteAlert(errorId, logContext, {
+      action: input.action,
+      objectType: input.objectType,
     });
     throw new HttpError(503, failureMessage, AUDIT_WRITE_FAILED_CODE, errorId);
   }

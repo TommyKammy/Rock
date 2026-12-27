@@ -13,7 +13,7 @@ Rock を「1顧客1環境」の独立クラウド環境で限定パイロット�
 | RLS の対象外 | ログイン解決に必要な `rock.tenant` / `rock.sales_role` / `rock.app_user`、環境全体1行の `rock.ai_environment_control`、移行履歴 `rock.schema_migration`（所有者専用）の5表は RLS 対象外。ディレクトリ表はアプリコード側のテナント条件と最小権限で保護する。残リスクとして明記 |
 | 監査の追記専用 | `rock_app` から `audit_event` の UPDATE/DELETE/TRUNCATE 権限を剥奪。さらに所有者を含む全ロール向けに UPDATE/DELETE/TRUNCATE を拒否するトリガーを追加。INSERT と SELECT はテナント内のみ |
 | 実行時設定ガード | `ROCK_ENV` / `NODE_ENV` が両方未設定またはどちらかが `production` の場合は本番として扱い、不明・不正な環境名は設定エラーとして起動を拒否する。本番では SSO必須・HTTPS公開URL・明示テナントID・`rock_app` 接続・強固な秘密（DB/カーソル/暗号化/OIDC/SAML/SCIM）・開発用/試作用/RLS回避設定の1つ以上の残存拒否・試験用IdPの結合試験環境（`ROCK_ENV=test` 明示）限定を検証。起動時には実行用DBロールが SUPERUSER / BYPASSRLS / CREATEROLE / 表所有者およびその一員でないことと `row_security=on` を確認し、不備があればポートを開く前に終了。仮ログイン（`ROCK_AUTH_MODE=dev`）は `development` / `test` かつ有効な合成データ専用宣言とループバック限定ホスト/URLの両方がある場合のみ許可 |
-| ヘルスチェック | `GET /api/healthz`（認証不要、DB へ `select 1`、テナントデータは返さない） |
+| ヘルスチェック・監視/通知 | `GET /api/healthz`（認証不要、DB へ `select 1`、テナントデータは返さない）、`GET /api/ops/monitor`（`ROCK_MONITOR_TOKEN` Bearer 必須、集計値のみ）、および別プロセス実行の外部監視 CLI（`pnpm monitor`）で停止・エラー増加・配送滞留を検知・通知（詳細は第6章） |
 | バックアップ/復元 | [scripts/backup.sh](</Users/jp.infra/Dev/Rock/scripts/backup.sh>) と [scripts/restore.sh](</Users/jp.infra/Dev/Rock/scripts/restore.sh>)。SHA-256 検証、復元後の移行適用・件数確認、既存DBの上書き保護あり |
 
 ## 2. 本番（限定パイロット）設定
@@ -45,6 +45,13 @@ Rock を「1顧客1環境」の独立クラウド環境で限定パイロット�
 | `ROCK_AI_ALLOWED_HOSTS` | AIゲートウェイの接続先（LiteLLMおよびAIプロバイダーの接続先URL）として許可する内部ホストのカンマ区切りリスト（ホスト名またはhost:port、例: `litellm.internal:4000,10.0.0.5`）。単一ラベル名・プライベートIP・内部アドレスへ解決されるホスト名は、LiteLLMの管理通信・接続確認を含めDNS解決時に拒否されるため、社内DNS名やプライベートIPのLiteLLM・社内OpenAI互換APIへ接続する場合は本番・開発を問わず明示が必要（`localhost`・`127.0.0.1`・`::1` の明示loopbackが許可リスト不要なのは開発環境のみで、本番ではloopbackも許可リストへの明示が必要）。 |
 | `ROCK_WEBHOOK_ALLOWED_HOSTS` | 任意。Webhook送信先として許可する内部ホストのカンマ区切りリスト（ホスト名またはhost:port）。未指定時、全環境でプライベートIP・単一ラベル名・内部ドメイン・DNS解決先が非パブリックIPになるホストを拒否する（非本番の明示loopbackのみ例外）。 |
 | `ROCK_OIDC_ALLOWED_HOSTS` | 任意。OIDCディスカバリ／トークン通信で、設定済み `ROCK_OIDC_ISSUER` のホスト以外に追加許可する内部ホストのカンマ区切りリスト（ホスト名またはhost:port）。 |
+| `ROCK_MONITOR_TOKEN` | 任意（監視利用時は必須・16文字以上）。`GET /api/ops/monitor` の Bearer 認証トークン。未設定または16文字未満は fail-closed（`503 MONITOR_NOT_CONFIGURED`）。 |
+| `ROCK_MONITOR_TARGET_URL` | 外部監視 CLI が死活・メトリクス確認する Rock のベースURL（例: `https://rock.example.jp`）。未指定時は `ROCK_PUBLIC_URL`。 |
+| `ROCK_MONITOR_ALERT_WEBHOOK_URL` | 外部監視 CLI のアラート通知先 Webhook URL（HTTPS 必須。非本番の明示 loopback のみ例外）。 |
+| `ROCK_MONITOR_ALERT_SECRET` | 任意。アラート通知に HMAC-SHA256 署名（`X-Rock-Monitor-Signature`）を付与する秘密値。 |
+| `ROCK_MONITOR_ALLOWED_HOSTS` | 任意。外部監視 CLI の接続先／通知先として許可する内部ホストのカンマ区切りリスト。 |
+| `ROCK_MONITOR_OWNER_ROLE` | 任意・既定 `ops-primary`。通知先担当者の小文字ロール識別子（`^[a-z0-9][a-z0-9_-]{0,47}$`。メールアドレス・URL・人名・空白は指定不可）。 |
+| `ROCK_MONITOR_*_THRESHOLD` / `*_SECONDS` | 任意。エラー・滞留のしきい値および再通知クールダウン秒数（既定値は第6章）。 |
 | `ROCK_AI_REMOTE_TIMEOUT_MS` | 任意。LiteLLM管理API（接続確認・モデル一覧・仮想キー発行/失効・利用量取得）のタイムアウト（ミリ秒、100〜30,000、既定8,000）。通常は変更不要 |
 | `ROCK_AI_ASSISTANT_TIMEOUT_MS` | 任意。Rock内AIアシスタントの1回のモデル呼び出しタイムアウトを固定する上書き（ミリ秒、1,000〜300,000）。未設定時はEffort別の既定値（auto/minimal/low 60,000、medium 90,000、high 180,000、xhigh 240,000、max 300,000）。通常は変更不要 |
 | `ROCK_AI_ASSISTANT_TOTAL_TIMEOUT_MS` | 任意。1回のAIアシスタント質問に対する全体の制限時間（ミリ秒、1,000〜900,000、既定360,000）。残り時間は各モデル呼び出しのタイムアウトに反映され、不足した場合は追加のモデル呼び出しを行わず504を返す。通常は変更不要 |
@@ -78,7 +85,7 @@ pnpm db:setup
 ```
 
 - リリース済みの移行ファイルは**編集しない**でください。チェックサム不一致で `pnpm db:migrate` が停止します。変更は新しい番号のファイルで追加します。
-- 新規DBは `schema.sql`（001）→ `002_contact_timestamps` → `003_least_privilege_rls_audit` → … → 最新の番号付き移行（移行 `024_draflow_delivery_state` 時点）の順に適用されます。
+- 新規DBは `schema.sql`（001）→ `002_contact_timestamps` → `003_least_privilege_rls_audit` → … → 最新の番号付き移行（移行 `025_webhook_delivery_failed_at` 時点）の順に適用されます。
 - デプロイ手順は「移行ジョブ（所有者）→ ヘルスチェック → 新コードのアプリ起動」の順。移行は前方互換（旧アプリでも動く追加変更）を原則とします。
 - 移行履歴は `select version, checksum, applied_at from rock.schema_migration order by version;` で確認できます（所有者接続）。
 - 新規テーブルを追加・変更・廃止する場合は、[docs/data-ownership.md](data-ownership.md) の更新手順（第7章）に従い、全テーブル分類・RLS 有無・総件数・検証ベースラインを同じ PR で更新します。
@@ -123,6 +130,7 @@ ROCK_RESTORE_FORCE=1 ./scripts/restore.sh .local/backups/rock_mvp-YYYYMMDDTHHMMS
 | AI ゲートウェイ（LiteLLM管理・プロバイダー登録） | `apps/server/src/modules/ai-gateway.ts` | `safeRequest` | 3xx即時破棄・拒否（502） | `ROCK_AI_ALLOWED_HOSTS`（非本番の明示loopbackのみ例外） |
 | AI アシスタント／プロバイダー推論 | `apps/server/src/modules/ai-assistant.ts` | `safeRequest` | 3xx即時破棄・拒否（502） | `ROCK_AI_ALLOWED_HOSTS`（非本番の明示loopbackのみ例外） |
 | OIDC IdP（Discovery / Token / JWKS） | `apps/server/src/modules/auth.ts`（`buildOidcSafeFetch`） | `safeRequest`（`openid-client` `customFetch`） | 3xx即時破棄・拒否 | 固定 `ROCK_OIDC_ISSUER` ホスト + `ROCK_OIDC_ALLOWED_HOSTS` |
+| 外部監視・アラート通知 | `apps/server/src/monitor.ts`（`monitor-cli.ts`） | `safeRequest`（全環境で非パブリックIP拒否） | 3xx即時破棄・拒否 | `ROCK_MONITOR_ALLOWED_HOSTS`（非本番の明示loopbackのみ例外） |
 | SAML IdP | `apps/server/src/modules/auth.ts` | ブラウザリダイレクトのみ（サーバー発外向きHTTPなし） | — | — |
 | Draflow ワークフロー実行 | `apps/server/src/draflow.ts` | インプロセス実行（SQLite台帳） | — | — |
 | PostgreSQL | `packages/db/src` | 運用設定のDB接続URL（`ROCK_APP_URL` / `ROCK_ADMIN_URL`） | — | — |
@@ -138,7 +146,7 @@ ROCK_RESTORE_FORCE=1 ./scripts/restore.sh .local/backups/rock_mvp-YYYYMMDDTHHMMS
 - RLS 対象外のディレクトリ表（`tenant` / `sales_role` / `app_user`）は、アプリ層のテナント条件に依存する。SQL インジェクション等で DB 接続を奪われた場合の追加の壁にはならない。
 - 実行時の `rock_app` パスワード管理、TLS 証明書、リバースプロキシ、ネットワーク分離、WAF、秘密管理は本リポジトリ外。クラウド環境での実地検証は未実施。
 - GitHub Actions 実機・実 IdP（Entra ID / Okta 本番テナント）での SSO 通し確認、OIDC/SAML の本番ブラウザ E2E は未実施。
-- 監視・アラート・ログ集約・オフサイトバックアップの自動化は未実装。ヘルスチェックはあるが、業務メトリクスや p95 の計測はない。
+- 監視・通知のコード基盤（`GET /api/ops/monitor`・外部監視 CLI `pnpm monitor`）と対応手順（第6章）は実装済みだが、ログ集約・オフサイトバックアップの自動化、クラウド側のスケジューラ配備、および本番運用担当者への実地到達確認は未実施（実データ投入前に完了すること）。p95 等の業務パフォーマンス計測は未実装。
 - Rock の DB 権限変更と読み取りの直列化（固定 epoch 方式）はアプリ層のまま。RLS はテナント境界であり、同一テナント内のロール間の整合性は保証しない。
 - 動的共有・項目グループ権限・マルチテナント共有 SaaS は対象外。1 顧客 1 環境を前提とする。
 
@@ -149,3 +157,42 @@ ROCK_RESTORE_FORCE=1 ./scripts/restore.sh .local/backups/rock_mvp-YYYYMMDDTHHMMS
 - **実データで外部LLMを使う前の受入条件**：承認済みルート台帳（契約主体・組織／プロジェクト・キー識別子・上流・URL・モデル・リージョン・保持条件）、経路の `local / external / unknown` 判定（unknownは外部扱い）、Purpose別allow-list、local-only（上長メモ本体・履歴、`contact`／`custom`／`management_note`履歴、Contact／Lead等）の除外、段階1の構造化allow-list、DLP、送信前監査（書けなければ送らない）、Rock内で完結する緊急停止、ユーザー別・テナント別の回数／トークン上限、会話履歴の束縛。段階1はP-AI-01・構造化項目・承認済み直接ルート1本に限定し、自由記述・要約・下書きは段階2の評価・残余リスク承認後。
 - **実装済み（Issue #1/#2、2026-12-24／Issue #12、2026-12-27）**：環境データモードの判定（未宣言・不正・期限切れは実データ扱い）、合成データ専用宣言（承認者・用途・有効期限）、環境単位の外部送信スイッチ（既定OFF。管理者限定WebUIトグルとDB永続化、環境変数は未設定時の既定値）、Rock DBに永続化する環境単位の緊急停止・再開と監査、AIモデル呼び出し前のゲート（LiteLLM経由・プロバイダー直結・実行中ループの次呼び出し前）、実データ環境・スイッチOFF・緊急停止中のMCPトークン発行および `/api/mcp` の拒否と拒否監査、およびMCPの成功した `tools/call` 返却前（応答を求めない通知を含む）とAIアシスタント送信前（初回・ツール結果再送信・再実行・接続先切替の各回、Chat Completions・Responses API 両経路）の fail-closed 事前監査（操作者・対象［累積・今回分・集計/明細件数を分離］・目的［MCPは定義済みツール名または `unknown`、AIは `initial_prompt` / `tool_results`］・送信先［任意のヘッダー全文・トークン名・プロバイダーラベル・上流応答モデル名は記録せず］の4項目を短い独立トランザクションで確定し、書けなければ返却・送信せず `503 AUDIT_WRITE_FAILED` を返す）を実装した。
 - **未実装（実データ外部利用の受入条件）**：承認済みルート台帳（契約主体・キー・上流・保持/ZDR）、経路のローカル／外部判定（現行は全経路を `unknown` として扱う）、Purpose別allow-list、local-only除外・利用者氏名の除去、DLP、ユーザー別・テナント別の回数／トークン上限と概算費用記録、会話履歴バインディング、AI宛てWebhookの承認制、プロンプトインジェクション回帰試験。実データ環境では環境設定でも外部AI・MCPを有効化できない。現行のAIアシスタントは管理者が設定したプロバイダーへ質問文と閲覧可能なCRMデータを送信し、プロバイダー直結の利用量はLiteLLM集計外である。**受入条件を満たすまで実顧客データを外部LLM等へ送信しないこと。** 詳細は [SECURITY.md](../SECURITY.md)、[docs/oss-integration.md](oss-integration.md) 第30章、およびADR-0006を参照。
+
+## 6. 監視・アラート・障害対応手順（Issue #10）
+
+### 6.1 構成（Rock 本体停止時の検知）
+
+- 外部監視 CLI（`apps/server/src/monitor-cli.ts`、`pnpm monitor`）は Rock HTTP サーバーとは**別プロセス・別ホスト**（cron / systemd timer / 外部スケジューラ）で実行します。
+- Rock 本体が停止・応答不能・DB 切断になっても、`GET /api/healthz` 失敗を検知して `service_down` 通知を送信できます。
+- 稼働中は続けて `GET /api/ops/monitor`（`ROCK_MONITOR_TOKEN` Bearer 認証必須）から**数値集計のみ**を取得し、エラー増加と配送滞留を判定します。
+- 通知ペイロードは `schemaVersion` / `service` / `environment` / `event`（`alert` | `resolved` | `test`）/ `severity` / `alertKey` / `summary` / `ownerRole` / `observedAt` / `metrics`（数値のみ）に限定され、業務データ・個人情報・レコードID・URL・エラー全文を含みません。`ownerRole` もメールアドレス形式（`@` を含む値）を拒否します。
+
+### 6.2 監視項目・既定しきい値・通知先担当ロール
+
+| `alertKey` | 重要度 | 既定しきい値（環境変数で上書き可） | 通知先担当ロール（既定） |
+|---|---|---|---|
+| `service_down` | `critical` | `/api/healthz` または `/api/ops/monitor` が非 2xx / 接続不能 / タイムアウト | `ROCK_MONITOR_OWNER_ROLE`（`ops-primary`） |
+| `error_spike` | `warning`（監査書込失敗時は `critical`） | 直近 `300` 秒（`ROCK_MONITOR_ERROR_WINDOW_SECONDS`）の HTTP 5xx が `5` 件以上（`ROCK_MONITOR_ERROR_5XX_THRESHOLD`）、または `deniedAuditWriteFailures > 0`（拒否監査・事前開示監査の書込失敗を含む） | 同上 |
+| `webhook_backlog` | `warning` | 有効宛先（`active = true`）の未完了 `10` 件以上（`ROCK_MONITOR_WEBHOOK_PENDING_THRESHOLD`）、作成から `300` 秒超の未完了あり（`ROCK_MONITOR_WEBHOOK_STALE_SECONDS`）、または直近の恒久失敗 `1` 件以上（`ROCK_MONITOR_WEBHOOK_FAILED_THRESHOLD`） | 同上 |
+| `draflow_backlog` | `warning`（競合時は `critical`） | 未完了（`pending`/`unknown`）`1` 件以上（`ROCK_MONITOR_DRAFLOW_OPEN_THRESHOLD`）、作成から `300` 秒超あり（`ROCK_MONITOR_DRAFLOW_STALE_SECONDS`）、`unknown` あり、または `DRAFLOW_DECISION_CONFLICT` あり | 同上 |
+| `outbox_backlog` | `warning` | 未処理 `20` 件以上（`ROCK_MONITOR_OUTBOX_PENDING_THRESHOLD`）、または作成から `300` 秒超あり（`ROCK_MONITOR_OUTBOX_STALE_SECONDS`） | 同上 |
+
+- 再通知クールダウンは既定 `900` 秒（`ROCK_MONITOR_COOLDOWN_SECONDS`）。状態解消時は `event: "resolved"` を送信します。
+
+### 6.3 本番投入前の到達確認
+
+```bash
+# 試験通知を送信（運用担当者が実際に受信できることを本番開始前に確認）
+pnpm monitor -- --test-alert
+
+# 単発チェック（終了コード: 0=正常, 2=有効なアラートあり［クールダウン中の未送信アラートを含む］, 1=設定/送信エラー）
+pnpm monitor -- --once --state-file .local/monitor/state.json
+```
+
+### 6.4 通知受信後の対応手順
+
+1. **`service_down`（`critical`）**: プロセス稼働状態・リバースプロキシ・PostgreSQL 接続を確認。起動時エラー（設定不備・ロール検証失敗）はログを確認し、復旧後は `pnpm monitor -- --once` で `resolved` 通知を確認。
+2. **`error_spike`（`warning` / `critical`）**: サーバーログの `[rock-error]` と `[rock-audit-alert]` を `errorId` で追跡。`deniedAuditWriteFailures > 0` の場合は監査テーブル／DB 容量・権限障害として最優先で切り分け、必要時は外部AI・MCP の緊急停止を検討。
+3. **`webhook_backlog`（`warning`）**: 管理者画面または `GET /api/webhooks/:id/deliveries` で `WEBHOOK_DESTINATION_BLOCKED` / `WEBHOOK_REDIRECT_REJECTED` / `WEBHOOK_TIMEOUT` を確認。相手先障害か設定ミスかを切り分け、不要な宛先は無効化。
+4. **`draflow_backlog`（`warning` / `critical`）**: `GET /api/approvals/deliveries`（上長以上）で `pending` / `unknown` / `DRAFLOW_DECISION_CONFLICT` を確認。`pending` は復旧後に `POST /api/approvals/deliveries/:id/retry` で再試行し、`DRAFLOW_DECISION_CONFLICT` は Rock の `quote_approval`（正本）と Draflow 台帳を運用担当者が手動照合する。
+5. **`outbox_backlog`（`warning`）**: インプロセスワーカー（`ROCK_OUTBOX_INTERVAL_MS`）の停止・例外ログ（`outbox.worker`）と DB ロック状況を確認。プロセス再起動後に滞留件数が減少することを確認。

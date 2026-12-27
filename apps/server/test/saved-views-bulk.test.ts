@@ -164,3 +164,41 @@ test('bulk deal edit enforces visibility, lost reason, archives cleanly, and aud
   )))).rows[0].n;
   assert.ok(audits >= 2);
 });
+
+test('views/query supports account, lead, contact, and task pagination and enforces UUID filter validation', async () => {
+  for (const objectType of ['account', 'lead', 'contact', 'task'] as const) {
+    const res = await api(USER.east, 'POST', '/views/query', { objectType, page: 1, pageSize: 10 });
+    assert.equal(res.status, 200, `${objectType} query failed`);
+    assert.ok(Array.isArray(res.body.items));
+    assert.equal(typeof res.body.total, 'number');
+  }
+
+  // UUID field rejects 'contains' and non-UUID values cleanly with 422.
+  const badOp = await api(USER.east, 'POST', '/views/query', {
+    objectType: 'deal',
+    filter: { combinator: 'and', rules: [{ field: 'owner_id', operator: 'contains', value: 'abc' }] },
+  });
+  assert.equal(badOp.status, 422);
+  const badUuid = await api(USER.east, 'POST', '/views/query', {
+    objectType: 'deal',
+    filter: { combinator: 'and', rules: [{ field: 'owner_id', operator: '=', value: 'not-a-uuid' }] },
+  });
+  assert.equal(badUuid.status, 422);
+
+  // Valid UUID 'in' filter succeeds.
+  const goodUuid = await api(USER.east, 'POST', '/views/query', {
+    objectType: 'deal',
+    filter: { combinator: 'and', rules: [{ field: 'owner_id', operator: 'in', value: [USER.aoki] }] },
+  });
+  assert.equal(goodUuid.status, 200);
+
+  // Saved view PATCH updates name and enforces oracle check.
+  const v = await api(USER.aoki, 'POST', '/views', { objectType: 'deal', name: 'Orig', scope: 'personal', filter: { combinator: 'and', rules: [] } });
+  assert.equal(v.status, 201);
+  const p = await api(USER.aoki, 'PATCH', `/views/${v.body.id}`, { name: 'Renamed' });
+  assert.equal(p.status, 200);
+  assert.equal(p.body.name, 'Renamed');
+  assert.equal((await api(USER.aoki, 'PATCH', `/views/${v.body.id}`, {
+    filter: { combinator: 'and', rules: [{ field: 'management_note', operator: 'notNull' }] },
+  })).status, 403);
+});

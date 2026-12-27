@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { flexRender } from '@tanstack/react-table';
 import { type LegacyColumnDef, getCoreRowModel, useLegacyTable } from '@tanstack/react-table/legacy';
 import { QueryBuilder, type Field, type RuleGroupType } from 'react-querybuilder';
@@ -72,6 +72,8 @@ export function DealsTable({ owner, open, rev, me }: ViewProps) {
   const [bulkLostReason, setBulkLostReason] = useState('');
   const [bulkBusy, setBulkBusy] = useState(false);
   const [ownerDetail, setOwnerDetail] = useState<{ id: string; name: string } | null>(null);
+  const [ownerDeals, setOwnerDeals] = useState<Deal[]>([]);
+  const loadSeqRef = useRef(0);
 
   const canCreateTeamView = Boolean(me?.isManager || me?.isAdmin);
   const currentSort = SORTS[sortIdx];
@@ -91,6 +93,7 @@ export function DealsTable({ owner, open, rev, me }: ViewProps) {
   }, []);
 
   const loadPage = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     try {
       const res = await api<QueryPage>('POST', '/views/query', {
         objectType: 'deal',
@@ -102,15 +105,24 @@ export function DealsTable({ owner, open, rev, me }: ViewProps) {
         filter: appliedFilter.rules.length ? appliedFilter : undefined,
         sort: { field: currentSort[0], dir: currentSort[1] },
       });
+      if (seq !== loadSeqRef.current) return;
       setResult(res);
       setError('');
     } catch (e) {
+      if (seq !== loadSeqRef.current) return;
       setError((e as Error).message);
     }
   }, [page, pageSize, text, owner, tab, appliedFilter, currentSort]);
 
   useEffect(() => { void loadViews(); void loadCustomFields(); }, [loadViews, loadCustomFields]);
   useEffect(() => { void loadPage(); }, [loadPage, rev]);
+  useEffect(() => { setSelectedIds({}); }, [page, text, owner, tab, appliedFilter, sortIdx]);
+  useEffect(() => {
+    if (!ownerDetail) return;
+    let alive = true;
+    api<Deal[]>('GET', '/deals').then((ds) => { if (alive) setOwnerDeals(ds); }, () => { if (alive) setOwnerDeals([]); });
+    return () => { alive = false; };
+  }, [ownerDetail, rev]);
 
   const filterFields = useMemo<Field[]>(() => {
     const custom: Field[] = customFields.map((cf) => ({
@@ -123,7 +135,8 @@ export function DealsTable({ owner, open, rev, me }: ViewProps) {
   }, [customFields]);
 
   const rows = result?.items ?? [];
-  const chosenIds = Object.keys(selectedIds).filter((id) => selectedIds[id]);
+  const chosenIds = rows.filter((r) => selectedIds[r.id]).map((r) => r.id);
+  const allVisibleSelected = rows.length > 0 && chosenIds.length === rows.length;
 
   const toggleRow = useCallback((id: string) => {
     setSelectedIds((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -144,7 +157,7 @@ export function DealsTable({ owner, open, rev, me }: ViewProps) {
   const columns = useMemo<LegacyColumnDef<Deal>[]>(() => [
     {
       id: 'select',
-      header: () => <input type="checkbox" aria-label="すべて選択" checked={rows.length > 0 && chosenIds.length === rows.length} onChange={(e) => toggleAll(e.target.checked)} />,
+      header: () => <input type="checkbox" aria-label="すべて選択" checked={allVisibleSelected} onChange={(e) => toggleAll(e.target.checked)} />,
       cell: ({ row }) => <input type="checkbox" aria-label={`${row.original.name}を選択`} checked={Boolean(selectedIds[row.original.id])} onClick={(e) => e.stopPropagation()} onChange={() => toggleRow(row.original.id)} />,
     },
     {
@@ -190,7 +203,7 @@ export function DealsTable({ owner, open, rev, me }: ViewProps) {
       header: '次の一手',
       cell: ({ row }) => <span className="block max-w-60 truncate text-fu-muted">{row.original.next_step || '未記入'}</span>,
     },
-  ], [rows.length, chosenIds.length, selectedIds, toggleAll, toggleRow, open, openOwner]);
+  ], [allVisibleSelected, selectedIds, toggleAll, toggleRow, open, openOwner]);
 
   const reactTable = useLegacyTable({
     data: rows,
@@ -358,7 +371,7 @@ export function DealsTable({ owner, open, rev, me }: ViewProps) {
         </div>
       </div>
 
-      {ownerDetail && <OwnerDrawer key={ownerDetail.id} ownerId={ownerDetail.id} ownerName={ownerDetail.name} deals={rows} onClose={closeOwner} onOpenDeal={(dealId) => { setOwnerDetail(null); open(dealId); }} />}
+      {ownerDetail && <OwnerDrawer key={ownerDetail.id} ownerId={ownerDetail.id} ownerName={ownerDetail.name} deals={ownerDeals.length ? ownerDeals : rows} onClose={closeOwner} onOpenDeal={(dealId) => { setOwnerDetail(null); open(dealId); }} />}
     </>
   );
 }

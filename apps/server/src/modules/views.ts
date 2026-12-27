@@ -7,6 +7,7 @@ import { type Ctx, HttpError, VISIBLE_DEALS, dealForUpdate } from '../access.ts'
 import { emitEvent, recordAudit, recordDenied } from '../audit.ts';
 import { assertAllowed, check, projectRow, type AccessType } from '../authz.ts';
 import { readJson, requireId } from '../http.ts';
+import { logServerError, newErrorId } from '../error-response.ts';
 import { DEAL_COLS, readDealDto, updateDealInTx } from '../usecases.ts';
 import { isUuid, oneOf, only, text, uuid } from '../validation.ts';
 import { customFieldDefs, type CustomFieldDef, type CustomObjectType } from './admin.ts';
@@ -19,7 +20,7 @@ type FilterOperator = (typeof OPERATORS)[number];
 
 type FieldSpec = {
   sql: string;
-  kind: 'text' | 'number' | 'date' | 'boolean';
+  kind: 'text' | 'number' | 'date' | 'boolean' | 'uuid';
   accessField?: string;
   sortable?: boolean;
 };
@@ -42,7 +43,7 @@ const DEAL_CONFIG: ObjectConfig = {
   fields: {
     name: { sql: 'v.name', kind: 'text', accessField: 'name', sortable: true },
     account_name: { sql: 'v.account_name', kind: 'text', sortable: true },
-    owner_id: { sql: 'v.owner_id', kind: 'text', accessField: 'owner_id' },
+    owner_id: { sql: 'v.owner_id', kind: 'uuid', accessField: 'owner_id' },
     owner_name: { sql: 'v.owner_name', kind: 'text', sortable: true },
     stage: { sql: 'v.stage', kind: 'text', accessField: 'stage', sortable: true },
     amount: { sql: 'v.amount', kind: 'number', accessField: 'amount', sortable: true },
@@ -71,7 +72,7 @@ const LEAD_CONFIG: ObjectConfig = {
     source: { sql: 'l.source', kind: 'text', accessField: 'source', sortable: true },
     estimated_amount: { sql: 'l.estimated_amount', kind: 'number', accessField: 'estimated_amount', sortable: true },
     email: { sql: 'l.email', kind: 'text', accessField: 'email' },
-    owner_id: { sql: 'l.owner_id', kind: 'text', accessField: 'owner_id' },
+    owner_id: { sql: 'l.owner_id', kind: 'uuid', accessField: 'owner_id' },
     touched_at: { sql: 'l.touched_at', kind: 'date', sortable: true },
     created_at: { sql: 'l.created_at', kind: 'date', sortable: true },
   },
@@ -89,8 +90,8 @@ const CONTACT_CONFIG: ObjectConfig = {
     department: { sql: 'c.department', kind: 'text', accessField: 'department', sortable: true },
     email: { sql: 'c.email', kind: 'text', accessField: 'email', sortable: true },
     is_primary: { sql: 'c.is_primary', kind: 'boolean', accessField: 'is_primary' },
-    account_id: { sql: 'c.account_id', kind: 'text', accessField: 'account_id' },
-    owner_id: { sql: 'c.owner_id', kind: 'text', accessField: 'owner_id' },
+    account_id: { sql: 'c.account_id', kind: 'uuid', accessField: 'account_id' },
+    owner_id: { sql: 'c.owner_id', kind: 'uuid', accessField: 'owner_id' },
   },
 };
 
@@ -103,7 +104,7 @@ const ACCOUNT_CONFIG: ObjectConfig = {
   fields: {
     name: { sql: 'a.name', kind: 'text', accessField: 'name', sortable: true },
     industry: { sql: 'a.industry', kind: 'text', accessField: 'industry', sortable: true },
-    owner_id: { sql: 'a.owner_id', kind: 'text', accessField: 'owner_id' },
+    owner_id: { sql: 'a.owner_id', kind: 'uuid', accessField: 'owner_id' },
     created_at: { sql: 'a.created_at', kind: 'date', sortable: true },
   },
 };
@@ -119,7 +120,7 @@ const TASK_CONFIG: ObjectConfig = {
     status: { sql: 't.status', kind: 'text', accessField: 'status', sortable: true },
     priority: { sql: 't.priority', kind: 'text', accessField: 'priority', sortable: true },
     due_date: { sql: 't.due_date', kind: 'date', accessField: 'due_date', sortable: true },
-    assignee_id: { sql: 't.assignee_id', kind: 'text', accessField: 'assignee_id' },
+    assignee_id: { sql: 't.assignee_id', kind: 'uuid', accessField: 'assignee_id' },
     created_at: { sql: 't.created_at', kind: 'date', sortable: true },
   },
 };
@@ -200,6 +201,11 @@ function resolveField(
 }
 
 function coerceScalar(kind: FieldSpec['kind'], value: unknown): string | number | boolean {
+  if (kind === 'uuid') {
+    const s = String(value ?? '').trim();
+    if (!isUuid(s)) throw new HttpError(422, 'ID は UUID 形式で指定してください。', 'VALIDATION_ERROR');
+    return s;
+  }
   if (kind === 'number') {
     const n = typeof value === 'number' ? value : Number(String(value ?? '').trim());
     if (!Number.isFinite(n)) throw new HttpError(422, '数値の絞り込み値が正しくありません。', 'VALIDATION_ERROR');
@@ -261,9 +267,9 @@ function compileFilterGroup(
       const field = resolveField(objectType, cfg, customMap, readableFields, String(entry.field ?? ''), false);
 
       if (op === 'null') {
-        parts.push(`(${field.sql} is null or ${field.kind === 'text' ? `${field.sql} = ''` : 'false'})`);
+        parts.push(field.kind === 'text' ? `(${field.sql} is null or ${field.sql} = '')` : `(${field.sql} is null)`);
       } else if (op === 'notNull') {
-        parts.push(`(${field.sql} is not null${field.kind === 'text' ? ` and ${field.sql} <> ''` : ''})`);
+        parts.push(field.kind === 'text' ? `(${field.sql} is not null and ${field.sql} <> '')` : `(${field.sql} is not null)`);
       } else if (op === 'contains') {
         if (field.kind !== 'text') throw new HttpError(422, 'contains は文字列項目でのみ使用できます。', 'VALIDATION_ERROR');
         params.push(likePattern(String(coerceScalar('text', entry.value))));
@@ -275,16 +281,16 @@ function compileFilterGroup(
         if (!rawList.length || rawList.length > 50) throw new HttpError(422, 'in 演算子は1〜50件の値を指定してください。', 'VALIDATION_ERROR');
         const coerced = rawList.map((v) => coerceScalar(field.kind, v));
         params.push(coerced);
-        const cast = field.kind === 'number' ? '::numeric[]' : field.kind === 'date' ? '::date[]' : field.kind === 'boolean' ? '::boolean[]' : '::text[]';
+        const cast = field.kind === 'number' ? '::numeric[]' : field.kind === 'date' ? '::date[]' : field.kind === 'boolean' ? '::boolean[]' : field.kind === 'uuid' ? '::uuid[]' : '::text[]';
         parts.push(`${field.sql} = any($${params.length}${cast})`);
       } else {
+        if ((field.kind === 'text' || field.kind === 'uuid') && (op === '>=' || op === '<=')) {
+          throw new HttpError(422, '大小比較は数値・日付項目でのみ使用できます。', 'VALIDATION_ERROR');
+        }
         const val = coerceScalar(field.kind, entry.value);
         params.push(val);
         const p = `$${params.length}`;
         const sqlOp = op === '=' ? '=' : op === '!=' ? '<>' : op === '>=' ? '>=' : '<=';
-        if (field.kind === 'text' && (op === '>=' || op === '<=')) {
-          throw new HttpError(422, '大小比較は数値・日付項目でのみ使用できます。', 'VALIDATION_ERROR');
-        }
         parts.push(`${field.sql} ${sqlOp} ${p}`);
       }
     }
@@ -458,7 +464,7 @@ export function mountViews(app: Hono<AppEnv>, db: Db): void {
         idCol = 'c.id';
       } else if (objectType === 'account') {
         fromClause = 'from rock.account a join rock.app_user u on u.id = a.owner_id and u.tenant_id = a.tenant_id';
-        wheres.unshift('a.tenant_id = $1 and a.archived_at is null');
+        wheres.unshift('a.tenant_id = $1 and a.archived_at is null and $2::uuid is not null');
         selectCols = 'a.id, a.name, a.industry, a.website, a.phone, a.address, a.description, a.owner_id, u.name as owner_name, a.custom, a.version, a.created_at';
         idCol = 'a.id';
       } else {
@@ -513,7 +519,7 @@ export function mountViews(app: Hono<AppEnv>, db: Db): void {
           order by sv.scope desc, sv.name asc, sv.id asc`,
         params,
       )).rows;
-      return records.map(savedViewDto);
+      return records.map((r) => savedViewDto(r));
     });
     return c.json({ items });
   });
@@ -649,13 +655,19 @@ export function mountViews(app: Hono<AppEnv>, db: Db): void {
       }
     }
 
-    await db.write((q) => recordAudit(q, ctx, {
-      action: action === 'archive' ? 'deal.bulk_archive' : 'deal.bulk_update',
-      objectType: 'deal',
-      objectId: updated[0] ?? '',
-      detail: { requested: uniqueIds.length, updatedCount: updated.length, failedCount: failed.length, fields: Object.keys(patchBody) },
-    }));
+    let summaryAuditRecorded = true;
+    try {
+      await db.write((q) => recordAudit(q, ctx, {
+        action: action === 'archive' ? 'deal.bulk_archive' : 'deal.bulk_update',
+        objectType: 'deal',
+        objectId: updated[0] ?? '',
+        detail: { requested: uniqueIds.length, updatedCount: updated.length, failedCount: failed.length, fields: Object.keys(patchBody) },
+      }));
+    } catch (auditErr) {
+      summaryAuditRecorded = false;
+      logServerError(newErrorId(), 'deals.bulk.summary_audit', auditErr);
+    }
 
-    return c.json({ updated, failed });
+    return c.json({ updated, failed, summaryAuditRecorded });
   });
 }

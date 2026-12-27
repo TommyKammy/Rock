@@ -79,6 +79,7 @@ test('attachments enforce MIME/extension allowlist, sanitize traversal names, is
   assert.equal((await upload(USER.aoki, 'deal', aokiDeal.id, 'xss.html', 'text/html', new TextEncoder().encode('<script>1</script>'))).status, 422);
   assert.equal((await upload(USER.aoki, 'deal', aokiDeal.id, 'xss.svg', 'image/svg+xml', new TextEncoder().encode('<svg/>'))).status, 422);
   assert.equal((await upload(USER.aoki, 'deal', aokiDeal.id, 'fake.pdf', 'text/plain', new TextEncoder().encode('oops'))).status, 422);
+  assert.equal((await upload(USER.aoki, 'deal', aokiDeal.id, 'spoof.pdf', 'application/pdf', new TextEncoder().encode('<html>not a pdf</html>'))).status, 422);
 
   // Invisible parent deal rejected with 404.
   const invisible = await upload(USER.west, 'deal', aokiDeal.id, 'secret.pdf', 'application/pdf', new TextEncoder().encode('%PDF-1.4'));

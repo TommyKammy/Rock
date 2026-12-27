@@ -147,6 +147,25 @@ function validateFileMeta(fileName: string, contentType: string, sizeBytes: numb
   return { fileName: safeName, contentType: mime };
 }
 
+function verifyMagicBytes(contentType: string, bytes: Uint8Array): boolean {
+  if (contentType === 'application/pdf') {
+    return bytes.length >= 5 && bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46 && bytes[4] === 0x2d; // %PDF-
+  }
+  if (contentType === 'image/png') {
+    return bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
+  }
+  if (contentType === 'image/jpeg') {
+    return bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  }
+  if (contentType === 'image/webp') {
+    return bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50;
+  }
+  if (contentType.startsWith('application/vnd.openxmlformats-officedocument.')) {
+    return bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && (bytes[2] === 0x03 || bytes[2] === 0x05 || bytes[2] === 0x07); // ZIP (PK)
+  }
+  return true; // text/csv, text/plain
+}
+
 function attachmentDto(row: Record<string, any>) {
   return {
     id: row.id,
@@ -157,8 +176,6 @@ function attachmentDto(row: Record<string, any>) {
     fileName: row.file_name,
     contentType: row.content_type,
     sizeBytes: Number(row.size_bytes),
-    storageBackend: row.storage_backend,
-    sha256: row.sha256 ?? '',
     createdAt: row.created_at,
   };
 }
@@ -244,6 +261,9 @@ export function mountAttachments(app: Hono<AppEnv>, db: Db): void {
     if (bytes.byteLength !== file.size || bytes.byteLength > MAX_ATTACHMENT_BYTES) {
       throw new HttpError(422, 'ファイルサイズが不正です。', 'VALIDATION_ERROR');
     }
+    if (!verifyMagicBytes(meta.contentType, bytes)) {
+      throw new HttpError(422, 'ファイルの内容と拡張子/MIMEタイプが一致しません。', 'VALIDATION_ERROR');
+    }
     const sha256 = createHash('sha256').update(bytes).digest('hex');
     const attachmentId = randomUUID();
     const storageKey = `${ctx.tenantId}/${objectType}/${objectId}/${attachmentId}`;
@@ -281,7 +301,7 @@ export function mountAttachments(app: Hono<AppEnv>, db: Db): void {
     const storage = getStorageAdapter();
     const rec = await db.read(async (q) => {
       const r = (await q(
-        `select id, object_type, object_id, file_name, content_type, size_bytes, storage_key
+        `select id, object_type, object_id, file_name, content_type, size_bytes, storage_key, storage_backend
            from rock.attachment
           where id = $1 and tenant_id = $2 and status = 'ready'`,
         [id, ctx.tenantId],
@@ -290,6 +310,9 @@ export function mountAttachments(app: Hono<AppEnv>, db: Db): void {
       await assertParentAccess(q, ctx, r.object_type as AttachmentObjectType, String(r.object_id), 'read');
       return r;
     });
+    if (rec.storage_backend !== storage.backend) {
+      throw new HttpError(503, '現在のストレージ設定とファイルの保存先が一致しません。', 'ATTACHMENT_BACKEND_MISMATCH');
+    }
     const bytes = await storage.get(String(rec.storage_key));
     await db.write((q) => recordAudit(q, ctx, {
       action: 'attachment.download',
@@ -312,15 +335,19 @@ export function mountAttachments(app: Hono<AppEnv>, db: Db): void {
   app.delete('/attachments/:id', async (c) => {
     const ctx = c.var.ctx;
     const id = requireId(c.req.param('id'), NOT_FOUND);
-    const storageKey = await db.write(async (q) => {
+    const storage = getStorageAdapter();
+    const rec = await db.write(async (q) => {
       const r = (await q(
-        `select id, object_type, object_id, storage_key
+        `select id, object_type, object_id, storage_key, storage_backend
            from rock.attachment
           where id = $1 and tenant_id = $2 and status = 'ready' for update`,
         [id, ctx.tenantId],
       )).rows[0];
       if (!r) throw new HttpError(404, NOT_FOUND);
       await assertParentAccess(q, ctx, r.object_type as AttachmentObjectType, String(r.object_id), 'write');
+      if (r.storage_backend !== storage.backend) {
+        throw new HttpError(503, '現在のストレージ設定とファイルの保存先が一致しません。', 'ATTACHMENT_BACKEND_MISMATCH');
+      }
       await q("update rock.attachment set status = 'deleted', deleted_at = now() where id = $1 and tenant_id = $2", [id, ctx.tenantId]);
       await recordAudit(q, ctx, {
         action: 'attachment.delete',
@@ -328,14 +355,15 @@ export function mountAttachments(app: Hono<AppEnv>, db: Db): void {
         objectId: id,
         detail: { parentType: r.object_type, parentId: r.object_id },
       });
-      return String(r.storage_key);
+      return { storageKey: String(r.storage_key) };
     });
+    let storageDeleted = true;
     try {
-      const storage = getStorageAdapter();
-      await storage.del(storageKey);
+      await storage.del(rec.storageKey);
     } catch (e) {
+      storageDeleted = false;
       logServerError(newErrorId(), 'attachment.delete_storage', e, { attachmentId: id });
     }
-    return c.json({ ok: true });
+    return c.json({ ok: true, storageDeleted });
   });
 }

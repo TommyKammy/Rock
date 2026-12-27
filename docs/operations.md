@@ -97,7 +97,7 @@ pnpm db:setup
 ```
 
 - リリース済みの移行ファイルは**編集しない**でください。チェックサム不一致で `pnpm db:migrate` が停止します。変更は新しい番号のファイルで追加します。
-- 新規DBは `schema.sql`（001）→ `002_contact_timestamps` → `003_least_privilege_rls_audit` → … → 最新の番号付き移行（移行 `028_notification_delivery_hardening` 時点）の順に適用されます。
+- 新規DBは `schema.sql`（001）→ `002_contact_timestamps` → `003_least_privilege_rls_audit` → … → 最新の番号付き移行（移行 `031_attachments` 時点）の順に適用されます。
 - デプロイ手順は「移行ジョブ（所有者）→ ヘルスチェック → 新コードのアプリ起動」の順。移行は前方互換（旧アプリでも動く追加変更）を原則とします。
 - 移行履歴は `select version, checksum, applied_at from rock.schema_migration order by version;` で確認できます（所有者接続）。
 - 新規テーブルを追加・変更・廃止する場合は、[docs/data-ownership.md](data-ownership.md) の更新手順（第7章）に従い、全テーブル分類・RLS 有無・総件数・検証ベースラインを同じ PR で更新します。
@@ -105,6 +105,8 @@ pnpm db:setup
 ## 4. バックアップと復元
 
 ### 4.1 バックアップ
+
+- **添付ファイル本体（S3 互換ストレージ）**：`scripts/backup.sh` は PostgreSQL のみを対象とします。添付ファイルを利用する環境では、バケットのバージョニング／レプリケーション（または定期同期）を別途実施し、復元後は `rock.attachment`（`status='ready'`）の `storage_key` とサイズ・SHA-256 を対象バケットと照合してください。論理削除済み（`status='deleted'`）かつ物理削除に失敗した孤立キーは運用ログ `attachment.delete_storage` で確認・清掃してください。
 
 ```bash
 ./scripts/backup.sh

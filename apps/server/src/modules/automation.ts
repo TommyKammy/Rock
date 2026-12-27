@@ -33,6 +33,22 @@ const celEnv = new Environment({
   },
 });
 
+// Preserve backward compatibility with legacy cel-js mixed int/double arithmetic
+// (e.g. `deal.amount * 0.9 >= 500000`) while keeping integer-only expressions exact as bigint.
+for (const [op, fn] of [
+  ['+', (a: bigint | number, b: bigint | number) => Number(a) + Number(b)],
+  ['-', (a: bigint | number, b: bigint | number) => Number(a) - Number(b)],
+  ['*', (a: bigint | number, b: bigint | number) => Number(a) * Number(b)],
+  ['/', (a: bigint | number, b: bigint | number) => {
+    const denom = Number(b);
+    if (denom === 0) throw new Error('division by zero');
+    return Number(a) / denom;
+  }],
+] as const) {
+  celEnv.registerOperator(`int ${op} double`, fn);
+  celEnv.registerOperator(`double ${op} int`, fn);
+}
+
 /**
  * Normalizes JS safe integers to bigint so CEL integer literals (e.g. `500000`, `1`)
  * match `@marcbachmann/cel-js` v8 strict int/double typing without breaking existing rules.

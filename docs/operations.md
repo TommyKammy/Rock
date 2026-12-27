@@ -270,7 +270,8 @@ pnpm monitor -- --once --state-file .local/monitor/state.json
 - **旧 `cel-js` `0.8.2` との差異一覧（切替前コーパス実測）**：
   | 項目・式 | 旧 `cel-js` `0.8.2` | 新 `@marcbachmann/cel-js` `8.0.1` | 扱い |
   |---|---|---|---|
-  | 整数変数＋整数リテラル演算（`deal.amount + 1` 等） | JS `number` で成功 | 整数リテラルは `bigint`。生 `number` のままでは `no such overload: dyn<double> + int` | `toCelNumber()` で安全整数を `bigint` へ正規化して完全互換（小数混在 `>= 500000.5` も動作） |
+  | 整数変数＋整数リテラル演算（`deal.amount + 1` 等） | JS `number` で成功 | 整数リテラルは `bigint`。生 `number` のままでは `no such overload: dyn<double> + int` | `toCelNumber()` で安全整数を `bigint` へ正規化して完全互換（小数混在比較 `>= 500000.5` も動作） |
+  | 整数と小数の混在算術（`deal.amount * 0.9 >= 500000` 等） | JS `number` で成功 | 既定では `int` / `double` の暗黙混在不可 | `celEnv.registerOperator()` で `+` / `-` / `*` / `/` の `int`⇄`double` 混在演算を登録して互換維持（0 除算は `CEL_EVAL_ERROR` で fail-closed） |
   | `startsWith` / `contains` / `endsWith` | `Unknown method` で失敗 | 標準 CEL どおり評価成功 | 互換改善として許容 |
   | `deal.__proto__` / `deal.constructor` | `{}` / `undefined` を返す | `EvaluationError: No such key` で拒否 | セキュリティ改善として fail-closed |
   | 40 段の括弧入れ子 `((((...true...))))` | 評価成功 | `ParseError: Exceeded maxDepth (32)` で拒否 | DoS 対策として 422 拒否 |

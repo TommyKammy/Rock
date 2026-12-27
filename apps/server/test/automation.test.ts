@@ -299,6 +299,11 @@ test('CEL engine (@marcbachmann/cel-js) enforces compatibility corpus, fail-clos
     'deal.amount != 0',
     'deal.amount < 1000000',
     'deal.amount >= 500000.5',
+    'deal.amount * 0.9 >= 500000',
+    '0.9 * deal.amount >= 500000',
+    'deal.amount + 0.5 == 800000.5',
+    'deal.amount - 0.5 == 799999.5',
+    'deal.amount / 2.0 == 400000.0',
     'deal.amount + 100 >= 800100',
     'quote.total * 2 >= 2000000',
     'deal.stage == "proposal"',
@@ -314,6 +319,14 @@ test('CEL engine (@marcbachmann/cel-js) enforces compatibility corpus, fail-clos
     assert.equal(validateCelExpression(expr), expr);
     assert.deepEqual(evaluateCelCondition(expr, ctx), { ok: true, value: true }, `expected true for: ${expr}`);
   }
+  assert.deepEqual(
+    evaluateCelCondition('deal.amount + 1 == 800001.5', {
+      ...ctx,
+      deal: { ...ctx.deal, amount: toCelNumber(800000.5) },
+    }),
+    { ok: true, value: true },
+  );
+  assert.deepEqual(evaluateCelCondition('deal.amount / 0.0 >= 1', ctx), { ok: false, errorCode: 'CEL_EVAL_ERROR' });
 
   const falseExprs = [
     'false',

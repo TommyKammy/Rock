@@ -564,6 +564,9 @@ test('isValidEmailAddress and real nodemailer 11 SMTP delivery enforce validatio
   // Unit validation: single clean address allowed, header injection / lists / display names / comments / spaces rejected.
   assert.equal(isValidEmailAddress('aoki@rock.local'), true);
   assert.equal(isValidEmailAddress('user.name+tag@sub.example.co.jp'), true);
+  assert.equal(isValidEmailAddress("o'brien@example.com"), true);
+  assert.equal(isValidEmailAddress("user@o'brien.example.com"), false);
+  assert.equal(isValidEmailAddress('"quoted"@example.com'), false);
   assert.equal(isValidEmailAddress(''), false);
   assert.equal(isValidEmailAddress('aoki@localhost'), false);
   assert.equal(isValidEmailAddress('aoki@rock.local\r\nBcc: evil@example.com'), false);

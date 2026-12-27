@@ -74,7 +74,7 @@ export function isValidEmailAddress(input: string): boolean {
   if (typeof input !== 'string') return false;
   if (input.length === 0 || input.length > 254) return false;
   if (CONTROL_CHARS_RE.test(input)) return false;
-  if (/[\s,;<>()"'\\]/.test(input)) return false;
+  if (/[\s,;<>()"\\]/.test(input)) return false;
   const at = input.indexOf('@');
   if (at <= 0 || at !== input.lastIndexOf('@')) return false;
   const local = input.slice(0, at);

@@ -13,7 +13,9 @@ import {
   type SessionRecord,
 } from '../request-auth.ts';
 import { jsonError, logServerError, newErrorId } from '../error-response.ts';
-import { isTestIdpUrl, testIdpAllowed } from '../runtime-config.ts';
+import { isTestIdpUrl, isProduction, testIdpAllowed } from '../runtime-config.ts';
+import { safeRequest } from '../ai-safe-http.ts';
+import type dns from 'node:dns';
 
 function authError(c: Context<AppEnv>, status: number, error: string, code: string, cause?: unknown, context?: string): Response {
   const errorId = newErrorId();
@@ -91,11 +93,79 @@ function oidcConfig(): OidcConfig {
   return { tenantId, issuer, clientId, clientSecret, scopes, redirectUri };
 }
 
+export function oidcAllowedHosts(issuerUrl: URL): string[] {
+  const extra = (process.env.ROCK_OIDC_ALLOWED_HOSTS ?? '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
+  return [issuerUrl.host.toLowerCase(), ...extra];
+}
+
+export function buildOidcSafeFetch(issuerUrl: URL, lookupImpl?: typeof dns.lookup): (urlInput: string, init?: { method?: string; headers?: Record<string, string> | Headers | [string, string][]; body?: unknown; redirect?: string; signal?: AbortSignal }) => Promise<Response> {
+  const allowedHosts = oidcAllowedHosts(issuerUrl);
+  return async (urlInput, init) => {
+    const urlStr = typeof urlInput === 'string' ? urlInput : String(urlInput);
+    const headers: Record<string, string> = {};
+    if (init?.headers) {
+      if (init.headers instanceof Headers) {
+        init.headers.forEach((value, key) => { headers[key] = value; });
+      } else if (Array.isArray(init.headers)) {
+        for (const [key, value] of init.headers as [string, string][]) headers[key] = value;
+      } else {
+        for (const [key, value] of Object.entries(init.headers as Record<string, string>)) headers[key] = String(value);
+      }
+    }
+    let body: string | undefined;
+    if (init?.body instanceof URLSearchParams) {
+      body = init.body.toString();
+      if (!Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) {
+        headers['content-type'] = 'application/x-www-form-urlencoded;charset=UTF-8';
+      }
+    } else if (typeof init?.body === 'string') {
+      body = init.body;
+    } else if (init?.body instanceof Uint8Array) {
+      body = Buffer.from(init.body).toString('utf8');
+    } else if (init?.body instanceof ArrayBuffer) {
+      body = Buffer.from(init.body).toString('utf8');
+    } else if (init?.body !== undefined && init?.body !== null) {
+      body = String(init.body);
+    }
+    if (body !== undefined && !Object.keys(headers).some((k) => k.toLowerCase() === 'content-length')) {
+      headers['content-length'] = String(Buffer.byteLength(body));
+    }
+    const res = await safeRequest(urlStr, {
+      method: init?.method ?? 'GET',
+      headers,
+      ...(body !== undefined ? { body } : {}),
+      timeoutMs: 15_000,
+      maxBytes: 2 * 1024 * 1024,
+      ...(init?.signal ? { signal: init.signal } : {}),
+      policy: { allowedHosts, allowExplicitLoopback: !isProduction(), rejectRedirects: true },
+      ...(lookupImpl ? { lookupImpl } : {}),
+    });
+    const resHeaders = new Headers();
+    for (const [k, v] of Object.entries(res.headers)) {
+      if (v === undefined) continue;
+      if (Array.isArray(v)) {
+        for (const item of v) resHeaders.append(k, item);
+      } else {
+        resHeaders.set(k, v);
+      }
+    }
+    const nullBodyStatus = res.status === 101 || res.status === 204 || res.status === 205 || res.status === 304;
+    return new Response(nullBodyStatus ? null : res.body, { status: res.status, headers: resHeaders });
+  };
+}
+
 async function oidcClientConfig(cfg: OidcConfig): Promise<oidc.Configuration> {
+  const issuerUrl = new URL(cfg.issuer);
   const execute: Array<(config: oidc.Configuration) => void> = [oidc.enableNonRepudiationChecks];
-  if (new URL(cfg.issuer).protocol === 'http:') execute.unshift(oidc.allowInsecureRequests);
+  if (issuerUrl.protocol === 'http:') execute.unshift(oidc.allowInsecureRequests);
   const clientAuth = cfg.clientSecret ? oidc.ClientSecretBasic(cfg.clientSecret) : oidc.None();
-  return oidc.discovery(new URL(cfg.issuer), cfg.clientId, cfg.clientSecret || undefined, clientAuth, { execute });
+  const customFetch = buildOidcSafeFetch(issuerUrl);
+  const config = await oidc.discovery(issuerUrl, cfg.clientId, cfg.clientSecret || undefined, clientAuth, {
+    execute,
+    [oidc.customFetch]: customFetch,
+  });
+  config[oidc.customFetch] = customFetch;
+  return config;
 }
 
 type LinkResult =

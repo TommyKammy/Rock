@@ -43,6 +43,8 @@ Rock を「1顧客1環境」の独立クラウド環境で限定パイロット�
 | `ROCK_P0_3_APPLY_ENABLED` | 任意・既定 `false`（D10・D35・D41・WP4）。**厳密に `true` のときだけ**適用APIの入口を開く。適用には提案フラグON・SSO認証モード（`ROCK_AUTH_MODE=sso`）・旧議事録アシスタントフラグOFF・有効な合成データ専用宣言・テナント制御ONが必要。適用フラグONではこれらを**全環境で起動時に検証**し、満たさなければ起動エラー。フラグOFFの適用APIは認証済み試行に409固定コード（提案フラグOFFは`PROPOSALS_ENV_DISABLED`、提案フラグONなら`APPLY_DISABLED`）を返し拒否監査を残す。全入口通過後はWP5の原子適用APIへ進む（既定OFFのまま） |
 | `ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED` | 任意・既定 `false`（D6・WP1）。旧議事録アシスタントを再有効化する隔離環境専用のスイッチ。**厳密に `true` のときだけ有効**で、未設定・`1`・`TRUE`・`true `等は無効。**本番構成（`ROCK_ENV=production`または`NODE_ENV=production`）で`true`の場合は起動時エラー（W2）**。無効時は旧 `POST /api/deals/:id/assistant/suggestions`・`POST /api/deals/:id/assistant/apply` が、**ハンドラが本文を読む前・ID検証前**に `410 LEGACY_ASSISTANT_DISABLED` を返し、`GET /api/assistant/status` は `{ enabled: false }`、**商談ドロワー**は旧カードを表示しない。**なお1MiBを超える要求は共通の本文サイズ制限がルートより先に動き、`413 PAYLOAD_TOO_LARGE`（監査なし）になる（W1）**。新提案の環境フラグ・テナント制御とは独立。**ロールバックしても旧経路は再開しないのはWP1を含む版の範囲**で、G2では戻せる最古の版を`bcf91b7`以降と定める（W7。それより前へ戻すと旧経路が復活するため禁止）。旧経路がONの環境では新適用API（WP5以降）が適用を拒否し、**WP4で判定・旧+新適用フラグ同時ONの起動時エラー**も追加する（D6） |
 | `ROCK_AI_ALLOWED_HOSTS` | AIゲートウェイの接続先（LiteLLMおよびAIプロバイダーの接続先URL）として許可する内部ホストのカンマ区切りリスト（ホスト名またはhost:port、例: `litellm.internal:4000,10.0.0.5`）。単一ラベル名・プライベートIP・内部アドレスへ解決されるホスト名は、LiteLLMの管理通信・接続確認を含めDNS解決時に拒否されるため、社内DNS名やプライベートIPのLiteLLM・社内OpenAI互換APIへ接続する場合は本番・開発を問わず明示が必要（`localhost`・`127.0.0.1`・`::1` の明示loopbackが許可リスト不要なのは開発環境のみで、本番ではloopbackも許可リストへの明示が必要）。 |
+| `ROCK_WEBHOOK_ALLOWED_HOSTS` | 任意。Webhook送信先として許可する内部ホストのカンマ区切りリスト（ホスト名またはhost:port）。未指定時、全環境でプライベートIP・単一ラベル名・内部ドメイン・DNS解決先が非パブリックIPになるホストを拒否する（非本番の明示loopbackのみ例外）。 |
+| `ROCK_OIDC_ALLOWED_HOSTS` | 任意。OIDCディスカバリ／トークン通信で、設定済み `ROCK_OIDC_ISSUER` のホスト以外に追加許可する内部ホストのカンマ区切りリスト（ホスト名またはhost:port）。 |
 | `ROCK_AI_REMOTE_TIMEOUT_MS` | 任意。LiteLLM管理API（接続確認・モデル一覧・仮想キー発行/失効・利用量取得）のタイムアウト（ミリ秒、100〜30,000、既定8,000）。通常は変更不要 |
 | `ROCK_AI_ASSISTANT_TIMEOUT_MS` | 任意。Rock内AIアシスタントの1回のモデル呼び出しタイムアウトを固定する上書き（ミリ秒、1,000〜300,000）。未設定時はEffort別の既定値（auto/minimal/low 60,000、medium 90,000、high 180,000、xhigh 240,000、max 300,000）。通常は変更不要 |
 | `ROCK_AI_ASSISTANT_TOTAL_TIMEOUT_MS` | 任意。1回のAIアシスタント質問に対する全体の制限時間（ミリ秒、1,000〜900,000、既定360,000）。残り時間は各モデル呼び出しのタイムアウトに反映され、不足した場合は追加のモデル呼び出しを行わず504を返す。通常は変更不要 |
@@ -112,6 +114,18 @@ ROCK_RESTORE_FORCE=1 ./scripts/restore.sh .local/backups/rock_mvp-YYYYMMDDTHHMMS
 - 2026-12-23 にローカルで「バックアップ→件数一致（商談54・取引先18・利用者9・最新移行003）の復元」を実施済みです。
 
 ## 5. セキュリティ上の保証と残リスク
+
+### 外向き通信の棚卸し（Issue #9）
+
+| 経路 | 実装箇所 | 接続時DNS検証（IPピン止め） | リダイレクト処理 | 許可リスト環境変数 |
+|---|---|---|---|---|
+| Webhook 配信 | `apps/server/src/modules/webhooks.ts` | `safeRequest`（全環境で非パブリックIP拒否） | 3xx即時破棄・拒否（`WEBHOOK_REDIRECT_REJECTED`） | `ROCK_WEBHOOK_ALLOWED_HOSTS`（非本番の明示loopbackのみ例外） |
+| AI ゲートウェイ（LiteLLM管理・プロバイダー登録） | `apps/server/src/modules/ai-gateway.ts` | `safeRequest` | 3xx即時破棄・拒否（502） | `ROCK_AI_ALLOWED_HOSTS`（非本番の明示loopbackのみ例外） |
+| AI アシスタント／プロバイダー推論 | `apps/server/src/modules/ai-assistant.ts` | `safeRequest` | 3xx即時破棄・拒否（502） | `ROCK_AI_ALLOWED_HOSTS`（非本番の明示loopbackのみ例外） |
+| OIDC IdP（Discovery / Token / JWKS） | `apps/server/src/modules/auth.ts`（`buildOidcSafeFetch`） | `safeRequest`（`openid-client` `customFetch`） | 3xx即時破棄・拒否 | 固定 `ROCK_OIDC_ISSUER` ホスト + `ROCK_OIDC_ALLOWED_HOSTS` |
+| SAML IdP | `apps/server/src/modules/auth.ts` | ブラウザリダイレクトのみ（サーバー発外向きHTTPなし） | — | — |
+| Draflow ワークフロー実行 | `apps/server/src/draflow.ts` | インプロセス実行（SQLite台帳） | — | — |
+| PostgreSQL | `packages/db/src` | 運用設定のDB接続URL（`ROCK_APP_URL` / `ROCK_ADMIN_URL`） | — | — |
 
 **今回の DB 層で強化された保証**
 

@@ -7,8 +7,10 @@ import { setup } from '@rock/db/setup';
 import { createApp } from '../src/app.ts';
 import {
   deliverExternalNotifications,
+  escapeSlackMrkdwn,
   MAX_DELIVERY_ATTEMPTS,
   postSlackWebhook,
+  reconcileStaleSendingDeliveries,
   renderNotificationEmail,
   setAfterSendBeforeCommitForTest,
   setEmailTransportForTest,
@@ -139,6 +141,21 @@ test('renderNotificationEmail HTML-escapes untrusted text and postSlackWebhook b
     () => postSlackWebhook('https://10.0.0.1/slack-hook', { text: 'hello' }),
     /unsafe_provider_host|private|loopback|blocked|not allowed/i,
   );
+
+  // Unknown ROCK_ENV must fail closed as production and reject http://127.0.0.1 webhooks.
+  const prevEnv = process.env.ROCK_ENV;
+  process.env.ROCK_ENV = 'staging_unknown';
+  try {
+    await assert.rejects(
+      () => postSlackWebhook(`http://127.0.0.1:${redirectPort}/hook`, { text: 'hello' }),
+      /SLACK_WEBHOOK_PROTOCOL_REJECTED/,
+    );
+  } finally {
+    if (prevEnv === undefined) delete process.env.ROCK_ENV; else process.env.ROCK_ENV = prevEnv;
+  }
+
+  // Slack mrkdwn escaping neutralizes special mentions and spoofed links.
+  assert.equal(escapeSlackMrkdwn('<!channel> <@U123> <https://evil.test|ok> & more'), '&lt;!channel&gt; &lt;@U123&gt; &lt;https://evil.test|ok&gt; &amp; more');
 });
 
 test('createNotification enqueues only opted-in channels/kinds; fail-closed skip when unconfigured; deliver via email/Slack and pg-boss', async () => {
@@ -386,18 +403,59 @@ test('interval fallback worker delivers pending external notifications', async (
   }));
 
   const sentEmails: EmailMessage[] = [];
-  setEmailTransportForTest(async (m) => { sentEmails.push(m); });
-  const stop = startOutboxWorker(db.app!, { intervalMs: 1000 });
+  let releaseSend!: () => void;
+  const sendStarted = new Promise<void>((resolve) => {
+    setEmailTransportForTest(async (m) => {
+      resolve();
+      await new Promise<void>((r) => { releaseSend = r; });
+      sentEmails.push(m);
+    });
+  });
+  const stop = startOutboxWorker(db.app!, { intervalMs: 1000, stopTimeoutMs: 5000 });
   try {
-    const deadline = Date.now() + 6000;
-    for (;;) {
-      if (sentEmails.length === 1) break;
-      if (Date.now() > deadline) throw new Error('Timed out waiting for interval worker external notification');
-      await new Promise((r) => setTimeout(r, 50));
-    }
+    await sendStarted;
+    let stoppedResolved = false;
+    const stopPromise = stop().then(() => { stoppedResolved = true; });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(stoppedResolved, false, 'stop() must wait for in-flight interval delivery');
+    releaseSend();
+    await stopPromise;
+    assert.equal(sentEmails.length, 1);
     assert.equal(sentEmails[0].subject, '[Rock] Interval test');
   } finally {
-    stop();
+    releaseSend?.();
+    await stop();
+    setEmailTransportForTest(undefined);
+  }
+});
+
+test('stale sending deliveries converge to unknown without resending', async () => {
+  await clearDeliveries();
+  await api(USER.aoki, 'PUT', '/notifications/preferences', {
+    emailEnabled: true, slackEnabled: false, slackChannel: '', digestEnabled: false, kinds: ['task_assigned'],
+  });
+  await runWithTenant(TENANT, () => db.write(async (q) => {
+    await createNotification(q, TENANT, {
+      userId: USER.aoki, kind: 'task_assigned', title: 'Stale test', body: 'Abandoned', dedupeKey: 'ext-test-stale-sending',
+    });
+    await q(
+      "update rock.notification_delivery set status = 'sending', attempts = 1, updated_at = now() - interval '600 seconds' where tenant_id = $1",
+      [TENANT],
+    );
+  }));
+
+  let sendCount = 0;
+  setEmailTransportForTest(async () => { sendCount += 1; });
+  try {
+    const recovered = await reconcileStaleSendingDeliveries(db.app!);
+    assert.equal(recovered, 1);
+    const res = await deliverExternalNotifications(db.app!);
+    assert.equal(res.sent, 0);
+    assert.equal(sendCount, 0);
+    const rows = (await api(USER.aoki, 'GET', '/notifications/deliveries')).body.items as any[];
+    assert.equal(rows[0].status, 'unknown');
+    assert.equal(rows[0].lastErrorCode, 'STALE_SENDING_RECOVERED');
+  } finally {
     setEmailTransportForTest(undefined);
   }
 });

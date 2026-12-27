@@ -43,8 +43,9 @@ export async function ensurePgBossSchema(dbName: string): Promise<void> {
   const client = new pg.Client({ connectionString: dbUrl(dbName), options: '-c timezone=Asia/Tokyo' });
   await client.connect();
   try {
-    // Explicit least-privilege grants for pg-boss v12 runtime + supervisor (persistQueueStats=false):
-    // - No DDL, no queue creation/deletion, no writes to pgboss.version, no dynamic job_table_run* functions.
+    // Explicit least-privilege grants for pg-boss v12 runtime + supervisor (schedule=false, persistQueueStats=false):
+    // - No DDL, no queue creation/deletion, no writes to pgboss.version (except supervisor timestamp cols),
+    //   no writes to unused schedule/subscription/bam tables, no dynamic job_table_run* functions.
     await client.query(`revoke all on schema "${ROCK_JOB_SCHEMA}" from "${APP_ROLE}"`);
     await client.query(`revoke all on all tables in schema "${ROCK_JOB_SCHEMA}" from "${APP_ROLE}"`);
     await client.query(`revoke all on all sequences in schema "${ROCK_JOB_SCHEMA}" from "${APP_ROLE}"`);
@@ -54,8 +55,11 @@ export async function ensurePgBossSchema(dbName: string): Promise<void> {
     await client.query(`grant select on "${ROCK_JOB_SCHEMA}".version to "${APP_ROLE}"`);
     await client.query(`grant update (cron_on, bam_on, flow_on, reindex_on, monitor_backoff_on) on "${ROCK_JOB_SCHEMA}".version to "${APP_ROLE}"`);
     await client.query(`grant select, update on "${ROCK_JOB_SCHEMA}".queue to "${APP_ROLE}"`);
-    for (const tbl of ['job', 'job_common', 'job_dependency', 'schedule', 'subscription', 'instance', 'warning', 'bam']) {
+    for (const tbl of ['job', 'job_common', 'job_dependency', 'instance', 'warning']) {
       await client.query(`grant select, insert, update, delete on "${ROCK_JOB_SCHEMA}"."${tbl}" to "${APP_ROLE}"`);
+    }
+    for (const tbl of ['schedule', 'subscription', 'bam']) {
+      await client.query(`grant select on "${ROCK_JOB_SCHEMA}"."${tbl}" to "${APP_ROLE}"`);
     }
     await client.query(`grant usage, select on all sequences in schema "${ROCK_JOB_SCHEMA}" to "${APP_ROLE}"`);
     await client.query(`grant execute on function "${ROCK_JOB_SCHEMA}".job_now() to "${APP_ROLE}"`);

@@ -45,8 +45,7 @@ const server = serve({ fetch: root.fetch, hostname, port }, () => console.log(`R
 const workerIntervalMs = Number(process.env.ROCK_OUTBOX_INTERVAL_MS ?? 15000) || 15000;
 let stopWorker: () => Promise<void>;
 if ((process.env.ROCK_JOB_RUNNER ?? '').trim().toLowerCase() === 'interval') {
-  const stopInterval = startOutboxWorker(db, { intervalMs: workerIntervalMs });
-  stopWorker = async () => { stopInterval(); };
+  stopWorker = startOutboxWorker(db, { intervalMs: workerIntervalMs });
 } else {
   const runner = await startJobRunner(db, { intervalMs: workerIntervalMs });
   stopWorker = () => runner.stop();

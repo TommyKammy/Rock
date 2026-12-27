@@ -64,7 +64,8 @@ Rock を「1顧客1環境」の独立クラウド環境で限定パイロット�
 | `ROCK_SMTP_USER` / `ROCK_SMTP_PASS` | 任意。SMTP 認証ユーザー名とパスワード（`ROCK_SMTP_USER` 設定時のみ認証を使用） |
 | `ROCK_SLACK_BOT_TOKEN` | 任意。Slack Bot トークン（`@slack/web-api` 使用時は優先され、利用者設定の `slackChannel` 入力が必須） |
 | `ROCK_SLACK_WEBHOOK_URL` | 任意。Slack Incoming Webhook URL（Bot 未設定時に使用、`safeRequest` で DNS ピン止め・リダイレクト拒否） |
-| `ROCK_NOTIFICATION_ALLOWED_HOSTS` | 任意。外部通知 Webhook の内部ホスト許可リスト（カンマ区切り）。未設定時は公開 HTTPS のみ許可（非本番の明示 loopback を除く） |
+| `ROCK_NOTIFICATION_ALLOWED_HOSTS` | 任意。外部通知 Webhook の内部ホスト許可リスト（カンマ区切り）。全環境で非パブリック IP は拒否し、非本番の明示 loopback のみ例外 |
+| `ROCK_PDF_FONT_PATH` | 任意。見積 PDF で使用する日本語 TTF/OTF フォントパス。未設定時は OS 既定候補を探索し、日本語本文を含みフォントが見つからない場合は `503 PDF_FONT_UNAVAILABLE` で fail-closed |
 | `ROCK_SCIM_TOKENS` など | SCIM を使う場合のみ。必要最小限のトークンとロールを設定 |
 
 - **ADR-0006 環境ゲート（Issue #1/#2、2026-12-24実装）**：環境は `ROCK_DATA_MODE` と合成データ専用宣言（承認者・用途・有効期限）で判定します。宣言が未設定・不正・期限切れの環境は実データ環境として扱い、`ROCK_EXTERNAL_AI_ENABLED` と `ROCK_MCP_ENABLED` は既定OFFです。AIアシスタントのモデル呼び出しは初回だけでなく各ループの直前にRockのゲートを確認し、外部AI送信が無効（WebUI設定または環境既定値OFF）・緊急停止中・実データ環境ではLiteLLM経由を含めて送信しません。外部AI送信は管理者がWebUIのAIゲートウェイ画面から有効/無効を切り替えられます（合成データ専用宣言が有効で緊急停止中でない環境でのみ有効化可能）。MCPは有効な合成データ専用宣言と `ROCK_MCP_ENABLED=true` の両方が揃い、緊急停止中でないときだけトークン発行と `/api/mcp` を許可します。
@@ -80,7 +81,8 @@ Rock を「1顧客1環境」の独立クラウド環境で限定パイロット�
 - 初回のみ、所有者ロールに `CREATEROLE` 相当の権限が必要です（`rock_app` ロールの作成・パスワード同期のため）。2回目以降のアプリ起動には不要です。
 - `ROCK_APP_PASSWORD` をローテーションする場合は、新しい値で `pnpm db:migrate` を実行して `rock_app` のパスワードを同期してから、新しい値でアプリを再起動します。旧パスワードのアプリを残さないよう、ローリングではなく一時停止を推奨します。
 - アプリのヘルスチェックは `GET /api/healthz` が `200 {"ok":true,"db":"ok",...}` を返すこと。ロードバランサー/監視からこの URL を監視し、`503` やタイムアウトで通知します。
-- SIGINT/SIGTERM で HTTP サーバーを閉じて DB プールを閉じます。強制終了しないでください。
+- **外部通知の滞留・結果不明行（`sending` / `unknown`）の照合**：プロセス停止や送信成功後の DB 更新障害で `sending` に残った行は、300秒経過後に自動処理が `status='unknown'`（`last_error_code='STALE_SENDING_RECOVERED'`）へ収束させます。自動再送は行わないため、運用者は `rock.notification_delivery` の `status in ('unknown', 'failed')` を確認し、SMTP/Slack 側の到達有無を照合してください。
+- SIGINT/SIGTERM で HTTP サーバーを閉じ、ワーカー（`pg-boss` / `interval` ともに実行中ジョブ完了を期限付き待機）を停止してから DB プールを閉じます。強制終了しないでください。
 
 ## 3. スキーマ移行の運用
 

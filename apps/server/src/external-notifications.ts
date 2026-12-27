@@ -7,6 +7,7 @@ import { WebClient } from '@slack/web-api';
 import nodemailer from 'nodemailer';
 import { safeRequest } from './ai-safe-http.ts';
 import { logServerError, newErrorId } from './error-response.ts';
+import { isProduction } from './runtime-config.ts';
 
 export type EmailMessage = { to: string; from: string; subject: string; text: string; html: string };
 export type EmailSender = (msg: EmailMessage) => Promise<void>;
@@ -50,6 +51,14 @@ export function escapeHtml(input: string): string {
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;')
     .replaceAll("'", '&#39;');
+}
+
+/** Escapes Slack mrkdwn control characters so untrusted CRM text cannot trigger mentions or spoof links. */
+export function escapeSlackMrkdwn(input: string): string {
+  return String(input ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;');
 }
 
 export function renderNotificationEmail(title: string, body: string, kind: string): { subject: string; text: string; html: string } {
@@ -105,17 +114,16 @@ function notificationAllowedHosts(): string[] {
 }
 
 /** Validates and sends a Slack incoming webhook payload via safeRequest (DNS pinning, no redirects). */
-export async function postSlackWebhook(webhookUrl: string, payload: { text: string }): Promise<number> {
-  const isProd = (process.env.ROCK_ENV ?? process.env.NODE_ENV ?? '').trim().toLowerCase() === 'production'
-    || (!process.env.ROCK_ENV?.trim() && !process.env.NODE_ENV?.trim());
+export async function postSlackWebhook(webhookUrl: string, payload: { text: string; mrkdwn?: boolean }): Promise<number> {
+  const prod = isProduction(process.env);
   const u = new URL(webhookUrl);
   const isLocal = u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '::1';
-  if (u.protocol !== 'https:' && !(u.protocol === 'http:' && isLocal && !isProd)) {
+  if (u.protocol !== 'https:' && !(u.protocol === 'http:' && isLocal && !prod)) {
     throw new Error('SLACK_WEBHOOK_PROTOCOL_REJECTED');
   }
   if (u.username || u.password) throw new Error('SLACK_WEBHOOK_CREDENTIALS_REJECTED');
 
-  const body = JSON.stringify(payload);
+  const body = JSON.stringify({ text: payload.text, mrkdwn: false });
   const res = await safeRequest(webhookUrl, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(body)) },
@@ -123,7 +131,7 @@ export async function postSlackWebhook(webhookUrl: string, payload: { text: stri
     timeoutMs: 5000,
     maxBytes: 4096,
     policy: {
-      allowExplicitLoopback: !isProd,
+      allowExplicitLoopback: !prod,
       allowedHosts: notificationAllowedHosts(),
     },
   });
@@ -143,20 +151,47 @@ function configuredSlackSender(): SlackSender | null {
     const client = new WebClient(botToken);
     return async (msg) => {
       if (!msg.channel) throw new Error('SLACK_CHANNEL_MISSING');
-      await client.chat.postMessage({ channel: msg.channel, text: msg.text });
+      await client.chat.postMessage({ channel: msg.channel, text: msg.text, mrkdwn: false });
     };
   }
   const webhookUrl = process.env.ROCK_SLACK_WEBHOOK_URL?.trim() ?? '';
   if (webhookUrl) {
     return async (msg) => {
-      await postSlackWebhook(webhookUrl, { text: msg.text });
+      await postSlackWebhook(webhookUrl, { text: msg.text, mrkdwn: false });
     };
   }
   return null;
 }
 
-export type ExternalDeliveryResult = { sent: number; failed: number; skipped: number; unknown: number };
+export type ExternalDeliveryResult = { sent: number; failed: number; skipped: number; unknown: number; staleRecovered: number };
 export const MAX_DELIVERY_ATTEMPTS = 5;
+export const STALE_SENDING_SECONDS = 300;
+
+/**
+ * Transitions abandoned 'sending' rows (e.g. from process crash or network drop) to 'unknown'
+ * so operators can detect and reconcile them without risking automatic duplicate resend.
+ */
+export async function reconcileStaleSendingDeliveries(db: Db, options: { olderThanSeconds?: number } = {}): Promise<number> {
+  const olderThanSeconds = Math.max(30, Math.trunc(options.olderThanSeconds ?? STALE_SENDING_SECONDS));
+  const tenants = (await db.read((q) => q('select id from rock.tenant order by id'))).rows.map((r) => String(r.id));
+  let recovered = 0;
+  for (const tenantId of tenants) {
+    await runWithTenant(tenantId, async () => {
+      const r = await db.write((q) => q(
+        `update rock.notification_delivery
+            set status = 'unknown',
+                last_error_code = 'STALE_SENDING_RECOVERED',
+                updated_at = now()
+          where tenant_id = $1
+            and status = 'sending'
+            and updated_at < now() - make_interval(secs => $2)`,
+        [tenantId, olderThanSeconds],
+      ));
+      recovered += r.rowCount ?? 0;
+    });
+  }
+  return recovered;
+}
 
 export function retryDelaySeconds(attempts: number): number {
   return Math.min(3600, 30 * (2 ** Math.max(0, attempts - 1)));
@@ -228,6 +263,7 @@ async function markRetryOrFailed(db: Db, tenantId: string, id: string, channel: 
  */
 export async function deliverExternalNotifications(db: Db, options: { limit?: number } = {}): Promise<ExternalDeliveryResult> {
   const limit = Math.min(Math.max(Math.trunc(options.limit ?? 50), 1), 200);
+  const staleRecovered = await reconcileStaleSendingDeliveries(db);
   const tenants = (await db.read((q) => q('select id from rock.tenant order by id'))).rows.map((r) => String(r.id));
   let sent = 0; let failed = 0; let skipped = 0; let unknown = 0;
 
@@ -324,8 +360,8 @@ export async function deliverExternalNotifications(db: Db, options: { limit?: nu
             skipped += 1;
             continue;
           }
-          const title = String(row.title ?? '').replace(/[\r\n]+/g, ' ').trim().slice(0, 180);
-          const body = String(row.body ?? '').trim().slice(0, 2000);
+          const title = escapeSlackMrkdwn(String(row.title ?? '').replace(/[\r\n]+/g, ' ').trim().slice(0, 180));
+          const body = escapeSlackMrkdwn(String(row.body ?? '').trim().slice(0, 2000));
           const channelTarget = String(row.slack_channel ?? '').trim();
           let sendOk = false;
           try {
@@ -349,5 +385,5 @@ export async function deliverExternalNotifications(db: Db, options: { limit?: nu
       }
     });
   }
-  return { sent, failed, skipped, unknown };
+  return { sent, failed, skipped, unknown, staleRecovered };
 }

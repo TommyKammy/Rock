@@ -40,7 +40,7 @@ Rock が扱う業務データ・ID連携データ・派生データおよび全 
 | 見積確定の権限 | Rock が内容ハッシュ・版・ポリシー版・合計金額を再検証して確定 | なし |
 | 食い違ったとき | **Rock の `quote_approval` と見積再計算結果を正とする** | Rock 側の確定済み状態から再配送・照合する（新規申請の既定は `ROCK_APPROVAL_ENGINE=host`、`draflow` はオプトイン。既存の `draflow` 申請は保存済みの `engine` に従う） |
 
-- 承認判断および取下げ・取消は Rock の DB に確定する同一トランザクションで `rock.quote_approval_delivery`（`status='pending'`、`attempt_seq` / `attempts`、`event_id`）を記録し、commit 後に Draflow へ配送します（決定的な `eventId` による二重実行防止あり）。
+- `engine = 'draflow'` の承認申請では、承認判断および取下げ・取消を Rock の DB に確定する同一トランザクションで `rock.quote_approval_delivery`（`status='pending'`、`attempt_seq` / `attempts`、`event_id`）を記録し、commit 後に Draflow へ配送します（決定的な `eventId` による二重実行防止あり）。既定の `engine = 'host'` ではこの配送行は作成しません。
 - タイムアウトや接続断など結果が曖昧な失敗は `status='unknown'` として保持し、再試行時には Draflow 台帳の照合を先に行ってから配送または `delivered` へ収束させます。完了時は `attempt_seq` による CAS 更新で遅延・古い試行の上書きや `unknown` の `pending` 降格を防ぎます（一覧 `GET /api/approvals/deliveries`・再試行 `POST /api/approvals/deliveries/:id/retry`）。
 
 ---

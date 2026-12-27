@@ -111,10 +111,19 @@ const ROUNDING_LABELS: Record<'floor' | 'round' | 'ceil', { ja: string; en: stri
   ceil: { ja: '切り上げ', en: 'ceil' },
 };
 
+/** Fails closed when input contains non-ASCII text and no CJK font is available, preventing '?' data loss. */
+const hasNonAscii = (input: QuotePdfInput): boolean => {
+  const parts = [input.quote_number, input.title, input.deal_name, input.owner_name, input.status, input.notes, ...input.lines.map((l) => l.description)];
+  return parts.some((s) => /[^\x09\x0A\x0D\x20-\x7E]/.test(String(s ?? '')));
+};
+
 /** Generates a multi-page A4 PDF byte buffer containing ALL lines and full notes without truncation. */
 export async function generateQuotePdf(input: QuotePdfInput): Promise<Uint8Array> {
   const cjk = loadCjkFont();
   const hasCjk = Boolean(cjk);
+  if (!hasCjk && hasNonAscii(input)) {
+    throw new Error('PDF_CJK_FONT_MISSING');
+  }
   const fontName = cjk ? cjk.name : undefined;
   const fontOpt: Font | undefined = cjk ? { [cjk.name]: { data: cjk.data, fallback: true } } : undefined;
   const styleFont = fontName ? { fontName } : {};

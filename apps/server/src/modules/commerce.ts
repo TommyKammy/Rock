@@ -1241,24 +1241,32 @@ export function mountCommerce(app: Hono<AppEnv>, db: Db): void {
     }
     assertAllowed(ctx, 'Quote', 'export');
     const quote = await getQuote(db, ctx, id);
-    const pdfBytes = await generateQuotePdf({
-      quote_number: String(quote.quote_number),
-      title: String(quote.title ?? ''),
-      deal_name: String(quote.deal_name ?? ''),
-      owner_name: String(quote.owner_name ?? ''),
-      status: String(quote.status ?? ''),
-      valid_until: quote.valid_until ? String(quote.valid_until) : null,
-      notes: String(quote.notes ?? ''),
-      subtotal: Number(quote.subtotal ?? 0),
-      discount_total: Number(quote.discount_total ?? 0),
-      total: Number(quote.total ?? 0),
-      tax_rounding: (quote.tax_rounding ?? 'floor') as TaxRounding,
-      tax_total: Number(quote.tax_total ?? 0),
-      grand_total: Number(quote.grand_total ?? quote.total ?? 0),
-      tax_breakdown: quote.tax_breakdown ?? [],
-      lines: quote.lines ?? [],
-      confirmed_at: quote.confirmed_at ? String(quote.confirmed_at) : null,
-    });
+    let pdfBytes: Uint8Array;
+    try {
+      pdfBytes = await generateQuotePdf({
+        quote_number: String(quote.quote_number),
+        title: String(quote.title ?? ''),
+        deal_name: String(quote.deal_name ?? ''),
+        owner_name: String(quote.owner_name ?? ''),
+        status: String(quote.status ?? ''),
+        valid_until: quote.valid_until ? String(quote.valid_until) : null,
+        notes: String(quote.notes ?? ''),
+        subtotal: Number(quote.subtotal ?? 0),
+        discount_total: Number(quote.discount_total ?? 0),
+        total: Number(quote.total ?? 0),
+        tax_rounding: (quote.tax_rounding ?? 'floor') as TaxRounding,
+        tax_total: Number(quote.tax_total ?? 0),
+        grand_total: Number(quote.grand_total ?? quote.total ?? 0),
+        tax_breakdown: quote.tax_breakdown ?? [],
+        lines: quote.lines ?? [],
+        confirmed_at: quote.confirmed_at ? String(quote.confirmed_at) : null,
+      });
+    } catch (e) {
+      if (e instanceof Error && e.message === 'PDF_CJK_FONT_MISSING') {
+        throw new HttpError(503, '日本語フォントが設定されていないため、PDF を出力できません（ROCK_PDF_FONT_PATH を確認してください）。', 'PDF_FONT_UNAVAILABLE');
+      }
+      throw e;
+    }
     await db.write((q) => recordAudit(q, ctx, { action: 'quote.pdf_export', objectType: 'quote', objectId: id, detail: { lineCount: (quote.lines ?? []).length } }));
     const safeName = String(quote.quote_number).replace(/[^A-Za-z0-9._-]/g, '_') || 'quote';
     return new Response(Buffer.from(pdfBytes), {

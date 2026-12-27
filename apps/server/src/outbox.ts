@@ -174,22 +174,38 @@ export async function dispatchOutbox(db: Db, options: { limit?: number } = {}): 
 
 import { deliverExternalNotifications } from './external-notifications.ts';
 
-/** Starts a background polling worker for the lifetime of the server. Returns a stop function. */
-export function startOutboxWorker(db: Db, options: { intervalMs?: number; limit?: number } = {}): () => void {
+/** Starts a background polling worker for the lifetime of the server. Returns an async stop function that waits for the in-flight tick. */
+export function startOutboxWorker(db: Db, options: { intervalMs?: number; limit?: number; stopTimeoutMs?: number } = {}): () => Promise<void> {
   const intervalMs = Math.max(1000, options.intervalMs ?? 15000);
-  let running = false;
+  const stopTimeoutMs = Math.max(1000, options.stopTimeoutMs ?? 10_000);
+  let stopped = false;
+  let running: Promise<void> | null = null;
   const tick = async () => {
-    if (running) return; running = true;
-    try {
-      await dispatchOutbox(db, { limit: options.limit ?? 100 });
-      await deliverWebhookDeliveries(db, { limit: 50 });
-      await deliverExternalNotifications(db, { limit: 50 });
-    }
-    catch (e) { logServerError(newErrorId(), 'outbox.worker', e); }
-    finally { running = false; }
+    if (running || stopped) return;
+    running = (async () => {
+      try {
+        await dispatchOutbox(db, { limit: options.limit ?? 100 });
+        await deliverWebhookDeliveries(db, { limit: 50 });
+        await deliverExternalNotifications(db, { limit: 50 });
+      }
+      catch (e) { logServerError(newErrorId(), 'outbox.worker', e); }
+      finally { running = null; }
+    })();
+    await running;
   };
   void tick();
   const timer = setInterval(() => { void tick(); }, intervalMs);
   timer.unref?.();
-  return () => clearInterval(timer);
+  return async () => {
+    stopped = true;
+    clearInterval(timer);
+    if (!running) return;
+    await Promise.race([
+      running,
+      new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, stopTimeoutMs);
+        t.unref?.();
+      }),
+    ]);
+  };
 }

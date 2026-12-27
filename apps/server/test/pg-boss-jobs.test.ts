@@ -90,6 +90,20 @@ test('startJobRunner runs under rock_app (migrate=false), executes outbox/notifi
     ))).rows[0];
     assert.deepEqual(fnPrivs, { job_now: true, create_queue: false });
 
+    const unusedWritePrivs = (await db.read((q) => q(
+      `select tbl,
+              has_table_privilege('rock_app', '${ROCK_JOB_SCHEMA}.' || tbl, 'insert') as ins,
+              has_table_privilege('rock_app', '${ROCK_JOB_SCHEMA}.' || tbl, 'update') as upd,
+              has_table_privilege('rock_app', '${ROCK_JOB_SCHEMA}.' || tbl, 'delete') as del
+         from unnest(array['schedule','subscription','bam']) as tbl
+        order by tbl`,
+    ))).rows;
+    assert.deepEqual(unusedWritePrivs, [
+      { tbl: 'bam', ins: false, upd: false, del: false },
+      { tbl: 'schedule', ins: false, upd: false, del: false },
+      { tbl: 'subscription', ins: false, upd: false, del: false },
+    ]);
+
     // Pause the queue briefly to deterministically verify exclusive singletonKey deduplication.
     await runner.boss.pauseQueue('rock.outbox.dispatch');
     const first = await runner.enqueue('rock.outbox.dispatch', { limit: 50 }, { singletonKey: 'test-dedupe-key' });

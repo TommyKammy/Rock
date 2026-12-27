@@ -84,6 +84,11 @@ test('startJobRunner runs under rock_app (migrate=false), executes outbox/notifi
       () => db.app!.write((q) => q(`select "${ROCK_JOB_SCHEMA}".create_queue('evil.queue', '{}'::jsonb)`)),
       (err: any) => err?.code === '42501',
     );
+    const fnPrivs = (await db.read((q) => q(
+      `select has_function_privilege('rock_app', '${ROCK_JOB_SCHEMA}.job_now()', 'execute') as job_now,
+              has_function_privilege('rock_app', '${ROCK_JOB_SCHEMA}.create_queue(text, jsonb)', 'execute') as create_queue`,
+    ))).rows[0];
+    assert.deepEqual(fnPrivs, { job_now: true, create_queue: false });
 
     // Pause the queue briefly to deterministically verify exclusive singletonKey deduplication.
     await runner.boss.pauseQueue('rock.outbox.dispatch');
@@ -106,8 +111,9 @@ test('startJobRunner runs under rock_app (migrate=false), executes outbox/notifi
     }, 'pg-boss outbox + chained notification delivery');
 
     // Verify supervisor running under rock_app recovers an expired active job so exclusive singletonKey never deadlocks.
+    const recoveryKey = 'test-recovery-key';
     await runner.boss.pauseQueue('rock.webhook.deliver');
-    const stuckId = await runner.enqueue('rock.webhook.deliver', { limit: 1 }, { singletonKey: 'rock.webhook.deliver', expireInSeconds: 1, retryLimit: 0 });
+    const stuckId = await runner.enqueue('rock.webhook.deliver', { limit: 1 }, { singletonKey: recoveryKey, expireInSeconds: 1, retryLimit: 0 });
     assert.ok(stuckId);
     await db.write((q) => q(
       `update "${ROCK_JOB_SCHEMA}".job_common set state = 'active', started_on = now() - interval '10 seconds' where id = $1`,
@@ -119,7 +125,7 @@ test('startJobRunner runs under rock_app (migrate=false), executes outbox/notifi
       [stuckId],
     ))).rows[0]?.state;
     assert.equal(recoveredState, 'failed', 'supervisor should expire stuck active job under rock_app');
-    const nextAfterRecovery = await runner.enqueue('rock.webhook.deliver', { limit: 1 }, { singletonKey: 'rock.webhook.deliver' });
+    const nextAfterRecovery = await runner.enqueue('rock.webhook.deliver', { limit: 1 }, { singletonKey: recoveryKey });
     assert.ok(nextAfterRecovery, 'new job with same singletonKey must succeed after supervisor expires stuck job');
     await runner.boss.resumeQueue('rock.webhook.deliver');
   } finally {

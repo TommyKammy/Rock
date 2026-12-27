@@ -48,7 +48,7 @@ export async function ensurePgBossSchema(dbName: string): Promise<void> {
     await client.query(`revoke all on schema "${ROCK_JOB_SCHEMA}" from "${APP_ROLE}"`);
     await client.query(`revoke all on all tables in schema "${ROCK_JOB_SCHEMA}" from "${APP_ROLE}"`);
     await client.query(`revoke all on all sequences in schema "${ROCK_JOB_SCHEMA}" from "${APP_ROLE}"`);
-    await client.query(`revoke all on all functions in schema "${ROCK_JOB_SCHEMA}" from "${APP_ROLE}"`);
+    await client.query(`revoke all on all functions in schema "${ROCK_JOB_SCHEMA}" from public, "${APP_ROLE}"`);
 
     await client.query(`grant usage on schema "${ROCK_JOB_SCHEMA}" to "${APP_ROLE}"`);
     await client.query(`grant select on "${ROCK_JOB_SCHEMA}".version to "${APP_ROLE}"`);

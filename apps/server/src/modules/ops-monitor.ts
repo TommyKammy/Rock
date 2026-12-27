@@ -4,7 +4,7 @@
 import type { Hono } from 'hono';
 import { type Db, runWithTenant } from '@rock/db';
 import type { AppEnv } from '../env.ts';
-import { getSecurityAuditMetrics, recordUnknownAuthAttempt } from '../audit.ts';
+import { recordUnknownAuthAttempt } from '../audit.ts';
 import { constantTimeEqual } from '../request-auth.ts';
 import { getOpsErrorMetrics } from '../ops-metrics.ts';
 import { jsonError } from '../error-response.ts';
@@ -68,7 +68,7 @@ export function mountOpsMonitor(app: Hono<AppEnv>, db: Db): void {
              count(*) filter (where status = 'pending')::int as pending_count,
              count(*) filter (where status = 'processing')::int as processing_count,
              count(*) filter (where status in ('pending', 'processing') and created_at <= now() - make_interval(secs => $1::int))::int as stale_pending_count,
-             count(*) filter (where status = 'failed' and coalesce(next_attempt_at, created_at) >= now() - make_interval(secs => $2::int))::int as failed_recent_count,
+             count(*) filter (where status = 'failed' and coalesce(failed_at, created_at) >= now() - make_interval(secs => $2::int))::int as failed_recent_count,
              coalesce(extract(epoch from (now() - min(created_at) filter (where status in ('pending', 'processing')))), 0)::float8 as oldest_pending_age_seconds
            from rock.webhook_delivery`,
           [webhookStaleSeconds, windowSeconds],
@@ -112,7 +112,6 @@ export function mountOpsMonitor(app: Hono<AppEnv>, db: Db): void {
     }
 
     const errors = getOpsErrorMetrics(windowSeconds);
-    const auditMetrics = getSecurityAuditMetrics();
     c.header('Cache-Control', 'no-store');
     return c.json({
       ok: true,
@@ -121,7 +120,7 @@ export function mountOpsMonitor(app: Hono<AppEnv>, db: Db): void {
       errors: {
         http5xx: errors.http5xx,
         serverErrors: errors.serverErrors,
-        deniedAuditWriteFailures: auditMetrics.deniedWriteFailures,
+        deniedAuditWriteFailures: errors.deniedAuditWriteFailures,
       },
       webhook: {
         pendingCount: webhookPending,

@@ -2,6 +2,7 @@ import type { Context } from 'hono';
 import type { Db, Q } from '@rock/db';
 import { HttpError } from './access.ts';
 import { logServerError, newErrorId } from './error-response.ts';
+import { recordDeniedAuditWriteFailureMetric } from './ops-metrics.ts';
 import { isUuid } from './validation.ts';
 
 export type ExistenceTable =
@@ -31,6 +32,7 @@ export function getSecurityAuditMetrics() {
 /** Emits a high-visibility operational alert when an audit write fails (never throws). */
 export function emitAuditWriteAlert(errorId: string, context: string, extra: Record<string, unknown> = {}): void {
   deniedWriteFailures += 1;
+  recordDeniedAuditWriteFailureMetric();
   console.error('[rock-audit-alert]', JSON.stringify({
     event: 'audit_write_failed',
     errorId,

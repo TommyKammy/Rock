@@ -50,7 +50,7 @@ Rock を「1顧客1環境」の独立クラウド環境で限定パイロット�
 | `ROCK_MONITOR_ALERT_WEBHOOK_URL` | 外部監視 CLI のアラート通知先 Webhook URL（HTTPS 必須。非本番の明示 loopback のみ例外）。 |
 | `ROCK_MONITOR_ALERT_SECRET` | 任意。アラート通知に HMAC-SHA256 署名（`X-Rock-Monitor-Signature`）を付与する秘密値。 |
 | `ROCK_MONITOR_ALLOWED_HOSTS` | 任意。外部監視 CLI の接続先／通知先として許可する内部ホストのカンマ区切りリスト。 |
-| `ROCK_MONITOR_OWNER_ROLE` | 任意・既定 `ops-primary`。通知先担当者のロール識別子（1〜64文字、メールアドレス等の個人情報は指定不可）。 |
+| `ROCK_MONITOR_OWNER_ROLE` | 任意・既定 `ops-primary`。通知先担当者の小文字ロール識別子（`^[a-z0-9][a-z0-9_-]{0,47}$`。メールアドレス・URL・人名・空白は指定不可）。 |
 | `ROCK_MONITOR_*_THRESHOLD` / `*_SECONDS` | 任意。エラー・滞留のしきい値および再通知クールダウン秒数（既定値は第6章）。 |
 | `ROCK_AI_REMOTE_TIMEOUT_MS` | 任意。LiteLLM管理API（接続確認・モデル一覧・仮想キー発行/失効・利用量取得）のタイムアウト（ミリ秒、100〜30,000、既定8,000）。通常は変更不要 |
 | `ROCK_AI_ASSISTANT_TIMEOUT_MS` | 任意。Rock内AIアシスタントの1回のモデル呼び出しタイムアウトを固定する上書き（ミリ秒、1,000〜300,000）。未設定時はEffort別の既定値（auto/minimal/low 60,000、medium 90,000、high 180,000、xhigh 240,000、max 300,000）。通常は変更不要 |
@@ -85,7 +85,7 @@ pnpm db:setup
 ```
 
 - リリース済みの移行ファイルは**編集しない**でください。チェックサム不一致で `pnpm db:migrate` が停止します。変更は新しい番号のファイルで追加します。
-- 新規DBは `schema.sql`（001）→ `002_contact_timestamps` → `003_least_privilege_rls_audit` → … → 最新の番号付き移行（移行 `024_draflow_delivery_state` 時点）の順に適用されます。
+- 新規DBは `schema.sql`（001）→ `002_contact_timestamps` → `003_least_privilege_rls_audit` → … → 最新の番号付き移行（移行 `025_webhook_delivery_failed_at` 時点）の順に適用されます。
 - デプロイ手順は「移行ジョブ（所有者）→ ヘルスチェック → 新コードのアプリ起動」の順。移行は前方互換（旧アプリでも動く追加変更）を原則とします。
 - 移行履歴は `select version, checksum, applied_at from rock.schema_migration order by version;` で確認できます（所有者接続）。
 - 新規テーブルを追加・変更・廃止する場合は、[docs/data-ownership.md](data-ownership.md) の更新手順（第7章）に従い、全テーブル分類・RLS 有無・総件数・検証ベースラインを同じ PR で更新します。
@@ -185,7 +185,7 @@ ROCK_RESTORE_FORCE=1 ./scripts/restore.sh .local/backups/rock_mvp-YYYYMMDDTHHMMS
 # 試験通知を送信（運用担当者が実際に受信できることを本番開始前に確認）
 pnpm monitor -- --test-alert
 
-# 単発チェック（終了コード: 0=正常, 2=アラート発報, 1=設定/送信エラー）
+# 単発チェック（終了コード: 0=正常, 2=有効なアラートあり［クールダウン中の未送信アラートを含む］, 1=設定/送信エラー）
 pnpm monitor -- --once --state-file .local/monitor/state.json
 ```
 

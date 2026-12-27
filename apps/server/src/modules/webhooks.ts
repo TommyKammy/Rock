@@ -148,7 +148,7 @@ export async function deliverWebhookDeliveries(db: Db, options: { limit?: number
           } else {
             const permanent = permanentBlock || attempt >= MAX_ATTEMPTS;
             const backoff = Math.min(21600, 60 * 2 ** Math.min(attempt - 1, 9));
-            await q("update rock.webhook_delivery set status = $2, attempts = $3, response_status = $4, last_error = $5, next_attempt_at = case when $2 = 'failed' then null else now() + make_interval(secs => $6::int) end, claimed_at = null where id = $1 and tenant_id = $7 and status = 'processing'",
+            await q("update rock.webhook_delivery set status = $2, attempts = $3, response_status = $4, last_error = $5, next_attempt_at = case when $2 = 'failed' then null else now() + make_interval(secs => $6::int) end, failed_at = case when $2 = 'failed' then now() else null end, claimed_at = null where id = $1 and tenant_id = $7 and status = 'processing'",
               [row.id, permanent ? 'failed' : 'pending', attempt, responseStatus, error.slice(0, 500), backoff, tenantId]);
             if (permanent) failed += 1; else pending += 1;
           }

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createHmac, randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,7 +16,9 @@ import { getSecurityAuditMetrics } from '../src/audit.ts';
 import {
   DEFAULT_MONITOR_THRESHOLDS,
   emptyMonitorState,
+  evaluateMonitorProbe,
   loadMonitorState,
+  probeRockTarget,
   runMonitorCheck,
   sanitizeOwnerRole,
   saveMonitorState,
@@ -24,7 +27,7 @@ import {
   validateAlertWebhookUrl,
   type MonitorConfig,
 } from '../src/monitor.ts';
-import { recordHttp5xx, resetOpsMetricsForTest } from '../src/ops-metrics.ts';
+import { getOpsErrorMetrics, recordDeniedAuditWriteFailureMetric, recordHttp5xx, resetOpsMetricsForTest } from '../src/ops-metrics.ts';
 
 const DB = 'rock_mvp_test_monitoring';
 process.env.ROCK_DB = DB;
@@ -249,9 +252,12 @@ test('sendTestAlert signs HMAC payload, ownerRole rejects email addresses, alert
   const expectedSig = 'sha256=' + createHmac('sha256', ALERT_SECRET).update(receivedAlerts[0].body).digest('hex');
   assert.equal(receivedAlerts[0].headers['x-rock-monitor-signature'], expectedSig);
 
-  // ownerRole rejects emails / PII.
-  assert.equal(sanitizeOwnerRole('ops-team/primary'), 'ops-team/primary');
-  assert.throws(() => sanitizeOwnerRole('oncall@example.com'));
+  // ownerRole strict lowercase role slug: rejects emails, URLs, spaces, colons, free-form names.
+  assert.equal(sanitizeOwnerRole('ops-team-primary'), 'ops-team-primary');
+  assert.equal(sanitizeOwnerRole('platform_sre_1'), 'platform_sre_1');
+  for (const bad of ['oncall@example.com', 'https://example.test', 'Tanaka Taro', 'ops:admin', 'ops-team/primary']) {
+    assert.throws(() => sanitizeOwnerRole(bad), bad);
+  }
 
   // Private / single-label alert hosts blocked in non-prod unless allowlisted.
   assert.throws(() => validateAlertWebhookUrl('https://10.0.0.5/alert', []));
@@ -270,4 +276,116 @@ test('sendTestAlert signs HMAC payload, ownerRole rejects email addresses, alert
   const st = { alerts: { service_down: { active: true, lastSentAtMs: 123456, severity: 'critical' as const } } };
   saveMonitorState(statePath, st);
   assert.deepEqual(loadMonitorState(statePath), st);
+});
+
+test('Codex Round 1 regressions: no false resolve on outage, failed_at window, audit-failure decay, severity escalation retry, invalid snapshot, processing+pending count, and CLI graceful SIGTERM', async () => {
+  process.env.ROCK_MONITOR_TOKEN = MONITOR_TOKEN;
+
+  // 1. P1-1: Existing active alert (draflow_backlog) must NOT be resolved when Rock stops, and stays active on restart.
+  receivedAlerts = [];
+  const t0 = 1_700_000_500_000;
+  const withDraflow = await runMonitorCheck(makeConfig({ thresholds: { ...DEFAULT_MONITOR_THRESHOLDS, outboxPendingThreshold: 99, cooldownSeconds: 900 } }), emptyMonitorState(), t0);
+  assert.ok(withDraflow.state.alerts.draflow_backlog?.active);
+  await stopRockHttp();
+  const whileDown = await runMonitorCheck(makeConfig({ thresholds: { ...DEFAULT_MONITOR_THRESHOLDS, outboxPendingThreshold: 99, cooldownSeconds: 900 } }), withDraflow.state, t0 + 10_000);
+  assert.equal(whileDown.sent.some((s) => s.event === 'resolved' && s.alertKey === 'draflow_backlog'), false);
+  assert.ok(whileDown.state.alerts.draflow_backlog?.active, 'draflow_backlog must remain active while Rock is down');
+  assert.ok(whileDown.state.alerts.service_down?.active);
+  await startRockHttp();
+  const afterUp = await runMonitorCheck(makeConfig({ thresholds: { ...DEFAULT_MONITOR_THRESHOLDS, outboxPendingThreshold: 99, cooldownSeconds: 900 } }), whileDown.state, t0 + 20_000);
+  assert.ok(afterUp.sent.some((s) => s.event === 'resolved' && s.alertKey === 'service_down'));
+  assert.equal(afterUp.sent.some((s) => s.event === 'resolved' && s.alertKey === 'draflow_backlog'), false);
+  assert.ok(afterUp.state.alerts.draflow_backlog?.active);
+
+  // 2. P1-2: Webhook permanent failure created 2 hours ago (next_attempt_at=null, failed_at=now()) IS counted in failedRecentCount.
+  await db.write(async (q) => {
+    const epId = (await q('select id from rock.webhook_endpoint where tenant_id = $1 limit 1', [TENANT])).rows[0].id;
+    await q("delete from rock.webhook_delivery where tenant_id = $1", [TENANT]);
+    await q(
+      "insert into rock.webhook_delivery (tenant_id, endpoint_id, event_type, payload, status, attempts, next_attempt_at, failed_at, created_at) values ($1, $2, 'deal.created', '{}'::jsonb, 'failed', 8, null, now(), now() - interval '2 hours')",
+      [TENANT, epId],
+    );
+  });
+  const monRes = await (await app.request('/api/ops/monitor?windowSeconds=300', { headers: { authorization: `Bearer ${MONITOR_TOKEN}` } })).json() as any;
+  assert.equal(monRes.webhook.failedRecentCount, 1);
+
+  // 3. P2-1: Denied audit write failures are windowed and naturally clear after the window expires.
+  resetOpsMetricsForTest();
+  recordDeniedAuditWriteFailureMetric(t0);
+  assert.equal(getOpsErrorMetrics(300, t0 + 10_000).deniedAuditWriteFailures, 1);
+  assert.equal(getOpsErrorMetrics(300, t0 + 301_000).deniedAuditWriteFailures, 0);
+
+  // 4. P2-2: Failed severity escalation (warning -> critical) preserves warning so next check retries critical without cooldown suppression.
+  const warnState = { alerts: { error_spike: { active: true, lastSentAtMs: t0, severity: 'warning' as const } } };
+  resetOpsMetricsForTest();
+  recordDeniedAuditWriteFailureMetric(); // forces critical error_spike
+  const escFail = await runMonitorCheck(makeConfig({ alertWebhookUrl: `http://127.0.0.1:${redirectPort}/fail`, thresholds: { ...DEFAULT_MONITOR_THRESHOLDS, cooldownSeconds: 900 } }), warnState, t0 + 1_000);
+  assert.ok(escFail.failedDeliveries.some((f) => f.alertKey === 'error_spike'));
+  assert.equal(escFail.state.alerts.error_spike?.severity, 'warning');
+  receivedAlerts = [];
+  const escRetry = await runMonitorCheck(makeConfig({ thresholds: { ...DEFAULT_MONITOR_THRESHOLDS, cooldownSeconds: 900 } }), escFail.state, t0 + 2_000);
+  assert.ok(escRetry.sent.some((s) => s.alertKey === 'error_spike' && s.severity === 'critical'));
+
+  // 5. P2-4 & P2-5: Incomplete snapshot rejected as INVALID_PAYLOAD; pending(9) + processing(1) >= 10 triggers webhook_backlog.
+  const incompleteServer = http.createServer((req, res) => {
+    if (req.url === '/api/healthz') { res.writeHead(200); res.end('{"ok":true}'); return; }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{"ok":true,"errors":{},"webhook":{},"draflow":{},"outbox":{}}');
+  });
+  await new Promise<void>((r) => incompleteServer.listen(0, '127.0.0.1', r));
+  const incompletePort = (incompleteServer.address() as any).port;
+  try {
+    const badProbe = await probeRockTarget(makeConfig({ targetUrl: `http://127.0.0.1:${incompletePort}` }));
+    assert.equal(badProbe.healthy, false);
+    if (!badProbe.healthy) assert.equal(badProbe.reasonCode, 'INVALID_PAYLOAD');
+  } finally {
+    await new Promise<void>((r) => incompleteServer.close(() => r()));
+  }
+  const combinedAlerts = evaluateMonitorProbe({
+    healthy: true,
+    snapshot: {
+      observedAt: new Date().toISOString(),
+      windowSeconds: 300,
+      errors: { http5xx: 0, serverErrors: 0, deniedAuditWriteFailures: 0 },
+      webhook: { pendingCount: 9, processingCount: 1, stalePendingCount: 0, failedRecentCount: 0, oldestPendingAgeSeconds: 10 },
+      draflow: { pendingCount: 0, unknownCount: 0, conflictCount: 0, staleOpenCount: 0, oldestOpenAgeSeconds: 0 },
+      outbox: { pendingCount: 0, stalePendingCount: 0, oldestPendingAgeSeconds: 0 },
+    },
+  }, DEFAULT_MONITOR_THRESHOLDS);
+  assert.ok(combinedAlerts.some((a) => a.alertKey === 'webhook_backlog'));
+
+  // 6. P2-3, P2-6, P3-2: CLI accepts leading '--', runs test-alert, and saves state cleanly on SIGTERM.
+  const cliStatePath = join(tempDir, 'cli-state.json');
+  const cliEnv = {
+    ...process.env,
+    ROCK_ENV: 'test',
+    ROCK_MONITOR_TARGET_URL: `http://127.0.0.1:${rockPort}`,
+    ROCK_MONITOR_TOKEN: MONITOR_TOKEN,
+    ROCK_MONITOR_ALERT_WEBHOOK_URL: `http://127.0.0.1:${alertPort}/alert`,
+    ROCK_MONITOR_ALERT_SECRET: ALERT_SECRET,
+    ROCK_MONITOR_OWNER_ROLE: 'ops-cli-test',
+  };
+  const testAlertCode = await new Promise<number | null>((resolve) => {
+    const child = spawn(process.execPath, ['src/monitor-cli.ts', '--', '--test-alert'], { cwd: process.cwd(), env: cliEnv });
+    child.on('exit', resolve);
+  });
+  assert.equal(testAlertCode, 0);
+
+  const daemon = spawn(process.execPath, ['src/monitor-cli.ts', '--interval-ms', '60000', '--state-file', cliStatePath], { cwd: process.cwd(), env: cliEnv });
+  await new Promise<void>((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error('CLI did not write state file in time')), 5000);
+    const poll = setInterval(() => {
+      if (existsSync(cliStatePath)) {
+        clearTimeout(timeout);
+        clearInterval(poll);
+        resolve();
+      }
+    }, 50);
+  });
+  const daemonCode = await new Promise<number | null>((resolve) => {
+    daemon.on('exit', resolve);
+    daemon.kill('SIGTERM');
+  });
+  assert.equal(daemonCode, 0);
+  assert.doesNotThrow(() => JSON.parse(readFileSync(cliStatePath, 'utf8')));
 });

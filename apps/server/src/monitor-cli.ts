@@ -13,6 +13,7 @@ function parseArgs(argv: string[]) {
   let stateFile = '.local/monitor/state.json';
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
+    if (arg === '--') continue;
     if (arg === '--once') once = true;
     else if (arg === '--test-alert') testAlert = true;
     else if (arg === '--interval-ms' && argv[i + 1]) {
@@ -36,6 +37,29 @@ async function main() {
     console.log(JSON.stringify({ ok: res.ok, event: 'test', alertKey: 'monitor_test', status: res.status ?? null, errorCode: res.errorCode ?? null }));
     process.exit(res.ok ? 0 : 1);
   }
+
+  let stopping = false;
+  let sleepTimer: NodeJS.Timeout | null = null;
+  let wakeSleep: (() => void) | null = null;
+  let inFlight: Promise<unknown> | null = null;
+
+  const requestStop = () => {
+    stopping = true;
+    if (sleepTimer) {
+      clearTimeout(sleepTimer);
+      sleepTimer = null;
+    }
+    if (wakeSleep) {
+      const fn = wakeSleep;
+      wakeSleep = null;
+      fn();
+    }
+  };
+  // Register signal handlers BEFORE the first runOnce so SIGTERM waits for alert delivery & state save.
+  for (const sig of ['SIGINT', 'SIGTERM'] as const) {
+    process.on(sig, requestStop);
+  }
+
   const runOnce = async () => {
     const prev = loadMonitorState(args.stateFile);
     const result = await runMonitorCheck(cfg, prev);
@@ -49,16 +73,34 @@ async function main() {
     }));
     return result;
   };
+
   if (args.once) {
     const res = await runOnce();
     if (res.failedDeliveries.length > 0) process.exit(1);
     process.exit(res.activeAlerts.length > 0 ? 2 : 0);
   }
-  await runOnce();
-  const timer = setInterval(() => { void runOnce(); }, args.intervalMs);
-  for (const sig of ['SIGINT', 'SIGTERM'] as const) {
-    process.on(sig, () => { clearInterval(timer); process.exit(0); });
+
+  // Serial loop: next check is scheduled only AFTER the previous check finishes and persists state.
+  while (!stopping) {
+    try {
+      inFlight = runOnce();
+      await inFlight;
+    } catch (err) {
+      console.error(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : 'monitor_tick_failed' }));
+    } finally {
+      inFlight = null;
+    }
+    if (stopping) break;
+    await new Promise<void>((resolve) => {
+      wakeSleep = resolve;
+      sleepTimer = setTimeout(() => {
+        sleepTimer = null;
+        wakeSleep = null;
+        resolve();
+      }, args.intervalMs);
+    });
   }
+  process.exit(0);
 }
 
 main().catch((err) => {

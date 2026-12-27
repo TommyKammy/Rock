@@ -100,13 +100,13 @@ export function emptyMonitorState(): MonitorState {
   return { alerts: {} };
 }
 
-const OWNER_ROLE_RE = /^[A-Za-z0-9._:/ -]{1,64}$/;
-/** Ensures ownerRole is a role slug/label (never an email address or arbitrary PII text). */
+const OWNER_ROLE_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+/** Ensures ownerRole is a strict lowercase role slug (no emails, URLs, spaces, or free-form PII text). */
 export function sanitizeOwnerRole(raw: string | undefined): string {
   const value = (raw ?? '').trim();
   if (!value) return 'ops-primary';
-  if (value.includes('@') || !OWNER_ROLE_RE.test(value)) {
-    throw new Error('ROCK_MONITOR_OWNER_ROLE must be a role identifier (1-64 chars, no email address)');
+  if (!OWNER_ROLE_RE.test(value)) {
+    throw new Error('ROCK_MONITOR_OWNER_ROLE must be a lowercase role slug (^[a-z0-9][a-z0-9_-]{0,47}$)');
   }
   return value;
 }
@@ -248,8 +248,41 @@ export async function probeRockTarget(cfg: MonitorConfig): Promise<MonitorProbeR
     if (m.status < 200 || m.status >= 300) {
       return { healthy: false, stage: 'monitor', status: m.status, reasonCode: `HTTP_${m.status}` };
     }
-    const parsed = JSON.parse(m.body) as MonitorSnapshot;
-    if (!parsed || typeof parsed !== 'object' || !parsed.errors || !parsed.webhook || !parsed.draflow || !parsed.outbox) {
+function isNonNegativeInt(v: unknown): v is number {
+  return typeof v === 'number' && Number.isInteger(v) && Number.isFinite(v) && v >= 0;
+}
+
+function isValidMonitorSnapshot(raw: unknown): raw is MonitorSnapshot {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const s = raw as Record<string, unknown>;
+  if (s.ok !== true || typeof s.observedAt !== 'string' || !isNonNegativeInt(s.windowSeconds) || s.windowSeconds < 1) return false;
+  const errors = s.errors as Record<string, unknown> | undefined;
+  const webhook = s.webhook as Record<string, unknown> | undefined;
+  const draflow = s.draflow as Record<string, unknown> | undefined;
+  const outbox = s.outbox as Record<string, unknown> | undefined;
+  if (!errors || !webhook || !draflow || !outbox) return false;
+  return (
+    isNonNegativeInt(errors.http5xx) &&
+    isNonNegativeInt(errors.serverErrors) &&
+    isNonNegativeInt(errors.deniedAuditWriteFailures) &&
+    isNonNegativeInt(webhook.pendingCount) &&
+    isNonNegativeInt(webhook.processingCount) &&
+    isNonNegativeInt(webhook.stalePendingCount) &&
+    isNonNegativeInt(webhook.failedRecentCount) &&
+    isNonNegativeInt(webhook.oldestPendingAgeSeconds) &&
+    isNonNegativeInt(draflow.pendingCount) &&
+    isNonNegativeInt(draflow.unknownCount) &&
+    isNonNegativeInt(draflow.conflictCount) &&
+    isNonNegativeInt(draflow.staleOpenCount) &&
+    isNonNegativeInt(draflow.oldestOpenAgeSeconds) &&
+    isNonNegativeInt(outbox.pendingCount) &&
+    isNonNegativeInt(outbox.stalePendingCount) &&
+    isNonNegativeInt(outbox.oldestPendingAgeSeconds)
+  );
+}
+
+    const parsed: unknown = JSON.parse(m.body);
+    if (!isValidMonitorSnapshot(parsed)) {
       return { healthy: false, stage: 'monitor', status: m.status, reasonCode: 'INVALID_PAYLOAD' };
     }
     return { healthy: true, snapshot: parsed };
@@ -291,7 +324,7 @@ export function evaluateMonitorProbe(probe: MonitorProbeResult, thresholds: Moni
   }
   if (
     s.webhook.stalePendingCount > 0 ||
-    s.webhook.pendingCount >= thresholds.webhookPendingThreshold ||
+    (s.webhook.pendingCount + s.webhook.processingCount) >= thresholds.webhookPendingThreshold ||
     s.webhook.failedRecentCount >= thresholds.webhookFailedThreshold
   ) {
     alerts.push({
@@ -415,13 +448,16 @@ export async function runMonitorCheck(cfg: MonitorConfig, prevState: MonitorStat
       nextState.alerts[alert.alertKey] = { active: true, lastSentAtMs: nowMs, severity: alert.severity };
     } else {
       failedDeliveries.push({ event: 'alert', alertKey: alert.alertKey, errorCode: res.errorCode ?? 'DELIVERY_FAILED' });
-      nextState.alerts[alert.alertKey] = { active: prev?.active ?? false, lastSentAtMs: prev?.lastSentAtMs ?? 0, severity: alert.severity };
+      // Keep the previously sent state untouched so severity escalations and new alerts retry on the next run.
+      if (prev) nextState.alerts[alert.alertKey] = prev;
     }
   }
 
   for (const [keyRaw, prev] of Object.entries(prevState.alerts)) {
     const key = keyRaw as Exclude<AlertKey, 'monitor_test'>;
     if (!prev?.active || activeMap.has(key)) continue;
+    // When Rock itself is unreachable, non-service_down alerts are unobservable and MUST NOT be falsely resolved.
+    if (!probe.healthy && key !== 'service_down') continue;
     const payload = buildAlertPayload({
       environment: cfg.environment,
       event: 'resolved',

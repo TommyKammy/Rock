@@ -1,8 +1,17 @@
 import { randomBytes } from 'node:crypto';
-import type { Hono } from 'hono';
+import type { Context, Hono } from 'hono';
 import { type Db, runWithTenant } from '@rock/db';
 import { VISIBLE_DEALS, HttpError, type Ctx } from '../access.ts';
-import { recordAudit, recordDenied } from '../audit.ts';
+import {
+  AUDIT_WRITE_FAILED_CODE,
+  AUDIT_WRITE_FAILED_MESSAGES,
+  collectUniqueUuids,
+  recordAudit,
+  recordDenied,
+  recordPreDisclosureAudit,
+  type DisclosureTarget,
+  type McpDisclosureDestination,
+} from '../audit.ts';
 import { check } from '../authz.ts';
 import type { AppEnv } from '../env.ts';
 import { readJson } from '../http.ts';
@@ -69,46 +78,124 @@ function argString(v: unknown, name: string, max = 100): string {
   return v;
 }
 
-async function callTool(db: Db, ctx: TokenCtx, name: string, rawArgs: unknown): Promise<unknown> {
+const KNOWN_TOOL_NAMES = new Set<string>(TOOLS.map((t) => t.name));
+
+function cleanOriginHeader(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+    if (parsed.username || parsed.password) return undefined;
+    return parsed.origin.slice(0, 120);
+  } catch {
+    return undefined;
+  }
+}
+
+function buildMcpDestination(c: Context<AppEnv>, token: TokenCtx): McpDisclosureDestination {
+  const origin = cleanOriginHeader(c.req.header('origin'));
+  const hasClientHeader = Boolean(c.req.header('x-mcp-client')?.trim());
+  const hasUserAgent = Boolean(c.req.header('user-agent')?.trim());
+  return {
+    kind: 'mcp_client',
+    channel: 'mcp_http',
+    client: 'api_token:' + token.tokenId,
+    clientKind: origin ? 'origin_http' : 'mcp_http',
+    tokenId: token.tokenId,
+    ...(origin ? { origin } : {}),
+    hasClientHeader,
+    hasUserAgent,
+  };
+}
+
+async function callTool(db: Db, ctx: TokenCtx, name: string, rawArgs: unknown): Promise<{ data: unknown; target: DisclosureTarget }> {
   const args = argObject(rawArgs);
-  if (name === 'get_current_user') return me(db, ctx);
+  if (name === 'get_current_user') {
+    const data = await me(db, ctx);
+    return { data, target: { kind: 'user', objectType: 'app_user', ids: collectUniqueUuids([ctx.userId], 1), count: 1 } };
+  }
   if (name === 'list_deals') {
     if (args.stage !== undefined && !['contact', 'discovery', 'proposal', 'negotiation', 'won', 'lost'].includes(args.stage)) throw new McpToolInputError('stageが正しくありません。');
     if (args.ownerId !== undefined && (typeof args.ownerId !== 'string' || !UUID_RE.test(args.ownerId))) throw new McpToolInputError('ownerIdが正しくありません。');
     if (args.openOnly !== undefined && typeof args.openOnly !== 'boolean') throw new McpToolInputError('openOnlyは真偽値で指定してください。');
     const q = args.q === undefined ? '' : argString(args.q, 'q').trim().toLowerCase();
     const limit = argLimit(args.limit); const openOnly = args.openOnly !== false;
+    // Record effective active filter predicates only (never raw query values or limit).
+    const filterKinds: string[] = [];
+    if (q) filterKinds.push('q');
+    if (args.stage !== undefined) filterKinds.push('stage');
+    if (args.ownerId !== undefined) filterKinds.push('ownerId');
+    if (openOnly) filterKinds.push('openOnly');
     const all = await listDeals(db, ctx);
     const matched = all.filter((d: any) => (openOnly ? d.is_open : true)
       && (args.stage === undefined || d.stage === args.stage)
       && (args.ownerId === undefined || d.owner_id === args.ownerId)
       && (!q || String(d.name ?? '').toLowerCase().includes(q) || String(d.account_name ?? '').toLowerCase().includes(q)));
-    return { total: matched.length, returned: Math.min(matched.length, limit), truncated: matched.length > limit, items: matched.slice(0, limit) };
+    const items = matched.slice(0, limit);
+    const ids = collectUniqueUuids(items.map((d: any) => d.id));
+    return {
+      data: { total: matched.length, returned: Math.min(matched.length, limit), truncated: matched.length > limit, items },
+      target: { kind: 'deal_list', objectType: 'deal', ids, count: items.length, total: matched.length, limit, filterKinds },
+    };
   }
   if (name === 'get_deal') {
     const id = argString(args.id, 'id', 64); if (!UUID_RE.test(id)) throw new McpToolInputError('idは商談のUUIDで指定してください。');
-    return getDeal(db, ctx, id);
+    const data = await getDeal(db, ctx, id);
+    return { data, target: { kind: 'deal', objectType: 'deal', ids: [id.toLowerCase()], count: 1 } };
   }
-  if (name === 'get_overview') return overview(db, ctx);
+  if (name === 'get_overview') {
+    const data = await overview(db, ctx);
+    const ids = collectUniqueUuids([...data.attention.map((d: any) => d.id), ...data.moves.map((m: any) => m.deal_id)]);
+    const memberIds = collectUniqueUuids(data.members.map((m: any) => m.owner_id));
+    const aggregateCount = Number(data.kpi?.open_count ?? 0);
+    const returnedCount = data.attention.length + data.moves.length + data.members.length + data.stages.length;
+    return {
+      data,
+      target: {
+        kind: 'pipeline_overview',
+        objectType: 'deal',
+        ids,
+        memberIds,
+        count: aggregateCount,
+        aggregateCount,
+        returnedCount,
+        attentionCount: data.attention.length,
+        movesCount: data.moves.length,
+        membersCount: data.members.length,
+        stageCount: data.stages.length,
+      },
+    };
+  }
   if (name === 'list_accounts') {
     const q = args.q === undefined ? '' : argString(args.q, 'q').trim().toLowerCase();
     const limit = argLimit(args.limit);
+    const filterKinds: string[] = [];
+    if (q) filterKinds.push('q');
     const all = await listAccounts(db, ctx);
     const matched = all.filter((a: any) => !q || String(a.name ?? '').toLowerCase().includes(q));
-    return { total: matched.length, returned: Math.min(matched.length, limit), truncated: matched.length > limit, items: matched.slice(0, limit) };
+    const items = matched.slice(0, limit);
+    const ids = collectUniqueUuids(items.map((a: any) => a.id));
+    return {
+      data: { total: matched.length, returned: Math.min(matched.length, limit), truncated: matched.length > limit, items },
+      target: { kind: 'account_list', objectType: 'account', ids, count: items.length, total: matched.length, limit, filterKinds },
+    };
   }
   if (name === 'get_forecast') {
     return db.read(async (q) => {
       const params = [ctx.tenantId, ctx.userId];
-      const summary = (await q(`with ${VISIBLE_DEALS} select count(*)::int as open_count, coalesce(sum(amount) filter (where is_open), 0)::bigint as open_amount, coalesce(sum(((amount * probability) + 50) / 100) filter (where is_open), 0)::bigint as weighted_amount from v`, params)).rows[0];
+      const summary = (await q(`with ${VISIBLE_DEALS} select count(*) filter (where is_open)::int as open_count, coalesce(sum(amount) filter (where is_open), 0)::bigint as open_amount, coalesce(sum(((amount * probability) + 50) / 100) filter (where is_open), 0)::bigint as weighted_amount from v`, params)).rows[0];
       const byStage = (await q(`with ${VISIBLE_DEALS} select stage, count(*)::int as count, coalesce(sum(amount), 0)::bigint as amount, probability, coalesce(sum(((amount * probability) + 50) / 100), 0)::bigint as weighted_amount from v where is_open group by stage, probability order by case stage when 'contact' then 1 when 'discovery' then 2 when 'proposal' then 3 when 'negotiation' then 4 else 5 end, stage`, params)).rows;
       const cfg = (await q('select probabilities from rock.sales_process where tenant_id = $1', [ctx.tenantId])).rows[0];
       const probabilities = { contact: 10, discovery: 25, proposal: 50, negotiation: 75, ...(cfg?.probabilities ?? {}), won: 100, lost: 0 };
       const amountReadable = check(ctx, 'Deal', 'read').fields.includes('amount');
-      return {
+      const data = {
         probabilityByStage: probabilities,
         summary: amountReadable ? { open_count: summary.open_count, open_amount: Number(summary.open_amount), weighted_amount: Number(summary.weighted_amount) } : { open_count: summary.open_count },
         byStage: byStage.map((s: any) => ({ stage: s.stage, count: s.count, probability: s.probability, ...(amountReadable ? { amount: Number(s.amount), weighted_amount: Number(s.weighted_amount) } : {}) })),
+      };
+      return {
+        data,
+        target: { kind: 'forecast', objectType: 'deal', ids: [], count: Number(summary.open_count ?? 0), stageCount: byStage.length },
       };
     });
   }
@@ -199,7 +286,11 @@ export function mountTokens(app: Hono<AppEnv>, db: Db): void {
       }
       const id = Object.prototype.hasOwnProperty.call(req, 'id') ? req.id : null;
       const isNotification = !Object.prototype.hasOwnProperty.call(req, 'id');
-      await runWithTenant(token.tenantId, () => db.write((q) => q('update rock.api_token set last_used_at = now() where id = $1 and tenant_id = $2', [token.tokenId, token.tenantId])));
+      try {
+        await runWithTenant(token.tenantId, () => db.write((q) => q('update rock.api_token set last_used_at = now() where id = $1 and tenant_id = $2', [token.tokenId, token.tenantId])));
+      } catch (e) {
+        logServerError(newErrorId(), 'mcp.last_used_update', e, { tokenId: token.tokenId });
+      }
       const reply = (result: unknown) => isNotification ? c.body(null, 202) : c.json({ jsonrpc: '2.0', id, result });
       const rpcError = (code: number, message: string, errorCode: string) => isNotification ? c.body(null, 202) : rpcErr(200, id, code, message, errorCode);
       if (req.method === 'initialize') return reply({ protocolVersion: '2024-11-05', serverInfo: { name: 'rock-readonly', version: '0.1.0' }, capabilities: { tools: { listChanged: false } } });
@@ -209,33 +300,77 @@ export function mountTokens(app: Hono<AppEnv>, db: Db): void {
       if (req.method !== 'tools/call') return rpcError(-32601, '指定されたメソッドは利用できません。', 'METHOD_NOT_FOUND');
       const p = req.params;
       if (!p || typeof p !== 'object' || typeof p.name !== 'string') return rpcError(-32602, 'params.name を指定してください。', 'INVALID_PARAMS');
+      const destination = buildMcpDestination(c, token);
+      const safeToolName = KNOWN_TOOL_NAMES.has(p.name) ? p.name : 'unknown';
+      const purpose = 'mcp.tool_call:' + safeToolName;
+      let toolResult: { data: unknown; target: DisclosureTarget } | undefined;
       let isError = false; let textOut = ''; let responseErrorId: string | undefined;
       try {
-        const result = await runWithTenant(token.tenantId, () => callTool(db, token, p.name, p.arguments));
-        textOut = JSON.stringify(result);
+        toolResult = await runWithTenant(token.tenantId, () => callTool(db, token, p.name, p.arguments));
       } catch (e) {
         isError = true;
         if (e instanceof McpToolInputError) {
           responseErrorId = newErrorId();
-          logServerError(responseErrorId, 'mcp.tool_call', e, { tool: p.name.slice(0, 80), tokenId: token.tokenId, code: e.code });
+          logServerError(responseErrorId, 'mcp.tool_call', e, { tool: safeToolName, tokenId: token.tokenId, code: e.code });
           textOut = JSON.stringify({ error: e.message, code: e.code, errorId: responseErrorId });
         } else if (e instanceof HttpError) {
           responseErrorId = e.errorId ?? newErrorId();
           const code = e.code || defaultErrorCode(e.status);
-          if (!e.errorId) logServerError(responseErrorId, 'mcp.tool_call', e, { tool: p.name.slice(0, 80), tokenId: token.tokenId, code });
+          if (!e.errorId) logServerError(responseErrorId, 'mcp.tool_call', e, { tool: safeToolName, tokenId: token.tokenId, code });
           textOut = JSON.stringify({ error: e.status >= 500 ? 'ツールの実行中に問題が起きました。' : e.message, code, errorId: responseErrorId });
         } else {
           responseErrorId = newErrorId();
-          logServerError(responseErrorId, 'mcp.tool_call', e, { tool: p.name.slice(0, 80), tokenId: token.tokenId });
+          logServerError(responseErrorId, 'mcp.tool_call', e, { tool: safeToolName, tokenId: token.tokenId });
           textOut = JSON.stringify({ error: 'ツールの実行中に問題が起きました。', code: 'MCP_TOOL_ERROR', errorId: responseErrorId });
         }
       }
+      if (!isError && toolResult) {
+        // Fail closed: commit actor/target/purpose/destination BEFORE returning data (including notifications).
+        try {
+          await runWithTenant(token.tenantId, () => recordPreDisclosureAudit(db, token, {
+            action: 'mcp.tool_call',
+            objectType: 'api_token',
+            objectId: token.tokenId,
+            actor: { userId: token.userId, tokenId: token.tokenId },
+            target: toolResult!.target,
+            purpose,
+            destination,
+            extra: { phase: 'pre_return', tool: safeToolName, tokenId: token.tokenId, isError: false, isNotification },
+            failureMessage: AUDIT_WRITE_FAILED_MESSAGES.mcp,
+            logContext: 'mcp.pre_return_audit',
+          }));
+        } catch (e) {
+          if (e instanceof HttpError) {
+            return rpcErr(e.status, id, -32603, e.message, e.code ?? AUDIT_WRITE_FAILED_CODE, e.errorId, { alreadyLogged: true });
+          }
+          throw e;
+        }
+        if (isNotification) return c.body(null, 202);
+        textOut = JSON.stringify(toolResult.data);
+        return c.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: textOut }], isError: false } });
+      }
       try {
-        await runWithTenant(token.tenantId, () => db.write((q) => recordAudit(q, token, { action: 'mcp.tool_call', objectType: 'api_token', objectId: token.tokenId, outcome: isError ? 'failure' : 'success', detail: { tool: p.name.slice(0, 80), tokenId: token.tokenId, isError, ...(responseErrorId ? { errorId: responseErrorId } : {}) } })));
+        await runWithTenant(token.tenantId, () => db.write((q) => recordAudit(q, token, {
+          action: 'mcp.tool_call',
+          objectType: 'api_token',
+          objectId: token.tokenId,
+          outcome: 'failure',
+          detail: {
+            phase: 'tool_error',
+            tool: safeToolName,
+            tokenId: token.tokenId,
+            isError: true,
+            isNotification,
+            ...(responseErrorId ? { errorId: responseErrorId } : {}),
+            actor: { userId: token.userId, tokenId: token.tokenId },
+            purpose,
+            destination,
+          },
+        })));
       } catch (e) { logServerError(responseErrorId ?? newErrorId(), 'mcp.audit_write', e, { tokenId: token.tokenId }); }
       if (isNotification) return c.body(null, 202);
       if (responseErrorId) c.header(ERROR_ID_HEADER, responseErrorId);
-      return c.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: textOut }], isError } });
+      return c.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: textOut }], isError: true } });
     } catch (e) {
       const errorId = newErrorId();
       logServerError(errorId, 'mcp.request', e);

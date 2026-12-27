@@ -3,7 +3,16 @@ import type { Hono } from 'hono';
 import type { Db } from '@rock/db';
 import { logServerError, newErrorId } from '../error-response.ts';
 import { HttpError, type Ctx } from '../access.ts';
-import { recordAudit } from '../audit.ts';
+import {
+  AUDIT_WRITE_FAILED_CODE,
+  AUDIT_WRITE_FAILED_MESSAGES,
+  collectUniqueUuids,
+  recordAudit,
+  recordPreDisclosureAudit,
+  type AiDisclosureDestination,
+  type DisclosureTarget,
+  type DisclosureToolTarget,
+} from '../audit.ts';
 import type { AppEnv } from '../env.ts';
 import { readJson } from '../http.ts';
 import { only } from '../validation.ts';
@@ -109,24 +118,40 @@ function optionalLimit(args: Record<string, unknown>, fallback = 10): number {
 
 const DEAL_STAGES = ['contact', 'discovery', 'proposal', 'negotiation', 'won', 'lost'] as const;
 
-async function toolGetPipelineOverview(db: Db, ctx: Ctx, rawArgs: unknown): Promise<Record<string, unknown>> {
+type ToolOutput = { result: Record<string, unknown>; target: Omit<DisclosureToolTarget, 'tool' | 'status' | 'truncated'> };
+
+async function toolGetPipelineOverview(db: Db, ctx: Ctx, rawArgs: unknown): Promise<ToolOutput> {
   const args = objectArgs(rawArgs); allowArgs(args, []);
   const data = await uc.overview(db, ctx);
+  const attention = data.attention.slice(0, 10);
+  const moves = data.moves.slice(0, 10);
+  const ids = collectUniqueUuids([...attention.map((d: any) => d.id), ...moves.map((m: any) => m.deal_id)]);
+  const aggregateCount = Number(data.kpi?.open_count ?? 0);
+  const returnedCount = attention.length + moves.length + data.stages.length;
   return {
-    kpi: data.kpi,
-    stages: data.stages.map((s) => ({ stage: s.stage, count: s.count, amount: Number(s.amount), stalledCount: s.stalled_count, stalledAmount: Number(s.stalled_amount) })),
-    attention: data.attention.slice(0, 10).map((d) => compactDeal(d as Record<string, any>)),
-    moves: data.moves.slice(0, 10).map((m) => ({ kind: m.kind, dealId: m.deal_id, deal: m.name, account: m.account_name, owner: m.owner_name, oldValue: truncateText(m.old_value, 120), newValue: truncateText(m.new_value, 120), createdAt: m.created_at })),
+    result: {
+      kpi: data.kpi,
+      stages: data.stages.map((s) => ({ stage: s.stage, count: s.count, amount: Number(s.amount), stalledCount: s.stalled_count, stalledAmount: Number(s.stalled_amount) })),
+      attention: attention.map((d) => compactDeal(d as Record<string, any>)),
+      moves: moves.map((m) => ({ kind: m.kind, dealId: m.deal_id, deal: m.name, account: m.account_name, owner: m.owner_name, oldValue: truncateText(m.old_value, 120), newValue: truncateText(m.new_value, 120), createdAt: m.created_at })),
+    },
+    target: { kind: 'pipeline_overview', objectType: 'deal', ids, count: aggregateCount, aggregateCount, returnedCount, attentionCount: attention.length, movesCount: moves.length, stageCount: data.stages.length, filterKinds: [] },
   };
 }
 
-async function toolSearchDeals(db: Db, ctx: Ctx, rawArgs: unknown): Promise<Record<string, unknown>> {
+async function toolSearchDeals(db: Db, ctx: Ctx, rawArgs: unknown): Promise<ToolOutput> {
   const args = objectArgs(rawArgs); allowArgs(args, ['query', 'stage', 'owner', 'onlyAttention', 'limit']);
   const query = optionalString(args, 'query', 100)?.toLowerCase();
   const stage = optionalEnum(args, 'stage', DEAL_STAGES);
   const owner = optionalString(args, 'owner', 100)?.toLowerCase();
   const onlyAttention = optionalBoolean(args, 'onlyAttention');
   const limit = optionalLimit(args, 10);
+  // Record effective active filter predicates only (never raw query values or limit).
+  const filterKinds: string[] = [];
+  if (query) filterKinds.push('query');
+  if (stage) filterKinds.push('stage');
+  if (owner) filterKinds.push('owner');
+  if (onlyAttention === true) filterKinds.push('onlyAttention');
   const deals = await uc.listDeals(db, ctx);
   const filtered = deals.filter((d: any) => {
     if (query && !((d.name ?? '') + ' ' + (d.account_name ?? '')).toLowerCase().includes(query)) return false;
@@ -135,51 +160,76 @@ async function toolSearchDeals(db: Db, ctx: Ctx, rawArgs: unknown): Promise<Reco
     if (onlyAttention && !(d.is_stalled || d.is_overdue || d.is_next_step_overdue)) return false;
     return true;
   });
-  return { total: filtered.length, limit, notes: ['検索対象は進行中の商談と、直近90日以内にステージが変更された商談です。それより前に終了した商談は含まれません。'], deals: filtered.slice(0, limit).map((d: any) => compactDeal(d)) };
+  const selected = filtered.slice(0, limit);
+  const ids = collectUniqueUuids(selected.map((d: any) => d.id));
+  return {
+    result: { total: filtered.length, limit, notes: ['検索対象は進行中の商談と、直近90日以内にステージが変更された商談です。それより前に終了した商談は含まれません。'], deals: selected.map((d: any) => compactDeal(d)) },
+    target: { kind: 'deal_list', objectType: 'deal', ids, count: selected.length, total: filtered.length, limit, filterKinds },
+  };
 }
 
-async function toolGetDealDetails(db: Db, ctx: Ctx, rawArgs: unknown): Promise<Record<string, unknown>> {
+async function toolGetDealDetails(db: Db, ctx: Ctx, rawArgs: unknown): Promise<ToolOutput> {
   const args = objectArgs(rawArgs); allowArgs(args, ['dealId']);
   const dealId = typeof args.dealId === 'string' ? args.dealId.trim() : '';
   if (!dealId) invalidToolInput('dealId を指定してください。');
   const deal = await uc.getDeal(db, ctx, uc.dealId(dealId)) as Record<string, any> & { events?: any[] };
+  const recentEvents = Array.isArray(deal.events) ? deal.events.slice(0, 10) : [];
   const out: Record<string, unknown> = {
     deal: compactDeal(deal as Record<string, any>),
-    recentEvents: Array.isArray(deal.events) ? deal.events.slice(0, 10).map((e: any) => ({ kind: e.kind, body: truncateText(e.body, 500), actor: e.actor, createdAt: e.created_at, oldValue: truncateText(e.old_value, 120), newValue: truncateText(e.new_value, 120) })) : [],
+    recentEvents: recentEvents.map((e: any) => ({ kind: e.kind, body: truncateText(e.body, 500), actor: e.actor, createdAt: e.created_at, oldValue: truncateText(e.old_value, 120), newValue: truncateText(e.new_value, 120) })),
   };
   if (typeof deal.lost_reason === 'string' && deal.lost_reason) out.lostReason = truncateText(deal.lost_reason, 500);
   if (typeof deal.management_note === 'string' && deal.management_note) out.managementNote = truncateText(deal.management_note, 1_000);
-  return out;
+  return {
+    result: out,
+    target: { kind: 'deal', objectType: 'deal', ids: collectUniqueUuids([deal.id], 1), count: 1, eventCount: recentEvents.length, filterKinds: [] },
+  };
 }
 
-async function toolListTasks(db: Db, ctx: Ctx, rawArgs: unknown): Promise<Record<string, unknown>> {
+async function toolListTasks(db: Db, ctx: Ctx, rawArgs: unknown): Promise<ToolOutput> {
   const args = objectArgs(rawArgs); allowArgs(args, ['status', 'due', 'query', 'limit']);
   const status = optionalEnum(args, 'status', ['open', 'done'] as const);
   const due = optionalEnum(args, 'due', ['overdue', 'today', 'upcoming'] as const);
   const query = optionalString(args, 'query', 100);
   const limit = optionalLimit(args, 10);
+  const filterKinds: string[] = [];
+  if (status) filterKinds.push('status');
+  if (due) filterKinds.push('due');
+  if (query) filterKinds.push('query');
   const params: Record<string, string> = {};
   if (status) params.status = status; if (due) params.due = due; if (query) params.q = query;
   const rows = await listTasks(db, ctx, params);
+  const selected = rows.slice(0, limit);
+  const ids = collectUniqueUuids(selected.map((r: any) => r.id));
   return {
-    total: rows.length, limit,
-    tasks: rows.slice(0, limit).map((r: any) => ({ id: r.id, title: r.title, kind: r.kind, status: r.status, priority: r.priority, dueDate: r.due_date, assignee: r.assignee_name, deal: r.deal_name, account: r.account_name, notes: truncateText(r.notes, 300) })),
+    result: {
+      total: rows.length, limit,
+      tasks: selected.map((r: any) => ({ id: r.id, title: r.title, kind: r.kind, status: r.status, priority: r.priority, dueDate: r.due_date, assignee: r.assignee_name, deal: r.deal_name, account: r.account_name, notes: truncateText(r.notes, 300) })),
+    },
+    target: { kind: 'task_list', objectType: 'task', ids, count: selected.length, total: rows.length, limit, filterKinds },
   };
 }
 
-async function toolSearchAccounts(db: Db, ctx: Ctx, rawArgs: unknown): Promise<Record<string, unknown>> {
+async function toolSearchAccounts(db: Db, ctx: Ctx, rawArgs: unknown): Promise<ToolOutput> {
   const args = objectArgs(rawArgs); allowArgs(args, ['query', 'limit']);
   const query = optionalString(args, 'query', 100)?.toLowerCase();
   const limit = optionalLimit(args, 10);
+  const filterKinds: string[] = [];
+  if (query) filterKinds.push('query');
   const rows = await uc.listAccounts(db, ctx, { archived: false });
   const filtered = rows.filter((a: any) => !query || ((a.name ?? '') + ' ' + (a.industry ?? '') + ' ' + (a.description ?? '')).toLowerCase().includes(query));
+  const selected = filtered.slice(0, limit);
+  const ids = collectUniqueUuids(selected.map((a: any) => a.id));
   return {
-    total: filtered.length, limit,
-    accounts: filtered.slice(0, limit).map((a: any) => ({ id: a.id, name: a.name, industry: a.industry, owner: a.owner_name, openCount: a.open_count, openAmount: Number(a.open_amount), stalledCount: a.stalled_count, stalledAmount: Number(a.stalled_amount ?? 0) })),
+    result: {
+      total: filtered.length, limit,
+      accounts: selected.map((a: any) => ({ id: a.id, name: a.name, industry: a.industry, owner: a.owner_name, openCount: a.open_count, openAmount: Number(a.open_amount), stalledCount: a.stalled_count, stalledAmount: Number(a.stalled_amount ?? 0) })),
+    },
+    target: { kind: 'account_list', objectType: 'account', ids, count: selected.length, total: filtered.length, limit, filterKinds },
   };
 }
 
-const TOOL_HANDLERS: Record<string, { label: string; run: (db: Db, ctx: Ctx, args: unknown) => Promise<Record<string, unknown>> }> = {
+const TOOL_HANDLERS: Record<string, { label: string; run: (db: Db, ctx: Ctx, args: unknown) => Promise<ToolOutput> }> = {
   get_pipeline_overview: { label: 'パイプライン概要', run: toolGetPipelineOverview },
   search_deals: { label: '商談検索', run: toolSearchDeals },
   get_deal_details: { label: '商談詳細', run: toolGetDealDetails },
@@ -259,13 +309,75 @@ async function gatewayRequest(runtime: AssistantRuntime, url: string, payload: R
   catch { throw new HttpError(502, 'AIプロバイダー／ゲートウェイの応答を読み取れませんでした。'); }
 }
 
-async function gatewayChat(runtime: AssistantRuntime, payload: Record<string, unknown>, opencodeSession: string | null, timeoutMs: number, signal?: AbortSignal): Promise<Record<string, any>> {
-  return gatewayRequest(runtime, runtime.chatUrl, payload, opencodeSession, timeoutMs, signal);
+type DispatchState = { auditCommittedCount: number; dispatchAttemptCount: number };
+
+function buildAiAuditMetadata(runtime: AssistantRuntime): {
+  model: string;
+  route: 'litellm' | 'provider';
+  provider: string;
+  providerId: string | null;
+  effort: string | null;
+  apiStyle: 'chat' | 'responses';
+} {
+  return {
+    model: runtime.model,
+    route: runtime.kind,
+    provider: runtime.kind === 'provider' ? (runtime.provider ?? 'custom') : 'litellm',
+    providerId: runtime.providerId ?? null,
+    effort: runtime.effort,
+    apiStyle: runtime.kind === 'provider' && runtime.provider === 'openai' && runtime.useResponsesApi ? 'responses' : 'chat',
+  };
 }
 
-async function gatewayResponses(runtime: AssistantRuntime, payload: Record<string, unknown>, opencodeSession: string | null, timeoutMs: number, signal?: AbortSignal): Promise<Record<string, any>> {
-  if (!/\/chat\/completions$/.test(runtime.chatUrl)) throw new HttpError(502, 'AIプロバイダーのResponses API接続先を組み立てられませんでした。管理者に接続設定の確認を依頼してください。');
-  return gatewayRequest(runtime, runtime.chatUrl.replace(/\/chat\/completions$/, '/responses'), payload, opencodeSession, timeoutMs, signal);
+function buildAiDestination(runtime: AssistantRuntime, targetUrl: string, apiStyle: 'chat' | 'responses'): AiDisclosureDestination {
+  const parsed = new URL(targetUrl);
+  const meta = buildAiAuditMetadata(runtime);
+  return {
+    kind: 'ai_service',
+    route: meta.route,
+    provider: meta.provider,
+    providerId: meta.providerId,
+    endpoint: parsed.origin + parsed.pathname,
+    host: parsed.host,
+    model: meta.model,
+    effort: meta.effort,
+    apiStyle,
+  };
+}
+
+async function dispatchModelRequest(params: {
+  db: Db;
+  ctx: Ctx;
+  runtime: AssistantRuntime;
+  targetUrl: string;
+  apiStyle: 'chat' | 'responses';
+  payload: Record<string, unknown>;
+  opencodeSession: string | null;
+  timeoutMs: number;
+  requestId: string;
+  callIndex: number;
+  purpose: string;
+  target: DisclosureTarget;
+  dispatchState: DispatchState;
+  signal?: AbortSignal;
+}): Promise<Record<string, any>> {
+  const destination = buildAiDestination(params.runtime, params.targetUrl, params.apiStyle);
+  await recordPreDisclosureAudit(params.db, params.ctx, {
+    action: 'ai_assistant.outbound_dispatch',
+    objectType: 'ai_assistant',
+    objectId: params.requestId,
+    actor: { userId: params.ctx.userId },
+    target: params.target,
+    purpose: params.purpose,
+    destination,
+    extra: { phase: 'pre_send', requestId: params.requestId, callIndex: params.callIndex },
+    failureMessage: AUDIT_WRITE_FAILED_MESSAGES.aiAssistant,
+    logContext: 'ai_assistant.pre_send_audit',
+  });
+  params.dispatchState.auditCommittedCount += 1;
+  if (params.signal?.aborted) throw clientAborted();
+  params.dispatchState.dispatchAttemptCount += 1;
+  return gatewayRequest(params.runtime, params.targetUrl, params.payload, params.opencodeSession, params.timeoutMs, params.signal);
 }
 
 const num = (v: unknown): number => { const n = typeof v === 'number' ? v : Number(v); return Number.isFinite(n) && n >= 0 ? n : 0; };
@@ -291,9 +403,11 @@ function responseAnswerText(data: Record<string, any>, output: any[]): string {
   return text.trim();
 }
 
-async function executeToolCall(db: Db, ctx: Ctx, name: string, rawArgs: string, steps: Step[]): Promise<string> {
+async function executeToolCall(db: Db, ctx: Ctx, name: string, rawArgs: string, steps: Step[]): Promise<{ content: string; targetSummary: DisclosureToolTarget }> {
   const handler = Object.hasOwn(TOOL_HANDLERS, name) ? TOOL_HANDLERS[name] : undefined;
-  let status: ToolStatus = 'ok'; let result: Record<string, unknown>;
+  let status: ToolStatus = 'ok';
+  let result: Record<string, unknown>;
+  let baseTarget: Omit<DisclosureToolTarget, 'tool' | 'status' | 'truncated'> | null = null;
   if (!handler) {
     status = 'error'; result = { error: '利用できないツールが要求されました。' };
   } else {
@@ -301,13 +415,81 @@ async function executeToolCall(db: Db, ctx: Ctx, name: string, rawArgs: string, 
       let parsedArgs: unknown;
       try { parsedArgs = JSON.parse(rawArgs || '{}'); } catch { invalidToolInput('引数のJSON形式が正しくありません。'); }
       parsedArgs = objectArgs(parsedArgs);
-      result = await handler.run(db, ctx, parsedArgs);
+      const output = await handler.run(db, ctx, parsedArgs);
+      result = output.result;
+      baseTarget = output.target;
     } catch (e) { status = 'error'; result = { error: safeToolError(e) }; }
   }
   steps.push({ name: handler ? name : 'unknown', label: handler?.label ?? '不明なツール', status });
   let content = JSON.stringify(result);
-  if (content.length > 16_000) content = JSON.stringify({ truncated: true, note: 'ツール結果が大きいため省略しました。必要なら条件を絞ってください。' });
-  return content;
+  let truncated = false;
+  if (content.length > 16_000) {
+    truncated = true;
+    content = JSON.stringify({ truncated: true, note: 'ツール結果が大きいため省略しました。必要なら条件を絞ってください。' });
+  }
+  const targetSummary: DisclosureToolTarget = baseTarget && status === 'ok'
+    ? truncated
+      ? {
+          tool: name,
+          kind: 'tool_truncated',
+          objectType: baseTarget.objectType,
+          ids: [],
+          count: 0,
+          filterKinds: baseTarget.filterKinds,
+          status: 'ok',
+          truncated: true,
+          fetchedCount: baseTarget.total ?? baseTarget.returnedCount ?? baseTarget.count,
+        }
+      : {
+          ...baseTarget,
+          tool: name,
+          status: 'ok',
+          truncated: false,
+        }
+    : {
+        tool: handler ? name : 'unknown',
+        kind: 'tool_error',
+        objectType: '',
+        ids: [],
+        count: 0,
+        filterKinds: [],
+        status: 'error',
+        truncated: false,
+      };
+  return { content, targetSummary };
+}
+
+function buildInitialPromptTarget(history: ChatMessage[]): DisclosureTarget {
+  return {
+    kind: 'chat_prompt',
+    objectType: 'chat',
+    ids: [],
+    count: history.length,
+    messageCount: history.length,
+    userMessageCount: history.filter((m) => m.role === 'user').length,
+    assistantMessageCount: history.filter((m) => m.role === 'assistant').length,
+  };
+}
+
+function buildToolResultsTarget(
+  transmittedIds: Set<string>,
+  cumulativeTools: DisclosureToolTarget[],
+  pendingToolTargets: DisclosureToolTarget[],
+): DisclosureTarget {
+  const roundIds = collectUniqueUuids(pendingToolTargets.flatMap((t) => t.ids));
+  for (const id of roundIds) transmittedIds.add(id);
+  cumulativeTools.push(...pendingToolTargets);
+  return {
+    kind: 'tool_results',
+    objectType: 'crm_tools',
+    ids: [...transmittedIds],
+    roundIds,
+    count: cumulativeTools.reduce((sum, t) => sum + t.count, 0),
+    roundCount: pendingToolTargets.reduce((sum, t) => sum + t.count, 0),
+    toolCount: cumulativeTools.length,
+    roundToolCount: pendingToolTargets.length,
+    tools: [...cumulativeTools],
+  };
 }
 
 async function assertModelCallAllowed(db: Db): Promise<void> {
@@ -315,13 +497,16 @@ async function assertModelCallAllowed(db: Db): Promise<void> {
   if (!gate.allowed) throw new HttpError(503, gate.message ?? '環境の外部送信ポリシーによりAIアシスタントは停止されています。');
 }
 
-async function runResponsesAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, history: ChatMessage[], opencodeSession: string | null, signal?: AbortSignal): Promise<{ answer: string; model: string; effort: string | null; steps: Step[]; usage: Usage }> {
+async function runResponsesAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, history: ChatMessage[], opencodeSession: string | null, requestId: string, dispatchState: DispatchState, signal?: AbortSignal): Promise<{ answer: string; model: string; effort: string | null; steps: Step[]; usage: Usage }> {
   const now = new Intl.DateTimeFormat('ja-JP', { timeZone: 'Asia/Tokyo', year: 'numeric', month: 'long', day: 'numeric', weekday: 'short', hour: '2-digit', minute: '2-digit' }).format(new Date());
   const instructions = systemPrompt(ctx, now);
   const input: Record<string, unknown>[] = history.map((m) => ({ role: m.role, content: m.content }));
   const steps: Step[] = [];
   const usage: Usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
   let toolRounds = 0;
+  let pendingToolTargets: DisclosureToolTarget[] = [];
+  const cumulativeTools: DisclosureToolTarget[] = [];
+  const transmittedIds = new Set<string>();
   const limitReply = { answer: '調査の手順が上限に達したため、ここで回答を終了します。質問を絞ってもう一度お試しください。', model: runtime.model, effort: runtime.effort, steps, usage };
   const tools = responsesTools();
   const deadline = Date.now() + assistantTotalTimeoutMs();
@@ -330,8 +515,17 @@ async function runResponsesAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, hi
     await assertModelCallAllowed(db);
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new HttpError(504, 'AIの応答が全体の制限時間を超えました。しばらくしてから再度お試しください。');
+    if (!/\/chat\/completions$/.test(runtime.chatUrl)) throw new HttpError(502, 'AIプロバイダーのResponses API接続先を組み立てられませんでした。管理者に接続設定の確認を依頼してください。');
+    const targetUrl = runtime.chatUrl.replace(/\/chat\/completions$/, '/responses');
+    const purpose = call === 0 ? 'ai_assistant.chat:initial_prompt' : 'ai_assistant.chat:tool_results';
+    const target = call === 0 ? buildInitialPromptTarget(history) : buildToolResultsTarget(transmittedIds, cumulativeTools, pendingToolTargets);
+    pendingToolTargets = [];
     const payload: Record<string, unknown> = { model: runtime.model, instructions, input, tools, store: false, ...(runtime.effort ? { reasoning: { effort: runtime.effort } } : {}) };
-    const data = await gatewayResponses(runtime, payload, opencodeSession, Math.min(assistantTimeoutMs(runtime.effort), remaining), signal);
+    const data = await dispatchModelRequest({
+      db, ctx, runtime, targetUrl, apiStyle: 'responses', payload, opencodeSession,
+      timeoutMs: Math.min(assistantTimeoutMs(runtime.effort), remaining),
+      requestId, callIndex: call, purpose, target, dispatchState, signal,
+    });
     const u = data.usage && typeof data.usage === 'object' ? data.usage : {};
     const promptTokens = num(u.input_tokens ?? u.prompt_tokens); const completionTokens = num(u.output_tokens ?? u.completion_tokens);
     usage.promptTokens += promptTokens; usage.completionTokens += completionTokens;
@@ -357,7 +551,8 @@ async function runResponsesAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, hi
         }
       }
       for (const c of safeCalls) {
-        const content = await executeToolCall(db, ctx, c.name, c.args, steps);
+        const { content, targetSummary } = await executeToolCall(db, ctx, c.name, c.args, steps);
+        pendingToolTargets.push(targetSummary);
         input.push({ type: 'function_call_output', call_id: c.callId, output: content });
       }
       continue;
@@ -373,13 +568,16 @@ async function runResponsesAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, hi
   return limitReply;
 }
 
-async function runAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, history: ChatMessage[], opencodeSession: string | null, signal?: AbortSignal): Promise<{ answer: string; model: string; effort: string | null; steps: Step[]; usage: Usage }> {
-  if (runtime.kind === 'provider' && runtime.provider === 'openai' && runtime.useResponsesApi) return runResponsesAgent(db, ctx, runtime, history, opencodeSession, signal);
+async function runAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, history: ChatMessage[], opencodeSession: string | null, requestId: string, dispatchState: DispatchState, signal?: AbortSignal): Promise<{ answer: string; model: string; effort: string | null; steps: Step[]; usage: Usage }> {
+  if (runtime.kind === 'provider' && runtime.provider === 'openai' && runtime.useResponsesApi) return runResponsesAgent(db, ctx, runtime, history, opencodeSession, requestId, dispatchState, signal);
   const now = new Intl.DateTimeFormat('ja-JP', { timeZone: 'Asia/Tokyo', year: 'numeric', month: 'long', day: 'numeric', weekday: 'short', hour: '2-digit', minute: '2-digit' }).format(new Date());
   const messages: Record<string, unknown>[] = [{ role: 'system', content: systemPrompt(ctx, now) }, ...history];
   const steps: Step[] = [];
   const usage: Usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
   let toolRounds = 0;
+  let pendingToolTargets: DisclosureToolTarget[] = [];
+  const cumulativeTools: DisclosureToolTarget[] = [];
+  const transmittedIds = new Set<string>();
   const limitReply = { answer: '調査の手順が上限に達したため、ここで回答を終了します。質問を絞ってもう一度お試しください。', model: runtime.model, effort: runtime.effort, steps, usage };
   const deadline = Date.now() + assistantTotalTimeoutMs();
   for (let call = 0; call < MAX_MODEL_CALLS; call++) {
@@ -387,8 +585,15 @@ async function runAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, history: Ch
     await assertModelCallAllowed(db);
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new HttpError(504, 'AIの応答が全体の制限時間を超えました。しばらくしてから再度お試しください。');
+    const purpose = call === 0 ? 'ai_assistant.chat:initial_prompt' : 'ai_assistant.chat:tool_results';
+    const target = call === 0 ? buildInitialPromptTarget(history) : buildToolResultsTarget(transmittedIds, cumulativeTools, pendingToolTargets);
+    pendingToolTargets = [];
     const payload: Record<string, unknown> = { model: runtime.model, messages, tools: TOOL_DEFINITIONS, tool_choice: 'auto', ...(runtime.effort ? { reasoning_effort: runtime.effort } : {}) };
-    const data = await gatewayChat(runtime, payload, opencodeSession, Math.min(assistantTimeoutMs(runtime.effort), remaining), signal);
+    const data = await dispatchModelRequest({
+      db, ctx, runtime, targetUrl: runtime.chatUrl, apiStyle: 'chat', payload, opencodeSession,
+      timeoutMs: Math.min(assistantTimeoutMs(runtime.effort), remaining),
+      requestId, callIndex: call, purpose, target, dispatchState, signal,
+    });
     const u = data.usage && typeof data.usage === 'object' ? data.usage : {};
     usage.promptTokens += num(u.prompt_tokens); usage.completionTokens += num(u.completion_tokens);
     usage.totalTokens += num(u.total_tokens) || num(u.prompt_tokens) + num(u.completion_tokens);
@@ -407,7 +612,8 @@ async function runAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, history: Ch
       });
       messages.push({ role: 'assistant', content: typeof msg.content === 'string' ? msg.content : null, tool_calls: safeCalls });
       for (const tc of safeCalls) {
-        const content = await executeToolCall(db, ctx, tc.function.name, tc.function.arguments, steps);
+        const { content, targetSummary } = await executeToolCall(db, ctx, tc.function.name, tc.function.arguments, steps);
+        pendingToolTargets.push(targetSummary);
         messages.push({ role: 'tool', tool_call_id: tc.id, content });
       }
       continue;
@@ -457,20 +663,40 @@ export function mountAiAssistant(app: Hono<AppEnv>, db: Db): void {
       throw new HttpError(503, 'AIアシスタントを現在利用できません。管理者に設定の確認を依頼してください。');
     }
     const runtime = resolved.runtime; const started = Date.now();
+    const requestId = randomUUID();
+    const dispatchState: DispatchState = { auditCommittedCount: 0, dispatchAttemptCount: 0 };
+    const auditMeta = buildAiAuditMetadata(runtime);
     const opencodeSession = runtime.kind === 'provider' && (runtime.provider === 'opencode' || runtime.provider === 'opencode_go')
       ? 'ses_' + createHash('sha256').update([ctx.tenantId, ctx.userId, runtime.providerId ?? '', sessionId ?? randomUUID()].join(':')).digest('hex').slice(0, 32)
       : null;
     try {
-      const result = await runAgent(db, ctx, runtime, history, opencodeSession, c.req.raw.signal);
+      const result = await runAgent(db, ctx, runtime, history, opencodeSession, requestId, dispatchState, c.req.raw.signal);
       await auditChat(db, ctx, {
-        model: result.model, toolCalls: result.steps.map((s) => s.name), toolErrors: result.steps.filter((s) => s.status === 'error').length,
-        promptTokens: result.usage.promptTokens, completionTokens: result.usage.completionTokens, totalTokens: result.usage.totalTokens,
-        durationMs: Date.now() - started, messageCount: history.length, route: runtime.kind, providerId: runtime.providerId ?? null,
-        providerLabel: runtime.providerLabel ?? null, effort: runtime.effort, apiStyle: runtime.useResponsesApi ? 'responses' : 'chat',
+        requestId,
+        auditCommittedCount: dispatchState.auditCommittedCount,
+        dispatchAttemptCount: dispatchState.dispatchAttemptCount,
+        ...auditMeta,
+        toolCalls: result.steps.map((s) => s.name),
+        toolErrors: result.steps.filter((s) => s.status === 'error').length,
+        promptTokens: result.usage.promptTokens,
+        completionTokens: result.usage.completionTokens,
+        totalTokens: result.usage.totalTokens,
+        durationMs: Date.now() - started,
+        messageCount: history.length,
       });
       return c.json(result);
     } catch (e) {
-      await auditChat(db, ctx, { model: runtime.model, status: e instanceof HttpError ? e.status : 500, durationMs: Date.now() - started, messageCount: history.length, route: runtime.kind, providerId: runtime.providerId ?? null, effort: runtime.effort, apiStyle: runtime.useResponsesApi ? 'responses' : 'chat' }, 'failure');
+      if (!(e instanceof HttpError && e.code === AUDIT_WRITE_FAILED_CODE)) {
+        await auditChat(db, ctx, {
+          requestId,
+          auditCommittedCount: dispatchState.auditCommittedCount,
+          dispatchAttemptCount: dispatchState.dispatchAttemptCount,
+          ...auditMeta,
+          status: e instanceof HttpError ? e.status : 500,
+          durationMs: Date.now() - started,
+          messageCount: history.length,
+        }, 'failure');
+      }
       throw e;
     }
   });

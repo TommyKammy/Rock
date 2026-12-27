@@ -115,4 +115,16 @@ test('account hierarchy enforces cycle detection (self, 2-hop, 3-hop) and comput
   const dirHier = (await api(USER.director, 'GET', `/accounts/${a.id}/hierarchy`)).body;
   assert.equal(dirHier.rollup.openCount, 2);
   assert.equal(dirHier.rollup.openAmount, 1400000);
+
+  // Concurrent cycle race: parallel X -> Y and Y -> X must not both succeed.
+  const x = (await api(USER.east, 'POST', '/accounts', { name: '並行X' })).body;
+  const y = (await api(USER.east, 'POST', '/accounts', { name: '並行Y' })).body;
+  const [rx, ry] = await Promise.all([
+    api(USER.east, 'PATCH', `/accounts/${x.id}`, { version: x.version, parentAccountId: y.id }),
+    api(USER.east, 'PATCH', `/accounts/${y.id}`, { version: y.version, parentAccountId: x.id }),
+  ]);
+  const okCount = [rx, ry].filter((r) => r.status === 200).length;
+  const cycleCount = [rx, ry].filter((r) => r.status === 422 && r.body.code === 'ACCOUNT_HIERARCHY_CYCLE').length;
+  assert.equal(okCount, 1);
+  assert.equal(cycleCount, 1);
 });

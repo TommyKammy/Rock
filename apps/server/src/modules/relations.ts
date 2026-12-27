@@ -31,12 +31,16 @@ function contactRoleDto(r: Record<string, any>) {
   };
 }
 
-/** Validates parent_account_id belongs to same tenant, is active, and introduces no hierarchy cycle. */
+const MAX_HIERARCHY_DEPTH = 20;
+
+/** Validates parent_account_id belongs to same tenant, is active, within depth limit, and introduces no hierarchy cycle. */
 export async function validateParentAccount(q: Q, tenantId: string, accountId: string | null, parentAccountId: string | null): Promise<void> {
   if (!parentAccountId) return;
   if (accountId && parentAccountId === accountId) {
     throw new HttpError(422, '自社を親取引先に設定できません。', 'ACCOUNT_HIERARCHY_CYCLE');
   }
+  // Serialize hierarchy mutations per tenant inside the transaction to prevent concurrent race cycles.
+  await q("select pg_advisory_xact_lock(hashtext('rock.account_hierarchy'), hashtext($1))", [tenantId]);
   const parent = (await q(
     'select id from rock.account where id = $1 and tenant_id = $2 and archived_at is null',
     [parentAccountId, tenantId],
@@ -44,24 +48,28 @@ export async function validateParentAccount(q: Q, tenantId: string, accountId: s
   if (!parent) {
     throw new HttpError(422, '指定された親取引先が見つかりません。', 'VALIDATION_ERROR');
   }
-  if (!accountId) return;
-  // Walk upward from parentAccountId (bounded to depth 20). If we hit accountId, adding the edge creates a cycle.
-  const cycle = (await q(
+  // Walk upward from parentAccountId tracking visited ids and enforcing MAX_HIERARCHY_DEPTH.
+  const ancestors = (await q(
     `with recursive anc as (
-       select id, parent_account_id, 1 as depth
+       select id, parent_account_id, 1 as depth, array[id] as path
          from rock.account
         where id = $1 and tenant_id = $2
        union all
-       select a.id, a.parent_account_id, anc.depth + 1
+       select a.id, a.parent_account_id, anc.depth + 1, anc.path || a.id
          from rock.account a
          join anc on a.id = anc.parent_account_id
-        where a.tenant_id = $2 and anc.depth < 20
+        where a.tenant_id = $2 and anc.depth <= $3 and not (a.id = any(anc.path))
      )
-     select 1 from anc where id = $3 limit 1`,
-    [parentAccountId, tenantId, accountId],
-  )).rowCount;
-  if (cycle) {
+     select max(depth)::int as max_depth,
+            coalesce(bool_or(id = $4::uuid), false) as has_cycle
+       from anc`,
+    [parentAccountId, tenantId, MAX_HIERARCHY_DEPTH, accountId ?? '00000000-0000-0000-0000-000000000000'],
+  )).rows[0];
+  if (ancestors?.has_cycle) {
     throw new HttpError(422, '取引先の親子関係が循環するため設定できません。', 'ACCOUNT_HIERARCHY_CYCLE');
+  }
+  if (Number(ancestors?.max_depth ?? 0) >= MAX_HIERARCHY_DEPTH) {
+    throw new HttpError(422, `取引先の階層は最大 ${MAX_HIERARCHY_DEPTH} 段までです。`, 'ACCOUNT_HIERARCHY_TOO_DEEP');
   }
 }
 
@@ -83,6 +91,7 @@ export function mountRelations(app: Hono<AppEnv>, db: Db): void {
     const dealId = requireId(c.req.param('id'), DEAL_NOT_FOUND);
     const items = await db.read(async (q) => {
       assertAllowed(ctx, 'Deal', 'read');
+      assertAllowed(ctx, 'Contact', 'read');
       await assertDealReadable(q, ctx, dealId);
       const records = (await q(
         `select r.id, r.deal_id, r.contact_id, c.name as contact_name, c.title as contact_title,
@@ -176,6 +185,7 @@ export function mountRelations(app: Hono<AppEnv>, db: Db): void {
         [existing.id, nextRole, nextPrimary, nextNote, ctx.tenantId],
       );
       await recordAudit(q, ctx, { action: 'deal_contact_role.update', objectType: 'deal', objectId: dealId, detail: { contactId, role: nextRole, isPrimary: nextPrimary } });
+      await emitEvent(q, ctx, { type: 'deal.updated', aggregateType: 'deal', aggregateId: dealId, payload: { fields: ['contact_roles'] } });
       const joined = (await q(
         `select r.id, r.deal_id, r.contact_id, c.name as contact_name, c.title as contact_title,
                 c.department as contact_department, c.email as contact_email,
@@ -204,6 +214,7 @@ export function mountRelations(app: Hono<AppEnv>, db: Db): void {
       );
       if (!del.rowCount) throw new HttpError(404, CONTACT_NOT_FOUND);
       await recordAudit(q, ctx, { action: 'deal_contact_role.delete', objectType: 'deal', objectId: dealId, detail: { contactId } });
+      await emitEvent(q, ctx, { type: 'deal.updated', aggregateType: 'deal', aggregateId: dealId, payload: { fields: ['contact_roles'] } });
       return { ok: true };
     });
     return c.json({ ok: true });
@@ -217,6 +228,7 @@ export function mountRelations(app: Hono<AppEnv>, db: Db): void {
     const canReadAmount = Boolean(dealDecision.allow && dealDecision.fields.includes('amount'));
 
     const data = await db.read(async (q) => {
+      assertAllowed(ctx, 'Account', 'read');
       const acc = (await q(
         'select id, name, industry, parent_account_id from rock.account where id = $1 and tenant_id = $2 and archived_at is null',
         [accountId, ctx.tenantId],

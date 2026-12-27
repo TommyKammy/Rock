@@ -80,11 +80,11 @@ export function ContactRolesPanel({ dealId, contacts, onChanged }: { dealId: str
           ))}
         </ul>
       )}
-      {contacts.length > 0 && (
+      {contacts.some((c) => !roles.some((r) => r.contactId === c.id)) && (
         <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-fu-line pt-2.5 text-xs">
           <select aria-label="関係者を選択" value={contactId} onChange={(e) => setContactId(e.target.value)} className={selectClass}>
             <option value="">担当者を選択…</option>
-            {contacts.map((c) => <option key={c.id} value={c.id}>{c.name}{c.title ? ` (${c.title})` : ''}</option>)}
+            {contacts.filter((c) => !roles.some((r) => r.contactId === c.id)).map((c) => <option key={c.id} value={c.id}>{c.name}{c.title ? ` (${c.title})` : ''}</option>)}
           </select>
           <select aria-label="役割を選択" value={role} onChange={(e) => setRole(e.target.value as DealContactRole['role'])} className={selectClass}>
             {(Object.keys(ROLE_LABELS) as DealContactRole['role'][]).map((k) => <option key={k} value={k}>{ROLE_LABELS[k]}</option>)}

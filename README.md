@@ -21,7 +21,9 @@
  - **組織管理・通知・予実・分析**：管理者による利用者追加・編集・ロール変更（最後の管理者保護、セッション失効）と担当の一括移管。承認依頼/結果・タスク割当/期限・移管の通知センターと再試行付き outbox ワーカー。月別目標と着地見込み（予測画面）、次の一手の期限と超過表示。分析・レビュー画面（週次案件レビュー、受注率・失注理由・滞留・活動の定型レポート、予測ブリッジ。EChartsグラフの選択と、GridStack.jsによるウィジェットのドラッグ・リサイズ・ユーザー別レイアウト保存に対応）
 - **ID 連携**：OIDC（Authorization Code + PKCE）、SAML（SP-initiated）、SCIM 2.0 Users / Groups（[mock-idp](https://github.com/ssojet/mock-idp) で検証）
 
- 自作 OSS の組み込み方、API、デモ手順、制限は [docs/oss-integration.md](docs/oss-integration.md)、権限は [docs/access-control.md](docs/access-control.md)、認証・SCIM は [docs/identity.md](docs/identity.md)、移行・本番設定・バックアップ/復元は [docs/operations.md](docs/operations.md)、評価基盤は [docs/f1-evaluation.md](docs/f1-evaluation.md)、第1スプリントの試作APIは [docs/first-sprint-prototypes.md](docs/first-sprint-prototypes.md)、ADR-0007段階1の保存済み提案は [docs/proposal-stage1.md](docs/proposal-stage1.md) にあります。仮説と割り切りは [docs/mvp.md](docs/mvp.md) です。
+引き継ぎ用の現況・実装履歴・コマンド・残課題は [docs/handoff.md](docs/handoff.md) を参照してください。
+
+自作 OSS の組み込み方、API、デモ手順、制限は [docs/oss-integration.md](docs/oss-integration.md)、権限は [docs/access-control.md](docs/access-control.md)、認証・SCIM は [docs/identity.md](docs/identity.md)、移行・本番設定・バックアップ/復元は [docs/operations.md](docs/operations.md)、評価基盤は [docs/f1-evaluation.md](docs/f1-evaluation.md)、第1スプリントの試作APIは [docs/first-sprint-prototypes.md](docs/first-sprint-prototypes.md)、ADR-0007段階1の保存済み提案は [docs/proposal-stage1.md](docs/proposal-stage1.md) にあります。仮説と割り切りは [docs/mvp.md](docs/mvp.md) です。
 
 ## 起動
 

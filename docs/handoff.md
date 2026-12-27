@@ -1,0 +1,157 @@
+# Rock 開発引き継ぎ・実装履歴（2026-12-27 時点）
+
+別の開発者・AIエージェントがRockの開発を引き継ぐための入口です。**実装の現況はこの文書と [docs/g2-readiness.md](g2-readiness.md)、仕様の正本は各機能のdocs/ADR** を参照してください。Vault（Obsidian）側の入口は `00_START_HERE.md`、時系列の詳細は `01_実装履歴.md` です。
+
+## 0. いまのスナップショット
+
+| 項目 | 最新値（2026-12-27） |
+|---|---|
+| ブランチ / HEAD | `main` / `d6d76e3`（実装コミット `ad0560d`、直前の実装 `3019281`、docs `252d662`） |
+| CI | `ad0560d` success（run `52030189027`）、`d6d76e3` success（run `52030422097`） |
+| テスト | **全313件合格**（server 269・web 32（jsdom実DOMテスト10件を含む）・DB 12） |
+| 静的検証 | `pnpm typecheck`・`pnpm build`・`git diff --check` 成功 |
+| DB移行 | 最新は `packages/db/migrations/022_ai_external_ai_toggle.sql`（次の新規移行は023） |
+| ローカルG2-local | `http://127.0.0.1:8790`、SSO（mock-idpテナント `rock-g2-20261225`）、DB `rock_mvp_test_g2_20261225`。migration 022適用済み・最新ビルドで再起動済み |
+| 外部AI送信 | 管理者がWebUIから有効/無効を切替可能。ローカルG2はスモーク終了時点で**無効（WebUI設定）**、管理者が有効化すれば評価可能 |
+| 位置づけ | 合成データ専用の実験開発。**G2-localは正式G2・2a Exit・実データ利用の承認ではない** |
+
+> **重要**：実顧客データ・本番環境は未整備・未承認です。実データ投入条件（実IdP、法務・セキュリティ確認、バックアップ、PO承認等）は `docs/g2-readiness.md` と ADR-0006/0007 を参照し、この文書の「動く」を本番可否と読み替えないでください。
+
+## 1. 最初に読む順番
+
+1. [README.md](../README.md) — 機能一覧・起動方法・環境変数・テスト
+2. この文書 — 現況、安全境界、直近の変更、残課題
+3. [docs/g2-readiness.md](g2-readiness.md) — G1/G2の受入条件、G2-localの位置づけ・実測記録・未実施事項
+4. 作業対象に応じた正本
+   - AIアシスタント／ゲートウェイ／外部送信: [docs/oss-integration.md](oss-integration.md) 第27〜32章、[docs/operations.md](operations.md) 第2章、Vault `ADR-0006_External_LLM_Data_Transmission.md`
+   - 保存済み提案・人間確定（P0-3）: [docs/proposal-stage1.md](proposal-stage1.md)、Vault `ADR-0007_Saved_Proposals_and_Human_Confirmation.md`・`ADR-0007_PO判断事項.md`
+   - 認証・権限: [docs/access-control.md](access-control.md)、[docs/identity.md](identity.md)
+   - 運用・バックアップ・環境変数: [docs/operations.md](operations.md)
+   - 評価・試作: [docs/f1-evaluation.md](f1-evaluation.md)、[docs/first-sprint-prototypes.md](first-sprint-prototypes.md)
+5. Vaultの `00_START_HERE.md`（索引・未解決事項・秘密情報の扱い）と `01_実装履歴.md`
+
+## 2. 実装済みの機能（現時点で何ができるか）
+
+### 2.1 コアCRM/SFA
+
+- 商談・取引先・担当者・リード・タスク・活動履歴・議事録（Nobita）・見積（CPQ-lite）・値引き承認（Draflow）・予測／分析レビュー／ダッシュボード
+- 二層認可（AccessKit）、テナントRLS、監査の追記専用化、版付き移行、outbox/通知、CSV入出力、重複統合、Webhook、SCIM、APIトークン、バックアップ/復元手順
+- 詳細と既知の制約は README と各docsを正本とする。古いVaultノート（`archive/` や計画書）は作成時点の記録であり、現況はこの文書を優先する。
+
+### 2.2 AIゲートウェイ・AIアシスタント
+
+- **読み取り専用AIアシスタント**（サイドバー「AIアシスタント」）：閲覧権限のある商談・タスク・取引先に対し、LLMが5つの読み取り専用ツール（`get_pipeline_overview` / `search_deals` / `get_deal_details` / `list_tasks` / `search_accounts`）をマルチステップで呼び出して回答。応答は一括返却、会話履歴はブラウザ内のみ・サーバー保存なし。
+- **プロバイダー／モデル管理**：LiteLLM経由（仮想キー・利用量・予算）と、ChatGPT（OpenAI API）・OpenCode API・OpenCode Go・OpenAI互換APIへの直接接続。APIキーはAES-256-GCM暗号化、末尾4文字のみ表示。モデル・Effort選択、OpenAI推論モデルはResponses APIを使う。
+- **外部送信の環境ゲート（ADR-0006）**：未宣言・期限切れ・実データ環境は実データ扱いで外部AI/MCPを拒否。合成データ専用宣言（承認者・用途・有効期限）が有効な環境のみ、管理者がWebUIから外部AI送信を有効/無効にできる（下記 3章）。緊急停止はRockのDBで完結し、常に最優先。
+- **MCP／APIトークン**：管理者発行の読み取り専用APIトークン＋`POST /api/mcp`（JSON-RPC 2.0）と `scripts/rock-mcp-stdio.mjs`。ツールは読み取り専用6種。`ROCK_MCP_ENABLED` は環境変数ゲートのまま（G2-localはOFF）。
+- **旧議事録アシスタント**：ルールベースの更新案抽出は実装済みだがD6で既定停止（`ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED=true` の隔離環境のみ、通常は410）。
+- **未実装／未承認**：AIによる自律的な書き戻し、LLMによる提案生成・要約・下書き、RAG／埋め込み検索、エージェントビルダー、外部カレンダー・メール連携、会話のサーバー保存、ストリーミング、実データでの外部送信の本承認（承認ルート台帳・Purpose別allow-list・DLP・送信前監査fail-closed等）。
+
+### 2.3 保存済み提案・人間確定（P0-3 / ADR-0007）
+
+- 決定的ルールv3による提案生成、プレビュー、却下、再生成、人間修正版、テナント制御（停止・再開）、パージ、原子的適用API、調査・突合・パージCLI、適用UIを実装済み。
+- 適用は人間の明示操作と冪等キー必須。版/値CAS、D5重複、期限、権限再検証、監査・履歴・outbox・適用記録を同一Txで扱い、失敗時の部分書込みなし。L2のデッドロック等は固定コードの503、L5の不正データは422で提案をopen維持。
+- 既定OFF。G2-localではD45に基づきローカル合成用にONにしている（リポジトリ既定はOFF、本番ではL6ガードで起動不可）。
+- 並行回帰：適用vs却下／人間修正版／パージ、担当替え後の再送、生成vsパージ、停止vs適用はテスト済み。
+- P0-2優先商談ルール版・F2本文取得・F1評価基盤は試作／評価基盤であり、それぞれ既定OFF。F1評価や実LLMでの有用性検証は未完了・仮説未検証。
+
+## 3. 外部AI送信のWebUIトグル（2026-12-27追加）
+
+- 画面：**設定・管理 > AI・モデル > AIゲートウェイ > 外部送信ポリシー（環境ゲート）** の「外部AI送信を有効にする／無効にする」（確認ダイアログあり）。
+- API：`PUT /api/ai-gateway/external-ai`、本文 `{"enabled": true|false}`。**管理者のみ**（非管理者は403＋拒否監査）。入力は真偽値のみで余分なキーは422。
+- 永続化：migration 022の `rock.ai_environment_control.external_ai_enabled boolean`（NULL可）。
+  - `NULL`：従来の `ROCK_EXTERNAL_AI_ENABLED` が既定値（後方互換）。
+  - `true/false`：管理者のWebUI設定が環境変数より優先。再起動後も保持。
+- 安全ガード：
+  - 有効化できるのは有効な合成データ専用宣言がある環境のみ。実データ・未宣言・期限切れ環境では409で拒否し、拒否監査を記録。DBにtrueが残っていてもゲートは `real_data_policy_not_ready` で拒否し続ける。
+  - 緊急停止（`ai_policy.emergency_stop`）は常にWebUI設定より優先。
+  - 実データ環境でも無効化は可能。MCPの `ROCK_MCP_ENABLED` は対象外（環境変数のまま）。
+- 監査：成功時 `ai_policy.external_ai_enabled` / `ai_policy.external_ai_disabled`、拒否時 `ai_policy.external_ai_update`（denied）。
+- ローカルG2での有効化後の注意：AIアシスタントのステータスが `not_configured` の場合は、AIゲートウェイ画面でプロバイダー接続・モデル・Effortを選んでアシスタントを有効化する。OpenCode Go等の実プロバイダーへ送信する前に、合成データ専用DBであることを確認する。
+
+## 4. 直近の実装履歴（詳細は Vault `01_実装履歴.md`）
+
+| 日付 | コミット | 内容 | テスト件数 | CI run |
+|---|---|---|---|---:|
+| 2026-12-25 | `7306ad0` | WP1〜WP7（P0-3保存済み提案・原子的適用・CLI・UI） | 279 | `51693771656` |
+| 2026-12-25 | `dee80be` | 突合CLIのマイクロ秒精度修正 | 280 | `51697064578` |
+| 2026-12-25 | `0a68b6c` | Opus 1回目レビュー指摘（H/M/L）修正 | 295 | `51705773369` |
+| 2026-12-25 | `bfd5209` | Opus 2回目レビュー（N1〜N8・L2）修正 | 302 | `51712868702` |
+| 2026-12-25 | `694d934` | Opus 3回目レビュー（Q1〜Q7）修正＋jsdom実DOMテスト拡充 | 308 | `51715823473` |
+| 2026-12-25 | `7bd1bff` | Q1〜Q7・G2-local画面スモーク・CI記録 | 308 | 成功 |
+| 2026-12-25 | `3019281` | 残実装：L4旧stage撤去、L5不正データ422/非終端化、適用vs却下/修正版/パージ・担当替え回帰 | 311 | `51718345940` |
+| 2026-12-25 | `252d662` | 残実装・CI記録 | 311 | `51718582763` |
+| 2026-12-27 | `ad0560d` | 管理者限定 外部AI送信WebUIトグル（DB永続化・監査・安全ガード） | 313 | `52030189027` |
+| 2026-12-27 | `d6d76e3` | トグル実装・CI記録 | 313 | `52030422097` |
+
+（テスト件数は各コミット時点。最新は server 269 + web 32 + DB 12 = 313件。）
+
+### 4.1 最新の変更で特に注意すること
+
+- **L5（2026-12-25）**：`validateProposalValues` に `allowPastDates` を追加し、`applyProposal` はallow-list・型・長さ・項目集合・基準値の整合を競合判定より先に検証する。不正データは422（`FIELD_NOT_ALLOWED` / `INVALID_VALUE`）で提案をopenのまま残し、正当な形式の過去日期限のみ409 `conflict`。
+- **L4**：`GET /api/proposals/availability` から旧 `stage:'preview-only'` を撤去。
+- **テスト追加**：`apps/server/test/ai-external-toggle.test.ts`、`data-policy.test.ts` のWebUI上書きケース、`proposal-apply.test.ts` の残回帰。
+- **未レビュー**：L4/L5・並行回帰・WebUIトグルはOpus 5.6の再レビューを受けていない。必要なら独立レビューを実施すること。
+
+## 5. 開発・検証コマンド
+
+```bash
+cd /Users/jp.infra/Dev/Rock
+pnpm typecheck
+pnpm test          # DB + Web + server、フル（数分）。serverはDB共有のため --test-concurrency=1 で実行される
+pnpm build
+git diff --check
+# 個別例
+pnpm --filter @rock/server exec node --test --test-concurrency=1 --test-reporter=spec test/ai-external-toggle.test.ts
+pnpm --filter @rock/server exec node --test --test-concurrency=1 --test-reporter=spec test/proposal-apply.test.ts
+```
+
+- テストにはローカルPostgreSQL（コンテナ `rock-mvp-pg`、`127.0.0.1:55440`）と、OIDC/SAML/SCIM系は mock-idp（`127.0.0.1:7070`）を使う。テスト用DBは `rock_mvp_test_*` 命名で、本番・実データには触れない。
+- E2Eの一部はローカルChromeをCDPで操作するスモークとして `.local/` に置く（未追跡・コミット禁止）。CIには含まれない。
+
+### 5.1 ローカルG2-localの再起動・移行
+
+```bash
+# .local/g2-start.sh は .local/g2-local.env を読み込み node apps/server/src/main.ts を起動する（gitignore対象）
+# 秘密情報を含む .local/g2-local.env / .local/g2-ui-fixture.json / .local/g2-*.mjs 等は表示・共有・コミットしない
+(set -a; source .local/g2-local.env; set +a; ROCK_DB=rock_mvp_test_g2_20261225 pnpm db:migrate)
+pnpm build
+# 既存のローカルサーバーを停止してから
+.local/g2-start.sh
+curl -sS -m 5 http://127.0.0.1:8790/api/healthz
+```
+
+- G2-localのSSOログインはmock-idp経由。既定の自動サインインは `alice@rock-g2-20261225.example`（青木 陽）。管理者Aは `zoe@rock-g2-20261225.example`（森川 玲・isAdmin=true）。mock-idpの自動サインイン設定はローカル合成環境の操作であり、認証コードの変更ではない。
+- G2-localの起動フラグ（提案・適用ON、外部AI/MCP OFF等）は `.local/g2-local.env` のみ。リポジトリ既定はOFFのまま。詳細は `docs/g2-readiness.md` 7章。
+
+## 6. 秘密情報・安全境界（必ず守る）
+
+- 読み取り・出力・コミット禁止：`.local/g2-local.env`、`.local/g2-ui-fixture.json`、`.local/g2-ui-browser-*.mjs`、`.local/g2-cdp-session.mjs`、`.local/claude-consult-profile`、Keychainの値。`.local/` はgitignore済み。
+- 文書・監査に秘密情報（APIキー、セッションCookie、パスワード、OIDCクライアントシークレット等）を書かない。テストやデモ用の固定モック値と実シークレットを混同しない。
+- 外部送信はデフォルト拒否。`resolveDataPolicy` / `evaluateExternalAiGate` / `mcpGateForPolicy` のfail-closed（未宣言・期限切れ・実データ拒否、緊急停止優先、監査失敗時停止）を緩めない。実データで外部AIを有効にする変更はADR-0006の受入条件とPO・法務確認なしに行わない。
+- G2-localでの動作確認を「正式G2開始」「指名完了」「訓練完了」「A7完了」「実データ検証済み」と記録しない（D44/D45）。正式G2の前提は未実施のまま。
+- 公開リポジトリのIssue・PR・コミットに、Vaultの非公開引き継ぎ書にある内部詳細（該当箇所・再現方法・設定名）を転記しない。
+
+## 7. 残課題・次のアクション
+
+### 7.1 コード・レビュー上
+
+- 外部AI送信WebUIトグル、L4/L5、並行回帰テストは独立レビュー未実施。必要ならOpus等で再レビューし、指摘を回帰テスト化する。
+- 標準試行の未解決指摘（GitHub Issues #3〜#13。非公開詳細はVaultの `Rock 引き継ぎ書 Composable Core試行の指摘（2026-12-25）.md`）：
+  - 履歴フィルタ順、dev認証と環境宣言の結合、内部エラー文の漏えい、応答への内部列混入、拒否監査の漏れ、Draflow配送状態の永続化、Webhook宛先検証、監視通知、環境名未設定時の本番検査、外部送信前監査のfail-closed、Project_Profileの陳腐化（Issue 13）等。
+  - これらは2026-12-27時点の最新mainでも未着手・未解決。着手時はGitHub Issue本文の受入基準を優先する。
+- 未実装の機能（AI提案生成・自律書込み・RAG・実ブラウザE2EのCI自動化・ストリーミング等）は 2.2 と ADR-0006/0007 の段階条件を参照。
+
+### 7.2 組織・運用（コードだけでは完了しない）
+
+- 正式G2開始前の未実施事項：D8・D19・D27・D36の自然人指名、D28・D33事故台帳管理者、D15模擬誤適用訓練、D20 A7法務・セキュリティ確認、D40専用DB初期化・宣言期限見直し、D1 PO証拠確認・開始承認。
+- 2b前の整備：D43拒否監査集約の方式・間隔のPO決定と実装、日次パージの監視・アラートと事故時の保留、実IdP通し確認、バックアップ最長残存日数の確定、D38宣言ゲート変更手続、L6本番起動禁止解除の独立承認、実データ外部AIの承認ルート台帳・Purpose別allow-list・DLP・送信前監査fail-closedの実装・評価。
+- 運用上の既知の制約：プロバイダー直結の利用量・コストはLiteLLM集計外。実OpenAI Responses APIは実機確認済みだが、実OpenCode/OpenCode Goはモック・契約ベース検証が中心（詳細は docs/oss-integration.md 第29章）。F1評価・P0-2仮説・有用性は未検証。
+
+## 8. 引き継ぎ時の更新ルール
+
+1. 実装・修正をしたら、関連する `docs/*.md` と `README.md` の件数・履歴を更新する。
+2. 実装コミットをpushし、GitHub Actionsの成功を確認する。docsのみのコミットもCIを確認する。
+3. Vaultの `00_START_HERE.md` のスナップショット、`01_実装履歴.md`、必要ならADR/PO記録を更新する（コミットID・CI run・テスト件数・未実施事項を最新化）。
+4. 古いVaultノートは削除せず `archive/` に保管し、現況は `00_START_HERE.md` から辿れるようにする。ADR・PO判断・クローズしたセキュリティ判断を書き換えて履歴を消さない。
+5. 秘密情報が混入していないか `git diff` と文書を確認してからコミットする。

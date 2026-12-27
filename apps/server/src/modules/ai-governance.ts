@@ -20,6 +20,9 @@ import { bool, oneOf, only, text } from '../validation.ts';
 export const AI_PURPOSES = ['deal_summary', 'next_action_draft', 'email_draft', 'qa_assistant'] as const;
 export type AiPurpose = (typeof AI_PURPOSES)[number];
 const FORBIDDEN_FIELDS = new Set(['management_note', 'managementNote', 'local_only', 'localOnly', 'token', 'token_encrypted', 'apiKey', 'password', 'secret']);
+const FREE_TEXT_FIELDS = new Set(['lost_reason', 'lostReason', 'activity_body', 'activityBody', 'body', 'notes']);
+const UUID_LIKE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ISO_TS_LIKE_RE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?$/;
 const CONV_NOT_FOUND = '会話が見つかりません。';
 
 const EMAIL_PII_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
@@ -121,7 +124,10 @@ export async function runDlpScrub(
 }
 
 function sanitizeNestedValue(value: unknown): unknown {
-  if (typeof value === 'string') return scrubPiiDeterministic(value).text;
+  if (typeof value === 'string') {
+    if (!value || UUID_LIKE_RE.test(value) || ISO_TS_LIKE_RE.test(value)) return value;
+    return scrubPiiDeterministic(value).text;
+  }
   if (Array.isArray(value)) return value.map((item) => sanitizeNestedValue(item));
   if (typeof value === 'object' && value !== null) {
     const out: Record<string, unknown> = {};
@@ -132,6 +138,83 @@ function sanitizeNestedValue(value: unknown): unknown {
     return out;
   }
   return value;
+}
+
+const DTO_FIELD_ALIASES: ReadonlyArray<readonly [string, string]> = [
+  ['account', 'account_name'],
+  ['owner', 'owner_name'],
+  ['assignee', 'assignee_name'],
+  ['deal', 'deal_name'],
+  ['stalled', 'is_stalled'],
+  ['overdue', 'is_overdue'],
+  ['next_step_overdue', 'is_next_step_overdue'],
+  ['nextStepOverdue', 'is_next_step_overdue'],
+];
+
+/**
+ * Expands a purpose policy's allowed_fields list to cover snake_case/camelCase and Rock DTO aliases,
+ * while strictly dropping forbidden keys and (unless allowFreeText=true) free-text fields.
+ */
+export function expandAllowedFieldsForProjection(
+  allowedFields: readonly string[],
+  allowFreeText: boolean,
+): string[] {
+  const expanded = new Set<string>();
+  const addKey = (k: string) => {
+    if (!k || FORBIDDEN_FIELDS.has(k)) return;
+    if (!allowFreeText && FREE_TEXT_FIELDS.has(k)) return;
+    expanded.add(k);
+  };
+  for (const raw of allowedFields) {
+    const key = String(raw).trim();
+    if (!key || FORBIDDEN_FIELDS.has(key)) continue;
+    if (!allowFreeText && FREE_TEXT_FIELDS.has(key)) continue;
+    addKey(key);
+    addKey(key.replace(/_([a-z])/g, (_, ch: string) => ch.toUpperCase()));
+    addKey(key.replace(/([A-Z])/g, '_$1').toLowerCase());
+  }
+  if (allowFreeText) {
+    if (expanded.has('activity_body') || expanded.has('activityBody')) {
+      addKey('body');
+      addKey('notes');
+    }
+    if (expanded.has('lost_reason') || expanded.has('lostReason')) {
+      addKey('lostReason');
+      addKey('lost_reason');
+    }
+  }
+  // Apply DTO alias pairs until fixed point so e.g. account_name -> account also works with camelCase.
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [a, b] of DTO_FIELD_ALIASES) {
+      if (expanded.has(a) && !expanded.has(b)) {
+        expanded.add(b);
+        changed = true;
+      } else if (expanded.has(b) && !expanded.has(a)) {
+        expanded.add(a);
+        changed = true;
+      }
+    }
+    for (const k of [...expanded]) {
+      const camel = k.replace(/_([a-z])/g, (_, ch: string) => ch.toUpperCase());
+      const snake = k.replace(/([A-Z])/g, '_$1').toLowerCase();
+      if (!expanded.has(camel)) {
+        expanded.add(camel);
+        changed = true;
+      }
+      if (!expanded.has(snake)) {
+        expanded.add(snake);
+        changed = true;
+      }
+    }
+  }
+  for (const k of [...expanded]) {
+    if (FORBIDDEN_FIELDS.has(k) || (!allowFreeText && FREE_TEXT_FIELDS.has(k))) {
+      expanded.delete(k);
+    }
+  }
+  return [...expanded];
 }
 
 /** Projects a structured record onto a Purpose allow-list, recursively stripping forbidden/local-only keys & masking PII. */
@@ -346,13 +429,16 @@ function mountAiGovernanceAdminRoutes(app: Hono<AppEnv>, db: Db): void {
 }
 
 export type QaAssistantFieldPolicy = {
+  policyActive: boolean;
+  allowedFields: string[];
+  allowFreeText: boolean;
   allowLostReason: boolean;
   allowActivityBody: boolean;
   requirePresidio: boolean;
 };
 
 /**
- * Resolves whether qa_assistant may include lost_reason or free-text activity/task bodies.
+ * Resolves the active qa_assistant purpose policy for field projection and free-text gating.
  * Always excludes management_note & local_only. Lost reason and activity bodies are excluded by default
  * and enabled only when an enabled qa_assistant policy explicitly allows both the field and allow_free_text.
  */
@@ -363,13 +449,36 @@ export async function getQaAssistantFieldPolicy(db: Db, tenantId: string): Promi
     "select enabled, allowed_fields, allow_free_text from rock.ai_purpose_policy where tenant_id = $1 and purpose = 'qa_assistant'",
     [tenantId],
   )).rows[0]);
-  if (!row || !row.enabled || !row.allow_free_text) {
-    return { allowLostReason: false, allowActivityBody: false, requirePresidio };
+  if (!row) {
+    return {
+      policyActive: false,
+      allowedFields: [],
+      allowFreeText: false,
+      allowLostReason: false,
+      allowActivityBody: false,
+      requirePresidio,
+    };
   }
-  const fields = new Set(Array.isArray(row.allowed_fields) ? row.allowed_fields.map(String) : []);
+  if (!row.enabled) {
+    return {
+      policyActive: true,
+      allowedFields: [],
+      allowFreeText: false,
+      allowLostReason: false,
+      allowActivityBody: false,
+      requirePresidio,
+    };
+  }
+  const allowedFields: string[] = (Array.isArray(row.allowed_fields) ? row.allowed_fields.map(String) : [])
+    .filter((f: string) => !FORBIDDEN_FIELDS.has(f));
+  const allowFreeText = Boolean(row.allow_free_text);
+  const fields = new Set(allowedFields);
   return {
-    allowLostReason: fields.has('lost_reason'),
-    allowActivityBody: fields.has('activity_body'),
+    policyActive: true,
+    allowedFields,
+    allowFreeText,
+    allowLostReason: allowFreeText && fields.has('lost_reason'),
+    allowActivityBody: allowFreeText && fields.has('activity_body'),
     requirePresidio,
   };
 }
@@ -379,6 +488,8 @@ export type GovernedPreflightResult = {
   endpointOrigin: string;
   requirePresidio: boolean;
   policyEnforced: boolean;
+  allowedFields: string[] | null;
+  allowFreeText: boolean;
 };
 
 /**
@@ -430,9 +541,13 @@ export async function enforceGovernedAiPreflight(
     [ctx.tenantId, input.purpose],
   )).rows[0]);
   let policyEnforced = false;
+  let allowedFields: string[] | null = null;
+  let allowFreeText = false;
   if (policyRow || isRealMode) {
-    await checkQuota(db, ctx, input.purpose, input.estimatedTokens);
+    const quotaPolicy = await checkQuota(db, ctx, input.purpose, input.estimatedTokens);
     policyEnforced = true;
+    allowedFields = quotaPolicy.allowedFields.filter((f) => !FORBIDDEN_FIELDS.has(f));
+    allowFreeText = quotaPolicy.allowFreeText;
   }
 
   if (isRealMode && !process.env.ROCK_PRESIDIO_URL?.trim()) {
@@ -444,31 +559,26 @@ export async function enforceGovernedAiPreflight(
     endpointOrigin: actualOrigin,
     requirePresidio: isRealMode,
     policyEnforced,
+    allowedFields,
+    allowFreeText,
   };
 }
 
 /**
- * Serializes quota verification (when a policy exists or in real mode) and appends an immutable usage ledger row.
+ * Persists actual usage to the append-only ledger under a per-tenant advisory lock.
+ * Pre-send budget enforcement belongs in enforceGovernedAiPreflight; completed calls are
+ * ALWAYS recorded (even when actual usage exceeded the remaining budget) so subsequent calls are blocked.
  */
 export async function recordGovernedAiUsage(
   db: Db,
   ctx: Ctx,
-  input: { purpose: AiPurpose; routeKey: string; model: string; promptTokens: number; completionTokens: number; enforceQuota?: boolean },
+  input: { purpose: AiPurpose; routeKey: string; model: string; promptTokens: number; completionTokens: number },
 ): Promise<void> {
   const promptTokens = Math.max(0, Math.floor(input.promptTokens));
   const completionTokens = Math.max(0, Math.floor(input.completionTokens));
   const estCost = (promptTokens + completionTokens) * 2;
   await db.write(async (q) => {
     await q("select pg_advisory_xact_lock(hashtext('rock_ai_quota:' || $1))", [ctx.tenantId]);
-    if (input.enforceQuota) {
-      const hasPolicy = (await q(
-        'select 1 from rock.ai_purpose_policy where tenant_id = $1 and purpose = $2',
-        [ctx.tenantId, input.purpose],
-      )).rowCount;
-      if (hasPolicy) {
-        await checkQuotaInTx(q, ctx, input.purpose, promptTokens + completionTokens);
-      }
-    }
     await q(
       `insert into rock.ai_usage_ledger (tenant_id, user_id, purpose, route_key, model, prompt_tokens, completion_tokens, estimated_cost_micro_usd)
        values ($1, $2, $3, $4, $5, $6, $7, $8)`,

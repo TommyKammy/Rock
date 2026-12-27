@@ -68,13 +68,16 @@ async function visibleDeal(q: Q, ctx: Ctx, id: string, opts: { requireOpen?: boo
   return row as { id: string; version: number; next_step: string | null; next_step_due_date: string | null; stage: string };
 }
 
-async function lockOwnedProposal(q: Q, ctx: Ctx, id: string): Promise<Record<string, any>> {
+async function lockOwnedProposal(q: Q, ctx: Ctx, id: string, opts: { requireWritable?: boolean } = {}): Promise<Record<string, any>> {
   if (!isUuid(id)) throw new HttpError(404, '提案が見つかりません。');
+  const accessPredicate = opts.requireWritable
+    ? dealWritablePredicate('d', '$1', '$2')
+    : dealReadablePredicate('d', '$1', '$2');
   const row = (await q(
     `select p.* from rock.ai_change_proposal p
        join rock.deal d on d.id = p.target_id and d.tenant_id = p.tenant_id
       where p.id = $3 and p.tenant_id = $1 and p.created_by = $2 and d.archived_at is null
-        and ${dealWritablePredicate('d', '$1', '$2')}
+        and ${accessPredicate}
       for update of p`,
     [ctx.tenantId, ctx.userId, id],
   )).rows[0];
@@ -802,8 +805,8 @@ export async function applyProposal(db: Db, ctx: Ctx, id: string, rawBody: unkno
       // 1. Control row FOR SHARE (same order as generation FOR UPDATE and revision SHARE). D30 stop check precedes idempotent replay.
       const ctl = (await q('select enabled from rock.ai_proposal_control where tenant_id = $1 for share', [ctx.tenantId])).rows[0];
       if (!ctl?.enabled) throw new HttpError(409, '提案機能はこのテナントでは停止中です。', 'PROPOSALS_TENANT_DISABLED');
-      // 2. Proposal row FOR UPDATE, creator-only and target-deal visibility/archived check.
-      const row = await lockOwnedProposal(q, ctx, idLower);
+      // 2. Proposal row FOR UPDATE, creator-only and target-deal write-visibility/archived check.
+      const row = await lockOwnedProposal(q, ctx, idLower, { requireWritable: true });
       const nowMs = await dbNowMs(q);
       // 3. Idempotency: existing key on the same proposal is a replay; same key on another proposal is a conflict.
       const existingApply = (await q(`select ${APPLY_SELECT_COLS} from rock.ai_proposal_apply where tenant_id = $1 and idempotency_key = $2`, [ctx.tenantId, idempotencyKey])).rows[0];

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createServer, type Server } from 'node:http';
 import { after, before, test } from 'node:test';
 import { openDb, runWithTenant } from '@rock/db';
 import { TENANT, USER } from '@rock/db/seed';
@@ -10,6 +11,7 @@ import {
   evaluatePublicApiGate,
   evaluateWebhookEgressGate,
 } from '../src/data-policy.ts';
+import { deliverWebhookDeliveries } from '../src/modules/webhooks.ts';
 
 const DB = 'rock_mvp_test_egress_policy';
 process.env.ROCK_DB = DB;
@@ -125,4 +127,79 @@ test('real mode decouples business Public API from MCP gate and enforces per-ten
   assert.equal((await evaluateWebhookEgressGate(db, TENANT, { env: realEnv })).reason, 'emergency_stopped');
   assert.equal((await evaluateExternalSyncGate(db, TENANT, { env: synthEnv, isTestAdapter: true })).reason, 'emergency_stopped');
   await runWithTenant(TENANT, () => db.write((q) => q("update rock.ai_environment_control set runtime_stopped = false where id = 1")));
+});
+
+test('PR #22 P1-3: deliverWebhookDeliveries enforces egress_channel_policy.allowed_hosts at delivery boundary', async () => {
+  let approvedHits = 0;
+  let unapprovedHits = 0;
+  const approvedServer: Server = createServer((_req, res) => { approvedHits += 1; res.writeHead(200); res.end('ok'); });
+  const unapprovedServer: Server = createServer((_req, res) => { unapprovedHits += 1; res.writeHead(200); res.end('ok'); });
+  await Promise.all([
+    new Promise<void>((resolve, reject) => { approvedServer.once('error', reject); approvedServer.listen(0, '127.0.0.1', () => resolve()); }),
+    new Promise<void>((resolve, reject) => { unapprovedServer.once('error', reject); unapprovedServer.listen(0, '127.0.0.1', () => resolve()); }),
+  ]);
+  const approvedPort = (approvedServer.address() as { port: number }).port;
+  const unapprovedPort = (unapprovedServer.address() as { port: number }).port;
+  const prevMode = process.env.ROCK_DATA_MODE;
+  const prevSwitch = process.env.ROCK_WEBHOOK_EGRESS_ENABLED;
+  let epApprovedId = '';
+  let epUnapprovedId = '';
+  try {
+    process.env.ROCK_DATA_MODE = 'real';
+    delete process.env.ROCK_WEBHOOK_EGRESS_ENABLED;
+    const pol = await api(USER.director, 'PUT', '/admin/egress-policies/webhook', {
+      enabled: true,
+      allowedHosts: [`127.0.0.1:${approvedPort}`],
+      purpose: 'Approved host check',
+      expiresAt: '2030-01-01T00:00:00Z',
+    });
+    assert.equal(pol.status, 200);
+
+    const epOk = await api(USER.director, 'POST', '/webhooks', {
+      name: 'approved-ep',
+      url: `http://127.0.0.1:${approvedPort}/hook`,
+      events: ['webhook.ping'],
+      active: true,
+    });
+    assert.equal(epOk.status, 201);
+    epApprovedId = epOk.body.id;
+
+    const epBad = await api(USER.director, 'POST', '/webhooks', {
+      name: 'unapproved-ep',
+      url: `http://127.0.0.1:${unapprovedPort}/hook`,
+      events: ['webhook.ping'],
+      active: true,
+    });
+    assert.equal(epBad.status, 201);
+    epUnapprovedId = epBad.body.id;
+
+    assert.equal((await api(USER.director, 'POST', `/webhooks/${epApprovedId}/test`, {})).status, 202);
+    assert.equal((await api(USER.director, 'POST', `/webhooks/${epUnapprovedId}/test`, {})).status, 202);
+
+    const result = await deliverWebhookDeliveries(db);
+    assert.equal(result.delivered, 1);
+    assert.equal(result.failed, 1);
+    assert.equal(approvedHits, 1);
+    assert.equal(unapprovedHits, 0);
+
+    const badDeliveries = await api(USER.director, 'GET', `/webhooks/${epUnapprovedId}/deliveries`);
+    assert.equal(badDeliveries.status, 200);
+    assert.equal(badDeliveries.body.deliveries[0].status, 'failed');
+    assert.match(badDeliveries.body.deliveries[0].last_error, /WEBHOOK_DESTINATION_BLOCKED/);
+  } finally {
+    if (prevMode === undefined) delete process.env.ROCK_DATA_MODE; else process.env.ROCK_DATA_MODE = prevMode;
+    if (prevSwitch === undefined) delete process.env.ROCK_WEBHOOK_EGRESS_ENABLED; else process.env.ROCK_WEBHOOK_EGRESS_ENABLED = prevSwitch;
+    await runWithTenant(TENANT, () => db.write(async (q) => {
+      if (epApprovedId || epUnapprovedId) {
+        const ids = [epApprovedId, epUnapprovedId].filter(Boolean);
+        await q('delete from rock.webhook_delivery where tenant_id = $1 and endpoint_id = any($2::uuid[])', [TENANT, ids]);
+        await q('delete from rock.webhook_endpoint where tenant_id = $1 and id = any($2::uuid[])', [TENANT, ids]);
+      }
+      await q("delete from rock.egress_channel_policy where tenant_id = $1 and channel = 'webhook'", [TENANT]);
+    }));
+    await Promise.all([
+      new Promise<void>((resolve) => approvedServer.close(() => resolve())),
+      new Promise<void>((resolve) => unapprovedServer.close(() => resolve())),
+    ]);
+  }
 });

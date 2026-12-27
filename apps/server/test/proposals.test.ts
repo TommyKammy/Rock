@@ -7,7 +7,7 @@ import { setup } from '@rock/db/setup';
 import { createApp } from '../src/app.ts';
 import { p03ProposalsEnabled } from '../src/features.ts';
 import { buildGenerator, generateRuleCandidates, validateProposalValues } from '../src/proposal-rules.ts';
-import { generateProposals, reviseProposal } from '../src/modules/proposals.ts';
+import { applyProposal, generateProposals, reviseProposal } from '../src/modules/proposals.ts';
 import { runProposalPurgeCli } from '../src/proposal-purge-cli.ts';
 import { clearTestPolicyEnv, enableSyntheticTestPolicy } from './helpers/data-policy-env.ts';
 
@@ -745,4 +745,42 @@ test('WP3 D33/D36/D42/D28: normal vs incident stops, no downgrade, separate-admi
   const invisibleRevision = await call(USER.aoki, 'POST', '/proposals/' + randomUUID() + '/revision', { proposedValues: { next_step: '停止中見えない修正' } });
   assert.equal(invisibleRevision.status, 404, invisibleRevision.text); assert.equal(invisibleRevision.body.code, 'NOT_FOUND');
   const visibleResume = await call(USER.director, 'PUT', '/proposal-control', { enabled: true, reasonCode: 'WP3_FINAL_RESUME' }); assert.equal(visibleResume.status, 200, visibleResume.text);
+});
+
+test('PR #22 P2-1: read-shared deal creator can reject own proposal, while apply still requires write access', async () => {
+  process.env[FLAG] = 'true';
+  const ctlOn = await call(USER.director, 'PUT', '/proposal-control', { enabled: true, reasonCode: 'PR22_READ_SHARE_TEST' });
+  assert.equal(ctlOn.status, 200, ctlOn.text);
+
+  const deal = await createDeal(USER.aoki, 'read共有提案却下検証', { nextStep: '初回', nextStepDueDate: null });
+  const share = await call(USER.east, 'POST', `/deals/${deal.id}/team`, {
+    userId: USER.koyanagi,
+    role: 'support',
+    accessLevel: 'read',
+  });
+  assert.equal(share.status, 201, share.text);
+
+  const due = addDays(await today(), 7);
+  const g1 = await call(USER.koyanagi, 'POST', `/deals/${deal.id}/proposals`, { text: `次回: 共有先提案A\n次の一手期限: ${due}` });
+  assert.equal(g1.status, 201, g1.text);
+  const prop1 = g1.body.result.created[0];
+  assert.ok(prop1);
+  assert.equal((await get(USER.koyanagi, `/proposals/${prop1.id}`)).status, 'open');
+
+  // Rejection only updates the caller's proposal and must succeed on a read-shared deal.
+  const rejected = await call(USER.koyanagi, 'POST', `/proposals/${prop1.id}/reject`, {});
+  assert.equal(rejected.status, 200, rejected.text);
+  assert.equal(rejected.body.proposal.status, 'rejected');
+
+  // Apply mutates the business record and must remain denied (404) without write access.
+  const g2 = await call(USER.koyanagi, 'POST', `/deals/${deal.id}/proposals`, { text: `次回: 共有先提案B\n次の一手期限: ${due}` });
+  assert.equal(g2.status, 201, g2.text);
+  const prop2 = g2.body.result.created[0];
+  assert.ok(prop2);
+
+  await assert.rejects(
+    () => applyProposal(db, { tenantId: TENANT, userId: USER.koyanagi, isAdmin: false, roleName: '営業' }, prop2.id, { idempotencyKey: 'read-share-apply-deny-1' }),
+    (e: any) => e?.status === 404,
+  );
+  assert.equal((await get(USER.koyanagi, `/proposals/${prop2.id}`)).status, 'open');
 });

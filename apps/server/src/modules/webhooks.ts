@@ -107,6 +107,9 @@ export async function deliverWebhookDeliveries(db: Db, options: { limit?: number
       let responseStatus: number | null = null; let error: string | null = null; let permanentBlock = false;
       try {
         const url = validateWebhookUrl(row.url);
+        if (egressGate.allowedHosts.length > 0 && !hostAllowlistedForUrl(new URL(url), egressGate.allowedHosts)) {
+          throw new HttpError(403, 'テナントの Webhook 許可ホスト一覧に含まれない宛先です。', 'WEBHOOK_HOST_NOT_APPROVED');
+        }
         const res = await safeRequest(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(body)), 'User-Agent': 'Rock-Webhook/1.0', 'X-Rock-Delivery-Id': String(row.id), 'X-Rock-Event-Type': row.event_type, 'X-Rock-Attempt': String(attempt), 'X-Rock-Signature': sign(row.secret, body) },

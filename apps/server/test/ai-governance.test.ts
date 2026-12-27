@@ -270,3 +270,54 @@ test('Step 0: enforceGovernedAiPreflight matches endpoint_origin, enforces DLP f
   assert.equal(rawRes.status, 200);
   assert.equal(rawRes.headers.get('X-Rock-Ai-Mode'), 'governed-preview');
 });
+
+test('PR #22 P1-1: recordGovernedAiUsage persists actual usage even when exceeding quota and blocks next preflight', async () => {
+  const ctx = { tenantId: TENANT, userId: USER.aoki, isAdmin: false, roles: ['rep'] };
+  const curUsage = Number((await runWithTenant(TENANT, () => db.read((q) => q(
+    "select coalesce(sum(prompt_tokens + completion_tokens), 0)::bigint as total from rock.ai_usage_ledger where tenant_id = $1 and user_id = $2 and created_at >= date_trunc('day', now())",
+    [TENANT, USER.aoki],
+  )))).rows[0]?.total ?? 0);
+
+  assert.equal((await api(USER.director, 'POST', '/ai/governance/policies', {
+    purpose: 'qa_assistant',
+    allowedFields: ['name', 'stage'],
+    allowFreeText: false,
+    maxTokensPerReq: 20,
+    dailyUserTokenCap: curUsage + 15,
+    dailyTenantTokenCap: curUsage + 50000,
+    enabled: true,
+  })).status, 201);
+
+  // Prompt estimate fits within both limits (10 <= 15 and 10 <= 20).
+  const pre = await runWithTenant(TENANT, () => enforceGovernedAiPreflight(db, ctx, {
+    purpose: 'qa_assistant',
+    targetUrl: 'https://api.openai.com/v1/chat/completions',
+    estimatedTokens: 10,
+  }));
+  assert.equal(pre.policyEnforced, true);
+
+  // Completed call actually consumed 35 tokens (> maxTokensPerReq 20 and > remaining daily budget 15).
+  await runWithTenant(TENANT, () => recordGovernedAiUsage(db, ctx, {
+    purpose: 'qa_assistant',
+    routeKey: pre.routeKey,
+    model: 'over-budget-model',
+    promptTokens: 10,
+    completionTokens: 25,
+  }));
+
+  const afterUsage = Number((await runWithTenant(TENANT, () => db.read((q) => q(
+    "select coalesce(sum(prompt_tokens + completion_tokens), 0)::bigint as total from rock.ai_usage_ledger where tenant_id = $1 and user_id = $2 and created_at >= date_trunc('day', now())",
+    [TENANT, USER.aoki],
+  )))).rows[0]?.total ?? 0);
+  assert.equal(afterUsage, curUsage + 35);
+
+  // Subsequent preflight must now be rejected with 429 AI_QUOTA_EXCEEDED.
+  await assert.rejects(
+    async () => runWithTenant(TENANT, () => enforceGovernedAiPreflight(db, ctx, {
+      purpose: 'qa_assistant',
+      targetUrl: 'https://api.openai.com/v1/chat/completions',
+      estimatedTokens: 1,
+    })),
+    (e: any) => e?.status === 429 && e?.code === 'AI_QUOTA_EXCEEDED',
+  );
+});

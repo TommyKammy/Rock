@@ -145,7 +145,7 @@ export type EgressGateReason =
   | 'channel_disabled_by_env'
   | 'channel_policy_not_approved'
   | 'synthetic_real_sync_blocked';
-export type EgressGate = { allowed: boolean; channel: EgressChannel; reason: EgressGateReason; message: string | null; policy: DataPolicy };
+export type EgressGate = { allowed: boolean; channel: EgressChannel; reason: EgressGateReason; message: string | null; policy: DataPolicy; allowedHosts: string[] };
 
 function parseOptionalSwitch(raw: string | undefined): boolean | null {
   const value = (raw ?? '').trim().toLowerCase();
@@ -155,14 +155,25 @@ function parseOptionalSwitch(raw: string | undefined): boolean | null {
   return false;
 }
 
-async function readChannelPolicyRow(db: Db, tenantId: string, channel: EgressChannel): Promise<{ ok: true; row: { enabled: boolean; expires_at: string | Date | null } | null } | { ok: false }> {
+type ChannelPolicyRow = { enabled: boolean; expires_at: string | Date | null; allowed_hosts: string[] };
+
+async function readChannelPolicyRow(db: Db, tenantId: string, channel: EgressChannel): Promise<{ ok: true; row: ChannelPolicyRow | null } | { ok: false }> {
   try {
     return await runWithTenant(tenantId, () => db.read(async (q) => {
       const row = (await q(
-        'select enabled, expires_at from rock.egress_channel_policy where tenant_id = $1 and channel = $2',
+        'select enabled, expires_at, allowed_hosts from rock.egress_channel_policy where tenant_id = $1 and channel = $2',
         [tenantId, channel],
-      )).rows[0] as { enabled?: boolean; expires_at?: string | Date | null } | undefined;
-      return { ok: true as const, row: row ? { enabled: row.enabled === true, expires_at: row.expires_at ?? null } : null };
+      )).rows[0] as { enabled?: boolean; expires_at?: string | Date | null; allowed_hosts?: unknown } | undefined;
+      return {
+        ok: true as const,
+        row: row
+          ? {
+              enabled: row.enabled === true,
+              expires_at: row.expires_at ?? null,
+              allowed_hosts: Array.isArray(row.allowed_hosts) ? row.allowed_hosts.map(String).filter(Boolean) : [],
+            }
+          : null,
+      };
     }));
   } catch (e) {
     logServerError(newErrorId(), `data_policy.channel_read.${channel}`, e);
@@ -181,21 +192,22 @@ export async function evaluatePublicApiGate(db: Db, tenantId?: string, options: 
   const now = options.now ?? new Date();
   const policy = resolveDataPolicy(env, now);
   const control = await readRuntimeControl(db);
-  const deny = (reason: EgressGateReason, message: string): EgressGate => ({ allowed: false, channel: 'public_api', reason, message, policy });
+  const deny = (reason: EgressGateReason, message: string): EgressGate => ({ allowed: false, channel: 'public_api', reason, message, policy, allowedHosts: [] });
   if (!control.ok) return deny('policy_store_unavailable', DATA_POLICY_MESSAGES.policyStoreUnavailable);
   if (control.runtimeStopped) return deny('emergency_stopped', DATA_POLICY_MESSAGES.emergencyStopped);
   const envSwitch = parseOptionalSwitch(env.ROCK_PUBLIC_API_ENABLED);
   if (envSwitch === false) return deny('channel_disabled_by_env', '環境の Public API スイッチ（ROCK_PUBLIC_API_ENABLED）がOFFです。');
   if (policy.effectiveMode === 'real') {
     if (envSwitch !== true) return deny('channel_disabled_by_env', '実データ環境で業務 Public API を使うには ROCK_PUBLIC_API_ENABLED=true とテナント別の連携承認が必要です。');
-    if (!tenantId) return { allowed: true, channel: 'public_api', reason: 'allowed', message: null, policy };
+    if (!tenantId) return { allowed: true, channel: 'public_api', reason: 'allowed', message: null, policy, allowedHosts: [] };
     const cp = await readChannelPolicyRow(db, tenantId, 'public_api');
     if (!cp.ok) return deny('policy_store_unavailable', DATA_POLICY_MESSAGES.policyStoreUnavailable);
     if (!cp.row || !cp.row.enabled || !isUnexpired(cp.row.expires_at, now)) {
       return deny('channel_policy_not_approved', 'このテナントの業務 Public API 連携ポリシーが承認・有効化されていません。');
     }
+    return { allowed: true, channel: 'public_api', reason: 'allowed', message: null, policy, allowedHosts: cp.row.allowed_hosts };
   }
-  return { allowed: true, channel: 'public_api', reason: 'allowed', message: null, policy };
+  return { allowed: true, channel: 'public_api', reason: 'allowed', message: null, policy, allowedHosts: [] };
 }
 
 export async function evaluateWebhookEgressGate(db: Db, tenantId: string, options: { env?: PolicyEnv; now?: Date } = {}): Promise<EgressGate> {
@@ -203,19 +215,18 @@ export async function evaluateWebhookEgressGate(db: Db, tenantId: string, option
   const now = options.now ?? new Date();
   const policy = resolveDataPolicy(env, now);
   const control = await readRuntimeControl(db);
-  const deny = (reason: EgressGateReason, message: string): EgressGate => ({ allowed: false, channel: 'webhook', reason, message, policy });
+  const deny = (reason: EgressGateReason, message: string): EgressGate => ({ allowed: false, channel: 'webhook', reason, message, policy, allowedHosts: [] });
   if (!control.ok) return deny('policy_store_unavailable', DATA_POLICY_MESSAGES.policyStoreUnavailable);
   if (control.runtimeStopped) return deny('emergency_stopped', DATA_POLICY_MESSAGES.emergencyStopped);
   const envSwitch = parseOptionalSwitch(env.ROCK_WEBHOOK_EGRESS_ENABLED);
   if (envSwitch === false) return deny('channel_disabled_by_env', '環境の Webhook 配信スイッチ（ROCK_WEBHOOK_EGRESS_ENABLED）がOFFです。');
-  if (policy.effectiveMode === 'real') {
-    const cp = await readChannelPolicyRow(db, tenantId, 'webhook');
-    if (!cp.ok) return deny('policy_store_unavailable', DATA_POLICY_MESSAGES.policyStoreUnavailable);
-    if (!cp.row || !cp.row.enabled || !isUnexpired(cp.row.expires_at, now)) {
-      return deny('channel_policy_not_approved', 'このテナントの Webhook 外部送信ポリシーが承認・有効化されていません。');
-    }
+  const cp = await readChannelPolicyRow(db, tenantId, 'webhook');
+  if (!cp.ok) return deny('policy_store_unavailable', DATA_POLICY_MESSAGES.policyStoreUnavailable);
+  const activePolicy = cp.row && cp.row.enabled && isUnexpired(cp.row.expires_at, now) ? cp.row : null;
+  if (policy.effectiveMode === 'real' && !activePolicy) {
+    return deny('channel_policy_not_approved', 'このテナントの Webhook 外部送信ポリシーが承認・有効化されていません。');
   }
-  return { allowed: true, channel: 'webhook', reason: 'allowed', message: null, policy };
+  return { allowed: true, channel: 'webhook', reason: 'allowed', message: null, policy, allowedHosts: activePolicy ? activePolicy.allowed_hosts : [] };
 }
 
 export async function evaluateExternalSyncGate(
@@ -227,7 +238,7 @@ export async function evaluateExternalSyncGate(
   const now = options.now ?? new Date();
   const policy = resolveDataPolicy(env, now);
   const control = await readRuntimeControl(db);
-  const deny = (reason: EgressGateReason, message: string): EgressGate => ({ allowed: false, channel: 'external_sync', reason, message, policy });
+  const deny = (reason: EgressGateReason, message: string): EgressGate => ({ allowed: false, channel: 'external_sync', reason, message, policy, allowedHosts: [] });
   if (!control.ok) return deny('policy_store_unavailable', DATA_POLICY_MESSAGES.policyStoreUnavailable);
   if (control.runtimeStopped) return deny('emergency_stopped', DATA_POLICY_MESSAGES.emergencyStopped);
   const envSwitch = parseOptionalSwitch(env.ROCK_EXTERNAL_SYNC_ENABLED);
@@ -244,8 +255,9 @@ export async function evaluateExternalSyncGate(
     if (!cp.row || !cp.row.enabled || !isUnexpired(cp.row.expires_at, now)) {
       return deny('channel_policy_not_approved', 'このテナントの外部メール/予定同期ポリシーが承認・有効化されていません。');
     }
+    return { allowed: true, channel: 'external_sync', reason: 'allowed', message: null, policy, allowedHosts: cp.row.allowed_hosts };
   }
-  return { allowed: true, channel: 'external_sync', reason: 'allowed', message: null, policy };
+  return { allowed: true, channel: 'external_sync', reason: 'allowed', message: null, policy, allowedHosts: [] };
 }
 
 export async function evaluateMcpGate(db: Db, options: { env?: PolicyEnv; now?: Date } = {}): Promise<McpGate> {

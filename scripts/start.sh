@@ -3,6 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 PORT="${PORT:-8790}"; export PORT
+ROCK_ENV="${ROCK_ENV:-development}"; export ROCK_ENV
 if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
   echo "ポート $PORT は使用中です。Rock が起動済みなら、そのまま http://127.0.0.1:$PORT を開いてください。"; exit 0
 fi

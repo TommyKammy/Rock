@@ -119,8 +119,8 @@ test('startup validation includes data-policy errors in every environment and st
   const production: RuntimeEnv = {
     ROCK_ENV: 'production', ROCK_AUTH_MODE: 'sso', ROCK_PUBLIC_URL: 'https://rock.example.jp',
     ROCK_TENANT_ID: '11111111-1111-4111-8111-111111111111', ROCK_APP_URL: 'postgres://rock_app@db.internal:5432/rock_mvp',
-    ROCK_APP_PASSWORD: 'not-the-default-password-123', ROCK_TIMELINE_CURSOR_SECRET: 's'.repeat(32),
-    ROCK_AI_ENCRYPTION_KEY: 'a'.repeat(32), ROCK_OIDC_ISSUER: 'https://idp.example.jp', ROCK_OIDC_CLIENT_ID: 'rock',
+    ROCK_APP_PASSWORD: 'Xk9#mPq2!vLn7@rTz4', ROCK_TIMELINE_CURSOR_SECRET: 'J7$nR4&wQ2*kM9#xP5!vB8@tL3^zC6%h',
+    ROCK_AI_ENCRYPTION_KEY: 'F4!qW8#mN2$pK7@xL9^rT5&bV3*zH6', ROCK_OIDC_ISSUER: 'https://idp.example.jp', ROCK_OIDC_CLIENT_ID: 'rock',
   };
   assert.deepEqual(validateRuntimeConfig(production), []);
   assert.deepEqual(validateRuntimeConfig({ ROCK_ENV: 'development' }), []);

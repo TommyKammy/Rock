@@ -8,7 +8,7 @@
     "proposals:investigate": "node src/proposal-investigate-cli.ts",
     "proposals:reconcile": "node src/proposal-reconcile-cli.ts",
     "typecheck": "tsc --noEmit",
-    "test": "node --test --test-concurrency=1 --test-reporter=spec 'test/*.test.ts'"
+    "test": "ROCK_ENV=test node --test --test-concurrency=1 --test-reporter=spec 'test/*.test.ts'"
   },
   "dependencies": {
     "@accesskit/contract": "file:../../vendor/accesskit/accesskit-contract-0.1.0.tgz",

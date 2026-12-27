@@ -66,10 +66,14 @@ async function api(user: string, method: string, path: string, body?: unknown) {
 }
 
 async function clearDeliveries() {
-  await runWithTenant(TENANT, () => db.write((q) => q('delete from rock.notification_delivery where tenant_id = $1', [TENANT])));
+  await runWithTenant(TENANT, () => db.write(async (q) => {
+    await q('delete from rock.notification_delivery where tenant_id = $1', [TENANT]);
+    await q('delete from rock.notification_preference where tenant_id = $1', [TENANT]);
+  }));
 }
 
 test('notification preferences default OFF, validate strictly (incl. bot channel requirement), audit updates, and isolate users', async () => {
+  await clearDeliveries();
   setSlackSenderForTest(undefined, 'bot');
   try {
     const def = await api(USER.aoki, 'GET', '/notifications/preferences');
@@ -281,14 +285,27 @@ test('opting out skips already queued deliveries both immediately and at deliver
     await createNotification(q, TENANT, {
       userId: USER.aoki, kind: 'task_assigned', title: 'Opt out test 2', body: 'Should skip at send', dedupeKey: 'ext-test-optout-2',
     });
-    await q('update rock.notification_preference set email_enabled = false where tenant_id = $1 and user_id = $2', [TENANT, USER.aoki]);
+    await createNotification(q, TENANT, {
+      userId: USER.aoki, kind: 'task_assigned', title: 'Opt out mid-batch 1', body: 'First sends', dedupeKey: 'ext-test-optout-mid-1',
+    });
+    await createNotification(q, TENANT, {
+      userId: USER.aoki, kind: 'task_assigned', title: 'Opt out mid-batch 2', body: 'Second skips', dedupeKey: 'ext-test-optout-mid-2',
+    });
   }));
   let sendCount = 0;
-  setEmailTransportForTest(async () => { sendCount += 1; });
+  setEmailTransportForTest(async () => {
+    sendCount += 1;
+    // Simulate opting out while the first message of a batch is being delivered.
+    await runWithTenant(TENANT, () => db.write((q) => q(
+      'update rock.notification_preference set email_enabled = false where tenant_id = $1 and user_id = $2',
+      [TENANT, USER.aoki],
+    )));
+  });
   try {
     const res = await deliverExternalNotifications(db.app!);
-    assert.equal(res.skipped, 1);
-    assert.equal(sendCount, 0);
+    assert.equal(sendCount, 1);
+    assert.equal(res.sent, 1);
+    assert.equal(res.skipped, 2);
   } finally {
     setEmailTransportForTest(undefined);
   }
@@ -310,17 +327,23 @@ test('transient send failure applies exponential backoff and stops after MAX_DEL
     calls += 1;
     throw new Error('smtp temporary error');
   });
+  const expectedDelays = [30, 60, 120, 240];
   try {
     const r1 = await deliverExternalNotifications(db.app!);
     assert.equal(r1.failed, 1);
     assert.equal(calls, 1);
+    const d1 = (await runWithTenant(TENANT, () => db.read((q) => q(
+      'select extract(epoch from (next_attempt_at - updated_at))::float as sec from rock.notification_delivery where tenant_id = $1',
+      [TENANT],
+    )))).rows[0].sec;
+    assert.ok(Math.abs(d1 - expectedDelays[0]) < 5, `expected ~${expectedDelays[0]}s backoff, got ${d1}s`);
 
     // Immediate rerun must respect next_attempt_at backoff and NOT retry yet.
     const rImmediate = await deliverExternalNotifications(db.app!);
     assert.equal(rImmediate.failed, 0);
     assert.equal(calls, 1);
 
-    // Advance next_attempt_at until MAX_DELIVERY_ATTEMPTS is reached.
+    // Advance next_attempt_at until MAX_DELIVERY_ATTEMPTS is reached, asserting 60s/120s/240s growth.
     for (let i = 2; i <= MAX_DELIVERY_ATTEMPTS; i += 1) {
       await runWithTenant(TENANT, () => db.write((q) => q(
         "update rock.notification_delivery set next_attempt_at = now() - interval '1 second' where tenant_id = $1 and status = 'pending'",
@@ -329,6 +352,13 @@ test('transient send failure applies exponential backoff and stops after MAX_DEL
       const ri = await deliverExternalNotifications(db.app!);
       assert.equal(ri.failed, 1);
       assert.equal(calls, i);
+      if (i < MAX_DELIVERY_ATTEMPTS) {
+        const di = (await runWithTenant(TENANT, () => db.read((q) => q(
+          'select extract(epoch from (next_attempt_at - updated_at))::float as sec from rock.notification_delivery where tenant_id = $1',
+          [TENANT],
+        )))).rows[0].sec;
+        assert.ok(Math.abs(di - expectedDelays[i - 1]) < 5, `expected ~${expectedDelays[i - 1]}s backoff, got ${di}s`);
+      }
     }
 
     const finalRows = (await api(USER.aoki, 'GET', '/notifications/deliveries')).body.items as any[];

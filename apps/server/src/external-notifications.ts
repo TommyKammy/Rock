@@ -233,40 +233,45 @@ export async function deliverExternalNotifications(db: Db, options: { limit?: nu
 
   for (const tenantId of tenants) {
     await runWithTenant(tenantId, async () => {
-      // Atomic claim: move selected due rows to 'sending' and increment attempts before releasing the lock.
-      const claimed = await db.write(async (q) => (await q(
-        `with due as (
-           select d.id
-             from rock.notification_delivery d
-            where d.tenant_id = $1
-              and d.status = 'pending'
-              and d.attempts < $3
-              and d.next_attempt_at <= now()
-            order by d.next_attempt_at, d.created_at, d.id
-            limit $2
-            for update of d skip locked
-         ),
-         locked as (
-           update rock.notification_delivery d
-              set status = 'sending',
-                  attempts = d.attempts + 1,
-                  updated_at = now()
-             from due
-            where d.id = due.id and d.tenant_id = $1
-           returning d.id, d.notification_id, d.user_id, d.channel, d.attempts
-         )
-         select l.id, l.notification_id, l.user_id, l.channel, l.attempts,
-                n.kind, n.title, n.body, u.email as user_email, u.active as user_active,
-                p.email_enabled, p.slack_enabled, p.kinds as pref_kinds,
-                coalesce(p.slack_channel, '') as slack_channel
-           from locked l
-           join rock.notification n on n.id = l.notification_id and n.tenant_id = $1
-           join rock.app_user u on u.id = l.user_id and u.tenant_id = $1
-           left join rock.notification_preference p on p.tenant_id = $1 and p.user_id = l.user_id`,
-        [tenantId, limit, MAX_DELIVERY_ATTEMPTS],
-      )).rows);
+      // Claim and process one due row at a time so:
+      // (a) turning off preferences mid-batch stops subsequent queued rows immediately, and
+      // (b) a crash or DB error never strands unstarted rows in 'sending'.
+      for (let processed = 0; processed < limit; processed += 1) {
+        const claimed = await db.write(async (q) => (await q(
+          `with due as (
+             select d.id
+               from rock.notification_delivery d
+              where d.tenant_id = $1
+                and d.status = 'pending'
+                and d.attempts < $2
+                and d.next_attempt_at <= now()
+              order by d.next_attempt_at, d.created_at, d.id
+              limit 1
+              for update of d skip locked
+           ),
+           locked as (
+             update rock.notification_delivery d
+                set status = 'sending',
+                    attempts = d.attempts + 1,
+                    updated_at = now()
+               from due
+              where d.id = due.id and d.tenant_id = $1
+             returning d.id, d.notification_id, d.user_id, d.channel, d.attempts
+           )
+           select l.id, l.notification_id, l.user_id, l.channel, l.attempts,
+                  n.kind, n.title, n.body, u.email as user_email, u.active as user_active,
+                  p.email_enabled, p.slack_enabled, p.kinds as pref_kinds,
+                  coalesce(p.slack_channel, '') as slack_channel
+             from locked l
+             join rock.notification n on n.id = l.notification_id and n.tenant_id = $1
+             join rock.app_user u on u.id = l.user_id and u.tenant_id = $1
+             left join rock.notification_preference p on p.tenant_id = $1 and p.user_id = l.user_id`,
+          [tenantId, MAX_DELIVERY_ATTEMPTS],
+        )).rows);
 
-      for (const row of claimed) {
+        const row = claimed[0];
+        if (!row) break;
+
         const channel = row.channel as 'email' | 'slack';
         const attempts = Number(row.attempts ?? 1);
         const kind = String(row.kind ?? 'system');
@@ -277,7 +282,7 @@ export async function deliverExternalNotifications(db: Db, options: { limit?: nu
           continue;
         }
 
-        // Re-check opt-in preference at delivery time so turning off a channel/kind stops queued rows.
+        // Re-check opt-in preference at the moment this row is claimed for send.
         const allowedKinds = Array.isArray(row.pref_kinds) ? row.pref_kinds.map(String) : [];
         const channelEnabled = channel === 'email' ? Boolean(row.email_enabled) : Boolean(row.slack_enabled);
         if (!channelEnabled || !allowedKinds.includes(kind)) {

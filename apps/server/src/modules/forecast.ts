@@ -118,7 +118,9 @@ export function mountForecast(app: Hono<AppEnv>, db: Db): void {
     const roles = ctx.roles ?? [];
     if (!roles.includes('manager') && !roles.includes('admin')) {
       await recordDenied(db, ctx, SNAPSHOT_ACTION, 'forecast_snapshot', '', { reason: 'NO_GRANT' });
-      throw new HttpError(403, '予測スナップショットを作成する権限がありません。', 'NO_GRANT');
+      const err = new HttpError(403, '予測スナップショットを作成する権限がありません。', 'NO_GRANT');
+      err.denialAudited = true;
+      throw err;
     }
     const body = await readOptionalJson(c);
     const b = only(body, ['label']);

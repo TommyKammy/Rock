@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import type { Db, Q } from '@rock/db';
 import type { AppEnv } from '../env.ts';
 import { HttpError, dealForUpdate, type Ctx } from '../access.ts';
-import { emitEvent, readWithDeniedAudit, recordAudit, recordDenied, writeWithDeniedAudit } from '../audit.ts';
+import { emitEvent, readWithDeniedAudit, recordAudit, recordDenied, recordDeniedIfExists, throwDenied, writeWithDeniedAudit } from '../audit.ts';
 import { assertAllowed, validatePatch } from '../authz.ts';
 import { bad, bool, integer, isUuid, oneOf, only, optionalDay, text, uuid } from '../validation.ts';
 import { readJson, requireId } from '../http.ts';
@@ -536,7 +536,7 @@ async function waitForApprovalStatus(db: Db, approvalId: string, statuses: strin
 export async function submitQuote(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Dto> {
   const b = only(body, ['version']);
   const engine: ApprovalEngine = approvalEngine();
-  const result = await writeWithDeniedAudit(db, ctx, { action: 'quote.submit', objectType: 'quote', objectId: id }, async (q) => {
+  const result = await writeWithDeniedAudit(db, ctx, { action: 'quote.submit', objectType: 'quote', objectId: id, operation: 'update', existenceCheck: { table: 'quote', id } }, async (q) => {
     const cur = await quoteForUpdate(q, ctx, id);
     assertAllowed(ctx, 'Quote', 'submit', cur);
     if (b.version !== cur.version) throw new HttpError(409, 'ほかの人が先に更新しました。最新の内容を読み直してください。');
@@ -630,10 +630,7 @@ function deliveryDto(row: Row): Dto {
 
 export async function listApprovalDeliveries(db: Db, ctx: Ctx, query: Record<string, string | undefined>): Promise<Dto[]> {
   if (!isManagerOrAdmin(ctx)) {
-    await recordDenied(db, ctx, 'quote.approval_delivery_list', 'quote_approval_delivery', '', { reason: 'NOT_APPROVER', operation: 'read' });
-    const err = new HttpError(403, '承認配送一覧は上長以上の権限が必要です。', 'NOT_APPROVER');
-    err.denialAudited = true;
-    throw err;
+    await throwDenied(db, ctx, { action: 'quote.approval_delivery_list', objectType: 'quote_approval_delivery', detail: { reason: 'NOT_APPROVER', operation: 'read' } }, new HttpError(403, '承認配送一覧は上長以上の権限が必要です。', 'NOT_APPROVER'));
   }
   assertAllowed(ctx, 'Quote', 'approve');
   const statusParam = (query.status ?? '').trim();
@@ -662,10 +659,7 @@ export async function listApprovalDeliveries(db: Db, ctx: Ctx, query: Record<str
 
 export async function retryApprovalDelivery(db: Db, ctx: Ctx, deliveryId: string): Promise<Dto> {
   if (!isManagerOrAdmin(ctx)) {
-    await recordDenied(db, ctx, 'quote.approval_delivery_retry', 'quote_approval_delivery', deliveryId, { reason: 'NOT_APPROVER', operation: 'approve' });
-    const err = new HttpError(403, '承認配送の再試行は上長以上の権限が必要です。', 'NOT_APPROVER');
-    err.denialAudited = true;
-    throw err;
+    await throwDenied(db, ctx, { action: 'quote.approval_delivery_retry', objectType: 'quote_approval_delivery', objectId: deliveryId, detail: { reason: 'NOT_APPROVER', operation: 'approve' } }, new HttpError(403, '承認配送の再試行は上長以上の権限が必要です。', 'NOT_APPROVER'));
   }
   const visible = await db.read(async (q) => (await q(
     `select ${DELIVERY_LIST_SELECT}
@@ -676,7 +670,18 @@ export async function retryApprovalDelivery(db: Db, ctx: Ctx, deliveryId: string
         and d.owner_id in (select user_id from rock.visible_users($1, $2))`,
     [ctx.tenantId, ctx.userId, deliveryId],
   )).rows[0]);
-  if (!visible) throw new HttpError(404, '配送記録が見つかりません。');
+  if (!visible) {
+    await recordDeniedIfExists(db, ctx, {
+      table: 'quote_approval_delivery',
+      id: deliveryId,
+      action: 'quote.approval_delivery_retry',
+      objectType: 'quote_approval_delivery',
+      operation: 'approve',
+    });
+    const err = new HttpError(404, '配送記録が見つかりません。');
+    err.denialAudited = true;
+    throw err;
+  }
   const delivery = await executeDraflowDelivery(db, ctx.tenantId, deliveryId);
   await db.write((q) => recordAudit(q, ctx, {
     action: 'quote.approval_delivery_retry',
@@ -698,7 +703,7 @@ export async function retryApprovalDelivery(db: Db, ctx: Ctx, deliveryId: string
 
 export async function withdrawQuote(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Dto> {
   const b = only(body, ['version']);
-  const result = await writeWithDeniedAudit(db, ctx, { action: 'quote.approval_withdrawn', objectType: 'quote', objectId: id }, async (q) => {
+  const result = await writeWithDeniedAudit(db, ctx, { action: 'quote.approval_withdrawn', objectType: 'quote', objectId: id, operation: 'update', existenceCheck: { table: 'quote', id } }, async (q) => {
     const cur = await quoteForUpdate(q, ctx, id);
     assertAllowed(ctx, 'Quote', 'withdraw_approval', cur);
     if (b.version !== cur.version) throw new HttpError(409, 'ほかの人が先に更新しました。最新の内容を読み直してください。');
@@ -708,12 +713,12 @@ export async function withdrawQuote(db: Db, ctx: Ctx, id: string, body: unknown)
     for (const a of open) {
       await q("update rock.quote_approval set status = 'superseded', updated_at = now() where id = $1", [a.id]);
       approvalIds.push(a.id);
-      if (a.engine === 'draflow' && a.run_id) {
+      if (a.engine === 'draflow') {
         const deliveryId = await upsertDeliveryRowInTx(q, {
           tenantId: ctx.tenantId, approvalId: a.id, quoteId: id, kind: 'cancel', decision: null,
-          runId: a.run_id, eventId: `rock-quote-approval-cancel:${a.id}`,
+          runId: a.run_id ?? null, eventId: `rock-quote-approval-cancel:${a.id}`,
         });
-        deliveryIds.push(deliveryId);
+        if (a.run_id) deliveryIds.push(deliveryId);
       }
     }
     await q("update rock.quote set status = 'draft', version = version + 1, updated_at = now() where id = $1", [id]);
@@ -727,7 +732,7 @@ export async function withdrawQuote(db: Db, ctx: Ctx, id: string, body: unknown)
 
 export async function cancelQuote(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Dto> {
   const b = only(body, ['version']);
-  const result = await writeWithDeniedAudit(db, ctx, { action: 'quote.cancel', objectType: 'quote', objectId: id }, async (q) => {
+  const result = await writeWithDeniedAudit(db, ctx, { action: 'quote.cancel', objectType: 'quote', objectId: id, operation: 'update', existenceCheck: { table: 'quote', id } }, async (q) => {
     const cur = await quoteForUpdate(q, ctx, id);
     assertAllowed(ctx, 'Quote', 'cancel', cur);
     if (cur.status === 'cancelled') return { detail: await readQuote(q, ctx, id), deliveryIds: [] as string[] };
@@ -738,12 +743,12 @@ export async function cancelQuote(db: Db, ctx: Ctx, id: string, body: unknown): 
     for (const a of open) {
       await q("update rock.quote_approval set status = 'superseded', updated_at = now() where id = $1", [a.id]);
       approvalIds.push(a.id);
-      if (a.engine === 'draflow' && a.run_id) {
+      if (a.engine === 'draflow') {
         const deliveryId = await upsertDeliveryRowInTx(q, {
           tenantId: ctx.tenantId, approvalId: a.id, quoteId: id, kind: 'cancel', decision: null,
-          runId: a.run_id, eventId: `rock-quote-approval-cancel:${a.id}`,
+          runId: a.run_id ?? null, eventId: `rock-quote-approval-cancel:${a.id}`,
         });
-        deliveryIds.push(deliveryId);
+        if (a.run_id) deliveryIds.push(deliveryId);
       }
     }
     await q("update rock.quote set status = 'cancelled', version = version + 1, updated_at = now() where id = $1", [id]);
@@ -756,7 +761,7 @@ export async function cancelQuote(db: Db, ctx: Ctx, id: string, body: unknown): 
 }
 
 export async function archiveQuote(db: Db, ctx: Ctx, id: string, body: unknown) {
-  return writeWithDeniedAudit(db, ctx, { action: 'quote.archive', objectType: 'quote', objectId: id }, async (q) => {
+  return writeWithDeniedAudit(db, ctx, { action: 'quote.archive', objectType: 'quote', objectId: id, operation: 'delete', existenceCheck: { table: 'quote', id } }, async (q) => {
     const cur = await quoteForUpdate(q, ctx, id);
     const b = only(body, ['version']);
     if (b.version !== cur.version) throw new HttpError(409, 'ほかの人が先に更新しました。最新の内容を読み直してください。');
@@ -773,7 +778,7 @@ export async function archiveQuote(db: Db, ctx: Ctx, id: string, body: unknown) 
 }
 
 export async function restoreQuote(db: Db, ctx: Ctx, id: string, body: unknown) {
-  return writeWithDeniedAudit(db, ctx, { action: 'quote.restore', objectType: 'quote', objectId: id }, async (q) => {
+  return writeWithDeniedAudit(db, ctx, { action: 'quote.restore', objectType: 'quote', objectId: id, operation: 'update', existenceCheck: { table: 'quote', id, includeArchived: true } }, async (q) => {
     const cur = (await q(
       `select q.*, d.archived_at as parent_deal_archived_at from rock.quote q join rock.deal d on d.id = q.deal_id and d.tenant_id = q.tenant_id
          where q.id = $3 and q.tenant_id = $1 and q.archived_at is not null
@@ -799,7 +804,7 @@ export async function restoreQuote(db: Db, ctx: Ctx, id: string, body: unknown) 
 
 export async function confirmQuote(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Dto> {
   const b = only(body, ['version']);
-  return writeWithDeniedAudit(db, ctx, { action: 'quote.confirm', objectType: 'quote', objectId: id }, async (q) => {
+  return writeWithDeniedAudit(db, ctx, { action: 'quote.confirm', objectType: 'quote', objectId: id, operation: 'update', existenceCheck: { table: 'quote', id } }, async (q) => {
     const cur = await quoteForUpdate(q, ctx, id);
     assertAllowed(ctx, 'Quote', 'confirm', cur);
     if (cur.status === 'confirmed') return readQuote(q, ctx, id);

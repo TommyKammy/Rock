@@ -88,7 +88,7 @@ export type SafeRequestPolicy = {
 };
 
 export type SafeRequestOptions = {
-  method?: string; headers?: Record<string, string>; body?: string; timeoutMs: number; maxBytes: number; signal?: AbortSignal;
+  method?: string; headers?: Record<string, string>; body?: string | Buffer; timeoutMs: number; maxBytes: number; signal?: AbortSignal;
   policy?: SafeRequestPolicy;
   /** Test seam only: override DNS lookup. Production calls use dns.lookup. */
   lookupImpl?: typeof dns.lookup;

@@ -586,7 +586,9 @@ export function mountAdmin(app: Hono<AppEnv>, db: Db): void {
     const ctx = c.var.ctx;
     if (!ctx.isAdmin) {
       await recordDenied(db, ctx, 'custom_field.create', 'custom_field', '', { reason: 'NOT_ADMIN' });
-      assertAdmin(ctx);
+      const err = new HttpError(403, 'この操作には管理者の権限が必要です。', 'NOT_ADMIN');
+      err.denialAudited = true;
+      throw err;
     }
     const b = only(await readJson(c), ['objectType', 'key', 'label', 'type', 'options', 'required', 'sort', 'active']);
     const objectType = CUSTOM_OBJECT_TYPES.find((t) => t === b.objectType);
@@ -618,7 +620,9 @@ export function mountAdmin(app: Hono<AppEnv>, db: Db): void {
     const ctx = c.var.ctx;
     if (!ctx.isAdmin) {
       await recordDenied(db, ctx, 'custom_field.update', 'custom_field', c.req.param('id'), { reason: 'NOT_ADMIN' });
-      assertAdmin(ctx);
+      const err = new HttpError(403, 'この操作には管理者の権限が必要です。', 'NOT_ADMIN');
+      err.denialAudited = true;
+      throw err;
     }
     const id = requireId(c.req.param('id'), DEFINITION_NOT_FOUND);
     const b = only(await readJson(c), ['revision', 'label', 'options', 'required', 'active', 'sort']);
@@ -652,7 +656,9 @@ export function mountAdmin(app: Hono<AppEnv>, db: Db): void {
     const ctx = c.var.ctx;
     if (!ctx.isAdmin) {
       await recordDenied(db, ctx, 'custom_field.archive', 'custom_field', c.req.param('id'), { reason: 'NOT_ADMIN' });
-      assertAdmin(ctx);
+      const err = new HttpError(403, 'この操作には管理者の権限が必要です。', 'NOT_ADMIN');
+      err.denialAudited = true;
+      throw err;
     }
     const id = requireId(c.req.param('id'), DEFINITION_NOT_FOUND);
     const b = only(await readJson(c), ['revision']);
@@ -764,10 +770,12 @@ export function mountAdmin(app: Hono<AppEnv>, db: Db): void {
     const spec = Object.prototype.hasOwnProperty.call(EXPORT_SPECS, resource) ? EXPORT_SPECS[resource] : undefined;
     if (!spec) throw new HttpError(404, 'エクスポート対象が見つかりません。');
     try { assertAllowed(ctx, spec.type, 'export'); }
-    catch (e) { if (e instanceof HttpError) await recordDenied(db, ctx, 'export.create', 'export', '', { resource, reason: e.code ?? 'NO_GRANT' }); throw e; }
+    catch (e) { if (e instanceof HttpError) { await recordDenied(db, ctx, 'export.create', 'export', '', { resource, reason: e.code ?? 'NO_GRANT' }); e.denialAudited = true; } throw e; }
     if (!check(ctx, spec.type, 'read').allow) {
       await recordDenied(db, ctx, 'export.create', 'export', '', { resource, reason: 'NO_GRANT' });
-      throw new HttpError(403, 'この操作を行う権限がありません。', 'NO_GRANT');
+      const err = new HttpError(403, 'この操作を行う権限がありません。', 'NO_GRANT');
+      err.denialAudited = true;
+      throw err;
     }
     const csv = await db.write(async (q) => {
       const { columns, rows } = await spec.run(q, ctx);
@@ -808,12 +816,14 @@ export function mountAdmin(app: Hono<AppEnv>, db: Db): void {
     try {
       assertAllowed(ctx, spec.type, 'export');
     } catch (e) {
-      if (e instanceof HttpError) await recordDenied(db, ctx, 'export.create', 'export', '', { resource, reason: e.code ?? 'NO_GRANT' });
+      if (e instanceof HttpError) { await recordDenied(db, ctx, 'export.create', 'export', '', { resource, reason: e.code ?? 'NO_GRANT' }); e.denialAudited = true; }
       throw e;
     }
     if (!check(ctx, spec.type, 'read').allow) {
       await recordDenied(db, ctx, 'export.create', 'export', '', { resource, reason: 'NO_GRANT' });
-      throw new HttpError(403, 'この操作を行う権限がありません。', 'NO_GRANT');
+      const err = new HttpError(403, 'この操作を行う権限がありません。', 'NO_GRANT');
+      err.denialAudited = true;
+      throw err;
     }
     const csv = await db.write(async (q) => {
       const { columns, rows } = await spec.run(q, ctx);
@@ -834,7 +844,7 @@ export function mountAdmin(app: Hono<AppEnv>, db: Db): void {
     try {
       assertAllowed(ctx, 'Lead', 'import');
     } catch (e) {
-      if (e instanceof HttpError) await recordDenied(db, ctx, 'lead.import', 'lead', '', { reason: e.code ?? 'NO_GRANT' });
+      if (e instanceof HttpError) { await recordDenied(db, ctx, 'lead.import', 'lead', '', { reason: e.code ?? 'NO_GRANT' }); e.denialAudited = true; }
       throw e;
     }
     const b = only(await readJson(c), ['csv', 'dryRun']);

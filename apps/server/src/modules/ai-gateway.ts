@@ -130,7 +130,9 @@ function parseOptionalPositiveInt(raw: unknown, label: string, max: number): num
 async function requireAdmin(db: Db, ctx: Ctx, action: string): Promise<void> {
   if (ctx.isAdmin) return;
   await recordDenied(db, ctx, action, 'ai_gateway', '', { reason: 'NOT_ADMIN' });
-  assertAdmin(ctx);
+  const err = new HttpError(403, 'この操作には管理者の権限が必要です。', 'NOT_ADMIN');
+  err.denialAudited = true;
+  throw err;
 }
 
 function settingsView(row: SettingsRow) {

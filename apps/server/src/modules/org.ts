@@ -19,7 +19,9 @@ const USER_SELECT = `select u.id, u.name, u.email, u.title, u.active, u.role_id,
 async function denyNonAdmin(db: Db, ctx: Ctx, action: string, objectId = ''): Promise<void> {
   if (ctx.isAdmin) return;
   await recordDenied(db, ctx, action, 'org', objectId, { reason: 'NOT_ADMIN' });
-  assertAdmin(ctx);
+  const err = new HttpError(403, 'この操作には管理者の権限が必要です。', 'NOT_ADMIN');
+  err.denialAudited = true;
+  throw err;
 }
 
 function roleDto(row: any) {

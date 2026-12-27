@@ -1,7 +1,7 @@
 import type { Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
 import { OPEN, HttpError, type Ctx } from '../access.ts';
-import { emitEvent, recordAudit, recordDenied } from '../audit.ts';
+import { emitEvent, recordAudit, throwDenied } from '../audit.ts';
 import type { AppEnv } from '../env.ts';
 import { readJson } from '../http.ts';
 import { only } from '../validation.ts';
@@ -51,7 +51,9 @@ function validateDays(name: keyof typeof LIMITS, raw: unknown): number {
 
 export function mountRetention(app: Hono<AppEnv>, db: Db): void {
   async function requireAdmin(ctx: Ctx, action: string): Promise<void> {
-    if (!ctx.isAdmin) { await recordDenied(db, ctx, action, 'retention', '', { reason: 'NOT_ADMIN' }); throw new HttpError(403, 'この操作には管理者の権限が必要です。', 'NOT_ADMIN'); }
+    if (!ctx.isAdmin) {
+      await throwDenied(db, ctx, { action, objectType: 'retention', detail: { reason: 'NOT_ADMIN' } }, new HttpError(403, 'この操作には管理者の権限が必要です。', 'NOT_ADMIN'));
+    }
   }
   app.get('/retention', async (c) => {
     const ctx = c.var.ctx;

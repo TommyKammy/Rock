@@ -8,7 +8,7 @@ import { TENANT, USER } from '@rock/db/seed';
 import { setup } from '@rock/db/setup';
 import { createApp } from '../src/app.ts';
 import {
-  draflowRunSnapshot, executeDraflowDelivery, setDraflowDeliveryHookForTest, stopDraflowHost,
+  draflowRunSnapshot, executeDraflowDelivery, setDraflowDeliveryHookForTest, startDraflowApproval, stopDraflowHost,
 } from '../src/draflow.ts';
 
 const ledgerDir = mkdtempSync(join(tmpdir(), 'rock-draflow-delivery-test-'));
@@ -264,4 +264,101 @@ test('withdraw persists cancel delivery state across outage and retry cancels th
     return s?.receipt?.state === 'finished' ? s : null;
   }, 'canceled after retry');
   assert.equal(snap.receipt.outcome, 'canceled');
+});
+
+test('P1-01: production outcome classification never marks ignored decision or false cancel as delivered', async () => {
+  // 1. Decision returns { status: 'ignored', reason: 'decision_conflict' } -> must stay 'unknown', never 'delivered'.
+  const target = await createWaitingApproval(0, 'P1-01 ignored decision');
+  try {
+    setDraflowDeliveryHookForTest(async () => ({ sendOutcome: { status: 'ignored', reason: 'decision_conflict' } }));
+    const decided = await ok(USER.east, 'POST', `/approvals/${target.approval.id}/decide`, { decision: 'approved' });
+    assert.equal(decided.draflow_delivery.delivered, false);
+    assert.equal(decided.draflow_delivery.status, 'unknown');
+    assert.equal(decided.draflow_delivery.code, 'DRAFLOW_DELIVERY_UNKNOWN');
+    assert.equal((await deliveryRow(target.approval.id, 'decision')).status, 'unknown');
+  } finally {
+    setDraflowDeliveryHookForTest(undefined);
+  }
+
+  // 2. Cancel returns { canceled: false } on non-canceled waiting run -> must stay 'pending', never 'delivered'.
+  const cancelTarget = await createWaitingApproval(1, 'P1-01 false cancel');
+  try {
+    setDraflowDeliveryHookForTest(async () => ({ sendOutcome: { canceled: false } }));
+    await ok(USER.aoki, 'POST', `/quotes/${cancelTarget.quote.id}/withdraw`, { version: 2 });
+    const row = await deliveryRow(cancelTarget.approval.id, 'cancel');
+    assert.equal(row.status, 'pending');
+    assert.equal(row.last_error_code, 'DRAFLOW_CANCEL_FAILED');
+  } finally {
+    setDraflowDeliveryHookForTest(undefined);
+  }
+});
+
+test('P2-03: withdrawing a pending_dispatch approval before run_id persists still records cancel intent and cancels late-accepted run', async () => {
+  const deals = (await ok(USER.aoki, 'GET', '/deals')).filter((d: any) => ['contact', 'discovery', 'proposal', 'negotiation'].includes(d.stage));
+  const deal = deals[0];
+  const catalog = await ok(USER.aoki, 'GET', '/products');
+  const ins = catalog.find((p: any) => p.code === 'SRV-INS');
+  assert.ok(deal && ins);
+
+  // Submit while Draflow is disabled so approval stays pending_dispatch with run_id = null.
+  process.env.ROCK_DRAFLOW_DISABLED = '1';
+  let quoteId = '';
+  let approvalRow: any;
+  try {
+    const q = await ok(USER.aoki, 'POST', '/quotes', { dealId: deal.id, title: 'P2-03 競合取消', lines: [{ productId: ins.id, quantity: 1, discountPercent: 20 }] }, 201);
+    quoteId = q.id;
+    const submitted = await ok(USER.aoki, 'POST', `/quotes/${q.id}/submit`, { version: 1 });
+    approvalRow = (await db.read((qr) => qr('select id, tenant_id, quote_id, content_revision, content_hash, policy_version, engine, run_id, status, requested_by, requested_at, decided_by, decided_at, decision_note, updated_at from rock.quote_approval where id = $1', [submitted.latest_approval.id]))).rows[0];
+    assert.equal(approvalRow.status, 'pending_dispatch');
+    assert.equal(approvalRow.run_id, null);
+
+    // Withdraw before startDraflowApproval writes run_id: cancel delivery row MUST still be created with run_id = null.
+    await ok(USER.aoki, 'POST', `/quotes/${q.id}/withdraw`, { version: 2 });
+    const cancelRow = await deliveryRow(approvalRow.id, 'cancel');
+    assert.ok(cancelRow, 'cancel delivery must be persisted even when run_id is null');
+    assert.equal(cancelRow.status, 'pending');
+    assert.equal(cancelRow.run_id, null);
+  } finally {
+    delete process.env.ROCK_DRAFLOW_DISABLED;
+  }
+
+  // Late startDraflowApproval finishes after withdraw: it must backfill run_id and cancel the run.
+  const { runId } = await startDraflowApproval(db, TENANT, approvalRow);
+  assert.ok(runId);
+  const afterCancel = await deliveryRow(approvalRow.id, 'cancel');
+  assert.equal(afterCancel.run_id, runId);
+  assert.equal(afterCancel.status, 'delivered');
+  const snap = await waitFor(async () => {
+    const s = await draflowRunSnapshot(db, TENANT, runId);
+    return s?.receipt?.state === 'finished' ? s : null;
+  }, 'late-accepted run canceled');
+  assert.equal(snap.receipt.outcome, 'canceled');
+  assert.ok(quoteId);
+});
+
+test('P2-02: POST /approvals/deliveries/:id/retry audits existing invisible/cross-tenant 404s and skips nonexistent UUID', async () => {
+  const { quote, approval } = await createWaitingApproval(2, 'P2-02 delivery 404 audit');
+  await stopDraflowHost();
+  process.env.ROCK_DRAFLOW_DISABLED = '1';
+  let rowId = '';
+  try {
+    await ok(USER.east, 'POST', `/approvals/${approval.id}/decide`, { decision: 'approved' });
+    rowId = (await deliveryRow(approval.id, 'decision')).id;
+  } finally {
+    delete process.env.ROCK_DRAFLOW_DISABLED;
+  }
+  const missingId = '00000000-0000-4000-8000-00000000d999';
+  const rInvisible = await call(USER.west, 'POST', `/approvals/deliveries/${rowId}/retry`);
+  const rMissing = await call(USER.west, 'POST', `/approvals/deliveries/${missingId}/retry`);
+  assert.equal(rInvisible.status, 404);
+  assert.equal(rMissing.status, 404);
+  assert.equal(rInvisible.body.error, rMissing.body.error);
+
+  const auditsInvisible = (await db.read((q) => q("select outcome, action, detail from rock.audit_event where object_id = $1 and outcome = 'denied'", [rowId]))).rows;
+  const auditsMissing = (await db.read((q) => q("select outcome from rock.audit_event where object_id = $1 and outcome = 'denied'", [missingId]))).rows;
+  assert.equal(auditsInvisible.length, 1);
+  assert.equal(auditsInvisible[0].action, 'quote.approval_delivery_retry');
+  assert.equal(auditsInvisible[0].detail.targetScope, 'same_tenant');
+  assert.equal(auditsMissing.length, 0);
+  assert.ok(quote.id);
 });

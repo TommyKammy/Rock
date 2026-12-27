@@ -63,7 +63,9 @@ export function mountProcess(app: Hono<AppEnv>, db: Db): void {
     const roles = ctx.roles ?? [];
     if (!roles.includes('manager') && !roles.includes('admin')) {
       await recordDenied(db, ctx, 'sales_process.update', 'sales_process', ctx.tenantId, { reason: 'NO_GRANT' });
-      throw new HttpError(403, '営業プロセス設定を変更する権限がありません。', 'NO_GRANT');
+      const err = new HttpError(403, '営業プロセス設定を変更する権限がありません。', 'NO_GRANT');
+      err.denialAudited = true;
+      throw err;
     }
     const b = only(await readJson(c), ['probabilities', 'stallDays']);
     if (typeof b.probabilities !== 'object' || b.probabilities === null || Array.isArray(b.probabilities)) throw new HttpError(422, 'ステージ確率を指定してください。');

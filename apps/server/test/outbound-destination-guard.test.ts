@@ -213,3 +213,46 @@ test('buildOidcSafeFetch allows configured issuer host, rejects 302 redirects, a
     );
   });
 });
+
+test('P3-01: buildOidcSafeFetch preserves binary request bodies byte-for-byte, Headers, URLSearchParams, and 204 empty responses', async () => {
+  const captured: { method: string; headers: http.IncomingHttpHeaders; body: Buffer }[] = [];
+  let nextCode = 200;
+  const echo = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c) => chunks.push(Buffer.from(c)));
+    req.on('end', () => {
+      captured.push({ method: req.method ?? '', headers: req.headers, body: Buffer.concat(chunks) });
+      res.writeHead(nextCode, nextCode === 204 ? {} : { 'content-type': 'application/json' });
+      res.end(nextCode === 204 ? undefined : '{"ok":true}');
+    });
+  });
+  await new Promise<void>((r) => echo.listen(0, '127.0.0.1', r));
+  const echoPort = (echo.address() as any).port;
+  try {
+    const oidcFetch = buildOidcSafeFetch(new URL(`http://127.0.0.1:${echoPort}`));
+    const binary = new Uint8Array([0xff, 0x00, 0xfe, 0x80, 0x7f, 0xc3]);
+    const headers = new Headers({ 'x-custom-test': 'yes', 'content-type': 'application/octet-stream' });
+    const rBin = await oidcFetch(`http://127.0.0.1:${echoPort}/bin`, { method: 'POST', headers, body: binary });
+    assert.equal(rBin.status, 200);
+    assert.deepEqual([...captured[0].body], [...binary]);
+    assert.equal(captured[0].headers['x-custom-test'], 'yes');
+
+    const params = new URLSearchParams({ grant_type: 'authorization_code', code: 'abc' });
+    const rForm = await oidcFetch(`http://127.0.0.1:${echoPort}/token`, { method: 'POST', body: params });
+    assert.equal(rForm.status, 200);
+    assert.equal(captured[1].body.toString('utf8'), 'grant_type=authorization_code&code=abc');
+    assert.match(String(captured[1].headers['content-type']), /^application\/x-www-form-urlencoded/);
+
+    nextCode = 204;
+    const rEmpty = await oidcFetch(`http://127.0.0.1:${echoPort}/empty`, { method: 'GET' });
+    assert.equal(rEmpty.status, 204);
+    assert.equal(await rEmpty.text(), '');
+
+    await assert.rejects(
+      () => oidcFetch(`http://127.0.0.1:${echoPort}/bad`, { method: 'POST', body: { invalid: true } }),
+      (e: unknown) => e instanceof TypeError,
+    );
+  } finally {
+    await new Promise<void>((r) => echo.close(() => r()));
+  }
+});

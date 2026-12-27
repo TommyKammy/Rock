@@ -272,3 +272,57 @@ test('unwritable audit_event emits [rock-audit-alert] and increments deniedWrite
   assert.ok(logs.some((l) => l.includes('[rock-error]') && l.includes('audit.denied_write')));
   assert.equal(getSecurityAuditMetrics().deniedWriteFailures, before + 1);
 });
+
+test('P2-01: manual 403 handlers emit exactly one denied audit row with zero duplicate http.*_denied rows', async () => {
+  const checks: Array<{ method: string; path: string; body?: unknown; expectedAction: string }> = [
+    { method: 'GET', path: '/tokens', expectedAction: 'api_token.list' },
+    { method: 'GET', path: '/retention', expectedAction: 'retention.view' },
+    { method: 'GET', path: '/duplicates', expectedAction: 'duplicate.list' },
+    { method: 'POST', path: '/duplicates/merge', body: { entity: 'account', primaryId: randomUUID(), duplicateIds: [randomUUID()] }, expectedAction: 'duplicate.merge' },
+    { method: 'GET', path: '/webhooks', expectedAction: 'webhook.list' },
+    { method: 'POST', path: '/forecast/snapshots', body: { label: 'rep-denied' }, expectedAction: 'forecast.snapshot' },
+  ];
+  for (const ch of checks) {
+    const beforeAll = await auditRows("outcome='denied' and actor_id=$1", [USER.aoki]);
+    const res = await call(USER.aoki, ch.method, ch.path, ch.body);
+    assert.equal(res.status, 403, `${ch.method} ${ch.path} -> ${res.status}`);
+    const afterAll = await auditRows("outcome='denied' and actor_id=$1", [USER.aoki]);
+    assert.equal(afterAll.length - beforeAll.length, 1, `expected exactly 1 denied audit for ${ch.method} ${ch.path}, got ${afterAll.length - beforeAll.length}`);
+    assert.equal(afterAll[0].action, ch.expectedAction, `${ch.method} ${ch.path}`);
+    assert.equal(afterAll[0].action.startsWith('http.'), false);
+  }
+});
+
+test('P2-02: quote submit/restore 404 denial audits distinguish existing (same/cross-tenant) vs nonexistent UUID', async () => {
+  const t2Quote = (await db.read((q) => q('select id from rock.quote where tenant_id = $1 limit 1', [T2]))).rows[0].id;
+  const archivedQuoteId = randomUUID();
+  const missingQuoteId = randomUUID();
+  await db.write(async (q) => {
+    const t2UserId = (await q('select id from rock.app_user where tenant_id = $1 limit 1', [T2])).rows[0].id;
+    await q(
+      "insert into rock.quote (id, tenant_id, deal_id, quote_number, title, status, created_by, archived_at) values ($1, $2, $3, 'Q-T2-ARCH', 'T2 Archived', 'cancelled', $4, now())",
+      [archivedQuoteId, T2, t2DealId, t2UserId],
+    );
+  });
+
+  const rSubCross = await call(USER.aoki, 'POST', `/quotes/${t2Quote}/submit`, { version: 1 });
+  const rSubMissing = await call(USER.aoki, 'POST', `/quotes/${missingQuoteId}/submit`, { version: 1 });
+  assert.equal(rSubCross.status, 404);
+  assert.equal(rSubMissing.status, 404);
+  assert.equal(rSubCross.body.error, rSubMissing.body.error);
+
+  const rResArch = await call(USER.aoki, 'POST', `/quotes/${archivedQuoteId}/restore`, { version: 1 });
+  const rResMissing = await call(USER.aoki, 'POST', `/quotes/${missingQuoteId}/restore`, { version: 1 });
+  assert.equal(rResArch.status, 404);
+  assert.equal(rResMissing.status, 404);
+  assert.equal(rResArch.body.error, rResMissing.body.error);
+
+  const subAudits = await auditRows("outcome='denied' and action='quote.submit' and object_id=$1", [t2Quote]);
+  const resAudits = await auditRows("outcome='denied' and action='quote.restore' and object_id=$1", [archivedQuoteId]);
+  const missAudits = await auditRows("outcome='denied' and object_id=$1", [missingQuoteId]);
+  assert.equal(subAudits.length, 1);
+  assert.equal(subAudits[0].detail.targetScope, 'other_tenant');
+  assert.equal(resAudits.length, 1);
+  assert.equal(resAudits[0].detail.targetScope, 'other_tenant');
+  assert.equal(missAudits.length, 0);
+});

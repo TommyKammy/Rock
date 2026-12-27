@@ -5,7 +5,7 @@ import { logServerError, newErrorId } from './error-response.ts';
 import { isUuid } from './validation.ts';
 
 export type ExistenceTable =
-  | 'deal' | 'account' | 'contact' | 'lead' | 'task' | 'quote' | 'quote_approval'
+  | 'deal' | 'account' | 'contact' | 'lead' | 'task' | 'quote' | 'quote_approval' | 'quote_approval_delivery'
   | 'note_document' | 'product' | 'app_user' | 'forecast_snapshot' | 'webhook_endpoint' | 'api_token';
 export type ExistenceScope = 'same_tenant' | 'other_tenant' | 'none';
 export type AuditOperation = 'read' | 'create' | 'update' | 'delete' | 'approve' | 'export' | 'auth' | 'other';
@@ -304,6 +304,18 @@ export async function recordDenied(db: Db, actor: Actor, action: string, objectT
     logServerError(errorId, 'audit.denied_write', e, { action, objectType });
     emitAuditWriteAlert(errorId, 'audit.denied_write', { action, objectType });
   }
+}
+
+/** Records a denial audit once, marks err.denialAudited = true so app.onError never duplicates it, and throws err. */
+export async function throwDenied(
+  db: Db,
+  actor: Actor,
+  meta: { action: string; objectType: string; objectId?: string; detail?: Record<string, unknown> },
+  err: HttpError,
+): Promise<never> {
+  await recordDenied(db, actor, meta.action, meta.objectType, meta.objectId ?? '', meta.detail ?? {});
+  err.denialAudited = true;
+  throw err;
 }
 
 /** Checks whether a record exists in the same tenant or another tenant without exposing row contents. */

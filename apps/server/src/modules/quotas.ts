@@ -67,7 +67,9 @@ export function mountQuotas(app: Hono<AppEnv>, db: Db): void {
     const roles = ctx.roles ?? [];
     if (!roles.includes('manager') && !roles.includes('admin')) {
       await recordDenied(db, ctx, 'quota.set', 'quota', '', { reason: 'NO_GRANT' });
-      throw new HttpError(403, '目標を設定する権限がありません。', 'NO_GRANT');
+      const err = new HttpError(403, '目標を設定する権限がありません。', 'NO_GRANT');
+      err.denialAudited = true;
+      throw err;
     }
     const b = only(await readJson(c), ['month', 'ownerId', 'amount']);
     const month = parseMonth(b.month); const ownerId = uuid(b.ownerId, '担当者');

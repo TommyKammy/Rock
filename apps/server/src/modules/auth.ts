@@ -122,7 +122,7 @@ export function buildOidcSafeFetch(issuerUrl: URL, lookupImpl?: typeof dns.looku
         for (const [key, value] of Object.entries(init.headers as Record<string, string>)) headers[key] = String(value);
       }
     }
-    let body: string | undefined;
+    let body: string | Buffer | undefined;
     if (init?.body instanceof URLSearchParams) {
       body = init.body.toString();
       if (!Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) {
@@ -130,15 +130,17 @@ export function buildOidcSafeFetch(issuerUrl: URL, lookupImpl?: typeof dns.looku
       }
     } else if (typeof init?.body === 'string') {
       body = init.body;
+    } else if (Buffer.isBuffer(init?.body)) {
+      body = init.body;
     } else if (init?.body instanceof Uint8Array) {
-      body = Buffer.from(init.body).toString('utf8');
+      body = Buffer.from(init.body.buffer, init.body.byteOffset, init.body.byteLength);
     } else if (init?.body instanceof ArrayBuffer) {
-      body = Buffer.from(init.body).toString('utf8');
+      body = Buffer.from(init.body);
     } else if (init?.body !== undefined && init?.body !== null) {
-      body = String(init.body);
+      throw new TypeError('Unsupported OIDC request body type');
     }
     if (body !== undefined && !Object.keys(headers).some((k) => k.toLowerCase() === 'content-length')) {
-      headers['content-length'] = String(Buffer.byteLength(body));
+      headers['content-length'] = String(Buffer.isBuffer(body) ? body.length : Buffer.byteLength(body));
     }
     const res = await safeRequest(urlStr, {
       method: init?.method ?? 'GET',

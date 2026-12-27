@@ -10,6 +10,7 @@ import {
   recordDenied,
   recordPreDisclosureAudit,
   recordUnknownAuthAttempt,
+  throwDenied,
   type DisclosureTarget,
   type McpDisclosureDestination,
 } from '../audit.ts';
@@ -206,7 +207,9 @@ async function callTool(db: Db, ctx: TokenCtx, name: string, rawArgs: unknown): 
 export function mountTokens(app: Hono<AppEnv>, db: Db): void {
   // ---- Admin token management
   async function requireAdmin(ctx: Ctx, action: string, objectId = ''): Promise<void> {
-    if (!ctx.isAdmin) { await recordDenied(db, ctx, action, 'api_token', objectId, { reason: 'NOT_ADMIN' }); throw new HttpError(403, 'この操作には管理者の権限が必要です。', 'NOT_ADMIN'); }
+    if (!ctx.isAdmin) {
+      await throwDenied(db, ctx, { action, objectType: 'api_token', objectId, detail: { reason: 'NOT_ADMIN' } }, new HttpError(403, 'この操作には管理者の権限が必要です。', 'NOT_ADMIN'));
+    }
   }
   app.get('/tokens', async (c) => {
     const ctx = c.var.ctx; await requireAdmin(ctx, 'api_token.list');
@@ -227,8 +230,7 @@ export function mountTokens(app: Hono<AppEnv>, db: Db): void {
     const ctx = c.var.ctx; await requireAdmin(ctx, 'api_token.create');
     const gate = await evaluateMcpGate(db);
     if (!gate.allowed) {
-      await recordDenied(db, ctx, 'api_token.create', 'api_token', '', { reason: gate.reason });
-      throw new HttpError(403, gate.message ?? 'MCPは現在無効です。');
+      await throwDenied(db, ctx, { action: 'api_token.create', objectType: 'api_token', detail: { reason: gate.reason } }, new HttpError(403, gate.message ?? 'MCPは現在無効です。'));
     }
     const b = only(await readJson(c), ['name', 'userId', 'expiresInDays']);
     const name = text(b.name, 'トークン名', 80);

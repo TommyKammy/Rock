@@ -19,7 +19,7 @@ export type ProposalDto = {
 };
 
 type ProposalAvailability = {
-  available: boolean; tenantEnabled: boolean; syntheticDeclarationValid?: boolean; applyEnabled?: boolean; stage: 'preview-only';
+  available: boolean; tenantEnabled: boolean; syntheticDeclarationValid?: boolean; applyEnabled?: boolean;
   maxProposalsPerGeneration: number; dailyGenerationLimit: number;
 };
 type CurrentDealValues = { next_step: string; next_step_due_date: string | null };

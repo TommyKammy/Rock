@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { after, before, test } from 'node:test';
-import { openDb } from '@rock/db';
+import { openDb, runWithTenant, type Db, type Q } from '@rock/db';
 import { TENANT, USER } from '@rock/db/seed';
 import { setup } from '@rock/db/setup';
 import { createApp } from '../src/app.ts';
 import { createSession } from '../src/request-auth.ts';
-import { applyProposal, purgeProposals } from '../src/modules/proposals.ts';
+import { applyProposal, purgeProposals, rejectProposal, reviseProposal } from '../src/modules/proposals.ts';
 import { cookieHeader } from './helpers/http.ts';
 import { clearTestPolicyEnv, enableSyntheticTestPolicy } from './helpers/data-policy-env.ts';
 
@@ -224,13 +224,56 @@ async function withFailTrigger(table: 'ai_proposal_apply' | 'audit_event', condi
   }
 }
 const stateSnapshot = async (dealId: string, proposalId: string) => ({
-  deal: await one('select version, next_step, next_step_due_date::text as next_step_due_date, stage from rock.deal where id=$1', [dealId]),
+  deal: await one('select version, owner_id, next_step, next_step_due_date::text as next_step_due_date, stage from rock.deal where id=$1', [dealId]),
+  tasks: await rows('select id, title, kind, priority, status, due_date::text as due_date, assignee_id from rock.task where deal_id=$1 order by id', [dealId]),
   events: Number((await one('select count(*)::int as n from rock.deal_event where deal_id=$1', [dealId])).n),
   outbox: Number((await one('select count(*)::int as n from rock.outbox_event')).n),
   audits: Number((await one('select count(*)::int as n from rock.audit_event')).n),
   applies: Number((await one('select count(*)::int as n from rock.ai_proposal_apply where proposal_id=$1', [proposalId])).n),
+  applyRows: await rows('select applied_by, base_version, result_version, result_ref, result, idempotency_key, human_edited_fields, stale_evidence_applied from rock.ai_proposal_apply where proposal_id=$1 order by idempotency_key', [proposalId]),
   proposal: await one('select status, decided_at, applied_at, applied_by, retention_until from rock.ai_change_proposal where id=$1', [proposalId]),
 });
+const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const deferred = <T = void>() => { let resolve!: (value: T | PromiseLike<T>) => void; let reject!: (reason?: unknown) => void; const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; }); return { promise, resolve, reject }; };
+async function waitForBlockedBy(blockerPid: number, minCount = 1, timeoutMs = 4000): Promise<void> {
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    const n = Number((await one(
+      'select count(*)::int as n from pg_stat_activity where datname = current_database() and $1 = any(pg_blocking_pids(pid))',
+      [blockerPid],
+    )).n);
+    if (n >= minCount) return;
+    await delay(15);
+  }
+  throw new Error(`timed out waiting for ${minCount} session(s) blocked by pid ${blockerPid}`);
+}
+function wrapDbPauseAfterSql(base: Db, sqlMatch: string, onReached: (pid: number) => void, gate: Promise<void>): Db {
+  let paused = false;
+  const wrapCore = (core: NonNullable<Db['app']>): NonNullable<Db['app']> => ({
+    read: core.read.bind(core),
+    close: core.close.bind(core),
+    write: (fn) => core.write((q: Q) => fn(async (sql, params) => {
+      const res = await q(sql, params);
+      if (!paused && sql.includes(sqlMatch)) {
+        paused = true;
+        const pid = Number((await q('select pg_backend_pid() as pid')).rows[0].pid);
+        onReached(pid);
+        await gate;
+      }
+      return res;
+    })),
+  });
+  return { ...wrapCore(base), app: base.app ? wrapCore(base.app) : undefined };
+}
+const objectAuditCount = async (action: string, objectId: string, outcome?: string) => Number((await one(
+  "select count(*)::int as n from rock.audit_event where action=$1 and object_id=$2" + (outcome ? " and outcome=$3" : ''),
+  outcome ? [action, objectId, outcome] : [action, objectId],
+)).n);
+const revisedAuditForParentCount = async (parentId: string) => Number((await one(
+  "select count(*)::int as n from rock.audit_event where action='ai_proposal.revised' and outcome='success' and detail->>'derivedFromId'=$1",
+  [parentId],
+)).n);
+const aokiSsoCtx = { tenantId: TENANT, userId: USER.aoki, name: '青木 陽', isAdmin: false, roles: ['rep'], authMethod: 'oidc' as const };
 
 test('WP5 M4: no permission returns 403 before past-date/stage conflict and leaves the proposal open', async () => {
   const noGrant = { tenantId: TENANT, userId: USER.aoki, isAdmin: false, roles: [] } as any;
@@ -391,16 +434,29 @@ test('L2: deadlock and lock/statement timeout during apply return a fixed retrya
   }
 });
 
-test('L5: malformed proposal payload/base/date shapes return 422 INVALID_VALUE and stay open instead of conflict-terminalizing', async () => {
-  const y = addDays(await today(), -1);
-  const cases: { name: string; over: Record<string, any>; expectedCode: string }[] = [
+test('L5/H1/M1: malformed proposal payload/base/date shapes return 422 INVALID_VALUE and stay open instead of conflict-terminalizing', async () => {
+  const t = await today();
+  const y = addDays(t, -1);
+  const f = addDays(t, 5);
+  const cases: { name: string; dealDue?: string | null; over: Record<string, any>; expectedCode: string }[] = [
     { name: 'extra field with past due', expectedCode: 'FIELD_NOT_ALLOWED', over: { effect_kind: 'deal.update', base_version: 1, base_values: { next_step: '初回ヒアリング', next_step_due_date: null }, proposed_values: { next_step: '不正な項目付き提案', next_step_due_date: y, amount: 100 }, field_names: ['next_step', 'next_step_due_date', 'amount'] } },
     { name: 'missing base field with past due', expectedCode: 'INVALID_VALUE', over: { effect_kind: 'deal.update', base_version: 1, base_values: { next_step: '初回ヒアリング' }, proposed_values: { next_step: '基準値欠落提案', next_step_due_date: y }, field_names: ['next_step', 'next_step_due_date'] } },
     { name: 'wrong base type', expectedCode: 'INVALID_VALUE', over: { effect_kind: 'deal.update', base_version: 1, base_values: { next_step: 42 }, proposed_values: { next_step: '基準型不正提案' }, field_names: ['next_step'] } },
     { name: 'oversized task title with past due', expectedCode: 'INVALID_VALUE', over: { proposed_values: { title: 'x'.repeat(151), kind: 'todo', priority: 'normal', due_date: y }, field_names: ['title', 'kind', 'priority', 'due_date'] } },
+    // H1: strict calendar-day validation on base_values.next_step_due_date (including trailing garbage matching current date's first 10 chars).
+    { name: 'base due non-existent calendar date with past due', dealDue: f, expectedCode: 'INVALID_VALUE', over: { effect_kind: 'deal.update', base_version: 1, base_values: { next_step_due_date: '2026-02-30' }, proposed_values: { next_step_due_date: y }, field_names: ['next_step_due_date'] } },
+    { name: 'base due non-date string with past due', dealDue: f, expectedCode: 'INVALID_VALUE', over: { effect_kind: 'deal.update', base_version: 1, base_values: { next_step_due_date: 'invalid' }, proposed_values: { next_step_due_date: y }, field_names: ['next_step_due_date'] } },
+    { name: 'base due empty string with past due', dealDue: null, expectedCode: 'INVALID_VALUE', over: { effect_kind: 'deal.update', base_version: 1, base_values: { next_step_due_date: '' }, proposed_values: { next_step_due_date: y }, field_names: ['next_step_due_date'] } },
+    { name: 'base due trailing garbage matching current deal date', dealDue: f, expectedCode: 'INVALID_VALUE', over: { effect_kind: 'deal.update', base_version: 1, base_values: { next_step_due_date: f + 'garbage' }, proposed_values: { next_step_due_date: f }, field_names: ['next_step_due_date'] } },
+    { name: 'base due trailing garbage with past proposed due', dealDue: f, expectedCode: 'INVALID_VALUE', over: { effect_kind: 'deal.update', base_version: 1, base_values: { next_step_due_date: f + 'garbage' }, proposed_values: { next_step_due_date: y }, field_names: ['next_step_due_date'] } },
+    // M1: exact key-set match on base_values for both deal.update and task.create.
+    { name: 'deal extra base field (normal due)', expectedCode: 'INVALID_VALUE', over: { effect_kind: 'deal.update', base_version: 1, base_values: { next_step: '初回ヒアリング', amount: 100 }, proposed_values: { next_step: '余分基準項目あり' }, field_names: ['next_step'] } },
+    { name: 'deal extra base field (past due)', expectedCode: 'INVALID_VALUE', over: { effect_kind: 'deal.update', base_version: 1, base_values: { next_step: '初回ヒアリング', next_step_due_date: null, amount: 100 }, proposed_values: { next_step: '余分基準項目と過去日', next_step_due_date: y }, field_names: ['next_step', 'next_step_due_date'] } },
+    { name: 'task non-empty base_values (normal due)', expectedCode: 'INVALID_VALUE', over: { base_values: { extra: 1 }, proposed_values: { title: 'タスク非空基準値', kind: 'todo', priority: 'normal', due_date: f }, field_names: ['title', 'kind', 'priority', 'due_date'] } },
+    { name: 'task non-empty base_values (past due)', expectedCode: 'INVALID_VALUE', over: { base_values: { extra: 1 }, proposed_values: { title: 'タスク非空基準値過去日', kind: 'todo', priority: 'normal', due_date: y }, field_names: ['title', 'kind', 'priority', 'due_date'] } },
   ];
   for (const [i, c] of cases.entries()) {
-    const d = await createDeal('L5 ' + c.name); const p = await insertOpenProposal(d.id, c.over);
+    const d = await createDeal('L5 ' + c.name, { nextStepDueDate: c.dealDue ?? null }); const p = await insertOpenProposal(d.id, c.over);
     const before = await stateSnapshot(d.id, p);
     const r = await apply(p, 'l5-invalid-' + i);
     assert.equal(r.status, 422, c.name + ': ' + r.text); assert.equal(r.body.code, c.expectedCode, c.name);
@@ -410,69 +466,220 @@ test('L5: malformed proposal payload/base/date shapes return 422 INVALID_VALUE a
     assert.equal((await rows("select 1 from rock.audit_event where action='ai_proposal.conflict' and object_id=$1", [p])).length, 0);
     assert.equal((await latestApplyDenial()).detail.reason, c.expectedCode);
   }
+  // Valid past base due date (strict YYYY-MM-DD) is still accepted for CAS comparison.
+  const dPastBase = await createDeal('H1 過去の正当な基準日付', { nextStepDueDate: y });
+  const pPastBase = await insertOpenProposal(dPastBase.id, { effect_kind: 'deal.update', base_version: 1, base_values: { next_step_due_date: y }, proposed_values: { next_step_due_date: f }, field_names: ['next_step_due_date'] });
+  const okPastBase = await apply(pPastBase, 'h1-valid-past-base');
+  assert.equal(okPastBase.status, 200, okPastBase.text);
+  assert.equal((await one('select next_step_due_date::text as d from rock.deal where id=$1', [dPastBase.id])).d, f);
 });
 
-test('WP5 residual: reassignment after generation blocks apply (404), and idempotent replay after reassignment is denied without writes', async () => {
-  // Reassigned before first apply: creator loses visibility, proposal stays open and deal is untouched.
+test('WP5 residual/M5: reassignment blocks apply and replay (404) for both deal.update and task.create without writes', async () => {
+  // deal.update reassigned before first apply: creator loses visibility, proposal stays open and deal is untouched.
   const d1 = await createDeal('WP5 担当替え後初回適用'); const p1 = (await generate(d1.id, '次回: 担当替え後は適用不可'))[0];
   await db.write((q) => q('update rock.deal set owner_id=$2 where id=$1', [d1.id, USER.fujino]));
   const before1 = await stateSnapshot(d1.id, p1.id);
   const r1 = await apply(p1.id, 'wp5-reassigned-first');
   assert.equal(r1.status, 404, r1.text);
   const after1 = await stateSnapshot(d1.id, p1.id);
-  assert.deepEqual(after1, before1, 'reassigned-before-apply: no business/apply/proposal/audit writes');
+  assert.deepEqual(after1, before1, 'deal.update reassigned-before-apply: no business/apply/proposal/audit writes');
+  assert.equal(after1.deal.owner_id, USER.fujino);
   assert.equal(after1.proposal.status, 'open');
 
-  // Applied, then reassigned, then replay with the same key: visibility is rechecked even for a replay.
+  // deal.update applied, then reassigned, then replay with the same key: snapshot taken AFTER reassignment right before replay.
   const d2 = await createDeal('WP5 担当替え後再送'); const p2 = (await generate(d2.id, '次回: 担当替え後は再送不可'))[0];
   const ok = await apply(p2.id, 'wp5-reassigned-replay'); assert.equal(ok.status, 200, ok.text);
-  const applied = await stateSnapshot(d2.id, p2.id);
   await db.write((q) => q('update rock.deal set owner_id=$2 where id=$1', [d2.id, USER.fujino]));
+  const beforeReplay = await stateSnapshot(d2.id, p2.id);
   const replay = await apply(p2.id, 'wp5-reassigned-replay');
   assert.equal(replay.status, 404, replay.text);
-  assert.deepEqual(await stateSnapshot(d2.id, p2.id), applied, 'replay after reassignment changes no row and adds no audit');
+  assert.deepEqual(await stateSnapshot(d2.id, p2.id), beforeReplay, 'deal.update replay after reassignment changes no row, owner, apply record or audit');
+
+  // task.create reassigned before first apply.
+  const d3 = await createDeal('WP5 タスク担当替え後初回適用');
+  const p3 = (await generate(d3.id, 'タスク: 担当替え後は作成不可'))[0];
+  assert.equal(p3.effectKind, 'task.create');
+  await db.write((q) => q('update rock.deal set owner_id=$2 where id=$1', [d3.id, USER.fujino]));
+  const before3 = await stateSnapshot(d3.id, p3.id);
+  const r3 = await apply(p3.id, 'wp5-task-reassigned-first');
+  assert.equal(r3.status, 404, r3.text);
+  assert.deepEqual(await stateSnapshot(d3.id, p3.id), before3, 'task.create reassigned-before-apply: no task/apply/proposal/audit writes');
+
+  // task.create applied, then reassigned, then replay.
+  const d4 = await createDeal('WP5 タスク担当替え後再送');
+  const p4 = (await generate(d4.id, 'タスク: 担当替え後は再送不可'))[0];
+  assert.equal(p4.effectKind, 'task.create');
+  const ok4 = await apply(p4.id, 'wp5-task-reassigned-replay'); assert.equal(ok4.status, 200, ok4.text);
+  await db.write((q) => q('update rock.deal set owner_id=$2 where id=$1', [d4.id, USER.fujino]));
+  const before4Replay = await stateSnapshot(d4.id, p4.id);
+  assert.equal(before4Replay.tasks.length, 1);
+  const replay4 = await apply(p4.id, 'wp5-task-reassigned-replay');
+  assert.equal(replay4.status, 404, replay4.text);
+  assert.deepEqual(await stateSnapshot(d4.id, p4.id), before4Replay, 'task.create replay after reassignment changes no task, owner, apply record or audit');
 });
 
-test('WP5 residual concurrency: apply vs reject, apply vs human revision, and apply vs purge never double-write or deadlock', async () => {
-  // apply vs reject: exactly one terminal decision wins; the loser leaves business rows/ledger consistent.
-  const dr = await createDeal('WP5 並行 却下と適用'); const pr = (await generate(dr.id, '次回: 却下との並行'))[0];
-  const [ar, jr] = await Promise.all([apply(pr.id, 'wp5-race-reject-key'), req('POST', '/proposals/' + pr.id + '/reject', {})]);
-  assert.equal([ar.status, jr.status].filter((s) => s === 200).length, 1, ar.text + ' / ' + jr.text);
-  assert.equal([ar.status, jr.status].filter((s) => s === 409).length, 1, ar.text + ' / ' + jr.text);
-  const prRow = await one('select status from rock.ai_change_proposal where id=$1', [pr.id]); const drAfter = await one('select version, next_step from rock.deal where id=$1', [dr.id]);
-  if (ar.status === 200) {
-    assert.equal(prRow.status, 'applied'); assert.equal(drAfter.version, 2); assert.equal(drAfter.next_step, '却下との並行'); assert.equal(Number((await one('select count(*)::int as n from rock.ai_proposal_apply where proposal_id=$1', [pr.id])).n), 1);
-  } else {
-    assert.equal(prRow.status, 'rejected'); assert.equal(drAfter.version, 1); assert.equal(drAfter.next_step, '初回ヒアリング'); assert.equal((await rows('select 1 from rock.ai_proposal_apply where proposal_id=$1', [pr.id])).length, 0);
+test('WP5 residual/M4-R verified lock-wait concurrency: real handlers contend on exact pg_blocking_pids in both winner orders with guaranteed release (N3)', async () => {
+  // Helper guarantees release & settlement even if waiting times out or the winner exits early.
+  async function runWithBlocker<W, L>(
+    startWinner: (onPaused: (pid: number) => void, gate: Promise<void>) => W | Promise<W>,
+    startLoser: () => L | Promise<L>,
+    sqlLabel: string,
+  ): Promise<{ winner: W; loser: L }> {
+    const reached = deferred<number>();
+    const release = deferred<void>();
+    const winnerP = Promise.resolve().then(() => startWinner((pid) => reached.resolve(pid), release.promise));
+    let loserP: Promise<L> | undefined;
+    try {
+      const blockerPid = await Promise.race([
+        reached.promise,
+        winnerP.then(() => { throw new Error(`winner finished before pausing on ${sqlLabel}`); }),
+      ]);
+      loserP = Promise.resolve().then(() => startLoser());
+      await waitForBlockedBy(blockerPid, 1);
+      release.resolve();
+      const [winner, loser] = await Promise.all([winnerP, loserP]);
+      return { winner, loser };
+    } finally {
+      release.resolve();
+      await Promise.allSettled([winnerP, ...(loserP ? [loserP] : [])]);
+    }
   }
 
-  // apply vs human revision: either parent applies (revision loses, no child), or revision supersedes parent (apply loses, child remains open, no deal write).
-  const dv = await createDeal('WP5 並行 修正版と適用'); const pv = (await generate(dv.id, '次回: 修正版との並行'))[0];
-  const [av, rv] = await Promise.all([
-    apply(pv.id, 'wp5-race-revise-key'),
-    req('POST', '/proposals/' + pv.id + '/revision', { proposedValues: { next_step: '並行して作られた人間修正版' } }),
-  ]);
-  const pvRow = await one('select status from rock.ai_change_proposal where id=$1', [pv.id]); const dvAfter = await one('select version, next_step from rock.deal where id=$1', [dv.id]);
-  const children = await rows('select id, status from rock.ai_change_proposal where derived_from_id=$1', [pv.id]);
-  assert.ok([200, 201, 409].includes(av.status), 'unexpected apply status: ' + av.text);
-  assert.ok([201, 409].includes(rv.status), 'unexpected revision status: ' + rv.text);
-  const appliedWon = av.status === 200;
-  const revisedWon = rv.status === 201;
-  assert.equal(appliedWon !== revisedWon, true, 'exactly one of apply/revision wins: ' + av.text + ' / ' + rv.text);
-  if (appliedWon) {
-    assert.equal(pvRow.status, 'applied'); assert.equal(rv.status, 409); assert.equal(dvAfter.version, 2); assert.equal(dvAfter.next_step, '修正版との並行'); assert.equal(children.length, 0);
-    assert.equal(Number((await one('select count(*)::int as n from rock.ai_proposal_apply where proposal_id=$1', [pv.id])).n), 1);
-  } else {
-    assert.equal(revisedWon, true); assert.equal(pvRow.status, 'superseded'); assert.equal(av.status, 409); assert.equal(av.body.code, 'PROPOSAL_NOT_OPEN'); assert.equal(dvAfter.version, 1); assert.equal(dvAfter.next_step, '初回ヒアリング');
-    assert.equal(children.length, 1); assert.equal(children[0].status, 'open'); assert.equal((await rows('select 1 from rock.ai_proposal_apply where proposal_id=$1', [pv.id])).length, 0);
-  }
+  // 1) real applyProposal wins while HTTP reject waits on blockerPid.
+  const d1 = await createDeal('M4 適用先行vs却下'); const p1 = (await generate(d1.id, '次回: 適用先行却下待ち'))[0];
+  const b1 = await stateSnapshot(d1.id, p1.id);
+  const c1 = await runWithBlocker(
+    (onPaused, gate) => {
+      const wdb = wrapDbPauseAfterSql(db, 'insert into rock.ai_proposal_apply', onPaused, gate);
+      return runWithTenant(TENANT, () => applyProposal(wdb.app ?? wdb, aokiSsoCtx, p1.id, { idempotencyKey: 'm4-apply-before-reject' }));
+    },
+    () => req('POST', '/proposals/' + p1.id + '/reject', {}),
+    'insert into rock.ai_proposal_apply',
+  );
+  assert.equal(c1.winner.ok, true); assert.equal(c1.loser.status, 409, c1.loser.text);
+  const a1 = await stateSnapshot(d1.id, p1.id);
+  assert.equal(a1.proposal.status, 'applied'); assert.equal(a1.deal.version, b1.deal.version + 1); assert.equal(a1.deal.next_step, '適用先行却下待ち');
+  assert.equal(a1.events, b1.events + 1); assert.equal(a1.outbox, b1.outbox + 1); assert.equal(a1.applies, 1);
+  assert.equal(await objectAuditCount('ai_proposal.applied', p1.id, 'success'), 1);
+  assert.equal(await objectAuditCount('ai_proposal.rejected', p1.id), 0);
 
-  // apply vs purge: purge locks rows in id order and does not alter an unexpired open proposal; apply still commits cleanly (no deadlock).
+  // 2) real rejectProposal wins while HTTP apply waits on blockerPid.
+  const d2 = await createDeal('M4 却下先行vs適用'); const p2 = (await generate(d2.id, '次回: 却下先行適用待ち'))[0];
+  const b2 = await stateSnapshot(d2.id, p2.id);
+  const c2 = await runWithBlocker(
+    (onPaused, gate) => {
+      const wdb = wrapDbPauseAfterSql(db, "set status = 'rejected'", onPaused, gate);
+      return runWithTenant(TENANT, () => rejectProposal(wdb.app ?? wdb, aokiSsoCtx, p2.id));
+    },
+    () => apply(p2.id, 'm4-reject-before-apply'),
+    "set status = 'rejected'",
+  );
+  assert.equal(c2.winner.ok, true); assert.equal(c2.loser.status, 409, c2.loser.text); assert.equal(c2.loser.body.code, 'PROPOSAL_NOT_OPEN');
+  const a2 = await stateSnapshot(d2.id, p2.id);
+  assert.equal(a2.proposal.status, 'rejected'); assert.equal(a2.deal.version, b2.deal.version); assert.equal(a2.deal.next_step, '初回ヒアリング');
+  assert.equal(a2.events, b2.events); assert.equal(a2.outbox, b2.outbox); assert.equal(a2.applies, 0);
+  assert.equal(await objectAuditCount('ai_proposal.rejected', p2.id, 'success'), 1);
+  assert.equal(await objectAuditCount('ai_proposal.applied', p2.id), 0);
+  assert.equal(await objectAuditCount('ai_proposal.apply', p2.id, 'denied'), 1);
+  assert.equal((await latestApplyDenial()).detail.reason, 'PROPOSAL_NOT_OPEN');
+
+  // 3) real applyProposal wins while HTTP revision waits on blockerPid.
+  const d3 = await createDeal('M4 適用先行vs修正版'); const p3 = (await generate(d3.id, '次回: 適用先行修正待ち'))[0];
+  const b3 = await stateSnapshot(d3.id, p3.id);
+  const c3 = await runWithBlocker(
+    (onPaused, gate) => {
+      const wdb = wrapDbPauseAfterSql(db, 'insert into rock.ai_proposal_apply', onPaused, gate);
+      return runWithTenant(TENANT, () => applyProposal(wdb.app ?? wdb, aokiSsoCtx, p3.id, { idempotencyKey: 'm4-apply-before-revise' }));
+    },
+    () => req('POST', '/proposals/' + p3.id + '/revision', { proposedValues: { next_step: '遅れて到着した修正版' } }),
+    'insert into rock.ai_proposal_apply',
+  );
+  assert.equal(c3.winner.ok, true); assert.equal(c3.loser.status, 409, c3.loser.text);
+  const a3 = await stateSnapshot(d3.id, p3.id);
+  assert.equal(a3.proposal.status, 'applied'); assert.equal(a3.deal.version, b3.deal.version + 1); assert.equal(a3.deal.next_step, '適用先行修正待ち');
+  assert.equal(a3.events, b3.events + 1); assert.equal(a3.outbox, b3.outbox + 1); assert.equal(a3.applies, 1);
+  assert.equal((await rows('select id from rock.ai_change_proposal where derived_from_id=$1', [p3.id])).length, 0);
+  assert.equal(await objectAuditCount('ai_proposal.applied', p3.id, 'success'), 1);
+  assert.equal(await revisedAuditForParentCount(p3.id), 0);
+
+  // 4) real reviseProposal wins while HTTP apply waits on blockerPid.
+  const d4 = await createDeal('M4 修正版先行vs適用'); const p4 = (await generate(d4.id, '次回: 修正先行適用待ち'))[0];
+  const b4 = await stateSnapshot(d4.id, p4.id);
+  const c4 = await runWithBlocker(
+    (onPaused, gate) => {
+      const wdb = wrapDbPauseAfterSql(db, "set status = 'superseded'", onPaused, gate);
+      return runWithTenant(TENANT, () => reviseProposal(wdb.app ?? wdb, aokiSsoCtx, p4.id, { proposedValues: { next_step: '先に確定した修正版' } }));
+    },
+    () => apply(p4.id, 'm4-revise-before-apply'),
+    "set status = 'superseded'",
+  );
+  assert.equal(c4.winner.ok, true); assert.equal(c4.loser.status, 409, c4.loser.text); assert.equal(c4.loser.body.code, 'PROPOSAL_NOT_OPEN');
+  const childId4 = c4.winner.ok ? c4.winner.proposal.id : '';
+  const a4 = await stateSnapshot(d4.id, p4.id);
+  assert.equal(a4.proposal.status, 'superseded'); assert.equal(a4.deal.version, b4.deal.version); assert.equal(a4.deal.next_step, '初回ヒアリング');
+  assert.equal(a4.events, b4.events); assert.equal(a4.outbox, b4.outbox); assert.equal(a4.applies, 0);
+  const children4 = await rows('select id, status from rock.ai_change_proposal where derived_from_id=$1', [p4.id]);
+  assert.equal(children4.length, 1); assert.equal(children4[0].id, childId4); assert.equal(children4[0].status, 'open');
+  assert.equal(await objectAuditCount('ai_proposal.revised', childId4, 'success'), 1);
+  assert.equal(await revisedAuditForParentCount(p4.id), 1);
+  assert.equal(await objectAuditCount('ai_proposal.applied', p4.id), 0);
+  assert.equal(await objectAuditCount('ai_proposal.apply', p4.id, 'denied'), 1);
+
+  // 5a) expired open proposal: real purgeProposals wins while HTTP apply waits on blockerPid.
+  const d5a = await createDeal('M4 期限切れパージ先行vs適用');
+  const p5a = await insertOpenProposal(d5a.id, { expires_at: new Date(Date.now() - 60_000).toISOString() });
+  const b5a = await stateSnapshot(d5a.id, p5a);
+  const c5a = await runWithBlocker(
+    (onPaused, gate) => {
+      const wdb = wrapDbPauseAfterSql(db, "set status = 'expired'", onPaused, gate);
+      return purgeProposals(wdb, { tenantId: TENANT, userId: USER.director } as any);
+    },
+    () => apply(p5a, 'm4-purge-before-apply'),
+    "set status = 'expired'",
+  );
+  assert.ok(c5a.winner.expired >= 1, 'purge must actually expire the overdue proposal');
+  assert.equal(c5a.loser.status, 409, c5a.loser.text); assert.equal(c5a.loser.body.code, 'PROPOSAL_NOT_OPEN');
+  const a5a = await stateSnapshot(d5a.id, p5a);
+  assert.equal(a5a.proposal.status, 'expired'); assert.equal(a5a.deal.version, b5a.deal.version);
+  assert.equal(a5a.events, b5a.events); assert.equal(a5a.outbox, b5a.outbox); assert.equal(a5a.applies, 0);
+  assert.equal(await objectAuditCount('ai_proposal.expired', p5a, 'success'), 1);
+  assert.equal(await objectAuditCount('ai_proposal.apply', p5a, 'denied'), 1);
+
+  // 5b) expired open proposal: real applyProposal expires row and holds lock while real purgeProposals waits on blockerPid.
+  const d5b = await createDeal('M4 期限切れ適用先行vsパージ');
+  const p5b = await insertOpenProposal(d5b.id, { expires_at: new Date(Date.now() - 60_000).toISOString() });
+  const b5b = await stateSnapshot(d5b.id, p5b);
+  const c5b = await runWithBlocker(
+    (onPaused, gate) => {
+      const wdb = wrapDbPauseAfterSql(db, "set status = 'expired'", onPaused, gate);
+      return runWithTenant(TENANT, () => applyProposal(wdb.app ?? wdb, aokiSsoCtx, p5b, { idempotencyKey: 'm4-apply-expires-before-purge' }));
+    },
+    () => purgeProposals(db, { tenantId: TENANT, userId: USER.director } as any),
+    "set status = 'expired'",
+  );
+  assert.equal(c5b.winner.ok, false);
+  if (!c5b.winner.ok) { assert.equal(c5b.winner.status, 410); assert.equal(c5b.winner.code, 'PROPOSAL_EXPIRED'); }
+  assert.equal(c5b.loser.expired, 0, 'purge must not double-expire a row already expired by apply');
+  const a5b = await stateSnapshot(d5b.id, p5b);
+  assert.equal(a5b.proposal.status, 'expired'); assert.equal(a5b.deal.version, b5b.deal.version);
+  assert.equal(a5b.events, b5b.events); assert.equal(a5b.outbox, b5b.outbox); assert.equal(a5b.applies, 0);
+  assert.equal(await objectAuditCount('ai_proposal.expired', p5b, 'success'), 1);
+  assert.equal(await objectAuditCount('ai_proposal.apply', p5b, 'denied'), 1);
+
+  // 6) unexpired open proposal: real applyProposal holds lock while real purgeProposals waits on blockerPid; no deadlock, exact side-effect counts.
   const dp = await createDeal('WP5 並行 パージと適用'); const pp = (await generate(dp.id, '次回: パージとの並行'))[0];
-  const [ap, purged] = await Promise.all([apply(pp.id, 'wp5-race-purge-key'), purgeProposals(db, { tenantId: TENANT, userId: USER.director } as any)]);
-  assert.equal(ap.status, 200, ap.text); assert.ok(typeof purged.expired === 'number' && typeof purged.purged === 'number');
-  assert.equal((await one('select status from rock.ai_change_proposal where id=$1', [pp.id])).status, 'applied');
-  assert.equal((await one('select next_step, version from rock.deal where id=$1', [dp.id])).next_step, 'パージとの並行');
-  assert.equal((await one('select version from rock.deal where id=$1', [dp.id])).version, 2);
-  assert.equal(Number((await one('select count(*)::int as n from rock.ai_proposal_apply where proposal_id=$1', [pp.id])).n), 1);
+  const bp = await stateSnapshot(dp.id, pp.id);
+  const c6 = await runWithBlocker(
+    (onPaused, gate) => {
+      const wdb = wrapDbPauseAfterSql(db, 'insert into rock.ai_proposal_apply', onPaused, gate);
+      return runWithTenant(TENANT, () => applyProposal(wdb.app ?? wdb, aokiSsoCtx, pp.id, { idempotencyKey: 'wp5-race-purge-key' }));
+    },
+    () => purgeProposals(db, { tenantId: TENANT, userId: USER.director } as any),
+    'insert into rock.ai_proposal_apply',
+  );
+  assert.equal(c6.winner.ok, true); assert.equal(c6.loser.expired, 0);
+  const apAfter = await stateSnapshot(dp.id, pp.id);
+  assert.equal(apAfter.proposal.status, 'applied'); assert.equal(apAfter.deal.next_step, 'パージとの並行'); assert.equal(apAfter.deal.version, bp.deal.version + 1);
+  assert.equal(apAfter.events, bp.events + 1); assert.equal(apAfter.outbox, bp.outbox + 1); assert.equal(apAfter.applies, 1);
+  assert.equal(await objectAuditCount('ai_proposal.applied', pp.id, 'success'), 1);
 });

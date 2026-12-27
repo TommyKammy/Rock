@@ -8,7 +8,7 @@ import { readJson } from '../http.ts';
 import { isUuid, only } from '../validation.ts';
 import { safeRequest, UnsafeProviderHostError, ResponseTooLargeError } from '../ai-safe-http.ts';
 import { isProduction } from '../runtime-config.ts';
-import { evaluateExternalAiGate, readAiPolicyStatus, setEmergencyStop, setExternalAiEnabled, resolveDataPolicy } from '../data-policy.ts';
+import { evaluateExternalAiGate, readAiPolicyStatus, setEmergencyStop, setExternalAiEnabled } from '../data-policy.ts';
 import { isLoopbackHostname, isPrivateHostname } from '../host-policy.ts';
 
 // Admin-only LiteLLM gateway settings. Rock stores only the tenant's gateway URL, encrypted admin key and optional
@@ -704,20 +704,33 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
 
   // ADR-0006: an administrator can enable/disable external AI transmission from the WebUI.
   // The first explicit true/false is persisted environment-wide and overrides the legacy env default for this switch;
-  // enabling is still impossible in real/undeclared/expired environments, and emergency stop always takes precedence.
+  // enabling is refused in real/undeclared/expired environments and while emergency-stopped (audited).
   app.put('/ai-gateway/external-ai', async (c) => {
-    const ctx = c.var.ctx; await requireAdmin(db, ctx, 'ai_policy.external_ai_update');
-    const b = only(await readJson(c), ['enabled']);
-    if (typeof b.enabled !== 'boolean') throw new HttpError(422, '外部AI送信の有効・無効は真偽値で指定してください。', 'INVALID_VALUE');
-    if (b.enabled) {
-      const policy = resolveDataPolicy(process.env, new Date());
-      if (policy.effectiveMode !== 'synthetic-only') {
-        await recordDenied(db, ctx, 'ai_policy.external_ai_update', 'ai_environment_control', 'environment', { reason: 'REAL_DATA_ENV' });
-        throw new HttpError(409, '合成データ専用宣言が有効な環境でのみ外部AI送信を有効にできます。実データ環境・未宣言・期限切れの環境では有効化できません。', 'EXTERNAL_AI_NOT_ALLOWED');
+    const PUBLIC_CODES = new Set(['NOT_ADMIN', 'INVALID_VALUE', 'EXTERNAL_AI_NOT_ALLOWED', 'EMERGENCY_STOPPED']);
+    try {
+      const ctx = c.var.ctx;
+      if (!ctx.isAdmin) {
+        await recordDenied(db, ctx, 'ai_policy.external_ai_update', 'ai_gateway', '', { reason: 'NOT_ADMIN' });
+        throw new HttpError(403, 'この操作には管理者の権限が必要です。', 'NOT_ADMIN');
       }
+      const rawBody = await readJson(c);
+      if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+        throw new HttpError(422, '外部AI送信の有効・無効は真偽値で指定してください。', 'INVALID_VALUE');
+      }
+      const record = rawBody as Record<string, unknown>;
+      if (Object.keys(record).some((k) => k !== 'enabled') || typeof record.enabled !== 'boolean') {
+        throw new HttpError(422, '外部AI送信の有効・無効は真偽値で指定してください。', 'INVALID_VALUE');
+      }
+      await setExternalAiEnabled(db, ctx, record.enabled);
+      return c.json(await readAiPolicyStatus(db));
+    } catch (e) {
+      if (e instanceof HttpError) {
+        const body: Record<string, unknown> = { error: e.message };
+        if (e.code && PUBLIC_CODES.has(e.code)) body.code = e.code;
+        return c.json(body, e.status as any);
+      }
+      throw e;
     }
-    await setExternalAiEnabled(db, ctx, b.enabled);
-    return c.json(await readAiPolicyStatus(db));
   });
 
   app.put('/ai-gateway/settings', async (c) => {

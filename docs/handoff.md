@@ -8,7 +8,7 @@
 |---|---|
 | ブランチ / 実装履歴の基点 | `main` / `d6d76e3`（実装コミット `ad0560d`、直前の実装 `3019281`、docs `252d662`）。本引き継ぎ文書は `6ad3abb` で追加 |
 | CI | `ad0560d` success（run `52030189027`）、`d6d76e3` success（run `52030422097`） |
-| テスト | **全313件合格**（server 269・web 32（jsdom実DOMテスト10件を含む）・DB 12） |
+| テスト | **全322件合格**（server 273・web 37（jsdom実DOMテスト15件を含む）・DB 12。Codexレビュー・再レビュー1〜3回目指摘修正後のローカル実測、未コミット・未push） |
 | 静的検証 | `pnpm typecheck`・`pnpm build`・`git diff --check` 成功 |
 | DB移行 | 最新は `packages/db/migrations/022_ai_external_ai_toggle.sql`（次の新規移行は023） |
 | ローカルG2-local | `http://127.0.0.1:8790`、SSO（mock-idpテナント `rock-g2-20261225`）、DB `rock_mvp_test_g2_20261225`。migration 022適用済み・最新ビルドで再起動済み |
@@ -88,10 +88,12 @@
 
 ### 4.1 最新の変更で特に注意すること
 
-- **L5（2026-12-25）**：`validateProposalValues` に `allowPastDates` を追加し、`applyProposal` はallow-list・型・長さ・項目集合・基準値の整合を競合判定より先に検証する。不正データは422（`FIELD_NOT_ALLOWED` / `INVALID_VALUE`）で提案をopenのまま残し、正当な形式の過去日期限のみ409 `conflict`。
-- **L4**：`GET /api/proposals/availability` から旧 `stage:'preview-only'` を撤去。
-- **テスト追加**：`apps/server/test/ai-external-toggle.test.ts`、`data-policy.test.ts` のWebUI上書きケース、`proposal-apply.test.ts` の残回帰。
-- **未レビュー**：L4/L5・並行回帰・WebUIトグルはOpus 5.6の再レビューを受けていない。必要なら独立レビューを実施すること。
+- **最新修正（2026-12-27・未コミット・最終再レビュー待ち）**：`7bd1bff..7dd6c92` に対する Codex（`gpt-6.3-astra` / `medium`）独立レビュー・再レビュー1〜3回目の指摘 `H1`・`H2`・`M1〜M6`・`L1〜L3`・`M3-R`・`M4-R`・`L3-R`・`N1`・`N2`・`N3`・`N4` を修正。
+  - **L4（L1）**：`ProposalPanel.tsx` の `ProposalAvailability` 型から旧 `stage:'preview-only'` を削除し、`proposals.test.ts` で不在を検証。
+  - **L5（H1・M1）**：`applyProposal` の静的検証で `deal.update` の `base_values` キー集合完全一致と `next_step_due_date` の厳密 `isRealDay` 検証、`task.create` の `base_values` 空オブジェクト強制を過去日期限判定より前に実施。
+  - **外部AI送信WebUIトグル（H2・M2・M3・M3-R・M6・L2・N1）**：`setExternalAiEnabled` / `setEmergencyStop` のトランザクション先頭で `INSERT ... ON CONFLICT DO NOTHING`＋`FOR UPDATE` により行を確保・ロック。ロック取得後に宣言有効性を最新時刻で再確認（`N1`）し、`runtime_stopped` 中の有効化PUTを409 `EMERGENCY_STOPPED`＋拒否監査、初回並行更新の `previousOverride` を厳密化。`readAiPolicyStatus` に `policyStoreAvailable` と `externalAiSource: 'unavailable'` を追加し、WebUIではDB障害応答（HTTP 200）で切替・停止解除を抑止し、**再取得時のHTTP/通信エラー時**は「状態未確認（再取得失敗）」として旧宣言情報・旧成功通知・操作ボタンを非表示化（`M3-R`）。確認ダイアログに全テナント共通の影響を明示。`PUT /api/ai-gateway/external-ai` は公開エラーコード（`NOT_ADMIN` / `INVALID_VALUE` / `EXTERNAL_AI_NOT_ALLOWED` / `EMERGENCY_STOPPED`）を返却。
+  - **テスト追加（M4-R・M5・M3-R・N1・N2・N3・L3-R）**：実ハンドラ（`applyProposal` / `rejectProposal` / `reviseProposal` / `purgeProposals`）と `pg_blocking_pids` 待機確認（`try/finally` で解放・回収を保証）による適用vs却下/修正版/期限切れパージ両勝敗順・未期限切れパージ並行の副作用/対象ID別監査（`revised` は子IDおよび `derivedFromId`）検証、担当替え後スナップショット比較と `task.create` 担当替え検証、DB障害単体テスト、空テーブル未コミットINSERTに対する `pg_blocking_pids` 待機2件確認付き初回並行更新・ロック待ち中宣言失効409・未宣言/期限切れ/緊急停止中・SSO/Origin/CSRF検証、テスト独立化（`N2`）、`aiPolicyPanelDom.test.ts`（jsdom実DOM5件：再取得HTTP500時の旧宣言/通知/ボタン非表示と復旧を含む）。
+- **レビュー**：Codex（`gpt-6.3-astra` / `medium`）初回レビュー・再レビュー1〜3回目の記録をVault `adr/reviews/` に保存。本修正の再確認はpush/PR前。
 
 ## 5. 開発・検証コマンド
 

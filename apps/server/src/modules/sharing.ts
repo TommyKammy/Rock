@@ -36,14 +36,27 @@ function sharingRuleDto(r: Record<string, any>) {
     name: r.name,
     enabled: Boolean(r.enabled),
     sourceOwnerId: r.source_owner_id ?? null,
+    sourceOwnerName: r.source_owner_name ?? null,
     targetUserId: r.target_user_id ?? null,
+    targetUserName: r.target_user_name ?? null,
     targetRoleId: r.target_role_id ?? null,
+    targetRoleName: r.target_role_name ?? null,
     accessLevel: r.access_level,
     createdBy: r.created_by,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   };
 }
+
+const SHARING_RULE_SELECT = `
+  select sr.id, sr.name, sr.enabled, sr.source_owner_id, sr.target_user_id, sr.target_role_id,
+         sr.access_level, sr.created_by, sr.created_at, sr.updated_at,
+         so.name as source_owner_name, tu.name as target_user_name, tr.name as target_role_name
+    from rock.sharing_rule sr
+    left join rock.app_user so on so.id = sr.source_owner_id and so.tenant_id = sr.tenant_id
+    left join rock.app_user tu on tu.id = sr.target_user_id and tu.tenant_id = sr.tenant_id
+    left join rock.sales_role tr on tr.id = sr.target_role_id and tr.tenant_id = sr.tenant_id
+`;
 
 export function mountSharing(app: Hono<AppEnv>, db: Db): void {
   // List deal team members (visible to owner/hierarchy or team members on the deal).
@@ -130,15 +143,70 @@ export function mountSharing(app: Hono<AppEnv>, db: Db): void {
   });
 
   // Cross-team sharing rules (manager/admin only).
+  app.get('/sharing-rules/options', async (c) => {
+    const ctx = c.var.ctx;
+    if (!isManagerOrAdmin(ctx)) {
+      await throwDenied(db, ctx, { action: 'sharing_rule.options', objectType: 'sharing_rule', detail: { reason: 'NO_GRANT' } }, new HttpError(403, '共有ルール設定候補の参照は上長以上の権限が必要です。', 'NO_GRANT'));
+    }
+    const data = await db.read(async (q) => {
+      const sourceOwners = ctx.isAdmin
+        ? (await q(
+          `select u.id, u.name, sr.name as role
+             from rock.app_user u
+             left join rock.sales_role sr on sr.id = u.role_id and sr.tenant_id = u.tenant_id
+            where u.tenant_id = $1 and u.active = true
+            order by u.sort, u.name, u.id`,
+          [ctx.tenantId],
+        )).rows
+        : (await q(
+          `select u.id, u.name, sr.name as role
+             from rock.app_user u
+             left join rock.sales_role sr on sr.id = u.role_id and sr.tenant_id = u.tenant_id
+            where u.tenant_id = $1 and u.active = true
+              and ${ownerVisiblePredicate('u.id', '$1', '$2')}
+            order by u.sort, u.name, u.id`,
+          [ctx.tenantId, ctx.userId],
+        )).rows;
+      const targetUsers = (await q(
+        `select u.id, u.name, sr.name as role
+           from rock.app_user u
+           left join rock.sales_role sr on sr.id = u.role_id and sr.tenant_id = u.tenant_id
+          where u.tenant_id = $1 and u.active = true
+          order by u.sort, u.name, u.id`,
+        [ctx.tenantId],
+      )).rows;
+      const targetRoles = (await q(
+        `select id, name from rock.sales_role where tenant_id = $1 order by sort, name, id`,
+        [ctx.tenantId],
+      )).rows;
+      return {
+        canCreateGlobal: Boolean(ctx.isAdmin),
+        sourceOwners: sourceOwners.map((r) => ({ id: String(r.id), name: String(r.name), role: String(r.role ?? '') })),
+        targetUsers: targetUsers.map((r) => ({ id: String(r.id), name: String(r.name), role: String(r.role ?? '') })),
+        targetRoles: targetRoles.map((r) => ({ id: String(r.id), name: String(r.name) })),
+      };
+    });
+    return c.json(data);
+  });
+
   app.get('/sharing-rules', async (c) => {
     const ctx = c.var.ctx;
     if (!isManagerOrAdmin(ctx)) {
       await throwDenied(db, ctx, { action: 'sharing_rule.list', objectType: 'sharing_rule', detail: { reason: 'NO_GRANT' } }, new HttpError(403, '共有ルールの参照は上長以上の権限が必要です。', 'NO_GRANT'));
     }
-    const items = await db.read(async (q) => (await q(
-      'select id, name, enabled, source_owner_id, target_user_id, target_role_id, access_level, created_by, created_at, updated_at from rock.sharing_rule where tenant_id = $1 order by created_at desc, id desc',
-      [ctx.tenantId],
-    )).rows.map((r) => sharingRuleDto(r)));
+    const items = await db.read(async (q) => (ctx.isAdmin
+      ? await q(
+        `${SHARING_RULE_SELECT} where sr.tenant_id = $1 order by sr.created_at desc, sr.id desc`,
+        [ctx.tenantId],
+      )
+      : await q(
+        `${SHARING_RULE_SELECT}
+          where sr.tenant_id = $1
+            and sr.source_owner_id is not null
+            and ${ownerVisiblePredicate('sr.source_owner_id', '$1', '$2')}
+          order by sr.created_at desc, sr.id desc`,
+        [ctx.tenantId, ctx.userId],
+      )).rows.map((r) => sharingRuleDto(r)));
     return c.json({ items });
   });
 
@@ -179,16 +247,17 @@ export function mountSharing(app: Hono<AppEnv>, db: Db): void {
       const inserted = (await q(
         `insert into rock.sharing_rule (tenant_id, name, enabled, source_owner_id, target_user_id, target_role_id, access_level, created_by)
          values ($1, $2, $3, $4, $5, $6, $7, $8)
-         returning id, name, enabled, source_owner_id, target_user_id, target_role_id, access_level, created_by, created_at, updated_at`,
+         returning id`,
         [ctx.tenantId, name, enabled, sourceOwnerId, targetUserId, targetRoleId, accessLevel, ctx.userId],
       )).rows[0];
+      const enriched = (await q(`${SHARING_RULE_SELECT} where sr.tenant_id = $1 and sr.id = $2`, [ctx.tenantId, inserted.id])).rows[0];
       await recordAudit(q, ctx, {
         action: 'sharing_rule.create',
         objectType: 'sharing_rule',
         objectId: inserted.id,
         detail: { name, enabled, sourceOwnerId, targetUserId, targetRoleId, accessLevel },
       });
-      return sharingRuleDto(inserted);
+      return sharingRuleDto(enriched);
     });
     return c.json(saved, 201);
   });
@@ -213,12 +282,12 @@ export function mountSharing(app: Hono<AppEnv>, db: Db): void {
       const nextName = b.name === undefined ? String(cur.name) : text(b.name, 'ルール名', 80, true);
       const nextEnabled = b.enabled === undefined ? Boolean(cur.enabled) : bool(b.enabled, '有効');
       const nextAccess = b.accessLevel === undefined ? String(cur.access_level) : oneOf(b.accessLevel, ACCESS_LEVELS, 'アクセス権');
-      const updated = (await q(
+      await q(
         `update rock.sharing_rule set name = $2, enabled = $3, access_level = $4, updated_at = now()
-          where id = $1 and tenant_id = $5
-          returning id, name, enabled, source_owner_id, target_user_id, target_role_id, access_level, created_by, created_at, updated_at`,
+          where id = $1 and tenant_id = $5`,
         [id, nextName, nextEnabled, nextAccess, ctx.tenantId],
-      )).rows[0];
+      );
+      const enriched = (await q(`${SHARING_RULE_SELECT} where sr.tenant_id = $1 and sr.id = $2`, [ctx.tenantId, id])).rows[0];
       await recordAudit(q, ctx, {
         action: 'sharing_rule.update',
         objectType: 'sharing_rule',
@@ -228,7 +297,7 @@ export function mountSharing(app: Hono<AppEnv>, db: Db): void {
           after: { name: nextName, enabled: nextEnabled, accessLevel: nextAccess },
         },
       });
-      return sharingRuleDto(updated);
+      return sharingRuleDto(enriched);
     });
     return c.json(saved);
   });

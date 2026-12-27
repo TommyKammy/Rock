@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { type KeyboardEvent, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Check, LayoutGrid, RotateCcw, X } from 'lucide-react';
 import type { ViewProps } from '@/App';
 import { api, useData } from '@/lib/api';
@@ -9,6 +9,7 @@ import { cn } from '@/lib/utils';
 import { Avatar, Badge, Button, Empty, Loading, Stale, cardClass, inputClass, table } from '@/ui/kit';
 import { DashboardGrid, type DashboardWidget } from '@/ui/DashboardGrid';
 import { EChart, type ChartSelectParams } from '@/ui/EChart';
+import { StandardReportsPanel } from './StandardReportsPanel';
 
 type Reports = {
   range: { from: string; to: string; days: number };
@@ -38,7 +39,31 @@ const DEFAULT_INSIGHTS_LAYOUT: WidgetLayout[] = [
 ];
 
 /** Reports, weekly deal review, and forecast bridge. All endpoints enforce visibility and AccessKit field projection server-side. */
-export function Insights({ rev, open }: ViewProps) {
+export function Insights({ me, rev, open, say }: ViewProps) {
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'standard'>('dashboard');
+  const [standardVisited, setStandardVisited] = useState(false);
+  const dashboardTabId = useId();
+  const standardTabId = useId();
+  const dashboardTabRef = useRef<HTMLButtonElement>(null);
+  const standardTabRef = useRef<HTMLButtonElement>(null);
+  const selectTab = (tab: 'dashboard' | 'standard') => {
+    setActiveTab(tab);
+    if (tab === 'standard') setStandardVisited(true);
+  };
+  const onTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
+    const order: ReadonlyArray<'dashboard' | 'standard'> = ['dashboard', 'standard'];
+    const idx = order.indexOf(activeTab);
+    let next: 'dashboard' | 'standard' | null = null;
+    if (e.key === 'ArrowRight') next = order[(idx + 1) % order.length];
+    else if (e.key === 'ArrowLeft') next = order[(idx - 1 + order.length) % order.length];
+    else if (e.key === 'Home') next = order[0];
+    else if (e.key === 'End') next = order[order.length - 1];
+    if (!next) return;
+    e.preventDefault();
+    selectTab(next);
+    (next === 'dashboard' ? dashboardTabRef.current : standardTabRef.current)?.focus();
+  };
+
   const { data: report, error: reportError, reload: reloadReport } = useData<Reports>('/reports');
   const { data: review, error: reviewError, reload: reloadReview } = useData<Review>('/review');
   const { data: priority, error: priorityError, reload: reloadPriority } = useData<PriorityReview>('/priority-review');
@@ -72,25 +97,68 @@ export function Insights({ rev, open }: ViewProps) {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <p className="text-xs leading-5 text-fu-muted">{report ? `集計期間 ${report.range.from} 〜 ${report.range.to}（${report.range.days}日間）。見える範囲の商談だけを集計しています。` : '分析データを読み込んでいます…'}</p>
-        <div className="flex flex-wrap items-center gap-2 max-md:hidden">
-          {!editing ? (
-            <Button size="sm" variant="outline" onClick={startEdit}><LayoutGrid />レイアウト編集</Button>
-          ) : (
-            <>
-              <Button size="sm" variant="outline" disabled={saving} onClick={resetDefault}><RotateCcw />既定に戻す</Button>
-              <Button size="sm" variant="outline" disabled={saving} onClick={cancelEdit}><X />キャンセル</Button>
-              <Button size="sm" variant="primary" disabled={saving} onClick={() => void commitEdit()}><Check />{saving ? '保存中…' : '保存'}</Button>
-            </>
+      <div role="tablist" aria-label="分析表示の切り替え" className="flex overflow-x-auto border-b border-fu-line">
+        <button
+          ref={dashboardTabRef}
+          id={dashboardTabId}
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'dashboard'}
+          tabIndex={activeTab === 'dashboard' ? 0 : -1}
+          onClick={() => selectTab('dashboard')}
+          onKeyDown={onTabKeyDown}
+          className={cn(
+            'relative shrink-0 px-4 py-2.5 text-[13px] font-medium whitespace-nowrap focus-visible:-outline-offset-2',
+            activeTab === 'dashboard'
+              ? 'text-fu-accent-text after:absolute after:inset-x-0 after:bottom-0 after:border-b-[3px] after:border-fu-accent'
+              : 'text-fu-muted hover:text-fu-ink',
           )}
-        </div>
+        >
+          週次レビュー・分析ダッシュボード
+        </button>
+        <button
+          ref={standardTabRef}
+          id={standardTabId}
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'standard'}
+          tabIndex={activeTab === 'standard' ? 0 : -1}
+          onClick={() => selectTab('standard')}
+          onKeyDown={onTabKeyDown}
+          className={cn(
+            'relative shrink-0 px-4 py-2.5 text-[13px] font-medium whitespace-nowrap focus-visible:-outline-offset-2',
+            activeTab === 'standard'
+              ? 'text-fu-accent-text after:absolute after:inset-x-0 after:bottom-0 after:border-b-[3px] after:border-fu-accent'
+              : 'text-fu-muted hover:text-fu-ink',
+          )}
+        >
+          定型レポート
+        </button>
       </div>
-      {editing && <p role="status" className="rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-2 text-xs leading-5 text-fu-body max-md:hidden">編集モード：各ウィジェット上部のハンドルをドラッグして移動、端をドラッグしてサイズを変更できます。上下の矢印ボタンでも移動できます。「保存」でこの配置をあなた専用に保存し、「キャンセル」で変更を破棄します。</p>}
-      {layoutError && <p role="alert" className="rounded-fu-md bg-fu-negative-soft px-3 py-2 text-xs leading-5 text-fu-negative-text">レイアウトを読み込み・保存できませんでした：{layoutError}</p>}
-      <Stale error={reportError} />
-      {report ? <ReportStats report={report} /> : <div className={cn(cardClass, 'p-4')}><Loading error={reportError} /></div>}
-      <DashboardGrid key={gridKey} layout={layoutForGrid} widgets={widgets} editing={editing} onLayoutChange={setDraftLayout} />
+      <div role="tabpanel" aria-labelledby={dashboardTabId} hidden={activeTab !== 'dashboard'} className="space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <p className="text-xs leading-5 text-fu-muted">{report ? `集計期間 ${report.range.from} 〜 ${report.range.to}（${report.range.days}日間）。見える範囲の商談だけを集計しています。` : '分析データを読み込んでいます…'}</p>
+          <div className="flex flex-wrap items-center gap-2 max-md:hidden">
+            {!editing ? (
+              <Button size="sm" variant="outline" onClick={startEdit}><LayoutGrid />レイアウト編集</Button>
+            ) : (
+              <>
+                <Button size="sm" variant="outline" disabled={saving} onClick={resetDefault}><RotateCcw />既定に戻す</Button>
+                <Button size="sm" variant="outline" disabled={saving} onClick={cancelEdit}><X />キャンセル</Button>
+                <Button size="sm" variant="primary" disabled={saving} onClick={() => void commitEdit()}><Check />{saving ? '保存中…' : '保存'}</Button>
+              </>
+            )}
+          </div>
+        </div>
+        {editing && <p role="status" className="rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-2 text-xs leading-5 text-fu-body max-md:hidden">編集モード：各ウィジェット上部のハンドルをドラッグして移動、端をドラッグしてサイズを変更できます。上下の矢印ボタンでも移動できます。「保存」でこの配置をあなた専用に保存し、「キャンセル」で変更を破棄します。</p>}
+        {layoutError && <p role="alert" className="rounded-fu-md bg-fu-negative-soft px-3 py-2 text-xs leading-5 text-fu-negative-text">レイアウトを読み込み・保存できませんでした：{layoutError}</p>}
+        <Stale error={reportError} />
+        {report ? <ReportStats report={report} /> : <div className={cn(cardClass, 'p-4')}><Loading error={reportError} /></div>}
+        <DashboardGrid key={gridKey} layout={layoutForGrid} widgets={widgets} editing={editing} onLayoutChange={setDraftLayout} />
+      </div>
+      <div role="tabpanel" aria-labelledby={standardTabId} hidden={activeTab !== 'standard'}>
+        {standardVisited ? <StandardReportsPanel me={me} rev={rev} say={say} /> : null}
+      </div>
     </div>
   );
 }

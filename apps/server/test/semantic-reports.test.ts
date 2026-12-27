@@ -117,3 +117,112 @@ test('saved custom reports enforce personal vs team scoping and ownership RBAC',
   assert.equal((await api(USER.aoki, 'DELETE', `/reports/custom/${team.body.id}`)).status, 403);
   assert.equal((await api(USER.east, 'DELETE', `/reports/custom/${team.body.id}`)).status, 200);
 });
+
+test('Step 1a P2-4: account/industry/product semantic dimensions and quote_lines enforce visibility boundaries', async () => {
+  // Deals by account_name and account_industry work cleanly.
+  const byAccount = await api(USER.east, 'POST', '/reports/semantic/query', {
+    cube: 'deals',
+    query: { measures: ['deals.count', 'deals.sum_amount'], dimensions: ['deals.account_name'] },
+  });
+  assert.equal(byAccount.status, 200);
+  assert.ok(byAccount.body.data.length > 0);
+
+  const byIndustry = await api(USER.east, 'POST', '/reports/semantic/query', {
+    cube: 'deals',
+    query: { measures: ['deals.count'], dimensions: ['deals.account_industry'] },
+  });
+  assert.equal(byIndustry.status, 200);
+  assert.ok(byIndustry.body.data.length > 0);
+
+  // Quotes by account_name works cleanly.
+  const quotesByAcc = await api(USER.east, 'POST', '/reports/semantic/query', {
+    cube: 'quotes',
+    query: { measures: ['quotes.count'], dimensions: ['quotes.account_name'] },
+  });
+  assert.equal(quotesByAcc.status, 200);
+
+  // Create a quote on a west-team deal (invisible to aoki initially) and check quote_lines visibility boundary.
+  const westDeals = (await api(USER.west, 'GET', '/deals')).body as any[];
+  const hayaseDeal = westDeals.find((d) => d.owner_id === USER.hayase && d.is_open);
+  assert.ok(hayaseDeal);
+  const products = (await api(USER.hayase, 'GET', '/products')).body as any[];
+  assert.ok(products.length > 0);
+  const prod = products[0];
+
+  const createdQuote = await api(USER.hayase, 'POST', '/quotes', {
+    dealId: hayaseDeal.id,
+    title: 'Step1a製品レポート検証見積',
+    lines: [{ productId: prod.id, quantity: 3, unitPrice: 10000 }],
+  });
+  assert.equal(createdQuote.status, 201);
+
+  const beforeQty = await api(USER.aoki, 'POST', '/reports/semantic/query', {
+    cube: 'quote_lines',
+    query: {
+      measures: ['quote_lines.sum_quantity', 'quote_lines.sum_net_amount'],
+      dimensions: ['quote_lines.product_name', 'quote_lines.product_code', 'quote_lines.product_category'],
+      filters: [{ member: 'quote_lines.product_code', operator: 'equals', values: [prod.code] }],
+    },
+  });
+  assert.equal(beforeQty.status, 200);
+  const qtyBefore = Number(beforeQty.body.data[0]?.['quote_lines.sum_quantity'] ?? 0);
+
+  // Share the west deal with aoki (read) -> quote_lines aggregation now includes those 3 units.
+  assert.equal((await api(USER.west, 'POST', `/deals/${hayaseDeal.id}/team`, {
+    userId: USER.aoki,
+    role: 'support',
+    accessLevel: 'read',
+  })).status, 201);
+
+  const afterQty = await api(USER.aoki, 'POST', '/reports/semantic/query', {
+    cube: 'quote_lines',
+    query: {
+      measures: ['quote_lines.sum_quantity', 'quote_lines.sum_net_amount'],
+      dimensions: ['quote_lines.product_name', 'quote_lines.product_code', 'quote_lines.product_category'],
+      filters: [{ member: 'quote_lines.product_code', operator: 'equals', values: [prod.code] }],
+    },
+  });
+  assert.equal(afterQty.status, 200);
+  const qtyAfter = Number(afterQty.body.data[0]?.['quote_lines.sum_quantity'] ?? 0);
+  assert.equal(qtyAfter, qtyBefore + 3);
+
+  // Invalid member rejected with 422.
+  assert.equal((await api(USER.aoki, 'POST', '/reports/semantic/query', {
+    cube: 'quote_lines',
+    query: { measures: ['quote_lines.nonexistent'] },
+  })).status, 422);
+
+  // Saving, listing, and re-running a quote_lines custom report must succeed (migration 040 CHECK constraint).
+  const savedProdReport = await api(USER.west, 'POST', '/reports/custom', {
+    name: '製品別売上レポート',
+    scope: 'personal',
+    cubeName: 'quote_lines',
+    query: {
+      measures: ['quote_lines.sum_quantity', 'quote_lines.sum_net_amount'],
+      dimensions: ['quote_lines.product_name'],
+      filters: [{ member: 'quote_lines.product_code', operator: 'equals', values: [prod.code] }],
+    },
+    chartType: 'bar',
+  });
+  assert.equal(savedProdReport.status, 201, JSON.stringify(savedProdReport.body));
+  assert.equal(savedProdReport.body.cubeName, 'quote_lines');
+  const listed = await api(USER.west, 'GET', '/reports/custom');
+  assert.ok(listed.body.items.some((r: any) => r.id === savedProdReport.body.id && r.cubeName === 'quote_lines'));
+  const rerun = await api(USER.west, 'POST', `/reports/custom/${savedProdReport.body.id}/run`);
+  assert.equal(rerun.status, 200);
+  assert.equal(rerun.body.cube, 'quote_lines');
+  assert.ok(rerun.body.data.length > 0);
+  assert.equal((await api(USER.west, 'DELETE', `/reports/custom/${savedProdReport.body.id}`)).status, 200);
+
+  // Revoke share -> excluded again immediately.
+  assert.equal((await api(USER.west, 'DELETE', `/deals/${hayaseDeal.id}/team/${USER.aoki}`)).status, 200);
+  const revokedQty = await api(USER.aoki, 'POST', '/reports/semantic/query', {
+    cube: 'quote_lines',
+    query: {
+      measures: ['quote_lines.sum_quantity'],
+      filters: [{ member: 'quote_lines.product_code', operator: 'equals', values: [prod.code] }],
+    },
+  });
+  assert.equal(revokedQty.status, 200);
+  assert.equal(Number(revokedQty.body.data[0]?.['quote_lines.sum_quantity'] ?? 0), qtyBefore);
+});

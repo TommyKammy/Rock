@@ -9,7 +9,7 @@ Rock を「1顧客1環境」の独立クラウド環境で限定パイロット�
 | DB 移行 | `packages/db/src/schema.sql` を v0.2 の凍結ベースライン（001）とし、以降は `packages/db/migrations/NNN_name.sql` を番号順に一度だけ適用。適用履歴と SHA-256 を `rock.schema_migration` に記録し、改変された移行を検出したら停止 |
 | 既存 DB の更新 | `pnpm db:setup` または `pnpm db:migrate` は既存データを消さずに未適用の移行だけを適用（`--reset` は従来どおり破壊的。開発専用） |
 | 実行時ロール分離 | HTTP アプリは `rock_app`（非所有者・非スーパーユーザー）で接続。`openDb()` の所有者接続は setup・移行・テスト専用で、`apps/server/src/main.ts` は `openAppDb()` のみを使う |
-| テナント RLS | Phase 0 時点の業務22表に加え、以降に追加したテナント単位の表を含め **全60表**（移行 `039` 時点、`rock` 全65表）に `tenant_isolation` ポリシーを強制。認証済みコンテキストの `tenant_id` を `AsyncLocalStorage` で伝播し、各トランザクションの先頭で `set_config('rock.tenant_id', ..., true)` を設定。コンテキストなしでは0行。クロステナント INSERT は WITH CHECK で拒否（全表の分類は [docs/data-ownership.md](data-ownership.md)） |
+| テナント RLS | Phase 0 時点の業務22表に加え、以降に追加したテナント単位の表を含め **全60表**（移行 `040` 時点、`rock` 全65表）に `tenant_isolation` ポリシーを強制。認証済みコンテキストの `tenant_id` を `AsyncLocalStorage` で伝播し、各トランザクションの先頭で `set_config('rock.tenant_id', ..., true)` を設定。コンテキストなしでは0行。クロステナント INSERT は WITH CHECK で拒否（全表の分類は [docs/data-ownership.md](data-ownership.md)） |
 | RLS の対象外 | ログイン解決に必要な `rock.tenant` / `rock.sales_role` / `rock.app_user`、環境全体1行の `rock.ai_environment_control`、移行履歴 `rock.schema_migration`（所有者専用）の5表は RLS 対象外。ディレクトリ表はアプリコード側のテナント条件と最小権限で保護する。残リスクとして明記 |
 | 監査の追記専用 | `rock_app` から `audit_event` の UPDATE/DELETE/TRUNCATE 権限を剥奪。さらに所有者を含む全ロール向けに UPDATE/DELETE/TRUNCATE を拒否するトリガーを追加。INSERT と SELECT はテナント内のみ |
 | 実行時設定ガード | `ROCK_ENV` / `NODE_ENV` が両方未設定またはどちらかが `production` の場合は本番として扱い、不明・不正な環境名は設定エラーとして起動を拒否する。本番では SSO必須・HTTPS公開URL・明示テナントID・`rock_app` 接続・強固な秘密（DB/カーソル/暗号化/OIDC/SAML/SCIM）・開発用/試作用/RLS回避設定の1つ以上の残存拒否・試験用IdPの結合試験環境（`ROCK_ENV=test` 明示）限定を検証。起動時には実行用DBロールが SUPERUSER / BYPASSRLS / CREATEROLE / 表所有者およびその一員でないことと `row_security=on` を確認し、不備があればポートを開く前に終了。仮ログイン（`ROCK_AUTH_MODE=dev`）は `development` / `test` かつ有効な合成データ専用宣言とループバック限定ホスト/URLの両方がある場合のみ許可 |
@@ -218,3 +218,30 @@ pnpm monitor -- --once --state-file .local/monitor/state.json
 3. **`webhook_backlog`（`warning`）**: 管理者画面または `GET /api/webhooks/:id/deliveries` で `WEBHOOK_DESTINATION_BLOCKED` / `WEBHOOK_REDIRECT_REJECTED` / `WEBHOOK_TIMEOUT` を確認。相手先障害か設定ミスかを切り分け、不要な宛先は無効化。
 4. **`draflow_backlog`（`warning` / `critical`）**: `GET /api/approvals/deliveries`（上長以上）で `pending` / `unknown` / `DRAFLOW_DECISION_CONFLICT` を確認。`pending` は復旧後に `POST /api/approvals/deliveries/:id/retry` で再試行し、`DRAFLOW_DECISION_CONFLICT` は Rock の `quote_approval`（正本）と Draflow 台帳を運用担当者が手動照合する。
 5. **`outbox_backlog`（`warning`）**: インプロセスワーカー（`ROCK_OUTBOX_INTERVAL_MS`）の停止・例外ログ（`outbox.worker`）と DB ロック状況を確認。プロセス再起動後に滞留件数が減少することを確認。
+
+## 7. Step 1a 機能（商談チーム・共有ルール・パイプライン設定・定型レポート）の権限と運用手順
+
+### 7.1 役割別の操作可否
+
+| 機能・画面 | 営業担当（rep） | 上長（manager） | 管理者（admin） |
+|---|---|---|---|
+| 商談チームの参照（`DealDrawer`） | 閲覧可能な商談のみ | 閲覧可能な商談のみ | 全商談 |
+| 商談チームの追加・削除 | 自分が担当する商談のみ | 自分・配下担当者の商談 | 全商談 |
+| 共有ルール管理（`設定 → 共有ルール`） | 不可（403） | 配下担当者を対象元とするルールのみ作成・参照・更新・削除 | 全社ルール・全ルール管理可 |
+| パイプライン・ステージ設定（`設定 → パイプライン設定`） | 不可（403） | 作成・編集・既定変更・アーカイブ可 | 同左 |
+| 定型レポート実行・個人保存（`分析・レビュー → 定型レポート`） | 可（閲覧範囲＋金額権限に限定） | 可 | 可 |
+| 定型レポートのチーム共有保存 | 不可（403） | 可 | 可 |
+
+### 7.2 運用手順
+
+1. **共有ルール無効化・商談チーム外し時の即時反映確認**:
+   - SQL 共通述語（`apps/server/src/access.ts`）が唯一の正本であり、二次投影キャッシュはありません（OpenFGA は Step 0 で撤去済み）。
+   - 他に担当者階層や別の共有経路による閲覧権限がない場合、`設定 → 共有ルール` で「停止」または「削除」、あるいは商談詳細の「商談チーム・共有」で「外す」を実行した直後から、対象ユーザーの商談・見積・議事録・タスク・添付・セマンティック集計は即座に 404 / 除外へ切り替わります。
+   - 共有されても `management_note`（上長メモ）等の項目権限は AccessKit により引き続き遮断されます。
+2. **パイプライン設定で使用中ステージを除外しようとした場合（`409 STAGE_IN_USE`）**:
+   - 既存（未アーカイブ）の商談が使用しているステージキーを無効化して保存すると、サーバーは `409 STAGE_IN_USE` と該当ステージ・件数を返して拒否します。
+   - 該当パイプラインの商談を別の有効ステージへ移動してから、再度ステージ設定を保存してください。
+   - ステージキーは標準 6 種（`contact` / `discovery` / `proposal` / `negotiation` / `won` / `lost`）固定で、`won`（カテゴリ `won`・確率 `100%`）と `lost`（カテゴリ `lost`・確率 `0%`）の区分・確率は変更できません。
+3. **定型レポートの可視性・金額権限・定期配信**:
+   - 取引先別・業種別・製品別（`quote_lines`）・製品カテゴリ別を含むすべての定型レポートは、`VISIBLE_DEALS`・RLS・AccessKit の金額読取権限を強制します。金額項目（`sum_amount` / `sum_total` / `sum_net_amount` 等）は権限のないロールに対して `403 NO_GRANT` で拒否されます。
+   - 定期配信（`scheduleCron`）は未実装のため画面には表示しません。必要な場合は手動再実行または保存済みレポートの「実行」を使用してください。

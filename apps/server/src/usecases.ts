@@ -171,11 +171,11 @@ export const createDeal = (db: Db, ctx: Ctx, body: unknown) => writeWithDeniedAu
   const accountId = uuid(b.accountId, '取引先');
   const ownerId = b.ownerId === undefined ? ctx.userId : uuid(b.ownerId, '担当者');
   let pipelineId = b.pipelineId === undefined || b.pipelineId === null || b.pipelineId === '' ? null : uuid(b.pipelineId, 'パイプライン');
-  if (pipelineId && !(await q('select 1 from rock.pipeline where id = $1 and tenant_id = $2 and archived_at is null', [pipelineId, ctx.tenantId])).rowCount) {
+  if (pipelineId && !(await q('select 1 from rock.pipeline where id = $1 and tenant_id = $2 and archived_at is null for share', [pipelineId, ctx.tenantId])).rowCount) {
     throw bad('指定されたパイプラインが見つかりません。');
   }
   if (!pipelineId) {
-    const defPipeline = (await q('select id from rock.pipeline where tenant_id = $1 and is_default = true and archived_at is null order by created_at asc limit 1', [ctx.tenantId])).rows[0];
+    const defPipeline = (await q('select id from rock.pipeline where tenant_id = $1 and is_default = true and archived_at is null order by created_at asc limit 1 for share', [ctx.tenantId])).rows[0];
     if (defPipeline?.id) pipelineId = String(defPipeline.id);
   }
   const stage = oneOf(b.stage ?? 'contact', STAGES, 'ステージ');

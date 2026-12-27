@@ -12,7 +12,7 @@ import { readJson, requireId } from '../http.ts';
 import { oneOf, only, text } from '../validation.ts';
 import { VISIBLE_TASK } from './tasks.ts';
 
-const CUBES = ['deals', 'quotes', 'tasks', 'activities'] as const;
+const CUBES = ['deals', 'quotes', 'quote_lines', 'tasks', 'activities'] as const;
 type CubeName = (typeof CUBES)[number];
 const CHART_TYPES = ['bar', 'line', 'pie', 'table', 'kpi'] as const;
 const SCOPES = ['personal', 'team'] as const;
@@ -32,6 +32,11 @@ const CUBE_MEASURES: Record<CubeName, Record<string, MemberSpec>> = {
     'quotes.count': { sql: 'count(*)::int' },
     'quotes.sum_total': { sql: 'coalesce(sum(qt.total), 0)::bigint', monetary: true },
   },
+  quote_lines: {
+    'quote_lines.count': { sql: 'count(*)::int' },
+    'quote_lines.sum_quantity': { sql: 'coalesce(sum(ql.quantity), 0)::bigint' },
+    'quote_lines.sum_net_amount': { sql: 'coalesce(sum(ql.net_amount), 0)::bigint', monetary: true },
+  },
   tasks: {
     'tasks.count': { sql: 'count(*)::int' },
   },
@@ -44,10 +49,20 @@ const CUBE_DIMENSIONS: Record<CubeName, Record<string, MemberSpec>> = {
   deals: {
     'deals.stage': { sql: 'v.stage' },
     'deals.owner_name': { sql: 'v.owner_name' },
+    'deals.account_name': { sql: 'v.account_name' },
+    'deals.account_industry': { sql: "coalesce(nullif(acc.industry, ''), '未設定')" },
     'deals.close_month': { sql: "to_char(v.close_date, 'YYYY-MM')" },
   },
   quotes: {
     'quotes.status': { sql: 'qt.status' },
+    'quotes.account_name': { sql: 'v.account_name' },
+  },
+  quote_lines: {
+    'quote_lines.product_name': { sql: 'coalesce(pr.name, ql.description)' },
+    'quote_lines.product_code': { sql: "coalesce(pr.code, '自由入力')" },
+    'quote_lines.product_category': { sql: "coalesce(nullif(pr.category, ''), '未分類')" },
+    'quote_lines.account_name': { sql: 'v.account_name' },
+    'quote_lines.quote_status': { sql: 'qt.status' },
   },
   tasks: {
     'tasks.status': { sql: 't.status' },
@@ -66,6 +81,10 @@ const CUBE_FILTER_MEMBERS: Record<CubeName, Record<string, MemberSpec>> = {
   quotes: {
     ...CUBE_DIMENSIONS.quotes,
     'quotes.total': { sql: 'qt.total', monetary: true, numeric: true },
+  },
+  quote_lines: {
+    ...CUBE_DIMENSIONS.quote_lines,
+    'quote_lines.net_amount': { sql: 'ql.net_amount', monetary: true, numeric: true },
   },
   tasks: { ...CUBE_DIMENSIONS.tasks },
   activities: { ...CUBE_DIMENSIONS.activities },
@@ -216,10 +235,13 @@ async function runSemanticQuery(db: Db, ctx: Ctx, nq: NormalizedQuery) {
   let cte = '';
   if (nq.cube === 'deals') {
     cte = `with ${VISIBLE_DEALS} `;
-    baseSql = 'from v';
+    baseSql = 'from v left join rock.account acc on acc.id = v.account_id and acc.tenant_id = $1';
   } else if (nq.cube === 'quotes') {
     cte = `with ${VISIBLE_DEALS} `;
     baseSql = 'from rock.quote qt join v on v.id = qt.deal_id where qt.tenant_id = $1 and qt.archived_at is null';
+  } else if (nq.cube === 'quote_lines') {
+    cte = `with ${VISIBLE_DEALS} `;
+    baseSql = 'from rock.quote_line ql join rock.quote qt on qt.id = ql.quote_id and qt.tenant_id = $1 join v on v.id = qt.deal_id left join rock.product pr on pr.id = ql.product_id and pr.tenant_id = $1 where ql.tenant_id = $1 and qt.archived_at is null';
   } else if (nq.cube === 'tasks') {
     baseSql = `from rock.task t where ${VISIBLE_TASK}`;
   } else {

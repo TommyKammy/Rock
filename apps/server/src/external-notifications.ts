@@ -1,6 +1,7 @@
 // External notification delivery (email via Nodemailer MIT-0, Slack via @slack/web-api MIT or SSRF-safe webhook).
-// Strictly opt-in per user preference, sanitizes/HTML-escapes all content, never sends raw secrets/errors,
-// and fails closed ('skipped' / 'failed' with fixed error codes) when transport config is missing or invalid.
+// Strictly opt-in per user preference (re-checked at delivery time), sanitizes/HTML-escapes all content,
+// never sends raw secrets/errors, uses atomic 'sending' claim + 'unknown' state on post-send DB errors
+// (never duplicates on post-send failure), exponential backoff retries, and fail-closed 'skipped' when unconfigured.
 import { type Db, runWithTenant } from '@rock/db';
 import { WebClient } from '@slack/web-api';
 import nodemailer from 'nodemailer';
@@ -11,9 +12,12 @@ export type EmailMessage = { to: string; from: string; subject: string; text: st
 export type EmailSender = (msg: EmailMessage) => Promise<void>;
 export type SlackMessage = { channel: string; text: string; title: string; body: string; kind: string };
 export type SlackSender = (msg: SlackMessage) => Promise<void>;
+export type SlackMode = 'bot' | 'webhook' | 'none';
 
 let emailSenderForTest: EmailSender | undefined;
 let slackSenderForTest: SlackSender | undefined;
+let slackModeForTest: SlackMode | undefined;
+let afterSendBeforeCommitForTest: ((deliveryId: string, channel: 'email' | 'slack') => Promise<void>) | undefined;
 
 /** Test seam only: inject a mock email transport without opening SMTP sockets. */
 export function setEmailTransportForTest(sender: EmailSender | undefined): void {
@@ -21,8 +25,22 @@ export function setEmailTransportForTest(sender: EmailSender | undefined): void 
 }
 
 /** Test seam only: inject a mock Slack sender without making external API/webhook calls. */
-export function setSlackSenderForTest(sender: SlackSender | undefined): void {
+export function setSlackSenderForTest(sender: SlackSender | undefined, mode?: SlackMode): void {
   slackSenderForTest = sender;
+  slackModeForTest = mode;
+}
+
+/** Test seam only: simulate a DB failure after external send succeeds, before marking 'sent'. */
+export function setAfterSendBeforeCommitForTest(hook: ((deliveryId: string, channel: 'email' | 'slack') => Promise<void>) | undefined): void {
+  afterSendBeforeCommitForTest = hook;
+}
+
+/** Reports which Slack delivery mode is active without exposing credentials or URLs. */
+export function currentSlackMode(): SlackMode {
+  if (slackModeForTest) return slackModeForTest;
+  if (process.env.ROCK_SLACK_BOT_TOKEN?.trim()) return 'bot';
+  if (process.env.ROCK_SLACK_WEBHOOK_URL?.trim()) return 'webhook';
+  return 'none';
 }
 
 export function escapeHtml(input: string): string {
@@ -137,8 +155,12 @@ function configuredSlackSender(): SlackSender | null {
   return null;
 }
 
-export type ExternalDeliveryResult = { sent: number; failed: number; skipped: number };
-const MAX_ATTEMPTS = 5;
+export type ExternalDeliveryResult = { sent: number; failed: number; skipped: number; unknown: number };
+export const MAX_DELIVERY_ATTEMPTS = 5;
+
+export function retryDelaySeconds(attempts: number): number {
+  return Math.min(3600, 30 * (2 ** Math.max(0, attempts - 1)));
+}
 
 function mapSafeErrorCode(channel: 'email' | 'slack', err: unknown): string {
   const msg = err instanceof Error ? err.message : '';
@@ -154,40 +176,112 @@ function mapSafeErrorCode(channel: 'email' | 'slack', err: unknown): string {
   return 'EMAIL_SEND_FAILED';
 }
 
+async function markSkipped(db: Db, tenantId: string, id: string, code: string): Promise<void> {
+  await db.write((q) => q(
+    "update rock.notification_delivery set status = 'skipped', last_error_code = $2, updated_at = now() where id = $1 and tenant_id = $3",
+    [id, code, tenantId],
+  ));
+}
+
+async function markSentOrUnknown(db: Db, tenantId: string, id: string, channel: 'email' | 'slack'): Promise<'sent' | 'unknown'> {
+  try {
+    if (afterSendBeforeCommitForTest) {
+      await afterSendBeforeCommitForTest(id, channel);
+    }
+    await db.write((q) => q(
+      "update rock.notification_delivery set status = 'sent', sent_at = now(), last_error_code = null, updated_at = now() where id = $1 and tenant_id = $2",
+      [id, tenantId],
+    ));
+    return 'sent';
+  } catch (dbErr) {
+    // External send ALREADY succeeded. Never revert to 'pending' (would cause duplicate resend).
+    logServerError(newErrorId(), `notification.deliver.${channel}.post_send_db`, dbErr, { deliveryId: id });
+    await db.write((q) => q(
+      "update rock.notification_delivery set status = 'unknown', last_error_code = 'POST_SEND_DB_FAILED', updated_at = now() where id = $1 and tenant_id = $2",
+      [id, tenantId],
+    )).catch(() => undefined);
+    return 'unknown';
+  }
+}
+
+async function markRetryOrFailed(db: Db, tenantId: string, id: string, channel: 'email' | 'slack', attempts: number, err: unknown): Promise<void> {
+  const code = mapSafeErrorCode(channel, err);
+  logServerError(newErrorId(), `notification.deliver.${channel}`, err, { deliveryId: id, attempts, code });
+  if (attempts >= MAX_DELIVERY_ATTEMPTS) {
+    await db.write((q) => q(
+      "update rock.notification_delivery set status = 'failed', last_error_code = $2, updated_at = now() where id = $1 and tenant_id = $3",
+      [id, code, tenantId],
+    ));
+    return;
+  }
+  const delaySec = retryDelaySeconds(attempts);
+  await db.write((q) => q(
+    "update rock.notification_delivery set status = 'pending', last_error_code = $2, next_attempt_at = now() + make_interval(secs => $3), updated_at = now() where id = $1 and tenant_id = $4",
+    [id, code, delaySec, tenantId],
+  ));
+}
+
 /**
- * Claims pending external notification deliveries per tenant under RLS and sends them via
- * Nodemailer (email) or Slack Web API / SSRF-safe webhook. Never logs PII/message bodies/secrets.
+ * Atomically claims due pending external notification deliveries (status -> 'sending', attempts + 1)
+ * per tenant under RLS, re-checks opt-in preference at delivery time, and sends via Nodemailer (email)
+ * or Slack Web API / SSRF-safe webhook. Never logs PII/message bodies/secrets and never resends on post-send DB errors.
  */
 export async function deliverExternalNotifications(db: Db, options: { limit?: number } = {}): Promise<ExternalDeliveryResult> {
   const limit = Math.min(Math.max(Math.trunc(options.limit ?? 50), 1), 200);
   const tenants = (await db.read((q) => q('select id from rock.tenant order by id'))).rows.map((r) => String(r.id));
-  let sent = 0; let failed = 0; let skipped = 0;
+  let sent = 0; let failed = 0; let skipped = 0; let unknown = 0;
 
   for (const tenantId of tenants) {
     await runWithTenant(tenantId, async () => {
+      // Atomic claim: move selected due rows to 'sending' and increment attempts before releasing the lock.
       const claimed = await db.write(async (q) => (await q(
-        `select d.id, d.notification_id, d.user_id, d.channel, d.attempts,
+        `with due as (
+           select d.id
+             from rock.notification_delivery d
+            where d.tenant_id = $1
+              and d.status = 'pending'
+              and d.attempts < $3
+              and d.next_attempt_at <= now()
+            order by d.next_attempt_at, d.created_at, d.id
+            limit $2
+            for update of d skip locked
+         ),
+         locked as (
+           update rock.notification_delivery d
+              set status = 'sending',
+                  attempts = d.attempts + 1,
+                  updated_at = now()
+             from due
+            where d.id = due.id and d.tenant_id = $1
+           returning d.id, d.notification_id, d.user_id, d.channel, d.attempts
+         )
+         select l.id, l.notification_id, l.user_id, l.channel, l.attempts,
                 n.kind, n.title, n.body, u.email as user_email, u.active as user_active,
+                p.email_enabled, p.slack_enabled, p.kinds as pref_kinds,
                 coalesce(p.slack_channel, '') as slack_channel
-           from rock.notification_delivery d
-           join rock.notification n on n.id = d.notification_id and n.tenant_id = d.tenant_id
-           join rock.app_user u on u.id = d.user_id and u.tenant_id = d.tenant_id
-           left join rock.notification_preference p on p.tenant_id = d.tenant_id and p.user_id = d.user_id
-          where d.tenant_id = $1 and d.status = 'pending' and d.attempts < $3
-          order by d.created_at, d.id
-          limit $2
-          for update of d skip locked`,
-        [tenantId, limit, MAX_ATTEMPTS],
+           from locked l
+           join rock.notification n on n.id = l.notification_id and n.tenant_id = $1
+           join rock.app_user u on u.id = l.user_id and u.tenant_id = $1
+           left join rock.notification_preference p on p.tenant_id = $1 and p.user_id = l.user_id`,
+        [tenantId, limit, MAX_DELIVERY_ATTEMPTS],
       )).rows);
 
       for (const row of claimed) {
         const channel = row.channel as 'email' | 'slack';
-        const attempts = Number(row.attempts ?? 0) + 1;
+        const attempts = Number(row.attempts ?? 1);
+        const kind = String(row.kind ?? 'system');
+
         if (!row.user_active) {
-          await db.write((q) => q(
-            "update rock.notification_delivery set status = 'skipped', attempts = $2, last_error_code = 'RECIPIENT_INACTIVE', updated_at = now() where id = $1 and tenant_id = $3",
-            [row.id, attempts, tenantId],
-          ));
+          await markSkipped(db, tenantId, row.id, 'RECIPIENT_INACTIVE');
+          skipped += 1;
+          continue;
+        }
+
+        // Re-check opt-in preference at delivery time so turning off a channel/kind stops queued rows.
+        const allowedKinds = Array.isArray(row.pref_kinds) ? row.pref_kinds.map(String) : [];
+        const channelEnabled = channel === 'email' ? Boolean(row.email_enabled) : Boolean(row.slack_enabled);
+        if (!channelEnabled || !allowedKinds.includes(kind)) {
+          await markSkipped(db, tenantId, row.id, 'PREFERENCE_DISABLED');
           skipped += 1;
           continue;
         }
@@ -195,77 +289,60 @@ export async function deliverExternalNotifications(db: Db, options: { limit?: nu
         if (channel === 'email') {
           const emailCfg = configuredEmailSender();
           if (!emailCfg) {
-            await db.write((q) => q(
-              "update rock.notification_delivery set status = 'skipped', attempts = $2, last_error_code = 'SMTP_NOT_CONFIGURED', updated_at = now() where id = $1 and tenant_id = $3",
-              [row.id, attempts, tenantId],
-            ));
+            await markSkipped(db, tenantId, row.id, 'SMTP_NOT_CONFIGURED');
             skipped += 1;
             continue;
           }
           const to = String(row.user_email ?? '').trim();
           if (!to) {
-            await db.write((q) => q(
-              "update rock.notification_delivery set status = 'skipped', attempts = $2, last_error_code = 'EMAIL_RECIPIENT_MISSING', updated_at = now() where id = $1 and tenant_id = $3",
-              [row.id, attempts, tenantId],
-            ));
+            await markSkipped(db, tenantId, row.id, 'EMAIL_RECIPIENT_MISSING');
             skipped += 1;
             continue;
           }
+          let sendOk = false;
           try {
-            const rendered = renderNotificationEmail(String(row.title), String(row.body ?? ''), String(row.kind));
+            const rendered = renderNotificationEmail(String(row.title), String(row.body ?? ''), kind);
             await emailCfg.sender({ to, from: emailCfg.from, ...rendered });
-            await db.write((q) => q(
-              "update rock.notification_delivery set status = 'sent', attempts = $2, sent_at = now(), last_error_code = null, updated_at = now() where id = $1 and tenant_id = $3",
-              [row.id, attempts, tenantId],
-            ));
-            sent += 1;
+            sendOk = true;
           } catch (e) {
-            const code = mapSafeErrorCode('email', e);
-            logServerError(newErrorId(), 'notification.deliver.email', e, { deliveryId: row.id, attempts, code });
-            await db.write((q) => q(
-              "update rock.notification_delivery set status = $4, attempts = $2, last_error_code = $3, updated_at = now() where id = $1 and tenant_id = $5",
-              [row.id, attempts, code, attempts >= MAX_ATTEMPTS ? 'failed' : 'pending', tenantId],
-            ));
+            await markRetryOrFailed(db, tenantId, row.id, 'email', attempts, e);
             failed += 1;
+          }
+          if (sendOk) {
+            const outcome = await markSentOrUnknown(db, tenantId, row.id, 'email');
+            if (outcome === 'sent') sent += 1; else unknown += 1;
           }
         } else {
           const slackSender = configuredSlackSender();
           if (!slackSender) {
-            await db.write((q) => q(
-              "update rock.notification_delivery set status = 'skipped', attempts = $2, last_error_code = 'SLACK_NOT_CONFIGURED', updated_at = now() where id = $1 and tenant_id = $3",
-              [row.id, attempts, tenantId],
-            ));
+            await markSkipped(db, tenantId, row.id, 'SLACK_NOT_CONFIGURED');
             skipped += 1;
             continue;
           }
           const title = String(row.title ?? '').replace(/[\r\n]+/g, ' ').trim().slice(0, 180);
           const body = String(row.body ?? '').trim().slice(0, 2000);
           const channelTarget = String(row.slack_channel ?? '').trim();
+          let sendOk = false;
           try {
             await slackSender({
               channel: channelTarget,
-              kind: String(row.kind ?? 'system'),
+              kind,
               title,
               body,
               text: `[Rock] ${title}${body ? `\n${body}` : ''}`,
             });
-            await db.write((q) => q(
-              "update rock.notification_delivery set status = 'sent', attempts = $2, sent_at = now(), last_error_code = null, updated_at = now() where id = $1 and tenant_id = $3",
-              [row.id, attempts, tenantId],
-            ));
-            sent += 1;
+            sendOk = true;
           } catch (e) {
-            const code = mapSafeErrorCode('slack', e);
-            logServerError(newErrorId(), 'notification.deliver.slack', e, { deliveryId: row.id, attempts, code });
-            await db.write((q) => q(
-              "update rock.notification_delivery set status = $4, attempts = $2, last_error_code = $3, updated_at = now() where id = $1 and tenant_id = $5",
-              [row.id, attempts, code, attempts >= MAX_ATTEMPTS ? 'failed' : 'pending', tenantId],
-            ));
+            await markRetryOrFailed(db, tenantId, row.id, 'slack', attempts, e);
             failed += 1;
+          }
+          if (sendOk) {
+            const outcome = await markSentOrUnknown(db, tenantId, row.id, 'slack');
+            if (outcome === 'sent') sent += 1; else unknown += 1;
           }
         }
       }
     });
   }
-  return { sent, failed, skipped };
+  return { sent, failed, skipped, unknown };
 }

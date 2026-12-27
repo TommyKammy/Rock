@@ -3,6 +3,7 @@ import type { Db, Q } from '@rock/db';
 import type { AppEnv } from '../env.ts';
 import { HttpError } from '../access.ts';
 import { recordAudit } from '../audit.ts';
+import { currentSlackMode } from '../external-notifications.ts';
 import { readJson } from '../http.ts';
 import { bool, isUuid, only } from '../validation.ts';
 
@@ -70,11 +71,13 @@ function notificationDto(row: Record<string, any>) {
 }
 
 function preferenceDto(row?: Record<string, any>) {
+  const slackMode = currentSlackMode();
   if (!row) {
     return {
       emailEnabled: false,
       slackEnabled: false,
       slackChannel: '',
+      slackMode,
       digestEnabled: false,
       kinds: [...NOTIFICATION_KINDS],
       updatedAt: null,
@@ -85,6 +88,7 @@ function preferenceDto(row?: Record<string, any>) {
     emailEnabled: Boolean(row.email_enabled),
     slackEnabled: Boolean(row.slack_enabled),
     slackChannel: String(row.slack_channel ?? ''),
+    slackMode,
     digestEnabled: Boolean(row.digest_enabled),
     kinds: rawKinds,
     updatedAt: row.updated_at ?? null,
@@ -137,6 +141,9 @@ export function mountNotifications(app: Hono<AppEnv>, db: Db): void {
       throw new HttpError(422, 'Slackチャンネルは80文字以内の英数字・#・@・_・-・.で指定してください。', 'VALIDATION_ERROR');
     }
     const slackChannel = b.slackChannel.trim();
+    if (slackEnabled && currentSlackMode() === 'bot' && !slackChannel) {
+      throw new HttpError(422, 'Bot方式でSlack通知を受け取るにはチャンネルまたはメンバーIDを指定してください。', 'VALIDATION_ERROR');
+    }
     if (!Array.isArray(b.kinds) || b.kinds.some((k) => typeof k !== 'string' || !KIND_SET.has(k))) {
       throw new HttpError(422, '通知種別が正しくありません。', 'VALIDATION_ERROR');
     }
@@ -156,6 +163,22 @@ export function mountNotifications(app: Hono<AppEnv>, db: Db): void {
          returning email_enabled, slack_enabled, slack_channel, digest_enabled, kinds, updated_at`,
         [ctx.tenantId, ctx.userId, emailEnabled, slackEnabled, slackChannel, digestEnabled, JSON.stringify(kinds)],
       )).rows[0];
+      // Cancel any still-pending deliveries for disabled channels or kinds immediately in the same transaction.
+      await q(
+        `update rock.notification_delivery d
+            set status = 'skipped', last_error_code = 'PREFERENCE_DISABLED', updated_at = now()
+           from rock.notification n
+          where d.notification_id = n.id
+            and d.tenant_id = $1
+            and d.user_id = $2
+            and d.status = 'pending'
+            and (
+              (d.channel = 'email' and not $3::boolean)
+              or (d.channel = 'slack' and not $4::boolean)
+              or not (n.kind = any($5::text[]))
+            )`,
+        [ctx.tenantId, ctx.userId, emailEnabled, slackEnabled, kinds],
+      );
       await recordAudit(q, ctx, {
         action: 'notification_preference.update',
         objectType: 'notification_preference',

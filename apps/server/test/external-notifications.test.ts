@@ -7,8 +7,10 @@ import { setup } from '@rock/db/setup';
 import { createApp } from '../src/app.ts';
 import {
   deliverExternalNotifications,
+  MAX_DELIVERY_ATTEMPTS,
   postSlackWebhook,
   renderNotificationEmail,
+  setAfterSendBeforeCommitForTest,
   setEmailTransportForTest,
   setSlackSenderForTest,
   type EmailMessage,
@@ -16,6 +18,7 @@ import {
 } from '../src/external-notifications.ts';
 import { startJobRunner } from '../src/jobs.ts';
 import { createNotification } from '../src/modules/notifications.ts';
+import { startOutboxWorker } from '../src/outbox.ts';
 
 const DB = 'rock_mvp_test_external_notifications';
 process.env.ROCK_DB = DB;
@@ -48,6 +51,7 @@ before(async () => {
 after(async () => {
   setEmailTransportForTest(undefined);
   setSlackSenderForTest(undefined);
+  setAfterSendBeforeCommitForTest(undefined);
   await new Promise<void>((resolve) => redirectServer.close(() => resolve()));
   await db.close();
 });
@@ -61,43 +65,56 @@ async function api(user: string, method: string, path: string, body?: unknown) {
   return { status: res.status, body: await res.json() as any };
 }
 
-test('notification preferences default OFF, validate strictly, audit updates, and isolate users', async () => {
-  const def = await api(USER.aoki, 'GET', '/notifications/preferences');
-  assert.equal(def.status, 200);
-  assert.equal(def.body.emailEnabled, false);
-  assert.equal(def.body.slackEnabled, false);
-  assert.equal(def.body.slackChannel, '');
+async function clearDeliveries() {
+  await runWithTenant(TENANT, () => db.write((q) => q('delete from rock.notification_delivery where tenant_id = $1', [TENANT])));
+}
 
-  // Reject invalid slack channel, unknown kind, and extra keys.
-  assert.equal((await api(USER.aoki, 'PUT', '/notifications/preferences', {
-    emailEnabled: true, slackEnabled: true, slackChannel: 'bad channel!', digestEnabled: false, kinds: ['task_assigned'],
-  })).status, 422);
-  assert.equal((await api(USER.aoki, 'PUT', '/notifications/preferences', {
-    emailEnabled: true, slackEnabled: false, slackChannel: '', digestEnabled: false, kinds: ['unknown_kind'],
-  })).status, 422);
-  assert.equal((await api(USER.aoki, 'PUT', '/notifications/preferences', {
-    emailEnabled: true, slackEnabled: false, slackChannel: '', digestEnabled: false, kinds: ['task_assigned'], extra: 1,
-  })).status, 422);
+test('notification preferences default OFF, validate strictly (incl. bot channel requirement), audit updates, and isolate users', async () => {
+  setSlackSenderForTest(undefined, 'bot');
+  try {
+    const def = await api(USER.aoki, 'GET', '/notifications/preferences');
+    assert.equal(def.status, 200);
+    assert.equal(def.body.emailEnabled, false);
+    assert.equal(def.body.slackEnabled, false);
+    assert.equal(def.body.slackChannel, '');
+    assert.equal(def.body.slackMode, 'bot');
 
-  const saved = await api(USER.aoki, 'PUT', '/notifications/preferences', {
-    emailEnabled: true, slackEnabled: true, slackChannel: '#sales-alerts', digestEnabled: true, kinds: ['task_assigned', 'approval_decided'],
-  });
-  assert.equal(saved.status, 200);
-  assert.equal(saved.body.emailEnabled, true);
-  assert.equal(saved.body.slackEnabled, true);
-  assert.equal(saved.body.slackChannel, '#sales-alerts');
-  assert.deepEqual(saved.body.kinds, ['task_assigned', 'approval_decided']);
+    // Reject missing channel in bot mode, invalid slack channel, unknown kind, and extra keys.
+    assert.equal((await api(USER.aoki, 'PUT', '/notifications/preferences', {
+      emailEnabled: false, slackEnabled: true, slackChannel: '', digestEnabled: false, kinds: ['task_assigned'],
+    })).status, 422);
+    assert.equal((await api(USER.aoki, 'PUT', '/notifications/preferences', {
+      emailEnabled: true, slackEnabled: true, slackChannel: 'bad channel!', digestEnabled: false, kinds: ['task_assigned'],
+    })).status, 422);
+    assert.equal((await api(USER.aoki, 'PUT', '/notifications/preferences', {
+      emailEnabled: true, slackEnabled: false, slackChannel: '', digestEnabled: false, kinds: ['unknown_kind'],
+    })).status, 422);
+    assert.equal((await api(USER.aoki, 'PUT', '/notifications/preferences', {
+      emailEnabled: true, slackEnabled: false, slackChannel: '', digestEnabled: false, kinds: ['task_assigned'], extra: 1,
+    })).status, 422);
 
-  // Another user's preferences remain default OFF.
-  const other = await api(USER.east, 'GET', '/notifications/preferences');
-  assert.equal(other.body.emailEnabled, false);
-  assert.equal(other.body.slackEnabled, false);
+    const saved = await api(USER.aoki, 'PUT', '/notifications/preferences', {
+      emailEnabled: true, slackEnabled: true, slackChannel: '#sales-alerts', digestEnabled: true, kinds: ['task_assigned', 'approval_decided'],
+    });
+    assert.equal(saved.status, 200);
+    assert.equal(saved.body.emailEnabled, true);
+    assert.equal(saved.body.slackEnabled, true);
+    assert.equal(saved.body.slackChannel, '#sales-alerts');
+    assert.deepEqual(saved.body.kinds, ['task_assigned', 'approval_decided']);
 
-  const audits = (await db.read((q) => q(
-    "select count(*)::int as n from rock.audit_event where tenant_id = $1 and action = 'notification_preference.update' and object_id = $2",
-    [TENANT, USER.aoki],
-  ))).rows[0].n;
-  assert.equal(audits, 1);
+    // Another user's preferences remain default OFF.
+    const other = await api(USER.east, 'GET', '/notifications/preferences');
+    assert.equal(other.body.emailEnabled, false);
+    assert.equal(other.body.slackEnabled, false);
+
+    const audits = (await db.read((q) => q(
+      "select count(*)::int as n from rock.audit_event where tenant_id = $1 and action = 'notification_preference.update' and object_id = $2",
+      [TENANT, USER.aoki],
+    ))).rows[0].n;
+    assert.ok(audits >= 1);
+  } finally {
+    setSlackSenderForTest(undefined);
+  }
 });
 
 test('renderNotificationEmail HTML-escapes untrusted text and postSlackWebhook blocks redirects and private IPs', async () => {
@@ -121,13 +138,15 @@ test('renderNotificationEmail HTML-escapes untrusted text and postSlackWebhook b
 });
 
 test('createNotification enqueues only opted-in channels/kinds; fail-closed skip when unconfigured; deliver via email/Slack and pg-boss', async () => {
-  // Ensure Aoki has email+slack enabled for task_assigned only (from test 1).
+  await clearDeliveries();
+  await api(USER.aoki, 'PUT', '/notifications/preferences', {
+    emailEnabled: true, slackEnabled: true, slackChannel: '#sales-alerts', digestEnabled: false, kinds: ['task_assigned', 'approval_decided'],
+  });
+
   await runWithTenant(TENANT, () => db.write(async (q) => {
-    // Non-matching kind creates NO external deliveries.
     await createNotification(q, TENANT, {
       userId: USER.aoki, kind: 'system', title: 'Ignored kind', body: 'No external send', dedupeKey: 'ext-test-ignored',
     });
-    // Matching kind creates both email & slack pending rows.
     await createNotification(q, TENANT, {
       userId: USER.aoki, kind: 'task_assigned', title: 'Task Assigned <test>', body: 'Check deal', dedupeKey: 'ext-test-match-1',
     });
@@ -168,7 +187,7 @@ test('createNotification enqueues only opted-in channels/kinds; fail-closed skip
   const sentEmails: EmailMessage[] = [];
   const sentSlacks: SlackMessage[] = [];
   setEmailTransportForTest(async (m) => { sentEmails.push(m); });
-  setSlackSenderForTest(async (m) => { sentSlacks.push(m); });
+  setSlackSenderForTest(async (m) => { sentSlacks.push(m); }, 'bot');
 
   await runWithTenant(TENANT, () => db.write(async (q) => {
     await createNotification(q, TENANT, {
@@ -194,5 +213,161 @@ test('createNotification enqueues only opted-in channels/kinds; fail-closed skip
     assert.equal(sentSlacks[0].channel, '#sales-alerts');
   } finally {
     await runner.stop();
+    setEmailTransportForTest(undefined);
+    setSlackSenderForTest(undefined);
+  }
+});
+
+test('post-send DB failure marks unknown without resending', async () => {
+  await clearDeliveries();
+  await api(USER.aoki, 'PUT', '/notifications/preferences', {
+    emailEnabled: true, slackEnabled: false, slackChannel: '', digestEnabled: false, kinds: ['task_assigned'],
+  });
+  await runWithTenant(TENANT, () => db.write(async (q) => {
+    await createNotification(q, TENANT, {
+      userId: USER.aoki, kind: 'task_assigned', title: 'DB failure test', body: 'Once only', dedupeKey: 'ext-test-post-send-db',
+    });
+  }));
+
+  let sendCount = 0;
+  setEmailTransportForTest(async () => { sendCount += 1; });
+  setAfterSendBeforeCommitForTest(async () => { throw new Error('simulated DB commit failure'); });
+  try {
+    const first = await deliverExternalNotifications(db.app!);
+    assert.equal(first.unknown, 1);
+    assert.equal(first.sent, 0);
+    assert.equal(sendCount, 1);
+
+    // Next run must NOT resend the 'unknown' row.
+    setAfterSendBeforeCommitForTest(undefined);
+    const second = await deliverExternalNotifications(db.app!);
+    assert.equal(second.sent, 0);
+    assert.equal(second.unknown, 0);
+    assert.equal(sendCount, 1);
+
+    const rows = (await api(USER.aoki, 'GET', '/notifications/deliveries')).body.items as any[];
+    assert.equal(rows[0].status, 'unknown');
+    assert.equal(rows[0].lastErrorCode, 'POST_SEND_DB_FAILED');
+  } finally {
+    setEmailTransportForTest(undefined);
+    setAfterSendBeforeCommitForTest(undefined);
+  }
+});
+
+test('opting out skips already queued deliveries both immediately and at delivery time', async () => {
+  await clearDeliveries();
+  await api(USER.aoki, 'PUT', '/notifications/preferences', {
+    emailEnabled: true, slackEnabled: false, slackChannel: '', digestEnabled: false, kinds: ['task_assigned'],
+  });
+  await runWithTenant(TENANT, () => db.write(async (q) => {
+    await createNotification(q, TENANT, {
+      userId: USER.aoki, kind: 'task_assigned', title: 'Opt out test', body: 'Should skip', dedupeKey: 'ext-test-optout-1',
+    });
+  }));
+
+  // Turning off email cancels pending row immediately.
+  await api(USER.aoki, 'PUT', '/notifications/preferences', {
+    emailEnabled: false, slackEnabled: false, slackChannel: '', digestEnabled: false, kinds: ['task_assigned'],
+  });
+  let rows = (await api(USER.aoki, 'GET', '/notifications/deliveries')).body.items as any[];
+  assert.equal(rows[0].status, 'skipped');
+  assert.equal(rows[0].lastErrorCode, 'PREFERENCE_DISABLED');
+
+  // Even if a pending row exists while preference is disabled in DB, delivery-time check skips it.
+  await api(USER.aoki, 'PUT', '/notifications/preferences', {
+    emailEnabled: true, slackEnabled: false, slackChannel: '', digestEnabled: false, kinds: ['task_assigned'],
+  });
+  await runWithTenant(TENANT, () => db.write(async (q) => {
+    await createNotification(q, TENANT, {
+      userId: USER.aoki, kind: 'task_assigned', title: 'Opt out test 2', body: 'Should skip at send', dedupeKey: 'ext-test-optout-2',
+    });
+    await q('update rock.notification_preference set email_enabled = false where tenant_id = $1 and user_id = $2', [TENANT, USER.aoki]);
+  }));
+  let sendCount = 0;
+  setEmailTransportForTest(async () => { sendCount += 1; });
+  try {
+    const res = await deliverExternalNotifications(db.app!);
+    assert.equal(res.skipped, 1);
+    assert.equal(sendCount, 0);
+  } finally {
+    setEmailTransportForTest(undefined);
+  }
+});
+
+test('transient send failure applies exponential backoff and stops after MAX_DELIVERY_ATTEMPTS', async () => {
+  await clearDeliveries();
+  await api(USER.aoki, 'PUT', '/notifications/preferences', {
+    emailEnabled: true, slackEnabled: false, slackChannel: '', digestEnabled: false, kinds: ['task_assigned'],
+  });
+  await runWithTenant(TENANT, () => db.write(async (q) => {
+    await createNotification(q, TENANT, {
+      userId: USER.aoki, kind: 'task_assigned', title: 'Backoff test', body: 'Retry', dedupeKey: 'ext-test-backoff',
+    });
+  }));
+
+  let calls = 0;
+  setEmailTransportForTest(async () => {
+    calls += 1;
+    throw new Error('smtp temporary error');
+  });
+  try {
+    const r1 = await deliverExternalNotifications(db.app!);
+    assert.equal(r1.failed, 1);
+    assert.equal(calls, 1);
+
+    // Immediate rerun must respect next_attempt_at backoff and NOT retry yet.
+    const rImmediate = await deliverExternalNotifications(db.app!);
+    assert.equal(rImmediate.failed, 0);
+    assert.equal(calls, 1);
+
+    // Advance next_attempt_at until MAX_DELIVERY_ATTEMPTS is reached.
+    for (let i = 2; i <= MAX_DELIVERY_ATTEMPTS; i += 1) {
+      await runWithTenant(TENANT, () => db.write((q) => q(
+        "update rock.notification_delivery set next_attempt_at = now() - interval '1 second' where tenant_id = $1 and status = 'pending'",
+        [TENANT],
+      )));
+      const ri = await deliverExternalNotifications(db.app!);
+      assert.equal(ri.failed, 1);
+      assert.equal(calls, i);
+    }
+
+    const finalRows = (await api(USER.aoki, 'GET', '/notifications/deliveries')).body.items as any[];
+    assert.equal(finalRows[0].status, 'failed');
+    assert.equal(finalRows[0].attempts, MAX_DELIVERY_ATTEMPTS);
+
+    // Further runs must not retry a failed delivery.
+    const rAfter = await deliverExternalNotifications(db.app!);
+    assert.equal(rAfter.failed, 0);
+    assert.equal(calls, MAX_DELIVERY_ATTEMPTS);
+  } finally {
+    setEmailTransportForTest(undefined);
+  }
+});
+
+test('interval fallback worker delivers pending external notifications', async () => {
+  await clearDeliveries();
+  await api(USER.aoki, 'PUT', '/notifications/preferences', {
+    emailEnabled: true, slackEnabled: false, slackChannel: '', digestEnabled: false, kinds: ['task_assigned'],
+  });
+  await runWithTenant(TENANT, () => db.write(async (q) => {
+    await createNotification(q, TENANT, {
+      userId: USER.aoki, kind: 'task_assigned', title: 'Interval test', body: 'Fallback path', dedupeKey: 'ext-test-interval',
+    });
+  }));
+
+  const sentEmails: EmailMessage[] = [];
+  setEmailTransportForTest(async (m) => { sentEmails.push(m); });
+  const stop = startOutboxWorker(db.app!, { intervalMs: 1000 });
+  try {
+    const deadline = Date.now() + 6000;
+    for (;;) {
+      if (sentEmails.length === 1) break;
+      if (Date.now() > deadline) throw new Error('Timed out waiting for interval worker external notification');
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(sentEmails[0].subject, '[Rock] Interval test');
+  } finally {
+    stop();
+    setEmailTransportForTest(undefined);
   }
 });

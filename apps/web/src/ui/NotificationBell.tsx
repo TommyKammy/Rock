@@ -5,7 +5,7 @@ import { Badge, Button, CloseButton, Modal, Segments, inputClass } from '@/ui/ki
 
 type NotificationItem = { id: string; kind: string; title: string; body: string; link_type: string; link_id: string | null; read_at: string | null; created_at: string };
 type NotificationPage = { items: NotificationItem[]; unread: number };
-type NotificationPreference = { emailEnabled: boolean; slackEnabled: boolean; slackChannel: string; digestEnabled: boolean; kinds: string[]; updatedAt: string | null };
+type NotificationPreference = { emailEnabled: boolean; slackEnabled: boolean; slackChannel: string; slackMode?: 'bot' | 'webhook' | 'none'; digestEnabled: boolean; kinds: string[]; updatedAt: string | null };
 type GoPage = 'quotes' | 'tasks' | 'leads' | 'accounts' | 'contacts' | 'board';
 
 const KIND_LABELS: Record<string, string> = {
@@ -58,10 +58,15 @@ export function NotificationBell({ rev, onOpenDeal, onGo }: { rev: number; onOpe
     } catch (e) { setError((e as Error).message); }
     finally { setBusy(''); }
   };
+  const updatePrefs = (patch: Partial<NotificationPreference>) => {
+    if (!prefs) return;
+    setSavedMsg('');
+    setPrefs({ ...prefs, ...patch });
+  };
   const toggleKind = (kind: string) => {
     if (!prefs) return;
     const has = prefs.kinds.includes(kind);
-    setPrefs({ ...prefs, kinds: has ? prefs.kinds.filter((k) => k !== kind) : [...prefs.kinds, kind] });
+    updatePrefs({ kinds: has ? prefs.kinds.filter((k) => k !== kind) : [...prefs.kinds, kind] });
   };
   const click = async (n: NotificationItem) => {
     if (!n.read_at) { setBusy(n.id); try { await api('POST', '/notifications/' + n.id + '/read', {}); } catch { /* navigation still works */ } finally { setBusy(''); } }
@@ -118,14 +123,20 @@ export function NotificationBell({ rev, onOpenDeal, onGo }: { rev: number; onOpe
               <div className="space-y-4 text-[13px]">
                 <p className="text-xs text-fu-muted">外部チャネル（メール / Slack）への配送は既定 OFF です。サーバー側の SMTP・Slack 設定がある場合のみ配送されます。</p>
                 <div className="space-y-2 rounded-fu-md border border-fu-line p-3">
-                  <label className="flex items-center gap-2"><input type="checkbox" checked={prefs.emailEnabled} onChange={(e) => setPrefs({ ...prefs, emailEnabled: e.target.checked })} />メールで受け取る</label>
-                  <label className="flex items-center gap-2"><input type="checkbox" checked={prefs.slackEnabled} onChange={(e) => setPrefs({ ...prefs, slackEnabled: e.target.checked })} />Slack で受け取る</label>
-                  {prefs.slackEnabled && (
-                    <label className="block pt-1 text-xs text-fu-muted">Slack チャンネル / メンバーID（任意）
-                      <input value={prefs.slackChannel} maxLength={80} onChange={(e) => setPrefs({ ...prefs, slackChannel: e.target.value })} placeholder="例: #sales-alerts" className={inputClass + ' mt-1'} />
+                  <label className="flex items-center gap-2"><input type="checkbox" checked={prefs.emailEnabled} onChange={(e) => updatePrefs({ emailEnabled: e.target.checked })} />メールで受け取る</label>
+                  <label className="flex items-center gap-2"><input type="checkbox" checked={prefs.slackEnabled} onChange={(e) => updatePrefs({ slackEnabled: e.target.checked })} />Slack で受け取る</label>
+                  {prefs.slackEnabled && prefs.slackMode === 'bot' && (
+                    <label className="block pt-1 text-xs text-fu-muted">Slack チャンネル / メンバーID（Bot方式では必須）
+                      <input value={prefs.slackChannel} maxLength={80} required onChange={(e) => updatePrefs({ slackChannel: e.target.value })} placeholder="例: #sales-alerts" className={inputClass + ' mt-1'} />
                     </label>
                   )}
-                  <label className="flex items-center gap-2"><input type="checkbox" checked={prefs.digestEnabled} onChange={(e) => setPrefs({ ...prefs, digestEnabled: e.target.checked })} />朝のダイジェストを受け取る（予約）</label>
+                  {prefs.slackEnabled && prefs.slackMode === 'webhook' && (
+                    <p className="pt-1 text-xs text-fu-muted">Webhook方式が有効なため、サーバー側で設定された送信先へ配送されます（チャンネル入力は不要です）。</p>
+                  )}
+                  {prefs.slackEnabled && (!prefs.slackMode || prefs.slackMode === 'none') && (
+                    <p className="pt-1 text-xs text-fu-muted">サーバー側の Slack 接続が未設定のため、現在は配送されません（skipped）。</p>
+                  )}
+                  <label className="flex items-center gap-2"><input type="checkbox" checked={prefs.digestEnabled} onChange={(e) => updatePrefs({ digestEnabled: e.target.checked })} />朝のダイジェストを受け取る（予約）</label>
                 </div>
                 <div className="space-y-1.5 rounded-fu-md border border-fu-line p-3">
                   <p className="text-xs font-medium text-fu-body">外部通知する種別</p>

@@ -172,13 +172,19 @@ export async function dispatchOutbox(db: Db, options: { limit?: number } = {}): 
   return { processed, failed, notifications };
 }
 
+import { deliverExternalNotifications } from './external-notifications.ts';
+
 /** Starts a background polling worker for the lifetime of the server. Returns a stop function. */
 export function startOutboxWorker(db: Db, options: { intervalMs?: number; limit?: number } = {}): () => void {
   const intervalMs = Math.max(1000, options.intervalMs ?? 15000);
   let running = false;
   const tick = async () => {
     if (running) return; running = true;
-    try { await dispatchOutbox(db, { limit: options.limit ?? 100 }); await deliverWebhookDeliveries(db, { limit: 50 }); }
+    try {
+      await dispatchOutbox(db, { limit: options.limit ?? 100 });
+      await deliverWebhookDeliveries(db, { limit: 50 });
+      await deliverExternalNotifications(db, { limit: 50 });
+    }
     catch (e) { logServerError(newErrorId(), 'outbox.worker', e); }
     finally { running = false; }
   };

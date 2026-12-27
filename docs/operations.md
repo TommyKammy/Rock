@@ -59,8 +59,12 @@ Rock を「1顧客1環境」の独立クラウド環境で限定パイロット�
 | `ROCK_OIDC_*` または `ROCK_SAML_*` | いずれか一方以上。設定項目は [docs/identity.md](</Users/jp.infra/Dev/Rock/docs/identity.md>) を参照 |
 | `ROCK_HOST` / `PORT` | 例: `0.0.0.0` / `8790`。TLS終端プロキシの背後に置き、DBポートは公開しない |
 | `ROCK_JOB_RUNNER` | 任意・既定 `pg-boss`（MIT、`pgboss` スキーマを所有者移行で作成し、実行時は `rock_app` で `migrate: false` 接続）。`interval` を指定すると従来のインプロセス定期ポーリングへフォールバック |
-| `ROCK_SMTP_HOST` / `PORT` / `SECURE` / `USER` / `PASS` / `FROM` | 任意。外部メール通知（Nodemailer）。未設定時は `SMTP_NOT_CONFIGURED` で `skipped`（fail-closed） |
-| `ROCK_SLACK_BOT_TOKEN` / `ROCK_SLACK_WEBHOOK_URL` / `ROCK_NOTIFICATION_ALLOWED_HOSTS` | 任意。Slack 通知（`@slack/web-api` または `safeRequest` 検証済み Webhook）。未設定時は `SLACK_NOT_CONFIGURED` で `skipped` |
+| `ROCK_SMTP_HOST` / `ROCK_SMTP_FROM` | 任意（メール通知を有効にする場合は両方必須）。Nodemailer の SMTP ホストと差出人アドレス。未設定時は `SMTP_NOT_CONFIGURED` で `skipped`（fail-closed） |
+| `ROCK_SMTP_PORT` / `ROCK_SMTP_SECURE` | 任意。SMTP ポート（既定 `587`、1〜65535）と TLS 接続フラグ（`1`/`true`/`yes` で有効、既定 `false`） |
+| `ROCK_SMTP_USER` / `ROCK_SMTP_PASS` | 任意。SMTP 認証ユーザー名とパスワード（`ROCK_SMTP_USER` 設定時のみ認証を使用） |
+| `ROCK_SLACK_BOT_TOKEN` | 任意。Slack Bot トークン（`@slack/web-api` 使用時は優先され、利用者設定の `slackChannel` 入力が必須） |
+| `ROCK_SLACK_WEBHOOK_URL` | 任意。Slack Incoming Webhook URL（Bot 未設定時に使用、`safeRequest` で DNS ピン止め・リダイレクト拒否） |
+| `ROCK_NOTIFICATION_ALLOWED_HOSTS` | 任意。外部通知 Webhook の内部ホスト許可リスト（カンマ区切り）。未設定時は公開 HTTPS のみ許可（非本番の明示 loopback を除く） |
 | `ROCK_SCIM_TOKENS` など | SCIM を使う場合のみ。必要最小限のトークンとロールを設定 |
 
 - **ADR-0006 環境ゲート（Issue #1/#2、2026-12-24実装）**：環境は `ROCK_DATA_MODE` と合成データ専用宣言（承認者・用途・有効期限）で判定します。宣言が未設定・不正・期限切れの環境は実データ環境として扱い、`ROCK_EXTERNAL_AI_ENABLED` と `ROCK_MCP_ENABLED` は既定OFFです。AIアシスタントのモデル呼び出しは初回だけでなく各ループの直前にRockのゲートを確認し、外部AI送信が無効（WebUI設定または環境既定値OFF）・緊急停止中・実データ環境ではLiteLLM経由を含めて送信しません。外部AI送信は管理者がWebUIのAIゲートウェイ画面から有効/無効を切り替えられます（合成データ専用宣言が有効で緊急停止中でない環境でのみ有効化可能）。MCPは有効な合成データ専用宣言と `ROCK_MCP_ENABLED=true` の両方が揃い、緊急停止中でないときだけトークン発行と `/api/mcp` を許可します。
@@ -88,7 +92,7 @@ pnpm db:setup
 ```
 
 - リリース済みの移行ファイルは**編集しない**でください。チェックサム不一致で `pnpm db:migrate` が停止します。変更は新しい番号のファイルで追加します。
-- 新規DBは `schema.sql`（001）→ `002_contact_timestamps` → `003_least_privilege_rls_audit` → … → 最新の番号付き移行（移行 `025_webhook_delivery_failed_at` 時点）の順に適用されます。
+- 新規DBは `schema.sql`（001）→ `002_contact_timestamps` → `003_least_privilege_rls_audit` → … → 最新の番号付き移行（移行 `028_notification_delivery_hardening` 時点）の順に適用されます。
 - デプロイ手順は「移行ジョブ（所有者）→ ヘルスチェック → 新コードのアプリ起動」の順。移行は前方互換（旧アプリでも動く追加変更）を原則とします。
 - 移行履歴は `select version, checksum, applied_at from rock.schema_migration order by version;` で確認できます（所有者接続）。
 - 新規テーブルを追加・変更・廃止する場合は、[docs/data-ownership.md](data-ownership.md) の更新手順（第7章）に従い、全テーブル分類・RLS 有無・総件数・検証ベースラインを同じ PR で更新します。

@@ -9,7 +9,7 @@ import { TENANT, USER } from '@rock/db/seed';
 import { setup } from '@rock/db/setup';
 import { createApp } from '../src/app.ts';
 import {
-  classifyDraflowSendOutcome, draflowRunSnapshot, executeDraflowDelivery, setDraflowDeliveryHookForTest, startDraflowApproval, stopDraflowHost,
+  classifyDraflowSendOutcome, draflowRunSnapshot, ensureDraflowHost, executeDraflowDelivery, setDraflowDeliveryHookForTest, startDraflowApproval, stopDraflowHost,
 } from '../src/draflow.ts';
 
 const ledgerDir = mkdtempSync(join(tmpdir(), 'rock-draflow-delivery-test-'));
@@ -294,7 +294,7 @@ test('P1-01: production outcome classification never marks ignored decision or f
   const stillHeldAfterCheck = await deliveryRow(target.approval.id, 'decision');
   assert.equal(stillHeldAfterCheck.status, 'unknown');
   assert.equal(stillHeldAfterCheck.last_error_code, 'DRAFLOW_DECISION_CONFLICT');
-  // Simulate a prior resumed approval transition on Draflow's ledger, then retry: must STILL stay held.
+  // Simulate a prior resumed approval transition on Draflow's ledger, verify it exists, then retry: must STILL stay held.
   setDraflowDeliveryHookForTest(async (_d, _seq, defaults) => {
     await defaults.send();
     return { sendOutcome: { status: 'ignored', reason: 'decision_conflict' } };
@@ -304,6 +304,8 @@ test('P1-01: production outcome classification never marks ignored decision or f
   } finally {
     setDraflowDeliveryHookForTest(undefined);
   }
+  const conflictSnap = await draflowRunSnapshot(db, TENANT, target.approval.run_id);
+  assert.ok(conflictSnap?.transitions.includes('approval:approved'), 'expected approval:approved transition on Draflow ledger before retry');
   const retriedWithTransition = await ok(USER.east, 'POST', `/approvals/deliveries/${conflictRow.id}/retry`);
   assert.equal(retriedWithTransition.status, 'unknown');
   assert.equal(retriedWithTransition.draflow_delivery.delivered, false);
@@ -427,4 +429,47 @@ test('P2-02: POST /approvals/deliveries/:id/retry audits existing invisible/cros
   assert.equal(auditsCross[0].action, 'quote.approval_delivery_retry');
   assert.equal(auditsCross[0].detail.targetScope, 'other_tenant');
   assert.ok(quote.id);
+});
+
+test('PR #19 P2: pending cancel delivery reconciles an already-canceled run to delivered, while a non-canceled finished run stays pending', async () => {
+  // 1. Simulate crash / TX #2 failure after host.cancel() succeeded: Draflow run is canceled, DB row stays 'pending'.
+  const { quote, approval } = await createWaitingApproval(0, 'PR19 pending cancel 照合');
+  const cancelDeliveryId = await db.write(async (q) => (await q(
+    `insert into rock.quote_approval_delivery (tenant_id, approval_id, quote_id, kind, decision, run_id, event_id, status)
+     values ($1, $2, $3, 'cancel', null, $4, $5, 'pending')
+     on conflict (approval_id, kind) do update set run_id = excluded.run_id, status = 'pending'
+     returning id`,
+    [TENANT, approval.id, quote.id, approval.run_id, `rock-quote-approval-cancel:${approval.id}`],
+  )).rows[0].id as string);
+  const changed = ensureDraflowHost(db, TENANT).host.cancel(approval.run_id);
+  assert.equal(changed, true);
+  const canceledSnap = await waitFor(async () => {
+    const s = await draflowRunSnapshot(db, TENANT, approval.run_id);
+    return s?.receipt?.state === 'finished' && s?.receipt?.outcome === 'canceled' ? s : null;
+  }, 'run canceled before retry');
+  assert.equal(canceledSnap.receipt.outcome, 'canceled');
+
+  const retried = await ok(USER.east, 'POST', `/approvals/deliveries/${cancelDeliveryId}/retry`);
+  assert.equal(retried.status, 'delivered');
+  assert.equal(retried.draflow_delivery.delivered, true);
+  assert.equal((await deliveryRow(approval.id, 'cancel')).status, 'delivered');
+
+  // 2. A pending cancel delivery for a run that finished with outcome='success' (NOT canceled) must stay 'pending' on retry.
+  const approvedTarget = await createWaitingApproval(1, 'PR19 非取消完了 cancel 維持');
+  await ok(USER.east, 'POST', `/approvals/${approvedTarget.approval.id}/decide`, { decision: 'approved' });
+  await waitFor(async () => {
+    const s = await draflowRunSnapshot(db, TENANT, approvedTarget.approval.run_id);
+    return s?.receipt?.state === 'finished' && s?.receipt?.outcome === 'success' ? s : null;
+  }, 'approved run finished successfully');
+  const staleCancelId = await db.write(async (q) => (await q(
+    `insert into rock.quote_approval_delivery (tenant_id, approval_id, quote_id, kind, decision, run_id, event_id, status)
+     values ($1, $2, $3, 'cancel', null, $4, $5, 'pending')
+     on conflict (approval_id, kind) do update set run_id = excluded.run_id, status = 'pending'
+     returning id`,
+    [TENANT, approvedTarget.approval.id, approvedTarget.quote.id, approvedTarget.approval.run_id, `rock-quote-approval-cancel:${approvedTarget.approval.id}`],
+  )).rows[0].id as string);
+  const retriedNonCanceled = await ok(USER.east, 'POST', `/approvals/deliveries/${staleCancelId}/retry`);
+  assert.equal(retriedNonCanceled.status, 'pending');
+  assert.equal(retriedNonCanceled.draflow_delivery.delivered, false);
+  assert.equal(retriedNonCanceled.draflow_delivery.code, 'DRAFLOW_CANCEL_FAILED');
 });

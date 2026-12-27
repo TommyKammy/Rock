@@ -298,6 +298,8 @@ export async function queryDraflowDeliveryStatus(
     if (!receipt) return 'not_delivered';
     if (delivery.kind === 'cancel') {
       if (receipt.state === 'finished' && receipt.outcome === 'canceled') return 'delivered';
+      const binding = svc.host.approvalBinding(delivery.run_id) as { cancelState?: string | null } | undefined;
+      if (binding?.cancelState === 'requested' || binding?.cancelState === 'confirmed') return 'delivered';
       return 'not_delivered';
     }
     const transitions = svc.host.transitions(delivery.run_id).map((t: any) => String(t.reason));
@@ -478,6 +480,14 @@ export async function executeDraflowDelivery(db: Db, tenantId: string, deliveryI
         errorId = newErrorId();
         errorCode = 'DRAFLOW_DELIVERY_UNKNOWN';
         publicError = 'Draflowへの配送結果を確認できませんでした。状態確認後に再試行してください。';
+      }
+    } else if (row.status === 'pending' && row.kind === 'cancel' && row.run_id) {
+      // If a previous cancel succeeded in Draflow before Rock persisted 'delivered', cancel() now
+      // returns false; reconcile pending cancel rows against the ledger before resending.
+      const reconciled = await doQuery();
+      if (reconciled === 'delivered') {
+        nextStatus = 'delivered';
+        outcome = { status: 'reconciled' };
       }
     }
     if (nextStatus !== 'delivered' && !(row.status === 'unknown' && (errorCode === 'DRAFLOW_DELIVERY_UNKNOWN' || errorCode === 'DRAFLOW_DECISION_CONFLICT'))) {

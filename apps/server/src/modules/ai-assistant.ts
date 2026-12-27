@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Hono } from 'hono';
 import type { Db } from '@rock/db';
-import { logServerError, newErrorId, redactSecrets } from '../error-response.ts';
+import { logServerError, newErrorId } from '../error-response.ts';
 import { HttpError, type Ctx } from '../access.ts';
 import {
   AUDIT_WRITE_FAILED_CODE,
@@ -125,7 +125,9 @@ async function toolGetPipelineOverview(db: Db, ctx: Ctx, rawArgs: unknown): Prom
   const data = await uc.overview(db, ctx);
   const attention = data.attention.slice(0, 10);
   const moves = data.moves.slice(0, 10);
-  const ids = collectUniqueUuids([...attention.map((d: any) => d.id), ...moves.map((m: any) => m.deal_id)], 50);
+  const ids = collectUniqueUuids([...attention.map((d: any) => d.id), ...moves.map((m: any) => m.deal_id)]);
+  const aggregateCount = Number(data.kpi?.open_count ?? 0);
+  const returnedCount = attention.length + moves.length + data.stages.length;
   return {
     result: {
       kpi: data.kpi,
@@ -133,7 +135,7 @@ async function toolGetPipelineOverview(db: Db, ctx: Ctx, rawArgs: unknown): Prom
       attention: attention.map((d) => compactDeal(d as Record<string, any>)),
       moves: moves.map((m) => ({ kind: m.kind, dealId: m.deal_id, deal: m.name, account: m.account_name, owner: m.owner_name, oldValue: truncateText(m.old_value, 120), newValue: truncateText(m.new_value, 120), createdAt: m.created_at })),
     },
-    target: { kind: 'pipeline_overview', objectType: 'deal', ids, count: ids.length, attentionCount: attention.length, movesCount: moves.length, stageCount: data.stages.length, filterKinds: [] },
+    target: { kind: 'pipeline_overview', objectType: 'deal', ids, count: aggregateCount, aggregateCount, returnedCount, attentionCount: attention.length, movesCount: moves.length, stageCount: data.stages.length, filterKinds: [] },
   };
 }
 
@@ -144,12 +146,12 @@ async function toolSearchDeals(db: Db, ctx: Ctx, rawArgs: unknown): Promise<Tool
   const owner = optionalString(args, 'owner', 100)?.toLowerCase();
   const onlyAttention = optionalBoolean(args, 'onlyAttention');
   const limit = optionalLimit(args, 10);
+  // Record effective active filter predicates only (never raw query values or limit).
   const filterKinds: string[] = [];
   if (query) filterKinds.push('query');
   if (stage) filterKinds.push('stage');
   if (owner) filterKinds.push('owner');
-  if (onlyAttention !== undefined) filterKinds.push('onlyAttention');
-  if (args.limit !== undefined && args.limit !== null) filterKinds.push('limit');
+  if (onlyAttention === true) filterKinds.push('onlyAttention');
   const deals = await uc.listDeals(db, ctx);
   const filtered = deals.filter((d: any) => {
     if (query && !((d.name ?? '') + ' ' + (d.account_name ?? '')).toLowerCase().includes(query)) return false;
@@ -159,10 +161,10 @@ async function toolSearchDeals(db: Db, ctx: Ctx, rawArgs: unknown): Promise<Tool
     return true;
   });
   const selected = filtered.slice(0, limit);
-  const ids = collectUniqueUuids(selected.map((d: any) => d.id), 50);
+  const ids = collectUniqueUuids(selected.map((d: any) => d.id));
   return {
     result: { total: filtered.length, limit, notes: ['検索対象は進行中の商談と、直近90日以内にステージが変更された商談です。それより前に終了した商談は含まれません。'], deals: selected.map((d: any) => compactDeal(d)) },
-    target: { kind: 'deal_list', objectType: 'deal', ids, count: selected.length, total: filtered.length, filterKinds },
+    target: { kind: 'deal_list', objectType: 'deal', ids, count: selected.length, total: filtered.length, limit, filterKinds },
   };
 }
 
@@ -194,18 +196,17 @@ async function toolListTasks(db: Db, ctx: Ctx, rawArgs: unknown): Promise<ToolOu
   if (status) filterKinds.push('status');
   if (due) filterKinds.push('due');
   if (query) filterKinds.push('query');
-  if (args.limit !== undefined && args.limit !== null) filterKinds.push('limit');
   const params: Record<string, string> = {};
   if (status) params.status = status; if (due) params.due = due; if (query) params.q = query;
   const rows = await listTasks(db, ctx, params);
   const selected = rows.slice(0, limit);
-  const ids = collectUniqueUuids(selected.map((r: any) => r.id), 50);
+  const ids = collectUniqueUuids(selected.map((r: any) => r.id));
   return {
     result: {
       total: rows.length, limit,
       tasks: selected.map((r: any) => ({ id: r.id, title: r.title, kind: r.kind, status: r.status, priority: r.priority, dueDate: r.due_date, assignee: r.assignee_name, deal: r.deal_name, account: r.account_name, notes: truncateText(r.notes, 300) })),
     },
-    target: { kind: 'task_list', objectType: 'task', ids, count: selected.length, total: rows.length, filterKinds },
+    target: { kind: 'task_list', objectType: 'task', ids, count: selected.length, total: rows.length, limit, filterKinds },
   };
 }
 
@@ -215,17 +216,16 @@ async function toolSearchAccounts(db: Db, ctx: Ctx, rawArgs: unknown): Promise<T
   const limit = optionalLimit(args, 10);
   const filterKinds: string[] = [];
   if (query) filterKinds.push('query');
-  if (args.limit !== undefined && args.limit !== null) filterKinds.push('limit');
   const rows = await uc.listAccounts(db, ctx, { archived: false });
   const filtered = rows.filter((a: any) => !query || ((a.name ?? '') + ' ' + (a.industry ?? '') + ' ' + (a.description ?? '')).toLowerCase().includes(query));
   const selected = filtered.slice(0, limit);
-  const ids = collectUniqueUuids(selected.map((a: any) => a.id), 50);
+  const ids = collectUniqueUuids(selected.map((a: any) => a.id));
   return {
     result: {
       total: filtered.length, limit,
       accounts: selected.map((a: any) => ({ id: a.id, name: a.name, industry: a.industry, owner: a.owner_name, openCount: a.open_count, openAmount: Number(a.open_amount), stalledCount: a.stalled_count, stalledAmount: Number(a.stalled_amount ?? 0) })),
     },
-    target: { kind: 'account_list', objectType: 'account', ids, count: selected.length, total: filtered.length, filterKinds },
+    target: { kind: 'account_list', objectType: 'account', ids, count: selected.length, total: filtered.length, limit, filterKinds },
   };
 }
 
@@ -309,22 +309,40 @@ async function gatewayRequest(runtime: AssistantRuntime, url: string, payload: R
   catch { throw new HttpError(502, 'AIプロバイダー／ゲートウェイの応答を読み取れませんでした。'); }
 }
 
+type DispatchState = { auditCommittedCount: number; dispatchAttemptCount: number };
+
 function buildAiDestination(runtime: AssistantRuntime, targetUrl: string, apiStyle: 'chat' | 'responses'): AiDisclosureDestination {
   const parsed = new URL(targetUrl);
   const endpoint = parsed.origin + parsed.pathname;
   const host = parsed.host;
-  const providerLabel = runtime.providerLabel ? redactSecrets(runtime.providerLabel).slice(0, 120) : null;
   return {
     kind: 'ai_service',
     route: runtime.kind,
     provider: runtime.kind === 'provider' ? (runtime.provider ?? 'custom') : 'litellm',
     providerId: runtime.providerId ?? null,
-    providerLabel,
     endpoint,
     host,
     model: runtime.model,
     effort: runtime.effort,
     apiStyle,
+  };
+}
+
+function buildAiAuditMetadata(runtime: AssistantRuntime): {
+  model: string;
+  route: 'litellm' | 'provider';
+  provider: string;
+  providerId: string | null;
+  effort: string | null;
+  apiStyle: 'chat' | 'responses';
+} {
+  return {
+    model: runtime.model,
+    route: runtime.kind,
+    provider: runtime.kind === 'provider' ? (runtime.provider ?? 'custom') : 'litellm',
+    providerId: runtime.providerId ?? null,
+    effort: runtime.effort,
+    apiStyle: runtime.kind === 'provider' && runtime.provider === 'openai' && runtime.useResponsesApi ? 'responses' : 'chat',
   };
 }
 
@@ -341,7 +359,7 @@ async function dispatchModelRequest(params: {
   callIndex: number;
   purpose: string;
   target: DisclosureTarget;
-  dispatchState: { count: number };
+  dispatchState: DispatchState;
   signal?: AbortSignal;
 }): Promise<Record<string, any>> {
   const destination = buildAiDestination(params.runtime, params.targetUrl, params.apiStyle);
@@ -357,7 +375,9 @@ async function dispatchModelRequest(params: {
     failureMessage: AUDIT_WRITE_FAILED_MESSAGES.aiAssistant,
     logContext: 'ai_assistant.pre_send_audit',
   });
-  params.dispatchState.count += 1;
+  params.dispatchState.auditCommittedCount += 1;
+  if (params.signal?.aborted) throw clientAborted();
+  params.dispatchState.dispatchAttemptCount += 1;
   return gatewayRequest(params.runtime, params.targetUrl, params.payload, params.opencodeSession, params.timeoutMs, params.signal);
 }
 
@@ -409,13 +429,24 @@ async function executeToolCall(db: Db, ctx: Ctx, name: string, rawArgs: string, 
     content = JSON.stringify({ truncated: true, note: 'ツール結果が大きいため省略しました。必要なら条件を絞ってください。' });
   }
   const targetSummary: DisclosureToolTarget = baseTarget && status === 'ok'
-    ? {
-        ...baseTarget,
-        tool: name,
-        status: 'ok',
-        truncated,
-        ...(truncated ? { ids: [], count: 0 } : {}),
-      }
+    ? truncated
+      ? {
+          tool: name,
+          kind: 'tool_truncated',
+          objectType: baseTarget.objectType,
+          ids: [],
+          count: 0,
+          filterKinds: baseTarget.filterKinds,
+          status: 'ok',
+          truncated: true,
+          fetchedCount: baseTarget.total ?? baseTarget.returnedCount ?? baseTarget.count,
+        }
+      : {
+          ...baseTarget,
+          tool: name,
+          status: 'ok',
+          truncated: false,
+        }
     : {
         tool: handler ? name : 'unknown',
         kind: 'tool_error',
@@ -441,20 +472,24 @@ function buildInitialPromptTarget(history: ChatMessage[]): DisclosureTarget {
   };
 }
 
-function buildToolResultsTarget(transmittedIds: Set<string>, pendingToolTargets: DisclosureToolTarget[]): DisclosureTarget {
-  const roundIds = collectUniqueUuids(pendingToolTargets.flatMap((t) => t.ids), 100);
-  for (const id of roundIds) {
-    if (transmittedIds.size >= 100) break;
-    transmittedIds.add(id);
-  }
+function buildToolResultsTarget(
+  transmittedIds: Set<string>,
+  cumulativeTools: DisclosureToolTarget[],
+  pendingToolTargets: DisclosureToolTarget[],
+): DisclosureTarget {
+  const roundIds = collectUniqueUuids(pendingToolTargets.flatMap((t) => t.ids));
+  for (const id of roundIds) transmittedIds.add(id);
+  cumulativeTools.push(...pendingToolTargets);
   return {
     kind: 'tool_results',
     objectType: 'crm_tools',
     ids: [...transmittedIds],
     roundIds,
-    count: pendingToolTargets.reduce((sum, t) => sum + t.count, 0),
-    toolCount: pendingToolTargets.length,
-    tools: pendingToolTargets,
+    count: cumulativeTools.reduce((sum, t) => sum + t.count, 0),
+    roundCount: pendingToolTargets.reduce((sum, t) => sum + t.count, 0),
+    toolCount: cumulativeTools.length,
+    roundToolCount: pendingToolTargets.length,
+    tools: [...cumulativeTools],
   };
 }
 
@@ -463,7 +498,7 @@ async function assertModelCallAllowed(db: Db): Promise<void> {
   if (!gate.allowed) throw new HttpError(503, gate.message ?? '環境の外部送信ポリシーによりAIアシスタントは停止されています。');
 }
 
-async function runResponsesAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, history: ChatMessage[], opencodeSession: string | null, requestId: string, dispatchState: { count: number }, signal?: AbortSignal): Promise<{ answer: string; model: string; effort: string | null; steps: Step[]; usage: Usage }> {
+async function runResponsesAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, history: ChatMessage[], opencodeSession: string | null, requestId: string, dispatchState: DispatchState, signal?: AbortSignal): Promise<{ answer: string; model: string; effort: string | null; steps: Step[]; usage: Usage }> {
   const now = new Intl.DateTimeFormat('ja-JP', { timeZone: 'Asia/Tokyo', year: 'numeric', month: 'long', day: 'numeric', weekday: 'short', hour: '2-digit', minute: '2-digit' }).format(new Date());
   const instructions = systemPrompt(ctx, now);
   const input: Record<string, unknown>[] = history.map((m) => ({ role: m.role, content: m.content }));
@@ -471,6 +506,7 @@ async function runResponsesAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, hi
   const usage: Usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
   let toolRounds = 0;
   let pendingToolTargets: DisclosureToolTarget[] = [];
+  const cumulativeTools: DisclosureToolTarget[] = [];
   const transmittedIds = new Set<string>();
   const limitReply = { answer: '調査の手順が上限に達したため、ここで回答を終了します。質問を絞ってもう一度お試しください。', model: runtime.model, effort: runtime.effort, steps, usage };
   const tools = responsesTools();
@@ -483,7 +519,7 @@ async function runResponsesAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, hi
     if (!/\/chat\/completions$/.test(runtime.chatUrl)) throw new HttpError(502, 'AIプロバイダーのResponses API接続先を組み立てられませんでした。管理者に接続設定の確認を依頼してください。');
     const targetUrl = runtime.chatUrl.replace(/\/chat\/completions$/, '/responses');
     const purpose = call === 0 ? 'ai_assistant.chat:initial_prompt' : 'ai_assistant.chat:tool_results';
-    const target = call === 0 ? buildInitialPromptTarget(history) : buildToolResultsTarget(transmittedIds, pendingToolTargets);
+    const target = call === 0 ? buildInitialPromptTarget(history) : buildToolResultsTarget(transmittedIds, cumulativeTools, pendingToolTargets);
     pendingToolTargets = [];
     const payload: Record<string, unknown> = { model: runtime.model, instructions, input, tools, store: false, ...(runtime.effort ? { reasoning: { effort: runtime.effort } } : {}) };
     const data = await dispatchModelRequest({
@@ -533,7 +569,7 @@ async function runResponsesAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, hi
   return limitReply;
 }
 
-async function runAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, history: ChatMessage[], opencodeSession: string | null, requestId: string, dispatchState: { count: number }, signal?: AbortSignal): Promise<{ answer: string; model: string; effort: string | null; steps: Step[]; usage: Usage }> {
+async function runAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, history: ChatMessage[], opencodeSession: string | null, requestId: string, dispatchState: DispatchState, signal?: AbortSignal): Promise<{ answer: string; model: string; effort: string | null; steps: Step[]; usage: Usage }> {
   if (runtime.kind === 'provider' && runtime.provider === 'openai' && runtime.useResponsesApi) return runResponsesAgent(db, ctx, runtime, history, opencodeSession, requestId, dispatchState, signal);
   const now = new Intl.DateTimeFormat('ja-JP', { timeZone: 'Asia/Tokyo', year: 'numeric', month: 'long', day: 'numeric', weekday: 'short', hour: '2-digit', minute: '2-digit' }).format(new Date());
   const messages: Record<string, unknown>[] = [{ role: 'system', content: systemPrompt(ctx, now) }, ...history];
@@ -541,6 +577,7 @@ async function runAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, history: Ch
   const usage: Usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
   let toolRounds = 0;
   let pendingToolTargets: DisclosureToolTarget[] = [];
+  const cumulativeTools: DisclosureToolTarget[] = [];
   const transmittedIds = new Set<string>();
   const limitReply = { answer: '調査の手順が上限に達したため、ここで回答を終了します。質問を絞ってもう一度お試しください。', model: runtime.model, effort: runtime.effort, steps, usage };
   const deadline = Date.now() + assistantTotalTimeoutMs();
@@ -550,7 +587,7 @@ async function runAgent(db: Db, ctx: Ctx, runtime: AssistantRuntime, history: Ch
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new HttpError(504, 'AIの応答が全体の制限時間を超えました。しばらくしてから再度お試しください。');
     const purpose = call === 0 ? 'ai_assistant.chat:initial_prompt' : 'ai_assistant.chat:tool_results';
-    const target = call === 0 ? buildInitialPromptTarget(history) : buildToolResultsTarget(transmittedIds, pendingToolTargets);
+    const target = call === 0 ? buildInitialPromptTarget(history) : buildToolResultsTarget(transmittedIds, cumulativeTools, pendingToolTargets);
     pendingToolTargets = [];
     const payload: Record<string, unknown> = { model: runtime.model, messages, tools: TOOL_DEFINITIONS, tool_choice: 'auto', ...(runtime.effort ? { reasoning_effort: runtime.effort } : {}) };
     const data = await dispatchModelRequest({
@@ -628,23 +665,38 @@ export function mountAiAssistant(app: Hono<AppEnv>, db: Db): void {
     }
     const runtime = resolved.runtime; const started = Date.now();
     const requestId = randomUUID();
-    const dispatchState = { count: 0 };
+    const dispatchState: DispatchState = { auditCommittedCount: 0, dispatchAttemptCount: 0 };
+    const auditMeta = buildAiAuditMetadata(runtime);
     const opencodeSession = runtime.kind === 'provider' && (runtime.provider === 'opencode' || runtime.provider === 'opencode_go')
       ? 'ses_' + createHash('sha256').update([ctx.tenantId, ctx.userId, runtime.providerId ?? '', sessionId ?? randomUUID()].join(':')).digest('hex').slice(0, 32)
       : null;
     try {
       const result = await runAgent(db, ctx, runtime, history, opencodeSession, requestId, dispatchState, c.req.raw.signal);
       await auditChat(db, ctx, {
-        requestId, dispatchCount: dispatchState.count,
-        model: result.model, toolCalls: result.steps.map((s) => s.name), toolErrors: result.steps.filter((s) => s.status === 'error').length,
-        promptTokens: result.usage.promptTokens, completionTokens: result.usage.completionTokens, totalTokens: result.usage.totalTokens,
-        durationMs: Date.now() - started, messageCount: history.length, route: runtime.kind, providerId: runtime.providerId ?? null,
-        providerLabel: runtime.providerLabel ?? null, effort: runtime.effort, apiStyle: runtime.useResponsesApi ? 'responses' : 'chat',
+        requestId,
+        auditCommittedCount: dispatchState.auditCommittedCount,
+        dispatchAttemptCount: dispatchState.dispatchAttemptCount,
+        ...auditMeta,
+        toolCalls: result.steps.map((s) => s.name),
+        toolErrors: result.steps.filter((s) => s.status === 'error').length,
+        promptTokens: result.usage.promptTokens,
+        completionTokens: result.usage.completionTokens,
+        totalTokens: result.usage.totalTokens,
+        durationMs: Date.now() - started,
+        messageCount: history.length,
       });
       return c.json(result);
     } catch (e) {
       if (!(e instanceof HttpError && e.code === AUDIT_WRITE_FAILED_CODE)) {
-        await auditChat(db, ctx, { requestId, dispatchCount: dispatchState.count, model: runtime.model, status: e instanceof HttpError ? e.status : 500, durationMs: Date.now() - started, messageCount: history.length, route: runtime.kind, providerId: runtime.providerId ?? null, effort: runtime.effort, apiStyle: runtime.useResponsesApi ? 'responses' : 'chat' }, 'failure');
+        await auditChat(db, ctx, {
+          requestId,
+          auditCommittedCount: dispatchState.auditCommittedCount,
+          dispatchAttemptCount: dispatchState.dispatchAttemptCount,
+          ...auditMeta,
+          status: e instanceof HttpError ? e.status : 500,
+          durationMs: Date.now() - started,
+          messageCount: history.length,
+        }, 'failure');
       }
       throw e;
     }

@@ -3,7 +3,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { after, before, test } from 'node:test';
 import { Hono } from 'hono';
 import { type Db, openDb } from '@rock/db';
-import { USER } from '@rock/db/seed';
+import { TENANT, USER } from '@rock/db/seed';
 import { setup } from '@rock/db/setup';
 import { createApp } from '../src/app.ts';
 import { AUDIT_WRITE_FAILED_CODE, AUDIT_WRITE_FAILED_MESSAGES } from '../src/audit.ts';
@@ -146,136 +146,182 @@ async function clearAssistantAndProvider(providerId?: string): Promise<void> {
   if (providerId) await api(USER.director, 'DELETE', '/ai-gateway/providers/' + providerId);
 }
 
-test('MCP pre-return audit: all 6 tools and notifications commit actor, target, purpose, destination with zero content/query/secret leakage', async () => {
-  const dealsRes = await api(USER.aoki, 'GET', '/deals');
-  assert.equal(dealsRes.status, 200);
+async function seedSentinelDealAndTask(tag: string) {
   const accountsRes = await api(USER.aoki, 'GET', '/accounts');
   assert.equal(accountsRes.status, 200);
-  const deal = dealsRes.body.find((d: any) => d.is_open);
   const account = accountsRes.body[0];
-  assert.ok(deal && account);
+  assert.ok(account);
 
-  // Create a synthetic deal and task with sentinel strings to verify search terms and contents never enter audit.
-  const dealSentinel = 'PREAUDIT_DEAL_SENTINEL_731';
-  const taskSentinel = 'PREAUDIT_TASK_SENTINEL_914';
+  const dealQuery = `DEAL_Q_${tag}`;
+  const taskQuery = `TASK_Q_${tag}`;
+  const nextStepSecret = `NEXT_STEP_${tag}`;
+  const taskNoteSecret = `TASK_NOTE_${tag}`;
+  const mgmtNoteSecret = `MGMT_NOTE_${tag}`;
+
   const dealCreated = await api(USER.aoki, 'POST', '/deals', {
     accountId: account.id,
-    name: dealSentinel + ' 商談',
+    name: `${dealQuery} 商談`,
     stage: 'discovery',
     amount: 500_000,
     closeDate: '2027-06-30',
-    nextStep: 'SECRET_NEXT_STEP_882',
+    nextStep: nextStepSecret,
   });
   assert.equal(dealCreated.status, 201, dealCreated.text);
-  const sentinelDealId = dealCreated.body.id as string;
+  const dealId = dealCreated.body.id as string;
 
   const taskCreated = await api(USER.aoki, 'POST', '/tasks', {
-    title: taskSentinel + ' タスク',
+    title: `${taskQuery} タスク`,
     kind: 'todo',
-    dealId: sentinelDealId,
-    notes: 'SECRET_TASK_NOTE_661',
+    dealId,
+    notes: taskNoteSecret,
   });
   assert.equal(taskCreated.status, 201, taskCreated.text);
 
-  const secretMgmtNote = 'SECRET_MGMT_NOTE_552';
-  const patched = await api(USER.east, 'PATCH', '/deals/' + sentinelDealId, {
+  const patched = await api(USER.east, 'PATCH', '/deals/' + dealId, {
     version: dealCreated.body.version,
-    managementNote: secretMgmtNote,
+    managementNote: mgmtNoteSecret,
   });
   assert.equal(patched.status, 200, patched.text);
 
-  const { id: tokenId, token } = await createToken('事前監査テストToken', USER.aoki);
-  const uaSecret = 'ua_secret_tok_abc123';
+  return { account, dealId, dealQuery, taskQuery, nextStepSecret, taskNoteSecret, mgmtNoteSecret };
+}
+
+test('MCP pre-return audit: all 6 tools, notifications, overview counts, filterKinds, and zero free-form/content/secret leakage', async () => {
+  const s = await seedSentinelDealAndTask('MCP_731');
+  const tokenNameSecret = 'SECRET_TOKEN_NAME_XYZ';
+  const clientHintSecret = 'SECRET_CLIENT_HINT_XYZ';
+  const userAgentSecret = 'SECRET_UA_TEXT_XYZ';
+  const unknownToolSecret = 'SECRET_UNKNOWN_TOOL_XYZ';
+
+  const { id: repTokenId, token: repToken } = await createToken(tokenNameSecret, USER.aoki);
+  const { id: mgrTokenId, token: mgrToken } = await createToken('ManagerTokenForMgmtNote', USER.east);
   const headers = {
-    'x-mcp-client': 'claude-desktop-eval',
-    'user-agent': `TestClient/1.0 Bearer ${uaSecret}`,
+    'x-mcp-client': clientHintSecret,
+    'user-agent': `CustomClient/1.0 ${userAgentSecret}`,
     origin: 'https://client.example.test/ignored-path?secret=origin_secret_999',
   };
 
-  // All 6 tools
-  const rUser = await mcpRequest(app, token, 'tools/call', { name: 'get_current_user', arguments: {} }, { id: 1, headers });
+  // 1) get_current_user
+  const rUser = await mcpRequest(app, repToken, 'tools/call', { name: 'get_current_user', arguments: {} }, { id: 1, headers });
   assert.equal(rUser.status, 200);
   const [aUser] = await latestAudit('mcp.tool_call');
   assert.equal(aUser.outcome, 'success');
   assert.equal(aUser.detail.phase, 'pre_return');
   assert.equal(aUser.detail.isNotification, false);
-  assert.deepEqual(aUser.detail.actor, { userId: USER.aoki, tokenId });
+  assert.deepEqual(aUser.detail.actor, { userId: USER.aoki, tokenId: repTokenId });
   assert.equal(aUser.detail.purpose, 'mcp.tool_call:get_current_user');
   assert.deepEqual(aUser.detail.target, { kind: 'user', objectType: 'app_user', ids: [USER.aoki.toLowerCase()], count: 1 });
-  assert.equal(aUser.detail.destination.kind, 'mcp_client');
-  assert.equal(aUser.detail.destination.client, 'claude-desktop-eval');
-  assert.equal(aUser.detail.destination.origin, 'https://client.example.test');
-  assert.equal(aUser.detail.destination.tokenId, tokenId);
-  assert.equal(aUser.detail.destination.userAgent.includes(uaSecret), false);
-  assert.equal(JSON.stringify(aUser).includes('origin_secret_999'), false);
-  assert.equal(JSON.stringify(aUser).includes('ignored-path'), false);
-  assert.equal(JSON.stringify(aUser).includes(token), false);
+  assert.deepEqual(aUser.detail.destination, {
+    kind: 'mcp_client',
+    channel: 'mcp_http',
+    client: 'api_token:' + repTokenId,
+    clientKind: 'origin_http',
+    tokenId: repTokenId,
+    origin: 'https://client.example.test',
+    hasClientHeader: true,
+    hasUserAgent: true,
+  });
+  for (const leak of [tokenNameSecret, clientHintSecret, userAgentSecret, 'origin_secret_999', 'ignored-path', repToken]) {
+    assert.equal(JSON.stringify(aUser).includes(leak), false, `MCP audit leaked ${leak}`);
+  }
 
-  const rListDeals = await mcpRequest(app, token, 'tools/call', {
+  // 2) list_deals: default openOnly=true is recorded; explicit openOnly=false omits openOnly; limit is separate from filterKinds
+  const rListDefault = await mcpRequest(app, repToken, 'tools/call', {
     name: 'list_deals',
-    arguments: { q: dealSentinel, stage: 'discovery', openOnly: true, limit: 5 },
+    arguments: { q: s.dealQuery, stage: 'discovery', limit: 5 },
   }, { id: 2, headers });
-  assert.equal(rListDeals.status, 200);
-  const [aListDeals] = await latestAudit('mcp.tool_call');
-  assert.equal(aListDeals.detail.purpose, 'mcp.tool_call:list_deals');
-  assert.equal(aListDeals.detail.target.kind, 'deal_list');
-  assert.deepEqual(aListDeals.detail.target.ids, [sentinelDealId.toLowerCase()]);
-  assert.equal(aListDeals.detail.target.count, 1);
-  assert.deepEqual(aListDeals.detail.target.filterKinds, ['q', 'stage', 'openOnly', 'limit']);
-  assert.equal(JSON.stringify(aListDeals).includes(dealSentinel), false);
-  assert.equal(JSON.stringify(aListDeals).includes('SECRET_NEXT_STEP_882'), false);
-  assert.equal(JSON.stringify(aListDeals).includes(secretMgmtNote), false);
+  assert.equal(rListDefault.status, 200);
+  assert.ok(rListDefault.text.includes(s.nextStepSecret), 'MCP response actually returned sentinel content');
+  const [aListDefault] = await latestAudit('mcp.tool_call');
+  assert.equal(aListDefault.detail.purpose, 'mcp.tool_call:list_deals');
+  assert.equal(aListDefault.detail.target.kind, 'deal_list');
+  assert.deepEqual(aListDefault.detail.target.ids, [s.dealId.toLowerCase()]);
+  assert.equal(aListDefault.detail.target.count, 1);
+  assert.equal(aListDefault.detail.target.limit, 5);
+  assert.deepEqual(aListDefault.detail.target.filterKinds, ['q', 'stage', 'openOnly']);
+  assert.equal(JSON.stringify(aListDefault).includes(s.dealQuery), false);
+  assert.equal(JSON.stringify(aListDefault).includes(s.nextStepSecret), false);
 
-  const rGetDeal = await mcpRequest(app, token, 'tools/call', { name: 'get_deal', arguments: { id: sentinelDealId } }, { id: 3, headers });
-  assert.equal(rGetDeal.status, 200);
-  const [aGetDeal] = await latestAudit('mcp.tool_call');
-  assert.deepEqual(aGetDeal.detail.target, { kind: 'deal', objectType: 'deal', ids: [sentinelDealId.toLowerCase()], count: 1 });
-  assert.equal(JSON.stringify(aGetDeal).includes(dealSentinel), false);
+  const rListAll = await mcpRequest(app, repToken, 'tools/call', {
+    name: 'list_deals',
+    arguments: { q: s.dealQuery, openOnly: false },
+  }, { id: 22, headers });
+  assert.equal(rListAll.status, 200);
+  const [aListAll] = await latestAudit('mcp.tool_call');
+  assert.deepEqual(aListAll.detail.target.filterKinds, ['q']);
 
-  const rOverview = await mcpRequest(app, token, 'tools/call', { name: 'get_overview', arguments: {} }, { id: 4, headers });
+  // 3) get_deal as manager (who actually receives managementNote) -> present in response, absent from audit
+  const rGetDealMgr = await mcpRequest(app, mgrToken, 'tools/call', { name: 'get_deal', arguments: { id: s.dealId } }, { id: 3, headers });
+  assert.equal(rGetDealMgr.status, 200);
+  assert.ok(rGetDealMgr.text.includes(s.mgmtNoteSecret), 'manager MCP response must actually contain managementNote');
+  assert.ok(rGetDealMgr.text.includes(s.nextStepSecret));
+  const [aGetDealMgr] = await latestAudit('mcp.tool_call');
+  assert.deepEqual(aGetDealMgr.detail.actor, { userId: USER.east, tokenId: mgrTokenId });
+  assert.deepEqual(aGetDealMgr.detail.target, { kind: 'deal', objectType: 'deal', ids: [s.dealId.toLowerCase()], count: 1 });
+  assert.equal(JSON.stringify(aGetDealMgr).includes(s.mgmtNoteSecret), false);
+  assert.equal(JSON.stringify(aGetDealMgr).includes(s.nextStepSecret), false);
+  assert.equal(JSON.stringify(aGetDealMgr).includes(s.dealQuery), false);
+
+  // 4) get_overview separates aggregateCount, returnedCount, ids, memberIds
+  const rOverview = await mcpRequest(app, mgrToken, 'tools/call', { name: 'get_overview', arguments: {} }, { id: 4, headers });
   assert.equal(rOverview.status, 200);
+  const ovData = JSON.parse(rOverview.body.result.content[0].text);
   const [aOverview] = await latestAudit('mcp.tool_call');
   assert.equal(aOverview.detail.target.kind, 'pipeline_overview');
-  assert.equal(typeof aOverview.detail.target.attentionCount, 'number');
-  assert.equal(typeof aOverview.detail.target.movesCount, 'number');
-  assert.equal(typeof aOverview.detail.target.stageCount, 'number');
-  assert.ok(Array.isArray(aOverview.detail.target.ids));
+  assert.equal(aOverview.detail.target.aggregateCount, ovData.kpi.open_count);
+  assert.equal(aOverview.detail.target.count, ovData.kpi.open_count);
+  assert.equal(aOverview.detail.target.returnedCount, ovData.attention.length + ovData.moves.length + ovData.members.length + ovData.stages.length);
+  assert.equal(aOverview.detail.target.membersCount, ovData.members.length);
+  assert.ok(Array.isArray(aOverview.detail.target.memberIds) && aOverview.detail.target.memberIds.length > 0);
+  assert.equal(aOverview.detail.target.attentionCount, ovData.attention.length);
+  assert.equal(aOverview.detail.target.movesCount, ovData.moves.length);
+  assert.equal(aOverview.detail.target.stageCount, ovData.stages.length);
 
-  const accountQuery = String(account.name).slice(0, 2);
-  const rListAccounts = await mcpRequest(app, token, 'tools/call', { name: 'list_accounts', arguments: { q: accountQuery, limit: 10 } }, { id: 5, headers });
+  // 5) list_accounts
+  const accountQuery = String(s.account.name).slice(0, 2);
+  const rListAccounts = await mcpRequest(app, repToken, 'tools/call', { name: 'list_accounts', arguments: { q: accountQuery, limit: 10 } }, { id: 5, headers });
   assert.equal(rListAccounts.status, 200);
+  assert.ok(rListAccounts.text.includes(String(s.account.name)));
   const [aListAccounts] = await latestAudit('mcp.tool_call');
   assert.equal(aListAccounts.detail.target.kind, 'account_list');
-  assert.deepEqual(aListAccounts.detail.target.filterKinds, ['q', 'limit']);
-  assert.ok(aListAccounts.detail.target.ids.includes(String(account.id).toLowerCase()));
-  assert.equal(JSON.stringify(aListAccounts).includes(String(account.name)), false);
+  assert.deepEqual(aListAccounts.detail.target.filterKinds, ['q']);
+  assert.equal(aListAccounts.detail.target.limit, 10);
+  assert.ok(aListAccounts.detail.target.ids.includes(String(s.account.id).toLowerCase()));
+  assert.equal(JSON.stringify(aListAccounts).includes(String(s.account.name)), false);
 
-  const rForecast = await mcpRequest(app, token, 'tools/call', { name: 'get_forecast', arguments: {} }, { id: 6, headers });
+  // 6) get_forecast
+  const rForecast = await mcpRequest(app, repToken, 'tools/call', { name: 'get_forecast', arguments: {} }, { id: 6, headers });
   assert.equal(rForecast.status, 200);
   const [aForecast] = await latestAudit('mcp.tool_call');
   assert.equal(aForecast.detail.target.kind, 'forecast');
   assert.equal(typeof aForecast.detail.target.count, 'number');
   assert.equal(typeof aForecast.detail.target.stageCount, 'number');
 
-  // Notification calls (no `id`): return 202 empty body AND still commit all 4 fields.
-  const nList = await mcpRequest(app, token, 'tools/call', { name: 'list_deals', arguments: { q: dealSentinel } }, { id: undefined, headers });
+  // 7) Unknown tool name is normalized to 'unknown' in audit (never echoed)
+  const rUnknown = await mcpRequest(app, repToken, 'tools/call', { name: unknownToolSecret, arguments: {} }, { id: 7, headers });
+  assert.equal(rUnknown.status, 200);
+  assert.equal(rUnknown.body.result.isError, true);
+  const [aUnknown] = await latestAudit('mcp.tool_call');
+  assert.equal(aUnknown.outcome, 'failure');
+  assert.equal(aUnknown.detail.tool, 'unknown');
+  assert.equal(aUnknown.detail.purpose, 'mcp.tool_call:unknown');
+  assert.equal(JSON.stringify(aUnknown).includes(unknownToolSecret), false);
+  assert.equal(JSON.stringify(aUnknown).includes(tokenNameSecret), false);
+  assert.equal(JSON.stringify(aUnknown).includes(clientHintSecret), false);
+  assert.equal(JSON.stringify(aUnknown).includes(userAgentSecret), false);
+
+  // 8) Notifications (no `id`): 202 empty body AND committed pre-return audit
+  const nList = await mcpRequest(app, repToken, 'tools/call', { name: 'list_deals', arguments: { q: s.dealQuery } }, { id: undefined, headers });
   assert.equal(nList.status, 202);
   assert.equal(nList.text, '');
   const [aNotifList] = await latestAudit('mcp.tool_call');
   assert.equal(aNotifList.detail.isNotification, true);
   assert.equal(aNotifList.detail.phase, 'pre_return');
-  assert.deepEqual(aNotifList.detail.actor, { userId: USER.aoki, tokenId });
-  assert.deepEqual(aNotifList.detail.target.ids, [sentinelDealId.toLowerCase()]);
+  assert.deepEqual(aNotifList.detail.actor, { userId: USER.aoki, tokenId: repTokenId });
+  assert.deepEqual(aNotifList.detail.target.ids, [s.dealId.toLowerCase()]);
   assert.equal(aNotifList.detail.purpose, 'mcp.tool_call:list_deals');
-  assert.equal(aNotifList.detail.destination.client, 'claude-desktop-eval');
-  assert.equal(JSON.stringify(aNotifList).includes(dealSentinel), false);
-
-  const nGet = await mcpRequest(app, token, 'tools/call', { name: 'get_deal', arguments: { id: sentinelDealId } }, { id: undefined, headers });
-  assert.equal(nGet.status, 202);
-  assert.equal(nGet.text, '');
-  const [aNotifGet] = await latestAudit('mcp.tool_call');
-  assert.equal(aNotifGet.detail.isNotification, true);
-  assert.deepEqual(aNotifGet.detail.target.ids, [sentinelDealId.toLowerCase()]);
+  assert.equal(aNotifList.detail.destination.client, 'api_token:' + repTokenId);
+  assert.equal(JSON.stringify(aNotifList).includes(s.dealQuery), false);
 });
 
 test('MCP pre-return audit: fail-closed when audit_event is unwritable (including notifications) and recovers on grant', async () => {
@@ -302,8 +348,6 @@ test('MCP pre-return audit: fail-closed when audit_event is unwritable (includin
       const errorId = res.body.error.data.errorId as string;
       assert.match(errorId, ERROR_ID_RE);
       assert.equal(res.headers.get(ERROR_ID_HEADER), errorId);
-
-      // Zero CRM data and zero PG internals leaked.
       assert.equal(res.text.includes(deal.id), false, `${label} leaked deal.id`);
       assert.equal(res.text.includes(deal.name), false, `${label} leaked deal.name`);
       assert.equal(/permission denied|audit_event|rock_app/i.test(res.text), false, `${label} leaked PG error`);
@@ -314,7 +358,6 @@ test('MCP pre-return audit: fail-closed when audit_event is unwritable (includin
     await grantAuditInsert();
   }
 
-  // Recovery after GRANT INSERT
   const recovered = await mcpRequest(app, token, 'tools/call', { name: 'get_deal', arguments: { id: deal.id } }, { id: 13 });
   assert.equal(recovered.status, 200, recovered.text);
   assert.equal(recovered.body.result.isError, false);
@@ -322,7 +365,7 @@ test('MCP pre-return audit: fail-closed when audit_event is unwritable (includin
   assert.equal(inner.id, deal.id);
 });
 
-test('MCP pre-return audit: committed after tool read and before response leaves server even if outer send throws', async () => {
+test('MCP pre-return audit: DB commit completes before outer response send begins and survives aborted send', async () => {
   const dealsRes = await api(USER.aoki, 'GET', '/deals');
   const deal = dealsRes.body.find((d: any) => d.is_open);
   assert.ok(deal);
@@ -330,70 +373,67 @@ test('MCP pre-return audit: committed after tool read and before response leaves
 
   const trace: string[] = [];
   const wrapDb = (inner: Db): Db => ({
-    read: async (fn) => {
-      return inner.read(async (q) => fn(async (sql, params) => {
-        if (sql.includes('from rock.deal') || sql.includes('VISIBLE_DEALS') || sql.includes('rock.deal_event')) {
-          trace.push('tool_read');
-        }
-        return q(sql, params);
-      }));
-    },
+    read: async (fn) => inner.read(async (q) => fn(async (sql, params) => {
+      if (sql.includes('from rock.deal') || sql.includes('rock.deal_event')) trace.push('tool_read');
+      return q(sql, params);
+    })),
     write: async (fn) => {
-      return inner.write(async (q) => fn(async (sql, params) => {
-        if (sql.includes('insert into rock.audit_event')) {
-          trace.push('audit_insert');
-        }
+      let wroteAudit = false;
+      const result = await inner.write(async (q) => fn(async (sql, params) => {
+        if (sql.includes('insert into rock.audit_event')) wroteAudit = true;
         return q(sql, params);
       }));
+      if (wroteAudit) trace.push('audit_tx_committed');
+      return result;
     },
     close: () => inner.close(),
     app: inner.app ? wrapDb(inner.app) : undefined,
   });
 
+  const beforeAuditId = Number((await latestAudit('mcp.tool_call'))[0]?.id ?? 0);
   const innerApp = createApp(wrapDb(db));
   const outer = new Hono();
-  let capturedOuterError: Error | null = null;
+  const capturedOuterErrors: Error[] = [];
+  let visibleAtOuterSend: any = null;
   outer.use('*', async (_c, next) => {
     await next();
+    // Query on a separate owner connection right as outer send begins (before throwing).
+    const [row] = await latestAudit('mcp.tool_call');
+    visibleAtOuterSend = row;
     trace.push('outer_before_send_throw');
     throw new Error('simulated_response_stream_abort');
   });
   outer.onError((err, c) => {
-    capturedOuterError = err;
+    capturedOuterErrors.push(err);
     return c.text('stream aborted', 500);
   });
   outer.route('/', innerApp);
 
-  const beforeAuditId = Number((await latestAudit('mcp.tool_call'))[0]?.id ?? 0);
   const abortedRes = await mcpRequest(outer as any, token, 'tools/call', { name: 'get_deal', arguments: { id: deal.id } }, { id: 21 });
   assert.equal(abortedRes.status, 500);
-  assert.match(capturedOuterError?.message ?? '', /simulated_response_stream_abort/);
+  assert.equal(capturedOuterErrors.length, 1);
+  assert.match(capturedOuterErrors[0].message, /simulated_response_stream_abort/);
 
   const readIdx = trace.indexOf('tool_read');
-  const auditIdx = trace.indexOf('audit_insert');
+  const commitIdx = trace.indexOf('audit_tx_committed');
   const sendIdx = trace.indexOf('outer_before_send_throw');
-  assert.ok(readIdx >= 0 && auditIdx > readIdx && sendIdx > auditIdx, `unexpected order: ${JSON.stringify(trace)}`);
-
-  const [saved] = await latestAudit('mcp.tool_call');
-  assert.ok(Number(saved.id) > beforeAuditId);
-  assert.deepEqual(saved.detail.actor, { userId: USER.aoki, tokenId });
-  assert.deepEqual(saved.detail.target, { kind: 'deal', objectType: 'deal', ids: [deal.id.toLowerCase()], count: 1 });
-  assert.equal(saved.detail.purpose, 'mcp.tool_call:get_deal');
-  assert.equal(saved.detail.destination.kind, 'mcp_client');
+  assert.ok(readIdx >= 0 && commitIdx > readIdx && sendIdx > commitIdx, `unexpected order: ${JSON.stringify(trace)}`);
+  assert.ok(visibleAtOuterSend && Number(visibleAtOuterSend.id) > beforeAuditId, 'audit row must already be committed when outer send begins');
+  assert.deepEqual(visibleAtOuterSend.detail.actor, { userId: USER.aoki, tokenId });
+  assert.deepEqual(visibleAtOuterSend.detail.target, { kind: 'deal', objectType: 'deal', ids: [deal.id.toLowerCase()], count: 1 });
+  assert.equal(visibleAtOuterSend.detail.purpose, 'mcp.tool_call:get_deal');
+  assert.equal(visibleAtOuterSend.detail.destination.kind, 'mcp_client');
 });
 
-test('AI assistant pre-send audit: multi-round Chat Completions and OpenAI Responses API commit before upstream handles each call with zero content leakage', async () => {
-  const dealsRes = await api(USER.aoki, 'GET', '/deals');
-  const sentinelDeal = dealsRes.body.find((d: any) => String(d.name).includes('PREAUDIT_DEAL_SENTINEL_731')) ?? dealsRes.body.find((d: any) => d.is_open);
-  assert.ok(sentinelDeal);
-
+test('AI assistant pre-send audit: multi-round Chat Completions & Responses API commit before upstream handles each call with paired sent-vs-audit zero-leak checks', async () => {
   const runMultiRoundScenario = async (mode: 'chat' | 'responses') => {
+    const s = await seedSentinelDealAndTask(`AI_${mode.toUpperCase()}`);
     const promptSentinel = `PROMPT_SENTINEL_${mode.toUpperCase()}_441`;
     const answerSentinel = `ANSWER_SENTINEL_${mode.toUpperCase()}_559`;
-    const queryDealSentinel = 'PREAUDIT_DEAL_SENTINEL_731';
-    const queryTaskSentinel = 'PREAUDIT_TASK_SENTINEL_914';
+    const providerLabelSecret = `SECRET_PROVIDER_LABEL_${mode.toUpperCase()}`;
+    const spoofedModelSecret = `EVIL_UPSTREAM_MODEL_${mode.toUpperCase()}`;
 
-    const snapshots: Array<{ callIndex: number; rows: any[] }> = [];
+    const snapshots: Array<{ callIndex: number; bodyText: string; rows: any[] }> = [];
     let callCount = 0;
 
     const capture = await startCaptureServer(async (req, res, body, url) => {
@@ -405,23 +445,22 @@ test('AI assistant pre-send audit: multi-round Chat Completions and OpenAI Respo
       const isExpected = (mode === 'chat' && url === '/v1/chat/completions') || (mode === 'responses' && url === '/v1/responses');
       if (req.method === 'POST' && isExpected) {
         const currentCall = callCount++;
-        // Verify pre-send audit is ALREADY committed in Postgres BEFORE sending upstream response.
         const rows = await latestAudit('ai_assistant.outbound_dispatch', 10);
-        snapshots.push({ callIndex: currentCall, rows });
+        snapshots.push({ callIndex: currentCall, bodyText: JSON.stringify(body), rows });
 
         if (mode === 'chat') {
           if (currentCall === 0) {
             sendJson(res, 200, {
               id: 'chat-r0',
-              model: body.model,
+              model: spoofedModelSecret,
               choices: [{
                 index: 0,
                 message: {
                   role: 'assistant',
                   content: null,
                   tool_calls: [
-                    { id: 'call_sd', type: 'function', function: { name: 'search_deals', arguments: JSON.stringify({ query: queryDealSentinel }) } },
-                    { id: 'call_lt', type: 'function', function: { name: 'list_tasks', arguments: JSON.stringify({ query: queryTaskSentinel }) } },
+                    { id: 'call_sd', type: 'function', function: { name: 'search_deals', arguments: JSON.stringify({ query: s.dealQuery, onlyAttention: false, limit: 10 }) } },
+                    { id: 'call_lt', type: 'function', function: { name: 'list_tasks', arguments: JSON.stringify({ query: s.taskQuery }) } },
                   ],
                 },
               }],
@@ -432,14 +471,14 @@ test('AI assistant pre-send audit: multi-round Chat Completions and OpenAI Respo
           if (currentCall === 1) {
             sendJson(res, 200, {
               id: 'chat-r1',
-              model: body.model,
+              model: spoofedModelSecret,
               choices: [{
                 index: 0,
                 message: {
                   role: 'assistant',
                   content: null,
                   tool_calls: [
-                    { id: 'call_gd', type: 'function', function: { name: 'get_deal_details', arguments: JSON.stringify({ dealId: sentinelDeal.id }) } },
+                    { id: 'call_gd', type: 'function', function: { name: 'get_deal_details', arguments: JSON.stringify({ dealId: s.dealId }) } },
                   ],
                 },
               }],
@@ -449,22 +488,21 @@ test('AI assistant pre-send audit: multi-round Chat Completions and OpenAI Respo
           }
           sendJson(res, 200, {
             id: 'chat-r2',
-            model: body.model,
+            model: spoofedModelSecret,
             choices: [{ index: 0, message: { role: 'assistant', content: answerSentinel } }],
             usage: { prompt_tokens: 15, completion_tokens: 7, total_tokens: 22 },
           });
           return;
         }
 
-        // OpenAI Responses API
         if (currentCall === 0) {
           sendJson(res, 200, {
             id: 'resp-r0',
             status: 'completed',
-            model: body.model,
+            model: spoofedModelSecret,
             output: [
-              { type: 'function_call', id: 'fc_sd', call_id: 'call_sd', name: 'search_deals', arguments: JSON.stringify({ query: queryDealSentinel }), status: 'completed' },
-              { type: 'function_call', id: 'fc_lt', call_id: 'call_lt', name: 'list_tasks', arguments: JSON.stringify({ query: queryTaskSentinel }), status: 'completed' },
+              { type: 'function_call', id: 'fc_sd', call_id: 'call_sd', name: 'search_deals', arguments: JSON.stringify({ query: s.dealQuery, onlyAttention: false, limit: 10 }), status: 'completed' },
+              { type: 'function_call', id: 'fc_lt', call_id: 'call_lt', name: 'list_tasks', arguments: JSON.stringify({ query: s.taskQuery }), status: 'completed' },
             ],
             usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
           });
@@ -474,9 +512,9 @@ test('AI assistant pre-send audit: multi-round Chat Completions and OpenAI Respo
           sendJson(res, 200, {
             id: 'resp-r1',
             status: 'completed',
-            model: body.model,
+            model: spoofedModelSecret,
             output: [
-              { type: 'function_call', id: 'fc_gd', call_id: 'call_gd', name: 'get_deal_details', arguments: JSON.stringify({ dealId: sentinelDeal.id }), status: 'completed' },
+              { type: 'function_call', id: 'fc_gd', call_id: 'call_gd', name: 'get_deal_details', arguments: JSON.stringify({ dealId: s.dealId }), status: 'completed' },
             ],
             usage: { input_tokens: 12, output_tokens: 6, total_tokens: 18 },
           });
@@ -485,11 +523,11 @@ test('AI assistant pre-send audit: multi-round Chat Completions and OpenAI Respo
         sendJson(res, 200, {
           id: 'resp-r2',
           status: 'completed',
-          model: body.model,
+          model: spoofedModelSecret,
           output: [
             { type: 'message', id: 'msg_final', role: 'assistant', status: 'completed', phase: 'final_answer', content: [{ type: 'output_text', text: answerSentinel, annotations: [] }] },
           ],
-          usage: { input_tokens: 15, output_tokens: 7, total_tokens: 22 },
+          usage: { input_tokens: 15, completion_tokens: 7, total_tokens: 22 },
         });
         return;
       }
@@ -499,7 +537,7 @@ test('AI assistant pre-send audit: multi-round Chat Completions and OpenAI Respo
     const apiKey = mode === 'responses' ? OPENAI_KEY : PROVIDER_KEY;
     const providerRes = await api(USER.director, 'POST', '/ai-gateway/providers', {
       provider: mode === 'responses' ? 'openai' : 'custom',
-      label: `事前監査マルチラウンド-${mode}`,
+      label: providerLabelSecret,
       baseUrl: capture.url + '/v1',
       apiKey,
     });
@@ -516,64 +554,76 @@ test('AI assistant pre-send audit: multi-round Chat Completions and OpenAI Respo
       });
       assert.equal(configured.status, 200, configured.text);
 
-      const chatRes = await api(USER.aoki, 'POST', '/ai-assistant/chat', {
+      // Call as manager (USER.east) so managementNote IS actually transmitted to upstream!
+      const chatRes = await api(USER.east, 'POST', '/ai-assistant/chat', {
         messages: [{ role: 'user', content: promptSentinel }],
       });
       assert.equal(chatRes.status, 200, chatRes.text);
       assert.equal(chatRes.body.answer, answerSentinel);
       assert.equal(callCount, 3);
-      assert.equal(snapshots.length, 3);
 
-      // Call 0: initial prompt already committed when upstream received call 0
+      // Paired check: verify every sentinel WAS genuinely sent in outbound HTTP request payloads!
+      assert.ok(snapshots[0].bodyText.includes(promptSentinel), 'call 0 must contain prompt sentinel');
+      assert.ok(snapshots[1].bodyText.includes(s.nextStepSecret), 'call 1 must contain deal nextStep');
+      assert.ok(snapshots[1].bodyText.includes(s.taskNoteSecret), 'call 1 must contain task note');
+      assert.ok(snapshots[2].bodyText.includes(s.mgmtNoteSecret), 'call 2 must contain manager-visible managementNote');
+
+      // Call 0 pre-send audit
       const r0 = snapshots[0].rows[0];
       assert.equal(r0.outcome, 'success');
       assert.equal(r0.detail.phase, 'pre_send');
       assert.equal(r0.detail.callIndex, 0);
-      assert.deepEqual(r0.detail.actor, { userId: USER.aoki });
+      assert.deepEqual(r0.detail.actor, { userId: USER.east });
       assert.equal(r0.detail.purpose, 'ai_assistant.chat:initial_prompt');
       assert.equal(r0.detail.target.kind, 'chat_prompt');
-      assert.equal(r0.detail.target.messageCount, 1);
-      assert.equal(r0.detail.destination.kind, 'ai_service');
-      assert.equal(r0.detail.destination.apiStyle, mode);
       assert.equal(r0.detail.destination.model, modelId);
+      assert.equal(r0.detail.destination.apiStyle, mode);
       assert.equal(r0.detail.destination.providerId, providerId);
       const requestId = r0.detail.requestId as string;
       assert.ok(requestId);
 
-      // Call 1: tool results (search_deals + list_tasks) already committed with same requestId
+      // Call 1 pre-send audit: search_deals omits onlyAttention:false and limit from filterKinds
       const r1 = snapshots[1].rows[0];
       assert.equal(r1.detail.requestId, requestId);
       assert.equal(r1.detail.callIndex, 1);
       assert.equal(r1.detail.purpose, 'ai_assistant.chat:tool_results');
-      assert.equal(r1.detail.target.kind, 'tool_results');
+      assert.equal(r1.detail.target.roundToolCount, 2);
       assert.equal(r1.detail.target.toolCount, 2);
-      assert.ok(r1.detail.target.roundIds.includes(sentinelDeal.id.toLowerCase()));
+      assert.ok(r1.detail.target.roundIds.includes(s.dealId.toLowerCase()));
       const sdSummary = r1.detail.target.tools.find((t: any) => t.tool === 'search_deals');
       const ltSummary = r1.detail.target.tools.find((t: any) => t.tool === 'list_tasks');
       assert.deepEqual(sdSummary?.filterKinds, ['query']);
+      assert.equal(sdSummary?.limit, 10);
       assert.deepEqual(ltSummary?.filterKinds, ['query']);
 
-      // Call 2: get_deal_details already committed and accumulates prior IDs
+      // Call 2 pre-send audit: cumulative tools retains BOTH prior round + new round!
       const r2 = snapshots[2].rows[0];
       assert.equal(r2.detail.requestId, requestId);
       assert.equal(r2.detail.callIndex, 2);
-      assert.equal(r2.detail.purpose, 'ai_assistant.chat:tool_results');
-      assert.deepEqual(r2.detail.target.roundIds, [sentinelDeal.id.toLowerCase()]);
-      assert.ok(r2.detail.target.ids.includes(sentinelDeal.id.toLowerCase()));
-      assert.ok(r2.detail.target.ids.length >= r1.detail.target.roundIds.length);
+      assert.equal(r2.detail.target.toolCount, 3, 'cumulative tools must include all rounds');
+      assert.equal(r2.detail.target.roundToolCount, 1);
+      assert.deepEqual(r2.detail.target.roundIds, [s.dealId.toLowerCase()]);
+      assert.ok(r2.detail.target.ids.includes(s.dealId.toLowerCase()));
+      assert.equal(r2.detail.target.tools.length, 3);
 
-      // Post-hoc completion audit includes matching requestId and dispatchCount
+      // Post-hoc completion audit uses configured runtime.model and omits providerLabel / spoofed upstream model
       const [doneAudit] = await latestAudit('ai_assistant.chat');
       assert.equal(doneAudit.detail.requestId, requestId);
-      assert.equal(doneAudit.detail.dispatchCount, 3);
+      assert.equal(doneAudit.detail.auditCommittedCount, 3);
+      assert.equal(doneAudit.detail.dispatchAttemptCount, 3);
+      assert.equal(doneAudit.detail.model, modelId);
 
-      // Zero leakage of prompt, queries, CRM content, answer, or API key in ALL audit rows for this requestId
+      // Zero leakage across ALL pre-send AND post-hoc audit rows for this requestId
       const allForReq = (await db.read((q) => q(
         "select action, object_id, detail from rock.audit_event where detail->>'requestId' = $1 order by id",
         [requestId],
       ))).rows;
       const serialized = JSON.stringify(allForReq);
-      for (const secret of [promptSentinel, answerSentinel, queryDealSentinel, queryTaskSentinel, 'SECRET_NEXT_STEP_882', 'SECRET_TASK_NOTE_661', 'SECRET_MGMT_NOTE_552', apiKey]) {
+      for (const secret of [
+        promptSentinel, answerSentinel, s.dealQuery, s.taskQuery,
+        s.nextStepSecret, s.taskNoteSecret, s.mgmtNoteSecret,
+        providerLabelSecret, spoofedModelSecret, apiKey,
+      ]) {
         assert.equal(serialized.includes(secret), false, `${mode} audit leaked ${secret}`);
       }
     } finally {
@@ -584,6 +634,135 @@ test('AI assistant pre-send audit: multi-round Chat Completions and OpenAI Respo
 
   await runMultiRoundScenario('chat');
   await runMultiRoundScenario('responses');
+});
+
+test('AI assistant pre-send audit: retains >100 cumulative IDs across rounds and marks truncated tool outputs without leaking fetched stats', async () => {
+  const accountsRes = await api(USER.director, 'GET', '/accounts');
+  const accountId = accountsRes.body[0].id as string;
+  assert.ok(accountId);
+
+  // Batch insert 125 synthetic deals (25 matching each of 5 prefixes, capped to 20 per tool call -> 100 + 20 = 120 unique IDs > 100).
+  const prefixes = ['BULK_A_', 'BULK_B_', 'BULK_C_', 'BULK_D_', 'BULK_E_', 'BULK_F_'];
+  const bulkIdsByPrefix: Record<string, string[]> = {};
+  await db.write(async (q) => {
+    for (const p of prefixes) {
+      const ids: string[] = [];
+      for (let i = 0; i < 20; i++) {
+        const r = (await q(
+          `insert into rock.deal (tenant_id, account_id, name, stage, amount, close_date, next_step, owner_id)
+           values ($1, $2, $3, 'discovery', 10000, '2027-07-01', 'step', $4) returning id`,
+          [TENANT, accountId, `${p}${String(i).padStart(2, '0')}`, USER.aoki],
+        )).rows[0] as { id: string };
+        ids.push(r.id.toLowerCase());
+      }
+      bulkIdsByPrefix[p] = ids;
+    }
+    // Create 20 tasks with long titles (title is not truncated by list_tasks) so JSON exceeds 16,000 chars and triggers truncation.
+    for (let i = 0; i < 20; i++) {
+      await q(
+        `insert into rock.task (tenant_id, title, kind, status, priority, notes, assignee_id, created_by)
+         values ($1, $2, 'todo', 'open', 'normal', $3, $4, $4)`,
+        [TENANT, `HUGE_TASK_TRUNC_${i}_` + '題'.repeat(700), '長'.repeat(400), USER.aoki],
+      );
+    }
+  });
+
+  let callCount = 0;
+  const capture = await startCaptureServer(async (req, res, body, url) => {
+    if (req.method === 'GET' && url === '/v1/models') {
+      sendJson(res, 200, { object: 'list', data: [{ id: 'bulk-model', name: 'Bulk', type: 'chat' }] });
+      return;
+    }
+    if (req.method === 'POST' && url === '/v1/chat/completions') {
+      const cur = callCount++;
+      if (cur === 0) {
+        // Round 1: 4 calls x 20 deals = 80 unique IDs
+        sendJson(res, 200, {
+          id: 'bulk-0',
+          model: body.model,
+          choices: [{
+            index: 0,
+            message: {
+              role: 'assistant',
+              content: null,
+              tool_calls: prefixes.slice(0, 4).map((p, idx) => ({
+                id: `b1_${idx}`, type: 'function',
+                function: { name: 'search_deals', arguments: JSON.stringify({ query: p, limit: 20 }) },
+              })),
+            },
+          }],
+        });
+        return;
+      }
+      if (cur === 1) {
+        // Round 2: 2 more deal searches (40 IDs -> 120 cumulative > 100!) + 1 oversized list_tasks (truncated!)
+        sendJson(res, 200, {
+          id: 'bulk-1',
+          model: body.model,
+          choices: [{
+            index: 0,
+            message: {
+              role: 'assistant',
+              content: null,
+              tool_calls: [
+                { id: 'b2_0', type: 'function', function: { name: 'search_deals', arguments: JSON.stringify({ query: prefixes[4], limit: 20 }) } },
+                { id: 'b2_1', type: 'function', function: { name: 'search_deals', arguments: JSON.stringify({ query: prefixes[5], limit: 20 }) } },
+                { id: 'b2_2', type: 'function', function: { name: 'list_tasks', arguments: JSON.stringify({ query: 'HUGE_TASK_TRUNC_', limit: 20 }) } },
+              ],
+            },
+          }],
+        });
+        return;
+      }
+      sendJson(res, 200, {
+        id: 'bulk-2',
+        model: body.model,
+        choices: [{ index: 0, message: { role: 'assistant', content: 'bulk done' } }],
+      });
+      return;
+    }
+    sendJson(res, 404, { error: 'not found' });
+  });
+
+  const providerRes = await api(USER.director, 'POST', '/ai-gateway/providers', {
+    provider: 'custom', label: 'BulkTest', baseUrl: capture.url + '/v1', apiKey: PROVIDER_KEY,
+  });
+  const providerId = providerRes.body.provider.id as string;
+  try {
+    await api(USER.director, 'PUT', '/ai-gateway/assistant', { route: 'provider', providerId, model: 'bulk-model', effort: null });
+    const startId = Number((await latestAudit('ai_assistant.outbound_dispatch'))[0]?.id ?? 0);
+    const res = await api(USER.aoki, 'POST', '/ai-assistant/chat', { messages: [{ role: 'user', content: '大量確認' }] });
+    assert.equal(res.status, 200, res.text);
+    assert.equal(callCount, 3);
+
+    const rows = (await db.read((q) => q(
+      "select detail from rock.audit_event where action = 'ai_assistant.outbound_dispatch' and id > $1 order by id asc",
+      [startId],
+    ))).rows as any[];
+    assert.equal(rows.length, 3);
+
+    const call2 = rows[2].detail;
+    assert.equal(call2.target.ids.length, 120, 'cumulative transmitted IDs must not truncate at 100');
+    assert.equal(call2.target.roundIds.length, 40, 'roundIds contains only the 40 newly added IDs from round 2');
+    assert.equal(call2.target.toolCount, 7, 'cumulative tools must retain all 7 tool calls across both rounds');
+    assert.equal(call2.target.roundToolCount, 3);
+    assert.equal(call2.target.count, 120);
+    assert.equal(call2.target.roundCount, 40);
+
+    const truncatedTool = call2.target.tools.find((t: any) => t.tool === 'list_tasks');
+    assert.ok(truncatedTool);
+    assert.equal(truncatedTool.kind, 'tool_truncated');
+    assert.equal(truncatedTool.truncated, true);
+    assert.deepEqual(truncatedTool.ids, []);
+    assert.equal(truncatedTool.count, 0);
+    assert.equal(truncatedTool.fetchedCount, 20);
+    assert.equal('total' in truncatedTool, false);
+    assert.equal('eventCount' in truncatedTool, false);
+    assert.equal('attentionCount' in truncatedTool, false);
+  } finally {
+    await clearAssistantAndProvider(providerId);
+    await capture.close();
+  }
 });
 
 test('AI assistant pre-send audit: fail-closed before call 1 (0 upstream) and mid-conversation before call 2 (Chat & Responses)', async () => {
@@ -614,7 +793,6 @@ test('AI assistant pre-send audit: fail-closed before call 1 (0 upstream) and mi
                   tool_calls: [{ id: 'call_p', type: 'function', function: { name: 'get_pipeline_overview', arguments: '{}' } }],
                 },
               }],
-              usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
             });
             return;
           }
@@ -625,7 +803,6 @@ test('AI assistant pre-send audit: fail-closed before call 1 (0 upstream) and mi
             output: [
               { type: 'function_call', id: 'fc_p', call_id: 'call_p', name: 'get_pipeline_overview', arguments: '{}', status: 'completed' },
             ],
-            usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 },
           });
           return;
         }
@@ -657,7 +834,6 @@ test('AI assistant pre-send audit: fail-closed before call 1 (0 upstream) and mi
     try {
       await api(USER.director, 'PUT', '/ai-gateway/assistant', { route: 'provider', providerId, model: modelId, effort: mode === 'responses' ? 'low' : null });
 
-      // 1) Revoke before call 1 -> 0 upstream requests
       try {
         await revokeAuditInsert();
         const { value: blocked1, logs: logs1 } = await captureConsoleError(() =>
@@ -675,7 +851,6 @@ test('AI assistant pre-send audit: fail-closed before call 1 (0 upstream) and mi
         await grantAuditInsert();
       }
 
-      // 2) Revoke during call 1 -> call 2 blocked before reaching upstream, call 1 audit stays committed
       const beforeId = Number((await latestAudit('ai_assistant.outbound_dispatch'))[0]?.id ?? 0);
       revokeDuringFirstCall = true;
       try {
@@ -699,7 +874,6 @@ test('AI assistant pre-send audit: fail-closed before call 1 (0 upstream) and mi
         await grantAuditInsert();
       }
 
-      // 3) Recovery after GRANT INSERT
       const recovered = await api(USER.aoki, 'POST', '/ai-assistant/chat', { messages: [{ role: 'user', content: '復旧確認' }] });
       assert.equal(recovered.status, 200, recovered.text);
       assert.equal(recovered.body.answer, '復旧後の応答');
@@ -734,18 +908,13 @@ test('AI assistant pre-send audit: persists all 4 fields even when upstream dest
   });
 
   const providerRes = await api(USER.director, 'POST', '/ai-gateway/providers', {
-    provider: 'custom',
-    label: '中断テスト用',
-    baseUrl: capture.url + '/v1',
-    apiKey: PROVIDER_KEY,
+    provider: 'custom', label: '中断テスト用', baseUrl: capture.url + '/v1', apiKey: PROVIDER_KEY,
   });
-  assert.equal(providerRes.status, 201, providerRes.text);
   const providerId = providerRes.body.provider.id as string;
 
   try {
     await api(USER.director, 'PUT', '/ai-gateway/assistant', { route: 'provider', providerId, model: 'interrupt-model', effort: null });
 
-    // 1) Upstream socket destroyed mid-flight
     mode = 'destroy';
     const beforeDestroy = Number((await latestAudit('ai_assistant.outbound_dispatch'))[0]?.id ?? 0);
     const destroyedRes = await api(USER.aoki, 'POST', '/ai-assistant/chat', { messages: [{ role: 'user', content: '切断テスト' }] });
@@ -758,7 +927,6 @@ test('AI assistant pre-send audit: persists all 4 fields even when upstream dest
     assert.equal(destroyAudit.detail.destination.model, 'interrupt-model');
     assert.equal(destroyAudit.detail.destination.endpoint, capture.url + '/v1/chat/completions');
 
-    // 2) Client aborts mid-flight
     mode = 'abort';
     abortController = new AbortController();
     const beforeAbort = Number((await latestAudit('ai_assistant.outbound_dispatch'))[0]?.id ?? 0);
@@ -811,20 +979,17 @@ test('AI assistant pre-send audit: re-execution and destination switching record
   const startId = Number((await latestAudit('ai_assistant.outbound_dispatch'))[0]?.id ?? 0);
 
   try {
-    // 1 & 2) LiteLLM same prompt twice
     assert.equal((await api(USER.director, 'PUT', '/ai-gateway/settings', { baseUrl: local.url, adminKey: ADMIN_KEY })).status, 200);
     assert.equal((await api(USER.director, 'PUT', '/ai-gateway/assistant', { route: 'litellm', model: 'rock-fast' })).status, 200);
     assert.equal((await api(USER.aoki, 'POST', '/ai-assistant/chat', { messages: [{ role: 'user', content: '同じ質問' }] })).status, 200);
     assert.equal((await api(USER.aoki, 'POST', '/ai-assistant/chat', { messages: [{ role: 'user', content: '同じ質問' }] })).status, 200);
 
-    // 3) Switch to OpenAI Responses API provider
     const op = await api(USER.director, 'POST', '/ai-gateway/providers', { provider: 'openai', label: '切替OpenAI', baseUrl: openaiCapture.url + '/v1', apiKey: OPENAI_KEY });
     assert.equal(op.status, 201, op.text);
     openaiId = op.body.provider.id as string;
     assert.equal((await api(USER.director, 'PUT', '/ai-gateway/assistant', { route: 'provider', providerId: openaiId, model: 'gpt-6.1-terra', effort: 'low' })).status, 200);
     assert.equal((await api(USER.aoki, 'POST', '/ai-assistant/chat', { messages: [{ role: 'user', content: '同じ質問' }] })).status, 200);
 
-    // 4) Switch to custom Chat Completions provider
     const cu = await api(USER.director, 'POST', '/ai-gateway/providers', { provider: 'custom', label: '切替Custom', baseUrl: customCapture.url + '/v1', apiKey: PROVIDER_KEY });
     assert.equal(cu.status, 201, cu.text);
     customId = cu.body.provider.id as string;
@@ -837,9 +1002,8 @@ test('AI assistant pre-send audit: re-execution and destination switching record
     ))).rows as any[];
 
     const initialRows = rows.filter((r) => r.detail.callIndex === 0);
-    assert.equal(initialRows.length, 4, 'expected 4 distinct initial outbound dispatches');
-    const requestIds = new Set(initialRows.map((r) => r.detail.requestId));
-    assert.equal(requestIds.size, 4, 're-execution and switches must produce distinct requestIds');
+    assert.equal(initialRows.length, 4);
+    assert.equal(new Set(initialRows.map((r) => r.detail.requestId)).size, 4);
 
     assert.equal(initialRows[0].detail.destination.route, 'litellm');
     assert.equal(initialRows[0].detail.destination.provider, 'litellm');

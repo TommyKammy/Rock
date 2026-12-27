@@ -19,7 +19,7 @@ import { sha256Hex } from '../request-auth.ts';
 import { getDeal, listAccounts, listDeals, me, overview } from '../usecases.ts';
 import { only, text, uuid } from '../validation.ts';
 import { evaluateMcpGate } from '../data-policy.ts';
-import { ERROR_ID_HEADER, defaultErrorCode, logServerError, newErrorId, redactSecrets } from '../error-response.ts';
+import { ERROR_ID_HEADER, defaultErrorCode, logServerError, newErrorId } from '../error-response.ts';
 
 class McpToolInputError extends Error {
   readonly code: string;
@@ -78,17 +78,14 @@ function argString(v: unknown, name: string, max = 100): string {
   return v;
 }
 
-function cleanHeaderValue(raw: string | undefined, max = 120): string | undefined {
-  if (!raw) return undefined;
-  const cleaned = redactSecrets(raw.replace(/[\u0000-\u001f\u007f]+/g, ' ')).trim().slice(0, max);
-  return cleaned || undefined;
-}
+const KNOWN_TOOL_NAMES = new Set<string>(TOOLS.map((t) => t.name));
 
 function cleanOriginHeader(raw: string | undefined): string | undefined {
   if (!raw) return undefined;
   try {
     const parsed = new URL(raw.trim());
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+    if (parsed.username || parsed.password) return undefined;
     return parsed.origin.slice(0, 120);
   } catch {
     return undefined;
@@ -96,19 +93,18 @@ function cleanOriginHeader(raw: string | undefined): string | undefined {
 }
 
 function buildMcpDestination(c: Context<AppEnv>, token: TokenCtx): McpDisclosureDestination {
-  const clientHint = cleanHeaderValue(c.req.header('x-mcp-client'), 120);
-  const userAgent = cleanHeaderValue(c.req.header('user-agent'), 120);
   const origin = cleanOriginHeader(c.req.header('origin'));
-  const tokenName = cleanHeaderValue(token.tokenName, 80) ?? 'unnamed';
+  const hasClientHeader = Boolean(c.req.header('x-mcp-client')?.trim());
+  const hasUserAgent = Boolean(c.req.header('user-agent')?.trim());
   return {
     kind: 'mcp_client',
     channel: 'mcp_http',
-    client: clientHint ?? userAgent ?? origin ?? 'unknown',
+    client: 'api_token:' + token.tokenId,
+    clientKind: origin ? 'origin_http' : 'mcp_http',
     tokenId: token.tokenId,
-    tokenName,
-    ...(clientHint ? { clientHint } : {}),
-    ...(userAgent ? { userAgent } : {}),
     ...(origin ? { origin } : {}),
+    hasClientHeader,
+    hasUserAgent,
   };
 }
 
@@ -124,22 +120,22 @@ async function callTool(db: Db, ctx: TokenCtx, name: string, rawArgs: unknown): 
     if (args.openOnly !== undefined && typeof args.openOnly !== 'boolean') throw new McpToolInputError('openOnlyは真偽値で指定してください。');
     const q = args.q === undefined ? '' : argString(args.q, 'q').trim().toLowerCase();
     const limit = argLimit(args.limit); const openOnly = args.openOnly !== false;
+    // Record effective active filter predicates only (never raw query values or limit).
     const filterKinds: string[] = [];
     if (q) filterKinds.push('q');
     if (args.stage !== undefined) filterKinds.push('stage');
     if (args.ownerId !== undefined) filterKinds.push('ownerId');
-    if (args.openOnly !== undefined) filterKinds.push('openOnly');
-    if (args.limit !== undefined) filterKinds.push('limit');
+    if (openOnly) filterKinds.push('openOnly');
     const all = await listDeals(db, ctx);
     const matched = all.filter((d: any) => (openOnly ? d.is_open : true)
       && (args.stage === undefined || d.stage === args.stage)
       && (args.ownerId === undefined || d.owner_id === args.ownerId)
       && (!q || String(d.name ?? '').toLowerCase().includes(q) || String(d.account_name ?? '').toLowerCase().includes(q)));
     const items = matched.slice(0, limit);
-    const ids = collectUniqueUuids(items.map((d: any) => d.id), 50);
+    const ids = collectUniqueUuids(items.map((d: any) => d.id));
     return {
       data: { total: matched.length, returned: Math.min(matched.length, limit), truncated: matched.length > limit, items },
-      target: { kind: 'deal_list', objectType: 'deal', ids, count: items.length, total: matched.length, filterKinds },
+      target: { kind: 'deal_list', objectType: 'deal', ids, count: items.length, total: matched.length, limit, filterKinds },
     };
   }
   if (name === 'get_deal') {
@@ -149,16 +145,23 @@ async function callTool(db: Db, ctx: TokenCtx, name: string, rawArgs: unknown): 
   }
   if (name === 'get_overview') {
     const data = await overview(db, ctx);
-    const ids = collectUniqueUuids([...data.attention.map((d: any) => d.id), ...data.moves.map((m: any) => m.deal_id)], 50);
+    const ids = collectUniqueUuids([...data.attention.map((d: any) => d.id), ...data.moves.map((m: any) => m.deal_id)]);
+    const memberIds = collectUniqueUuids(data.members.map((m: any) => m.owner_id));
+    const aggregateCount = Number(data.kpi?.open_count ?? 0);
+    const returnedCount = data.attention.length + data.moves.length + data.members.length + data.stages.length;
     return {
       data,
       target: {
         kind: 'pipeline_overview',
         objectType: 'deal',
         ids,
-        count: ids.length,
+        memberIds,
+        count: aggregateCount,
+        aggregateCount,
+        returnedCount,
         attentionCount: data.attention.length,
         movesCount: data.moves.length,
+        membersCount: data.members.length,
         stageCount: data.stages.length,
       },
     };
@@ -168,14 +171,13 @@ async function callTool(db: Db, ctx: TokenCtx, name: string, rawArgs: unknown): 
     const limit = argLimit(args.limit);
     const filterKinds: string[] = [];
     if (q) filterKinds.push('q');
-    if (args.limit !== undefined) filterKinds.push('limit');
     const all = await listAccounts(db, ctx);
     const matched = all.filter((a: any) => !q || String(a.name ?? '').toLowerCase().includes(q));
     const items = matched.slice(0, limit);
-    const ids = collectUniqueUuids(items.map((a: any) => a.id), 50);
+    const ids = collectUniqueUuids(items.map((a: any) => a.id));
     return {
       data: { total: matched.length, returned: Math.min(matched.length, limit), truncated: matched.length > limit, items },
-      target: { kind: 'account_list', objectType: 'account', ids, count: items.length, total: matched.length, filterKinds },
+      target: { kind: 'account_list', objectType: 'account', ids, count: items.length, total: matched.length, limit, filterKinds },
     };
   }
   if (name === 'get_forecast') {
@@ -299,7 +301,7 @@ export function mountTokens(app: Hono<AppEnv>, db: Db): void {
       const p = req.params;
       if (!p || typeof p !== 'object' || typeof p.name !== 'string') return rpcError(-32602, 'params.name を指定してください。', 'INVALID_PARAMS');
       const destination = buildMcpDestination(c, token);
-      const safeToolName = cleanHeaderValue(p.name, 80) ?? 'unknown';
+      const safeToolName = KNOWN_TOOL_NAMES.has(p.name) ? p.name : 'unknown';
       const purpose = 'mcp.tool_call:' + safeToolName;
       let toolResult: { data: unknown; target: DisclosureTarget } | undefined;
       let isError = false; let textOut = ''; let responseErrorId: string | undefined;

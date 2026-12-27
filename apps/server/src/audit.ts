@@ -28,10 +28,16 @@ export type DisclosureToolTarget = {
   status: 'ok' | 'error';
   truncated: boolean;
   total?: number;
+  fetchedCount?: number;
+  aggregateCount?: number;
+  returnedCount?: number;
   attentionCount?: number;
   movesCount?: number;
+  membersCount?: number;
   stageCount?: number;
   eventCount?: number;
+  memberIds?: string[];
+  limit?: number;
 };
 export type DisclosureTarget = {
   kind: string;
@@ -40,13 +46,20 @@ export type DisclosureTarget = {
   count: number;
   total?: number;
   filterKinds?: string[];
+  aggregateCount?: number;
+  returnedCount?: number;
   attentionCount?: number;
   movesCount?: number;
+  membersCount?: number;
   stageCount?: number;
+  memberIds?: string[];
+  limit?: number;
   messageCount?: number;
   userMessageCount?: number;
   assistantMessageCount?: number;
   toolCount?: number;
+  roundToolCount?: number;
+  roundCount?: number;
   roundIds?: string[];
   tools?: DisclosureToolTarget[];
 };
@@ -54,18 +67,17 @@ export type McpDisclosureDestination = {
   kind: 'mcp_client';
   channel: 'mcp_http';
   client: string;
+  clientKind: 'origin_http' | 'mcp_http';
   tokenId: string;
-  tokenName: string;
-  clientHint?: string;
-  userAgent?: string;
   origin?: string;
+  hasClientHeader: boolean;
+  hasUserAgent: boolean;
 };
 export type AiDisclosureDestination = {
   kind: 'ai_service';
   route: 'litellm' | 'provider';
   provider: string;
   providerId: string | null;
-  providerLabel: string | null;
   endpoint: string;
   host: string;
   model: string;
@@ -88,8 +100,8 @@ export type PreDisclosureAuditInput = {
 
 const hasText = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0;
 
-/** Keeps only valid lowercase UUIDs, deduplicated in insertion order and capped at `max`. */
-export function collectUniqueUuids(values: Iterable<unknown>, max = 100): string[] {
+/** Keeps only valid lowercase UUIDs, deduplicated in insertion order (optionally capped at `max`). */
+export function collectUniqueUuids(values: Iterable<unknown>, max?: number): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
   for (const value of values) {
@@ -98,7 +110,7 @@ export function collectUniqueUuids(values: Iterable<unknown>, max = 100): string
     if (seen.has(normalized)) continue;
     seen.add(normalized);
     out.push(normalized);
-    if (out.length >= max) break;
+    if (max !== undefined && out.length >= max) break;
   }
   return out;
 }
@@ -113,9 +125,12 @@ function validatePreDisclosureAudit(input: PreDisclosureAuditInput): void {
   if (!Array.isArray(input.target.ids) || input.target.ids.some((id) => !isUuid(id))) {
     throw new Error('pre_disclosure_audit_invalid_target_ids');
   }
+  if (input.target.memberIds !== undefined && (!Array.isArray(input.target.memberIds) || input.target.memberIds.some((id) => !isUuid(id)))) {
+    throw new Error('pre_disclosure_audit_invalid_member_ids');
+  }
   if (!hasText(input.purpose)) throw new Error('pre_disclosure_audit_missing_purpose');
   if (input.destination?.kind === 'mcp_client') {
-    if (!hasText(input.destination.client) || !hasText(input.destination.tokenId) || !hasText(input.destination.tokenName) || !hasText(input.destination.channel)) {
+    if (!hasText(input.destination.client) || !hasText(input.destination.clientKind) || !hasText(input.destination.tokenId) || !hasText(input.destination.channel)) {
       throw new Error('pre_disclosure_audit_missing_mcp_destination');
     }
     return;

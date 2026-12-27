@@ -140,7 +140,8 @@ test('MCP endpoint: bearer-only auth, read-only tool list, user-scoped visibilit
   assert.ok(used.last_used_at);
   const calls = await rows("select outcome, actor_id, detail from rock.audit_event where action='mcp.tool_call' order by id");
   assert.ok(calls.some((c: any) => c.outcome === 'success' && c.actor_id === USER.aoki && c.detail.tool === 'list_deals'));
-  assert.ok(calls.some((c: any) => c.outcome === 'failure' && c.actor_id === USER.aoki && c.detail.tool === 'update_deal'));
+  assert.ok(calls.some((c: any) => c.outcome === 'failure' && c.actor_id === USER.aoki && c.detail.tool === 'unknown'));
+  assert.equal(calls.some((c: any) => c.detail.tool === 'update_deal'), false, 'unknown tool names are normalized to unknown in audit');
   assert.equal(JSON.stringify(calls).includes(aokiToken), false);
   // Expired tokens are refused even if not revoked.
   const exp = await call(USER.director, 'POST', '/tokens', { name: '期限切れ', userId: USER.aoki });

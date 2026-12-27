@@ -41,6 +41,7 @@ import { mountPublicApi } from './modules/public-api.ts';
 import { mountAutomation } from './modules/automation.ts';
 import { mountExternalSync } from './modules/external-sync.ts';
 import { mountSharing } from './modules/sharing.ts';
+import { mountSemanticReports } from './modules/semantic-reports.ts';
 import { authMiddleware } from './request-auth.ts';
 import { ERROR_ID_HEADER, defaultErrorCode, jsonError, logServerError, newErrorId } from './error-response.ts';
 import { extractRequestTargetIds, recordDenied } from './audit.ts';
@@ -181,5 +182,6 @@ export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean }
   mountAutomation(app, db);
   mountExternalSync(app, db);
   mountSharing(app, db);
+  mountSemanticReports(app, db);
   return app;
 }

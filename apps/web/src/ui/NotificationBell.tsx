@@ -6,7 +6,7 @@ import { Badge, Button, CloseButton, Modal, Segments, inputClass } from '@/ui/ki
 type NotificationItem = { id: string; kind: string; title: string; body: string; link_type: string; link_id: string | null; read_at: string | null; created_at: string };
 type NotificationPage = { items: NotificationItem[]; unread: number };
 type NotificationPreference = { emailEnabled: boolean; slackEnabled: boolean; slackChannel: string; slackMode?: 'bot' | 'webhook' | 'none'; digestEnabled: boolean; kinds: string[]; updatedAt: string | null };
-type GoPage = 'quotes' | 'tasks' | 'leads' | 'accounts' | 'contacts' | 'board';
+type GoPage = 'quotes' | 'contracts' | 'tasks' | 'leads' | 'accounts' | 'contacts' | 'board';
 
 const KIND_LABELS: Record<string, string> = {
   approval_requested: '値引き承認の依頼',
@@ -15,6 +15,7 @@ const KIND_LABELS: Record<string, string> = {
   task_due: 'タスク期限・超過',
   handover: '担当の移管',
   system: 'システム通知',
+  contract_renewal: '契約更新アラート',
 };
 
 /** Header notification center: unread count, polled list, mark-as-read, and personal email/Slack preferences. */
@@ -73,6 +74,7 @@ export function NotificationBell({ rev, onOpenDeal, onGo }: { rev: number; onOpe
     setOpen(false); void load();
     if (n.link_type === 'deal' && n.link_id) onOpenDeal(n.link_id);
     else if (n.link_type === 'quote') onGo('quotes');
+    else if (n.link_type === 'contract') onGo('contracts');
     else if (n.link_type === 'task') onGo('tasks');
     else if (n.link_type === 'lead') onGo('leads');
     else if (n.link_type === 'account') onGo('accounts');

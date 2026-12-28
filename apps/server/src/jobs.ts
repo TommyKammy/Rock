@@ -8,6 +8,7 @@ import { logServerError, newErrorId } from './error-response.ts';
 import { recordWorkerSuccess } from './ops-metrics.ts';
 import { deliverWebhookDeliveries } from './modules/webhooks.ts';
 import { deliverExternalNotifications } from './external-notifications.ts';
+import { processContractRenewalAlerts } from './modules/contracts.ts';
 import { dispatchOutbox } from './outbox.ts';
 
 export type NotificationJobHandler = (db: Db, limit: number) => Promise<unknown>;
@@ -32,6 +33,7 @@ export type StartJobRunnerOptions = {
   notificationLimit?: number;
   supervise?: boolean;
   scheduleTicks?: boolean;
+  renewalIntervalMs?: number;
   stopTimeoutMs?: number;
 };
 
@@ -122,12 +124,26 @@ export async function startJobRunner(db: Db, options: StartJobRunnerOptions = {}
     return { ok, unknown: unknownErrors };
   });
 
+  await boss.work('rock.renewal.check', { batchSize: 1 }, async () => {
+    const res = await processContractRenewalAlerts(db);
+    return { ok: res.errors === 0, tenants: res.tenants, transitioned: res.transitioned, alertsSent: res.alertsSent, errors: res.errors };
+  });
+
   let timer: NodeJS.Timeout | null = null;
   if (options.scheduleTicks !== false) {
+    const renewalIntervalMs = Math.max(60_000, options.renewalIntervalMs ?? 3_600_000);
+    let lastRenewalTickMs = 0;
     const tick = () => {
       void boss.send('rock.outbox.dispatch', { limit: outboxLimit }, { singletonKey: 'rock.outbox.dispatch' }).catch((e) => {
         logServerError(newErrorId(), 'pgboss.tick_outbox', e);
       });
+      const now = Date.now();
+      if (now - lastRenewalTickMs >= renewalIntervalMs) {
+        lastRenewalTickMs = now;
+        void boss.send('rock.renewal.check', {}, { singletonKey: 'rock.renewal.check' }).catch((e) => {
+          logServerError(newErrorId(), 'pgboss.tick_renewal', e);
+        });
+      }
     };
     tick();
     timer = setInterval(tick, intervalMs);

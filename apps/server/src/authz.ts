@@ -13,7 +13,7 @@ import { createCaslProvider } from '@accesskit/provider-casl';
 import { projectRead, validateWrite, type WriteTarget } from '@accesskit/protector-json';
 import { HttpError, type Ctx } from './access.ts';
 
-export type AccessType = 'Deal' | 'Account' | 'Contact' | 'Quote' | 'Lead' | 'Task' | 'Product' | 'NoteDocument';
+export type AccessType = 'Deal' | 'Account' | 'Contact' | 'Quote' | 'Lead' | 'Task' | 'Product' | 'NoteDocument' | 'Contract' | 'InstalledAsset';
 type Role = 'rep' | 'manager' | 'admin';
 const ROLES: Role[] = ['rep', 'manager', 'admin'];
 const SEMANTICS = 'strict/1' as const;
@@ -82,6 +82,19 @@ const SPECS: Record<AccessType, Record<string, FieldSpec>> = {
   NoteDocument: {
     id: F('string'), deal_id: F('string'), account_id: F('string'), title: W('string'), created_by: F('string'),
   },
+  Contract: {
+    id: F('string'), contract_number: F('string'), account_id: F('string'), deal_id: F('string'), source_quote_id: F('string'),
+    title: W('string'), status: W('enum', { values: ['draft', 'active', 'pending_renewal', 'renewed', 'expired', 'cancelled'] }),
+    start_date: W('string'), end_date: W('string'), auto_renew: W('boolean'), renewal_notice_days: W('integer'),
+    billing_cycle: W('enum', { values: ['one_time', 'monthly', 'annual'] }), total_amount: F('integer'),
+    owner_id: W('string'), notes: W('string'),
+  },
+  InstalledAsset: {
+    id: F('string'), asset_code: F('string'), account_id: F('string'), contract_id: W('string'), product_id: F('string'),
+    name: W('string'), serial_number: W('string'), quantity: W('integer'),
+    status: W('enum', { values: ['planned', 'active', 'maintenance', 'retired'] }),
+    installed_at: W('string'), warranty_end_date: W('string'), owner_id: W('string'), notes: W('string'),
+  },
 };
 
 const contracts = Object.fromEntries(ROLES && (Object.keys(SPECS) as AccessType[]).map((t) => [t, makeContract(t, SPECS[t])])) as Record<AccessType, ReturnType<typeof makeContract>>;
@@ -145,6 +158,21 @@ const ACTIONS: Record<AccessType, Record<string, ActionSpec>> = {
     update: { direction: 'write', fields: ['title'] },
     archive: { direction: 'write', fields: [] },
   },
+  Contract: {
+    read: { direction: 'read', fields: ['id', 'contract_number', 'account_id', 'deal_id', 'source_quote_id', 'title', 'status', 'start_date', 'end_date', 'auto_renew', 'renewal_notice_days', 'billing_cycle', 'total_amount', 'owner_id', 'notes'] },
+    create: { direction: 'write', fields: ['account_id', 'deal_id', 'source_quote_id', 'title', 'status', 'start_date', 'end_date', 'auto_renew', 'renewal_notice_days', 'billing_cycle', 'owner_id', 'notes'] },
+    update: { direction: 'write', fields: ['title', 'status', 'start_date', 'end_date', 'auto_renew', 'renewal_notice_days', 'billing_cycle', 'owner_id', 'notes'] },
+    renew: { direction: 'write', fields: [] },
+    archive: { direction: 'write', fields: [] },
+    export: { direction: 'read', fields: [] },
+  },
+  InstalledAsset: {
+    read: { direction: 'read', fields: ['id', 'asset_code', 'account_id', 'contract_id', 'product_id', 'name', 'serial_number', 'quantity', 'status', 'installed_at', 'warranty_end_date', 'owner_id', 'notes'] },
+    create: { direction: 'write', fields: ['account_id', 'contract_id', 'product_id', 'name', 'serial_number', 'quantity', 'status', 'installed_at', 'warranty_end_date', 'owner_id', 'notes'] },
+    update: { direction: 'write', fields: ['contract_id', 'name', 'serial_number', 'quantity', 'status', 'installed_at', 'warranty_end_date', 'owner_id', 'notes'] },
+    archive: { direction: 'write', fields: [] },
+    export: { direction: 'read', fields: [] },
+  },
 };
 
 const DEAL_REP_READ = ['id', 'name', 'stage', 'amount', 'close_date', 'next_step', 'owner_id', 'account_id', 'primary_contact_id', 'lost_reason'] as const;
@@ -162,6 +190,10 @@ const PRODUCT_REP_READ = ['id', 'code', 'name', 'category', 'unit', 'unit_price'
 const PRODUCT_MANAGER_READ = [...PRODUCT_REP_READ, 'cost_price'] as const;
 const PRODUCT_WRITE = ['code', 'name', 'category', 'unit', 'unit_price', 'cost_price', 'default_tax_rate_bp', 'billing_cycle', 'description', 'active'] as const;
 const QUOTE_WRITE = ['title', 'valid_until', 'notes'] as const;
+const CONTRACT_REP_WRITE = ['title', 'status', 'start_date', 'end_date', 'auto_renew', 'renewal_notice_days', 'billing_cycle', 'notes'] as const;
+const CONTRACT_MANAGER_WRITE = [...CONTRACT_REP_WRITE, 'owner_id'] as const;
+const ASSET_REP_WRITE = ['contract_id', 'name', 'serial_number', 'quantity', 'status', 'installed_at', 'warranty_end_date', 'notes'] as const;
+const ASSET_MANAGER_WRITE = [...ASSET_REP_WRITE, 'owner_id'] as const;
 
 const GRANTS_TABLE: Record<AccessType, Record<Role, Record<string, readonly string[]>>> = {
   Deal: {
@@ -203,6 +235,16 @@ const GRANTS_TABLE: Record<AccessType, Record<Role, Record<string, readonly stri
     rep: { read: ACTIONS.NoteDocument.read.fields, create: ['deal_id', 'account_id', 'title'], update: ['title'], archive: [] },
     manager: { read: ACTIONS.NoteDocument.read.fields, create: ['deal_id', 'account_id', 'title'], update: ['title'], archive: [] },
     admin: { read: ACTIONS.NoteDocument.read.fields, create: ['deal_id', 'account_id', 'title'], update: ['title'], archive: [] },
+  },
+  Contract: {
+    rep: { read: ACTIONS.Contract.read.fields, create: ['account_id', 'deal_id', 'source_quote_id', ...CONTRACT_REP_WRITE], update: CONTRACT_REP_WRITE, renew: [], archive: [] },
+    manager: { read: ACTIONS.Contract.read.fields, create: ['account_id', 'deal_id', 'source_quote_id', ...CONTRACT_MANAGER_WRITE], update: CONTRACT_MANAGER_WRITE, renew: [], archive: [], export: [] },
+    admin: { read: ACTIONS.Contract.read.fields, create: ['account_id', 'deal_id', 'source_quote_id', ...CONTRACT_MANAGER_WRITE], update: CONTRACT_MANAGER_WRITE, renew: [], archive: [], export: [] },
+  },
+  InstalledAsset: {
+    rep: { read: ACTIONS.InstalledAsset.read.fields, create: ['account_id', 'product_id', ...ASSET_REP_WRITE], update: ASSET_REP_WRITE, archive: [] },
+    manager: { read: ACTIONS.InstalledAsset.read.fields, create: ['account_id', 'product_id', ...ASSET_MANAGER_WRITE], update: ASSET_MANAGER_WRITE, archive: [], export: [] },
+    admin: { read: ACTIONS.InstalledAsset.read.fields, create: ['account_id', 'product_id', ...ASSET_MANAGER_WRITE], update: ASSET_MANAGER_WRITE, archive: [], export: [] },
   },
 };
 

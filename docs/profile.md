@@ -63,10 +63,10 @@
 | `/api/scim/v2` (`mountScim`) | SCIM Bearer トークン（テナント固定） | ユーザー／グループ同期 |
 | `/api/v1` (`mountPublicApi`) | API トークン（`api:read` / `api:write`、チャネルポリシー・冪等キー） | 業務 CRUD ユースケース |
 | `/api/mcp` (`mountTokens`) | API トークン（合成専用ゲート＋緊急停止＋事前開示監査） | 読み取り専用 MCP ツール |
-| `pg-boss` | 内部ワーカー（最小権限 `rock_app`、`migrate: false`） | outbox / webhook / 外部通知配送 |
+| `pg-boss` | 内部ワーカー（最小権限 `rock_app`、`migrate: false`） | outbox / webhook / 外部通知配送 / 契約更新アラート（`rock.renewal.check`） |
 | CLI (`proposals:purge`, `proposals:investigate`, `proposals:reconcile`, `monitor`) | ホスト実行（`ROCK_DB` 必須・有効管理者検証） | 提案保守・突合・監視 |
 | `mountAdmin`, `mountOrg`, `mountScimSettings`, `mountEgressPolicies` | Session Cookie（SSO 時 `Origin` 必須）/ 管理者・上長認可 | 管理・組織・SCIM設定・外部送信ポリシー |
-| `mountContacts`, `mountLeads`, `mountTasks`, `mountCommerce`, `mountDocuments`, `mountTimeline` | Session Cookie + AccessKit + RLS | 顧客・リード・タスク・見積/承認・議事録・タイムライン |
+| `mountContacts`, `mountLeads`, `mountTasks`, `mountCommerce`, `mountContracts`, `mountDocuments`, `mountTimeline` | Session Cookie + AccessKit + RLS | 顧客・リード・タスク・見積/承認・契約/資産・議事録・タイムライン |
 | `mountForecast`, `mountQuotas`, `mountInsights`, `mountSemanticReports`, `mountDashboards`, `mountViews` | Session Cookie + AccessKit + RLS | 予測・予算・分析・定型レポート・保存ビュー |
 | `mountData`, `mountProcess`, `mountRelations`, `mountAttachments`, `mountXlsxExport`, `mountPipelines` | Session Cookie + AccessKit + RLS | CSV・プロセス・関係者・添付・Excel・パイプライン |
 | `mountNotifications`, `mountWebhooks`, `mountRetention`, `mountAutomation`, `mountExternalSync`, `mountSharing` | Session Cookie + AccessKit + RLS | 通知・Webhook・保持・自動化・同期・共有 |

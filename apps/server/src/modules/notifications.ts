@@ -10,7 +10,7 @@ import { bool, isUuid, only } from '../validation.ts';
 
 // In-app notifications are private to their recipient. Creation is internal (outbox worker / services);
 // clients can only list/mark their own notifications as read and manage their own delivery preferences.
-export const NOTIFICATION_KINDS = ['approval_requested', 'approval_decided', 'task_assigned', 'task_due', 'handover', 'system'] as const;
+export const NOTIFICATION_KINDS = ['approval_requested', 'approval_decided', 'task_assigned', 'task_due', 'handover', 'system', 'contract_renewal'] as const;
 export type NotificationKind = (typeof NOTIFICATION_KINDS)[number];
 const KIND_SET = new Set<string>(NOTIFICATION_KINDS);
 const SLACK_CHANNEL_RE = /^[#@A-Za-z0-9._-]{0,80}$/;

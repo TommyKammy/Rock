@@ -9,6 +9,7 @@ import { mountContacts } from './modules/contacts.ts';
 import { mountLeads } from './modules/leads.ts';
 import { mountTasks } from './modules/tasks.ts';
 import { mountCommerce } from './modules/commerce.ts';
+import { mountContracts } from './modules/contracts.ts';
 import { mountDocuments } from './modules/documents.ts';
 import { mountTimeline } from './modules/timeline.ts';
 import { mountForecast } from './modules/forecast.ts';
@@ -170,6 +171,7 @@ export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean }
   mountLeads(app, db);
   mountTasks(app, db);
   mountCommerce(app, db);
+  mountContracts(app, db);
   mountDocuments(app, db);
   mountTimeline(app, db);
   mountForecast(app, db);

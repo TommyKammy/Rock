@@ -704,7 +704,7 @@ async function createPriceBook(db: Db, ctx: Ctx, body: unknown): Promise<Dto> {
     const dup = await q('select 1 from rock.price_book where tenant_id = $1 and code = $2', [ctx.tenantId, code]);
     if (dup.rowCount) throw new HttpError(409, '同じ価格表コードが既に登録されています。', 'DUPLICATE_PRICE_BOOK_CODE');
     if (effectiveDefault) {
-      await q('update rock.price_book set is_default = false, updated_at = now() where tenant_id = $1 and is_default = true and active = true', [ctx.tenantId]);
+      await q('update rock.price_book set is_default = false, version = version + 1, updated_at = now() where tenant_id = $1 and is_default = true and active = true', [ctx.tenantId]);
     }
     const row = (await q(
       `insert into rock.price_book (tenant_id, code, name, description, is_default, active, created_by)
@@ -737,7 +737,7 @@ async function updatePriceBook(db: Db, ctx: Ctx, id: string, body: unknown): Pro
     }
     const effectiveDefault = nextActive ? nextDefault : false;
     if (effectiveDefault && !(cur.is_default && cur.active)) {
-      await q('update rock.price_book set is_default = false, updated_at = now() where tenant_id = $1 and is_default = true and active = true and id <> $2', [ctx.tenantId, id]);
+      await q('update rock.price_book set is_default = false, version = version + 1, updated_at = now() where tenant_id = $1 and is_default = true and active = true and id <> $2', [ctx.tenantId, id]);
     }
     const updated = (await q(
       `update rock.price_book set code=$2, name=$3, description=$4, is_default=$5, active=$6, version = version + 1, updated_at = now()
@@ -927,7 +927,13 @@ export async function updateQuote(db: Db, ctx: Ctx, id: string, body: unknown): 
         nextPriceBookId = null;
       } else {
         nextPriceBookId = uuid(b.priceBookId, '価格表');
-        const pb = await q('select id from rock.price_book where id = $1 and tenant_id = $2 and active = true for share', [nextPriceBookId, ctx.tenantId]);
+        const unchangedPriceBook = nextPriceBookId === (cur.price_book_id ?? null);
+        const pb = await q(
+          unchangedPriceBook
+            ? 'select id from rock.price_book where id = $1 and tenant_id = $2 for share'
+            : 'select id from rock.price_book where id = $1 and tenant_id = $2 and active = true for share',
+          [nextPriceBookId, ctx.tenantId],
+        );
         if (!pb.rowCount) throw bad('指定された価格表が見つからないか無効です。');
       }
     }

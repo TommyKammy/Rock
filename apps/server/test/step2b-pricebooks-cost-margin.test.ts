@@ -349,4 +349,40 @@ test('price book entry_count, entry replacement deletion, inactive default norma
   assert.equal(mgrExtreme.status, 200);
   assert.equal(mgrExtreme.body.gross_margin_bp, -2999990000);
   assert.equal(mgrExtreme.body.gross_profit, -299999);
+
+  // Demoting a default price book increments its version (create and update paths)
+  const pbOldDefault = await api(USER.director, 'GET', `/price-books/${pb2.body.id}`);
+  assert.equal(pbOldDefault.body.is_default, true);
+  const pb3 = await api(USER.director, 'POST', '/price-books', { code: 'REG-DEFAULT-3', name: '新既定3', isDefault: true, active: true });
+  assert.equal(pb3.status, 201);
+  const pbOldReloaded = await api(USER.director, 'GET', `/price-books/${pb2.body.id}`);
+  assert.equal(pbOldReloaded.body.is_default, false);
+  assert.equal(pbOldReloaded.body.version, pbOldDefault.body.version + 1);
+  const staleEdit = await api(USER.director, 'PATCH', `/price-books/${pb2.body.id}`, {
+    version: pbOldDefault.body.version, description: 'stale', isDefault: true,
+  });
+  assert.equal(staleEdit.status, 409);
+
+  // Editing a draft quote that uses an inactive price book succeeds when priceBookId is unchanged
+  const draftWithPb = await api(USER.aoki, 'POST', '/quotes', {
+    dealId: deal.id,
+    priceBookId: pb3.body.id,
+    title: '無効化予定価格表の見積',
+    lines: [{ productId: prodB.body.id, quantity: 1 }],
+  });
+  assert.equal(draftWithPb.status, 201);
+  const disablePb3 = await api(USER.director, 'PATCH', `/price-books/${pb3.body.id}`, {
+    version: pb3.body.version, active: false,
+  });
+  assert.equal(disablePb3.status, 200);
+  const unchangedTitleEdit = await api(USER.aoki, 'PATCH', `/quotes/${draftWithPb.body.id}`, {
+    version: draftWithPb.body.version, priceBookId: pb3.body.id, title: '件名のみ更新',
+  });
+  assert.equal(unchangedTitleEdit.status, 200);
+  assert.equal(unchangedTitleEdit.body.price_book_id, pb3.body.id);
+  assert.equal(unchangedTitleEdit.body.title, '件名のみ更新');
+  const switchToInactivePb = await api(USER.aoki, 'PATCH', `/quotes/${extremeLoss.body.id}`, {
+    version: extremeLoss.body.version, priceBookId: pb3.body.id,
+  });
+  assert.equal(switchToInactivePb.status, 422);
 });

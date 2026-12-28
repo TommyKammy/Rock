@@ -9,7 +9,7 @@ Rock を「1顧客1環境」の独立クラウド環境で限定パイロット�
 | DB 移行 | `packages/db/src/schema.sql` を v0.2 の凍結ベースライン（001）とし、以降は `packages/db/migrations/NNN_name.sql` を番号順に一度だけ適用。適用履歴と SHA-256 を `rock.schema_migration` に記録し、改変された移行を検出したら停止 |
 | 既存 DB の更新 | `pnpm db:setup` または `pnpm db:migrate` は既存データを消さずに未適用の移行だけを適用（`--reset` は従来どおり破壊的。開発専用） |
 | 実行時ロール分離 | HTTP アプリは `rock_app`（非所有者・非スーパーユーザー）で接続。`openDb()` の所有者接続は setup・移行・テスト専用で、`apps/server/src/main.ts` は `openAppDb()` のみを使う |
-| テナント RLS | Phase 0 時点の業務22表に加え、以降に追加したテナント単位の表を含め **全60表**（移行 `040` 時点、`rock` 全65表）に `tenant_isolation` ポリシーを強制。認証済みコンテキストの `tenant_id` を `AsyncLocalStorage` で伝播し、各トランザクションの先頭で `set_config('rock.tenant_id', ..., true)` を設定。コンテキストなしでは0行。クロステナント INSERT は WITH CHECK で拒否（全表の分類は [docs/data-ownership.md](data-ownership.md)） |
+| テナント RLS | Phase 0 時点の業務22表に加え、以降に追加したテナント単位の表を含め **全60表**（移行 `041` 時点、`rock` 全65表）に `tenant_isolation` ポリシーを強制。認証済みコンテキストの `tenant_id` を `AsyncLocalStorage` で伝播し、各トランザクションの先頭で `set_config('rock.tenant_id', ..., true)` を設定。コンテキストなしでは0行。クロステナント INSERT は WITH CHECK で拒否（全表の分類は [docs/data-ownership.md](data-ownership.md)） |
 | RLS の対象外 | ログイン解決に必要な `rock.tenant` / `rock.sales_role` / `rock.app_user`、環境全体1行の `rock.ai_environment_control`、移行履歴 `rock.schema_migration`（所有者専用）の5表は RLS 対象外。ディレクトリ表はアプリコード側のテナント条件と最小権限で保護する。残リスクとして明記 |
 | 監査の追記専用 | `rock_app` から `audit_event` の UPDATE/DELETE/TRUNCATE 権限を剥奪。さらに所有者を含む全ロール向けに UPDATE/DELETE/TRUNCATE を拒否するトリガーを追加。INSERT と SELECT はテナント内のみ |
 | 実行時設定ガード | `ROCK_ENV` / `NODE_ENV` が両方未設定またはどちらかが `production` の場合は本番として扱い、不明・不正な環境名は設定エラーとして起動を拒否する。本番では SSO必須・HTTPS公開URL・明示テナントID・`rock_app` 接続・強固な秘密（DB/カーソル/暗号化/OIDC/SAML/SCIM）・開発用/試作用/RLS回避設定の1つ以上の残存拒否・試験用IdPの結合試験環境（`ROCK_ENV=test` 明示）限定を検証。起動時には実行用DBロールが SUPERUSER / BYPASSRLS / CREATEROLE / 表所有者およびその一員でないことと `row_security=on` を確認し、不備があればポートを開く前に終了。仮ログイン（`ROCK_AUTH_MODE=dev`）は `development` / `test` かつ有効な合成データ専用宣言とループバック限定ホスト/URLの両方がある場合のみ許可 |
@@ -317,6 +317,30 @@ curl -fsS --max-time 10 \
   3. `vendor/` 配下の全 `SHA256SUMS` 整合性、`.tgz` 内 `node_modules` / `bundledDependencies` 不在、全外部依存・`vendor/**/package.json` の `pnpm-lock.yaml` 登録有無、`apps/web/vendor/nobita/LICENSE` 存在を検証。
   4. `pnpm -r licenses list --prod --json` の全本番依存（間接含む）が `security/license-policy.json` の許可リスト（`MIT` / `MIT-0` / `Apache-2.0` / `BSD*` / `0BSD` / `ISC`）または理由付き例外（フォント `OFL-1.1`、`pako`、`graceful-fs`、`sax`）に適合することを検証（`C-11c`）。
 - `exceljs@4.4.0` の間接依存 `unzipper`（High `GHSA-2756-j7rr-9464`）は `pnpm-workspace.yaml` の `overrides: { unzipper: '>=0.12.5' }` で解消済み（現時点の `pnpm audit:deps`：Critical 0 / High 0 / Moderate 1 [`uuid`] / Low 0、waiver 0 件）。
+
+## 9. 承認条件および起動時検証する設定（Issue #38）
+
+起動時の `validateRuntimeConfig()` は、以下の設定が明示されている場合に形式と範囲を厳密に検査し、不正値・空文字があれば起動を停止します（`undefined`＝未設定時のみ既定値を使用）。
+
+| 環境変数 | 既定値（未設定時） | 許容形式・範囲 | 空文字の扱い | 起動後の異常値フォールバック |
+|---|---|---|---|---|
+| `ROCK_DISCOUNT_APPROVAL_THRESHOLD_BP` | `1000`（10%） | `0〜10000` の半角整数（桁区切り・単位・符号不可） | 起動エラー | `0`（全値引きを要承認にする安全側） |
+| `ROCK_TWO_STEP_APPROVAL_AMOUNT` | `50000000`（5,000万円） | `1〜1000000000000` の半角整数（桁区切り・単位・符号不可） | 起動エラー | `0`（要承認の全見積を2段階にする安全側） |
+| `ROCK_APPROVAL_ENGINE` | `host` | `host` / `draflow` | 起動エラー | 既定 `host`（ただし2段階が必要な金額を `draflow` で申請した場合は `422 APPROVAL_ENGINE_TWO_STEP_UNSUPPORTED` で拒否し、1段階には落とさない） |
+| `ROCK_JOB_RUNNER` | `pgboss` | `pgboss` / `interval` | 起動エラー | 既定 `pgboss` |
+| `ROCK_PUBLIC_API_RATE_LIMIT_PER_MIN` | `60` | `1〜10000` の半角整数 | 起動エラー | 既定 `60` |
+| `ROCK_OUTBOX_INTERVAL_MS` | `15000` | `1000〜3600000` の半角整数 | 起動エラー | 既定 `15000` |
+| `ROCK_DRAFLOW_APPROVAL_QUERY_MS` | `86400000` | `1000〜604800000` の半角整数 | 起動エラー | 既定 `86400000` |
+| `ROCK_SMTP_PORT` | `587` | `1〜65535` の半角整数 | 起動エラー | 既定 `587` |
+| `PORT` | `8790` | `1〜65535` の半角整数 | 起動エラー | 既定 `8790` |
+
+## 10. API / MCP トークンの名義運用（Issue #37）
+
+- 外部連携・バッチ・MCP エージェント用の API トークンには、**個人の利用者アカウントではなく、連携専用の利用者アカウント（サービス用アカウント）** を名義として割り当てることを推奨します。
+- 管理者がほかの利用者名義でトークンを発行すると、名義本人にアプリ内通知が届き、本人は `設定 → 自分名義のAPIトークン` から一覧参照および即時失効が可能です。
+- API トークン経由の操作は、公開 API・MCP の成功／拒否ともに `authMethod: "api_token"` と `tokenId` が監査ログに記録されます（トークン平文・SHA-256 ハッシュ・末尾プレフィックスは記録されません）。失効後も `GET /api/audit?tokenId=<UUID>`・`GET /api/audit/export?tokenId=<UUID>`・`GET /api/tokens/:id` から発行者・名義人・スコープ・有効期限を追跡できます。
+
+
 
 ### 8.4 Composable Core Standard v1.0 自動検査・Profile（フェーズ A）
 

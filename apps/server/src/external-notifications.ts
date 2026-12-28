@@ -7,6 +7,7 @@ import { WebClient } from '@slack/web-api';
 import nodemailer from 'nodemailer';
 import { safeRequest } from './ai-safe-http.ts';
 import { logServerError, newErrorId } from './error-response.ts';
+import { checkNotificationTargetVisibility } from './notification-access.ts';
 import { isProduction } from './runtime-config.ts';
 
 export type EmailMessage = { to: string; from: string; subject: string; text: string; html: string };
@@ -340,7 +341,7 @@ export async function deliverExternalNotifications(db: Db, options: { limit?: nu
              returning d.id, d.notification_id, d.user_id, d.channel, d.attempts
            )
            select l.id, l.notification_id, l.user_id, l.channel, l.attempts,
-                  n.kind, n.title, n.body, u.email as user_email, u.active as user_active,
+                  n.kind, n.title, n.body, n.link_type, n.link_id, u.email as user_email, u.active as user_active,
                   p.email_enabled, p.slack_enabled, p.kinds as pref_kinds,
                   coalesce(p.slack_channel, '') as slack_channel
              from locked l
@@ -369,6 +370,26 @@ export async function deliverExternalNotifications(db: Db, options: { limit?: nu
         if (!channelEnabled || !allowedKinds.includes(kind)) {
           await markSkipped(db, tenantId, row.id, attempts, 'PREFERENCE_DISABLED');
           skipped += 1;
+          continue;
+        }
+
+        // Re-check live recipient target visibility right before delivery (and on every retry).
+        const visibility = await checkNotificationTargetVisibility(
+          db,
+          tenantId,
+          String(row.user_id),
+          kind,
+          String(row.link_type ?? ''),
+          row.link_id ? String(row.link_id) : null,
+        );
+        if (visibility === 'denied') {
+          await markSkipped(db, tenantId, row.id, attempts, 'TARGET_NOT_VISIBLE');
+          skipped += 1;
+          continue;
+        }
+        if (visibility === 'error') {
+          const updated = await markRetryOrFailed(db, tenantId, row.id, channel, attempts, new Error('TARGET_VISIBILITY_CHECK_FAILED'));
+          if (updated) failed += 1; else unknown += 1;
           continue;
         }
 

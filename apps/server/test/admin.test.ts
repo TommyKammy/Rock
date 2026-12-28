@@ -495,7 +495,10 @@ test('audit API: admin only, newest first, filters, actor names, limit and no te
 
   const alpha = await get(USER.director, '/audit?action=audit.spec.alpha');
   assert.deepEqual(alpha.map((a: any) => a.object_id), ['w2', 'w1']);
-  for (const a of alpha) assert.deepEqual(Object.keys(a).sort(), ['action', 'actor_id', 'actor_label', 'actor_name', 'detail', 'id', 'object_id', 'object_type', 'occurred_at', 'outcome']);
+  for (const a of alpha) assert.deepEqual(Object.keys(a).sort(), [
+    'action', 'actor_id', 'actor_label', 'actor_name', 'auth_method', 'detail', 'id', 'object_id', 'object_type', 'occurred_at', 'outcome',
+    'token_created_by_name', 'token_expires_at', 'token_id', 'token_name', 'token_owner_name', 'token_revoked_at', 'token_scopes',
+  ]);
   assert.equal(alpha[0].actor_id, null);
   assert.equal(alpha[0].actor_name, '外部システム');
   assert.equal(alpha[0].actor_label, '外部システム');

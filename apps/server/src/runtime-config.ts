@@ -1,6 +1,7 @@
 // Fail-closed startup configuration checks and live runtime DB role verification.
 // Missing/unset ROCK_ENV & NODE_ENV are treated as production. Dev/test settings and weak secrets are refused.
 import type { DbCore } from '@rock/db';
+import { validateApprovalConfig } from './approval-config.ts';
 import { resolveDataPolicy } from './data-policy.ts';
 import { legacyMinutesAssistantEnabled, p03ApplyEnabled, p03ProposalsEnabled } from './features.ts';
 import { isLoopbackHostname, normalizeHost } from './host-policy.ts';
@@ -249,10 +250,29 @@ export function validateRuntimeConfig(env: RuntimeEnv = process.env, now: Date =
     }
   }
 
-  // Validate approval engine selection across all environments (fail-closed on unknown values).
-  const rawEngine = (env.ROCK_APPROVAL_ENGINE ?? '').trim().toLowerCase();
-  if (rawEngine !== '' && rawEngine !== 'host' && rawEngine !== 'draflow') {
-    errors.push('ROCK_APPROVAL_ENGINE は host または draflow を指定してください。');
+  // Validate approval settings and reviewed numeric/enum env vars across all environments (fail-closed on malformed values).
+  errors.push(...validateApprovalConfig(env));
+
+  const strictIntVars: Array<{ key: string; min: number; max: number; defaultValue: number }> = [
+    { key: 'ROCK_PUBLIC_API_RATE_LIMIT_PER_MIN', min: 1, max: 10_000, defaultValue: 60 },
+    { key: 'ROCK_OUTBOX_INTERVAL_MS', min: 1000, max: 3_600_000, defaultValue: 15_000 },
+    { key: 'ROCK_DRAFLOW_APPROVAL_QUERY_MS', min: 1000, max: 604_800_000, defaultValue: 86_400_000 },
+    { key: 'ROCK_SMTP_PORT', min: 1, max: 65_535, defaultValue: 587 },
+    { key: 'PORT', min: 1, max: 65_535, defaultValue: 8790 },
+  ];
+  for (const spec of strictIntVars) {
+    const raw = env[spec.key];
+    if (raw === undefined) continue;
+    const n = /^\d+$/.test(raw) ? Number(raw) : NaN;
+    if (!Number.isSafeInteger(n) || n < spec.min || n > spec.max) {
+      errors.push(`${spec.key} は ${spec.min}〜${spec.max} の半角整数（数字のみ、桁区切り・単位・空文字不可）で指定してください（未設定時は既定値 ${spec.defaultValue}）。`);
+    }
+  }
+  if (env.ROCK_JOB_RUNNER !== undefined) {
+    const runner = env.ROCK_JOB_RUNNER.trim().toLowerCase();
+    if (runner !== 'pgboss' && runner !== 'interval') {
+      errors.push('ROCK_JOB_RUNNER は pgboss または interval を指定してください（空文字不可、未設定時は既定値 pgboss）。');
+    }
   }
 
   // ADR-0007 WP4/D10/D35/D41/D6: the apply flag is a high-risk pilot switch, so its prerequisites are enforced in every environment.

@@ -12,11 +12,14 @@ import { assertAllowed, validatePatch } from '../authz.ts';
 import { bad, bool, integer, isUuid, oneOf, only, optionalDay, text, uuid } from '../validation.ts';
 import { readJson, requireId } from '../http.ts';
 import { logServerError, newErrorId } from '../error-response.ts';
+import { discountThresholdBp, twoStepApprovalAmount } from '../approval-config.ts';
 import {
   approvalEngine, deliverDraflowDecision, executeDraflowDelivery, startDraflowApproval,
   type ApprovalEngine, type ApprovalRow,
 } from '../draflow.ts';
 import { generateQuotePdf } from '../quote-pdf.ts';
+
+export { discountThresholdBp };
 
 export type TaxRounding = 'floor' | 'round' | 'ceil';
 export type TaxBreakdownRow = { tax_rate_bp: number; taxable_amount: number; tax_amount: number };
@@ -78,7 +81,6 @@ export const QUOTE_STATUSES = ['draft', 'pending_approval', 'approved', 'rejecte
 export const APPROVAL_STATUSES = ['pending_dispatch', 'pending', 'approved', 'rejected', 'superseded', 'failed'] as const;
 const OPEN_DEAL_STAGES = ['contact', 'discovery', 'proposal', 'negotiation'];
 const OPEN_APPROVAL_SQL = "('pending_dispatch', 'pending')";
-const DEFAULT_THRESHOLD_BP = 1000;
 const MAX_MONEY = 1_000_000_000_000n;
 
 const cloneValue = <T,>(v: T): T => structuredClone(v);
@@ -86,14 +88,6 @@ const cloneValue = <T,>(v: T): T => structuredClone(v);
 function isManagerOrAdmin(ctx: Ctx): boolean {
   const roles = ctx.roles ?? [];
   return roles.includes('manager') || roles.includes('admin');
-}
-
-/** Approval threshold in basis points: 1000 = 10%. Invalid values fall back to 1000. */
-export function discountThresholdBp(): number {
-  const raw = process.env.ROCK_DISCOUNT_APPROVAL_THRESHOLD_BP;
-  if (raw === undefined || raw.trim() === '') return DEFAULT_THRESHOLD_BP;
-  const n = Number(raw);
-  return Number.isInteger(n) && n >= 0 && n <= 10000 ? n : DEFAULT_THRESHOLD_BP;
 }
 
 /** Policy identity includes the threshold and the decision formula so any policy change invalidates old approvals. */
@@ -634,6 +628,14 @@ export async function submitQuote(db: Db, ctx: Ctx, id: string, body: unknown): 
     if (!summary.requires_approval) throw new HttpError(422, 'この見積は承認が不要です。そのまま確定してください。');
     const open = await q(`select id from rock.quote_approval where quote_id = $1 and tenant_id = $2 and status in ${OPEN_APPROVAL_SQL}`, [id, ctx.tenantId]);
     if (open.rowCount) throw new HttpError(409, 'この見積には未完了の承認申請があります。');
+    const requiredSteps = summary.total >= twoStepApprovalAmount() ? 2 : 1;
+    if (requiredSteps === 2 && engine === 'draflow') {
+      throw new HttpError(
+        422,
+        '2段階承認が必要な金額の見積は、現在の承認エンジン（draflow）では申請できません。ROCK_APPROVAL_ENGINE=host を使用してください。',
+        'APPROVAL_ENGINE_TWO_STEP_UNSUPPORTED',
+      );
+    }
     const updated = (await q(
       `update rock.quote set status = 'pending_approval', version = version + 1, updated_at = now(),
          subtotal = $2, discount_total = $3, total = $4, requires_approval = true where id = $1
@@ -641,8 +643,7 @@ export async function submitQuote(db: Db, ctx: Ctx, id: string, body: unknown): 
       [id, summary.subtotal, summary.discount_total, summary.total],
     )).rows[0];
     const approvalStatus = engine === 'host' ? 'pending' : 'pending_dispatch';
-    const twoStepThreshold = Number(process.env.ROCK_TWO_STEP_APPROVAL_AMOUNT ?? 50_000_000);
-    const totalSteps = engine === 'host' && Number.isFinite(twoStepThreshold) && summary.total >= twoStepThreshold ? 2 : 1;
+    const totalSteps = requiredSteps;
     const approval = (await q(
       `insert into rock.quote_approval (tenant_id, quote_id, content_revision, content_hash, policy_version, engine, status, requested_by, requested_at, updated_at, step_no, total_steps)
        values ($1,$2,$3,$4,$5,$6,$7,$8,now(),now(),1,$9)

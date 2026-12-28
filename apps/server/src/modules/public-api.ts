@@ -6,7 +6,7 @@ import { rateLimiter } from 'hono-rate-limiter';
 import { type Db, runWithTenant } from '@rock/db';
 import type { AppEnv } from '../env.ts';
 import { type Ctx, HttpError } from '../access.ts';
-import { recordAudit, recordUnknownAuthAttempt } from '../audit.ts';
+import { recordAudit, recordUnknownAuthAttempt, throwDenied } from '../audit.ts';
 import { evaluatePublicApiGate } from '../data-policy.ts';
 import { readJson } from '../http.ts';
 import { sha256Hex } from '../request-auth.ts';
@@ -443,24 +443,37 @@ export function mountPublicApi(app: Hono<AppEnv>, db: Db): void {
       recordUnknownAuthAttempt('mcp_bearer', c.req.method, c.req.path);
       throw new HttpError(401, '有効な API トークンが必要です。', 'UNAUTHORIZED');
     }
-    const tenantGate = await evaluatePublicApiGate(db, tokenCtx.tenantId);
-    if (!tenantGate.allowed) {
-      throw new HttpError(403, tenantGate.message ?? 'このテナントの業務 Public API 連携は有効ではありません。', tenantGate.reason === 'emergency_stopped' ? 'EMERGENCY_STOPPED' : 'EXTERNAL_API_DISABLED');
-    }
-    const isRead = c.req.method === 'GET' || c.req.method === 'HEAD';
-    const requiredScope = isRead ? 'api:read' : 'api:write';
-    if (!tokenCtx.scopes.includes(requiredScope)) {
-      throw new HttpError(403, `この操作にはスコープ ${requiredScope} が必要です。`, 'NO_GRANT');
-    }
-    // Fail-closed pre-disclosure audit before serving/returning CRM payloads via Public API.
-    await runWithTenant(tokenCtx.tenantId, () => db.write((q) => recordAudit(q, tokenCtx, {
-      action: 'public_api.request',
-      objectType: 'public_api',
-      objectId: tokenCtx.tokenId,
-      detail: { method: c.req.method, path: c.req.path.slice(0, 120), scope: requiredScope },
-    })));
     c.set('ctx', tokenCtx);
-    return runWithTenant(tokenCtx.tenantId, () => next());
+    return runWithTenant(tokenCtx.tenantId, async () => {
+      const tenantGate = await evaluatePublicApiGate(db, tokenCtx.tenantId);
+      if (!tenantGate.allowed) {
+        const errCode = tenantGate.reason === 'emergency_stopped' ? 'EMERGENCY_STOPPED' : 'EXTERNAL_API_DISABLED';
+        await throwDenied(db, tokenCtx, {
+          action: 'public_api.request',
+          objectType: 'public_api',
+          objectId: tokenCtx.tokenId,
+          detail: { method: c.req.method, path: c.req.path.slice(0, 120), reason: tenantGate.reason },
+        }, new HttpError(403, tenantGate.message ?? 'このテナントの業務 Public API 連携は有効ではありません。', errCode));
+      }
+      const isRead = c.req.method === 'GET' || c.req.method === 'HEAD';
+      const requiredScope = isRead ? 'api:read' : 'api:write';
+      if (!tokenCtx.scopes.includes(requiredScope)) {
+        await throwDenied(db, tokenCtx, {
+          action: 'public_api.request',
+          objectType: 'public_api',
+          objectId: tokenCtx.tokenId,
+          detail: { method: c.req.method, path: c.req.path.slice(0, 120), reason: 'NO_GRANT', requiredScope },
+        }, new HttpError(403, `この操作にはスコープ ${requiredScope} が必要です。`, 'NO_GRANT'));
+      }
+      // Fail-closed pre-disclosure audit before serving/returning CRM payloads via Public API.
+      await db.write((q) => recordAudit(q, tokenCtx, {
+        action: 'public_api.request',
+        objectType: 'public_api',
+        objectId: tokenCtx.tokenId,
+        detail: { method: c.req.method, path: c.req.path.slice(0, 120), scope: requiredScope },
+      }));
+      return next();
+    });
   });
 
   // Per-token sliding rate limit powered by hono-rate-limiter (MIT).

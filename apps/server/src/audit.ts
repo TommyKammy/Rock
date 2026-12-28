@@ -276,6 +276,23 @@ export async function emitEvent(q: Q, actor: Actor, e: DomainEvent): Promise<voi
   );
 }
 
+/** Inserts multiple outbox events in a single UNNEST statement for bulk imports. */
+export async function emitEventsBatch(q: Q, actor: Actor, events: DomainEvent[]): Promise<void> {
+  if (events.length === 0) return;
+  await q(
+    `insert into rock.outbox_event (tenant_id, event_type, aggregate_type, aggregate_id, payload)
+     select $1::uuid, u.event_type, u.aggregate_type, u.aggregate_id, u.payload
+     from unnest($2::text[], $3::text[], $4::text[], $5::jsonb[]) as u(event_type, aggregate_type, aggregate_id, payload)`,
+    [
+      actor.tenantId,
+      events.map((e) => e.type),
+      events.map((e) => e.aggregateType),
+      events.map((e) => e.aggregateId),
+      events.map((e) => JSON.stringify(e.payload ?? {})),
+    ],
+  );
+}
+
 const TARGET_BODY_KEYS = [
   'id', 'ids', 'dealId', 'accountId', 'contactId', 'leadId', 'ownerId', 'assigneeId', 'userId',
   'sourceUserId', 'targetUserId', 'primaryContactId', 'quoteId', 'approvalId', 'documentId',

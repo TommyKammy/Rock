@@ -1,10 +1,11 @@
 // Admin module: custom fields (definitions + value validation helpers for other modules),
 // read-only audit log, admin user list, CSV export (deals / accounts / contacts / leads / quotes) and lead CSV import.
+import { createHash } from 'node:crypto';
 import type { Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
 import type { AppEnv } from '../env.ts';
 import { HttpError, assertAdmin, VISIBLE_DEALS, ownerVisiblePredicate, type Ctx } from '../access.ts';
-import { emitEvent, recordAudit, recordDenied } from '../audit.ts';
+import { emitEvent, emitEventsBatch, recordAudit, recordDenied } from '../audit.ts';
 import { assertAllowed, check, dealAccessValues, projectRow, type AccessType } from '../authz.ts';
 import { readJson, requireId } from '../http.ts';
 import { EMAIL_RE, bad, bool, isUuid, only } from '../validation.ts';
@@ -426,8 +427,10 @@ const IMPORT_STATUSES = ['new', 'working', 'qualified', 'unqualified'] as const;
 const MAX_IMPORT_ROWS = 2500;
 const MAX_IMPORT_BYTES = 2 * 1024 * 1024;
 const LEAD_INSERT_BATCH_SIZE = 500;
-const LEAD_PER_ROW_EVENT_LIMIT = 100;
 const LEAD_MAX_RETURNED_ERRORS = 200;
+const LEAD_MAX_PRIOR_KEYS = 60_000;
+const LEAD_HASH_KEY_RE = /^[0-9a-f]{24}$/;
+const hashLeadKey = (raw: string): string => createHash('sha256').update(raw).digest('hex').slice(0, 24);
 
 export class CsvFormatError extends Error {
   line: number;
@@ -917,10 +920,24 @@ export function mountAdmin(app: Hono<AppEnv>, db: Db): void {
       if (e instanceof HttpError) { await recordDenied(db, ctx, 'lead.import', 'lead', '', { reason: e.code ?? 'NO_GRANT' }); e.denialAudited = true; }
       throw e;
     }
-    const b = only(await readJson(c), ['csv', 'dryRun']);
+    const b = only(await readJson(c), ['csv', 'dryRun', 'trackDuplicates', 'priorKeys']);
     if (typeof b.csv !== 'string') throw bad('CSVデータを入力してください。');
     if (b.dryRun !== undefined && typeof b.dryRun !== 'boolean') throw bad('dryRunは true か false で指定してください。');
     const dryRun = b.dryRun === true;
+    if (b.trackDuplicates !== undefined && typeof b.trackDuplicates !== 'boolean') {
+      throw bad('trackDuplicatesは true か false で指定してください。');
+    }
+    const trackDuplicates = b.trackDuplicates === true;
+    if ((trackDuplicates || b.priorKeys !== undefined) && !dryRun) {
+      throw bad('trackDuplicates / priorKeys は dryRun 時のみ指定できます。');
+    }
+    let priorKeys: string[] = [];
+    if (b.priorKeys !== undefined) {
+      if (!Array.isArray(b.priorKeys) || b.priorKeys.length > LEAD_MAX_PRIOR_KEYS || !b.priorKeys.every((k) => typeof k === 'string' && LEAD_HASH_KEY_RE.test(k))) {
+        throw bad('priorKeys の形式が正しくありません。');
+      }
+      priorKeys = b.priorKeys;
+    }
     let csv = b.csv;
     if (csv.charCodeAt(0) === 0xFEFF) csv = csv.slice(1);
     if (Buffer.byteLength(csv, 'utf8') > MAX_IMPORT_BYTES) throw new HttpError(413, 'CSVが大きすぎます。2MB以内にしてください。');
@@ -932,12 +949,40 @@ export function mountAdmin(app: Hono<AppEnv>, db: Db): void {
         await q('select pg_advisory_xact_lock(hashtext($1))', [`rock:import:${ctx.tenantId}:leads`]);
         await q("set local statement_timeout = '30000'");
       }
-      // Duplicate detection covers every non-archived lead in the tenant, plus rows accepted earlier in this file.
+      // Duplicate detection covers every non-archived lead in the tenant, plus rows accepted earlier in this file (and prior dry-run chunks when supplied).
       const existing = (await q(`select lower(email) as email, lower(company_name) as company, lower(contact_name) as contact from rock.lead where tenant_id = $1 and archived_at is null`, [ctx.tenantId])).rows as ExistingLead[];
-      const sets = makeDupSets(existing);
-      const { errors, accepted } = planImport(parsed.rows, parsed.columns, sets);
+      const hashedSet = new Set<string>();
+      for (const r of existing) {
+        if (r.email) hashedSet.add(hashLeadKey('e:' + r.email));
+        if (r.company) {
+          hashedSet.add(hashLeadKey('c:' + r.company));
+          hashedSet.add(hashLeadKey('p:' + r.company + '\u0000' + (r.contact ?? '')));
+        }
+      }
+      for (const pk of priorKeys) hashedSet.add(pk);
+      const errors: { row: number; message: string }[] = [];
+      const accepted: LeadImportValue[] = [];
+      const acceptedKeys: string[] = [];
+      for (const rec of parsed.rows) {
+        const checked = validateImportRow(rec.fields, parsed.columns);
+        if (!checked.ok) { errors.push({ row: rec.row, message: checked.message }); continue; }
+        const lead = checked.value;
+        const company = lead.companyName.toLowerCase();
+        const contact = lead.contactName.toLowerCase();
+        const emailHash = lead.email ? hashLeadKey('e:' + lead.email) : null;
+        const companyHash = hashLeadKey('c:' + company);
+        const pairHash = hashLeadKey('p:' + company + '\u0000' + contact);
+        if ((emailHash && hashedSet.has(emailHash)) || (contact === '' ? hashedSet.has(companyHash) : hashedSet.has(pairHash))) {
+          continue;
+        }
+        const added: string[] = [];
+        if (emailHash && !hashedSet.has(emailHash)) { hashedSet.add(emailHash); added.push(emailHash); }
+        if (!hashedSet.has(companyHash)) { hashedSet.add(companyHash); added.push(companyHash); }
+        if (!hashedSet.has(pairHash)) { hashedSet.add(pairHash); added.push(pairHash); }
+        if (dryRun && trackDuplicates) acceptedKeys.push(...added);
+        accepted.push(lead);
+      }
       if (!dryRun) {
-        const emitPerRow = accepted.length <= LEAD_PER_ROW_EVENT_LIMIT;
         for (let i = 0; i < accepted.length; i += LEAD_INSERT_BATCH_SIZE) {
           const slice = accepted.slice(i, i + LEAD_INSERT_BATCH_SIZE);
           const ins = await q(
@@ -961,11 +1006,12 @@ export function mountAdmin(app: Hono<AppEnv>, db: Db): void {
               slice.map((l) => l.notes),
             ],
           );
-          if (emitPerRow) {
-            for (const row of ins.rows) {
-              await emitEvent(q, ctx, { type: 'lead.created', aggregateType: 'lead', aggregateId: row.id, payload: { source: 'import', ownerId: ctx.userId } });
-            }
-          }
+          await emitEventsBatch(q, ctx, ins.rows.map((row) => ({
+            type: 'lead.created',
+            aggregateType: 'lead',
+            aggregateId: String(row.id),
+            payload: { source: 'import', ownerId: ctx.userId },
+          })));
         }
       }
       const total = parsed.rows.length;
@@ -984,6 +1030,7 @@ export function mountAdmin(app: Hono<AppEnv>, db: Db): void {
         skipped,
         errors: returnedErrors,
         ...(truncated ? { errorsTruncated: truncated } : {}),
+        ...(dryRun && trackDuplicates ? { acceptedKeys } : {}),
       };
     };
     const result = dryRun ? await db.read(run) : await db.write(run);
@@ -994,6 +1041,7 @@ export function mountAdmin(app: Hono<AppEnv>, db: Db): void {
       skipped: result.skipped,
       errors: result.errors,
       ...(result.errorsTruncated ? { errorsTruncated: result.errorsTruncated } : {}),
+      ...(result.acceptedKeys ? { acceptedKeys: result.acceptedKeys } : {}),
     });
   });
 }

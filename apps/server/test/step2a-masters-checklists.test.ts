@@ -296,7 +296,7 @@ test('stage checklist config, deal checklist RBAC (owner/write-shared vs read-sh
   assert.ok(auditRes.body.length >= 2, 'expected deal.checklist_update audit logs');
 });
 
-test('bulk UNNEST CSV import handles 1,200 products, rejects 2,501 rows, and suppresses per-row account events above 100 rows', async () => {
+test('bulk UNNEST CSV import handles 1,200 products, rejects 2,501 rows, and emits batched per-row account events', async () => {
   const prodLines = ['商品コード,商品名,定価,既定税率'];
   for (let i = 1; i <= 1200; i += 1) {
     prodLines.push(`BULK-P-${String(i).padStart(4, '0')},一括製品${i},${i * 100},10`);
@@ -317,7 +317,7 @@ test('bulk UNNEST CSV import handles 1,200 products, rejects 2,501 rows, and sup
   const overRes = await api(USER.director, 'POST', '/imports/products', { csv: tooManyLines.join('\n'), dryRun: true });
   assert.equal(overRes.status, 422);
 
-  // Bulk import 120 accounts (> 100 PER_ROW_EVENT_LIMIT): summary accounts.imported emitted, no per-row account.created flood.
+  // Bulk import 120 accounts: emits both summary accounts.imported and all 120 batched account.created events.
   const beforeSummary = await db.read(async (q) => Number((await q("select count(*)::int as n from rock.outbox_event where event_type = 'accounts.imported'")).rows[0].n));
   const beforePerRow = await db.read(async (q) => Number((await q("select count(*)::int as n from rock.outbox_event where event_type = 'account.created' and payload->>'source' = 'import'")).rows[0].n));
 
@@ -333,5 +333,94 @@ test('bulk UNNEST CSV import handles 1,200 products, rejects 2,501 rows, and sup
   const afterSummary = await db.read(async (q) => Number((await q("select count(*)::int as n from rock.outbox_event where event_type = 'accounts.imported'")).rows[0].n));
   const afterPerRow = await db.read(async (q) => Number((await q("select count(*)::int as n from rock.outbox_event where event_type = 'account.created' and payload->>'source' = 'import'")).rows[0].n));
   assert.equal(afterSummary, beforeSummary + 1);
-  assert.equal(afterPerRow, beforePerRow);
+  assert.equal(afterPerRow, beforePerRow + 120);
+});
+
+test('restoreAccount returns 409 when active account holds same code or corporate number', async () => {
+  const corp = makeCorpNumber('040001099911');
+  const a1 = await api(USER.east, 'POST', '/accounts', {
+    name: '復元競合テスト元社',
+    accountCode: 'RESTORE-DUP-01',
+    corporateNumber: corp,
+  });
+  assert.equal(a1.status, 201);
+
+  const archived = await api(USER.east, 'POST', `/accounts/${a1.body.id}/archive`, { version: a1.body.version });
+  assert.equal(archived.status, 200);
+
+  const a2 = await api(USER.east, 'POST', '/accounts', {
+    name: '復元競合テスト新社（コード一致）',
+    accountCode: 'RESTORE-DUP-01',
+  });
+  assert.equal(a2.status, 201);
+
+  const conflictCode = await api(USER.east, 'POST', `/accounts/${a1.body.id}/restore`, { version: a1.body.version + 1 });
+  assert.equal(conflictCode.status, 409);
+  assert.equal(conflictCode.body.code, 'DUPLICATE_ACCOUNT_CODE');
+
+  // Switch a2 off that code and claim corporateNumber instead
+  const upd2 = await api(USER.east, 'PATCH', `/accounts/${a2.body.id}`, {
+    version: a2.body.version,
+    accountCode: 'RESTORE-OTHER-01',
+    corporateNumber: corp,
+  });
+  assert.equal(upd2.status, 200);
+
+  const conflictCorp = await api(USER.east, 'POST', `/accounts/${a1.body.id}/restore`, { version: a1.body.version + 1 });
+  assert.equal(conflictCorp.status, 409);
+  assert.equal(conflictCorp.body.code, 'DUPLICATE_CORPORATE_NUMBER');
+});
+
+test('cross-chunk dryRun duplicate detection carries hashed keys across chunks for accounts and leads', async () => {
+  // Accounts: chunk 1 accepts new account, chunk 2 sees duplicate via priorKeys
+  const accChunk1 = await api(USER.east, 'POST', '/imports/accounts', {
+    csv: '取引先名,顧客コード\nチャンク重複社A,CHUNK-A-01',
+    dryRun: true,
+    trackDuplicates: true,
+    priorKeys: [],
+  });
+  assert.equal(accChunk1.status, 200);
+  assert.equal(accChunk1.body.imported, 1);
+  assert.ok(Array.isArray(accChunk1.body.acceptedKeys) && accChunk1.body.acceptedKeys.length >= 2);
+
+  const accChunk2 = await api(USER.east, 'POST', '/imports/accounts', {
+    csv: '取引先名,顧客コード\nチャンク重複社A,CHUNK-A-01\nチャンク新規社B,CHUNK-B-01',
+    dryRun: true,
+    trackDuplicates: true,
+    priorKeys: accChunk1.body.acceptedKeys,
+  });
+  assert.equal(accChunk2.status, 200);
+  assert.equal(accChunk2.body.total, 2);
+  assert.equal(accChunk2.body.imported, 1);
+  assert.equal(accChunk2.body.skipped, 1);
+
+  // Leads: chunk 1 accepts new lead, chunk 2 skips duplicate email & company+contact via priorKeys
+  const leadChunk1 = await api(USER.east, 'POST', '/imports/leads', {
+    csv: 'companyName,contactName,email\nチャンク商事,佐藤,chunk-lead@example.test',
+    dryRun: true,
+    trackDuplicates: true,
+    priorKeys: [],
+  });
+  assert.equal(leadChunk1.status, 200);
+  assert.equal(leadChunk1.body.imported, 1);
+  assert.ok(Array.isArray(leadChunk1.body.acceptedKeys) && leadChunk1.body.acceptedKeys.length >= 2);
+
+  const leadChunk2 = await api(USER.east, 'POST', '/imports/leads', {
+    csv: 'companyName,contactName,email\n別会社,別担当,chunk-lead@example.test\nチャンク商事,佐藤,\n新規商事,鈴木,new-chunk@example.test',
+    dryRun: true,
+    trackDuplicates: true,
+    priorKeys: leadChunk1.body.acceptedKeys,
+  });
+  assert.equal(leadChunk2.status, 200);
+  assert.equal(leadChunk2.body.total, 3);
+  assert.equal(leadChunk2.body.imported, 1);
+  assert.equal(leadChunk2.body.skipped, 2);
+
+  // Reject trackDuplicates/priorKeys when dryRun is false
+  const bad = await api(USER.east, 'POST', '/imports/accounts', {
+    csv: '取引先名\n不正指定社',
+    dryRun: false,
+    trackDuplicates: true,
+  });
+  assert.equal(bad.status, 422);
 });

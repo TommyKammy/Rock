@@ -294,7 +294,21 @@ export const restoreAccount = (db: Db, ctx: Ctx, id: string, body: unknown) => w
   assertAllowed(ctx, 'Account', 'archive', cur);
   const mergedAccount = (await q("select 1 from rock.audit_event where tenant_id = $1 and action = 'account.merge' and outcome = 'success' and detail->'mergedIds' ? $2 limit 1", [ctx.tenantId, id])).rowCount;
   if (mergedAccount) throw new HttpError(409, 'この取引先は重複統合済みのため復元できません。統合先の取引先を利用してください。');
-  const updated = await q('update rock.account set archived_at = null, updated_at = now(), version = version + 1 where id = $1 and tenant_id = $2', [id, ctx.tenantId]);
+  let updated;
+  try {
+    updated = await q('update rock.account set archived_at = null, updated_at = now(), version = version + 1 where id = $1 and tenant_id = $2', [id, ctx.tenantId]);
+  } catch (err) {
+    const e = err as { code?: string; constraint?: string };
+    if (e?.code === '23505') {
+      if (e.constraint === 'idx_account_tenant_code_unique') {
+        throw new HttpError(409, '同じ顧客コードの取引先が既に有効なため復元できません。', 'DUPLICATE_ACCOUNT_CODE');
+      }
+      if (e.constraint === 'idx_account_tenant_corporate_number_unique') {
+        throw new HttpError(409, '同じ法人番号の取引先が既に有効なため復元できません。', 'DUPLICATE_CORPORATE_NUMBER');
+      }
+    }
+    throw err;
+  }
   if (!updated.rowCount) throw new HttpError(404, ACCOUNT_NOT_FOUND);
   await recordAudit(q, ctx, { action: 'account.restore', objectType: 'account', objectId: id, detail: { name: cur.name } });
   await emitEvent(q, ctx, { type: 'account.restored', aggregateType: 'account', aggregateId: id, payload: { name: cur.name } });

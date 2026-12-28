@@ -25,7 +25,7 @@ type AuditRow = {
   auth_method?: string | null; token_id?: string | null; token_name?: string | null;
 };
 type AdminUser = { id: string; name: string; role: string; email: string | null; active: boolean; is_admin: boolean };
-type ImportResult = { total: number; imported: number; skipped: number; errors: { row: number; message: string }[]; errorsTruncated?: number };
+type ImportResult = { total: number; imported: number; skipped: number; errors: { row: number; message: string }[]; errorsTruncated?: number; acceptedKeys?: string[] };
 
 /** Grouped settings navigation, modelled after Prood's settings stack: grouped rail, one category at a time. */
 type SettingsGroup = { label: string; items: { id: string; label: string; icon: LucideIcon }[] };
@@ -251,17 +251,25 @@ function DataPanel({ isAdmin, canExport, canImport, changed, say }: { isAdmin: b
     setBusy(dryRun ? 'dry' : 'import'); setError(''); setCancelledNote('');
     setProgress({ doneChunks: 0, totalChunks: chunks.length, doneRows: 0, totalRows });
     const agg: ImportResult = { total: 0, imported: 0, skipped: 0, errors: [], errorsTruncated: 0 };
+    const seenKeys: string[] = [];
+    const trackDuplicates = dryRun && chunks.length > 1;
     let doneRows = 0;
     let doneChunks = 0;
     try {
       for (const chunk of chunks) {
         if (cancelRef.current) break;
-        const r = await api<ImportResult>('POST', '/imports/' + target, { csv: chunk.csv, dryRun }, ac.signal);
+        const payload = trackDuplicates
+          ? { csv: chunk.csv, dryRun: true, trackDuplicates: true, priorKeys: seenKeys }
+          : { csv: chunk.csv, dryRun };
+        const r = await api<ImportResult>('POST', '/imports/' + target, payload, ac.signal);
         agg.total += r.total;
         agg.imported += r.imported;
         agg.skipped += r.skipped;
         agg.errors.push(...remapChunkErrors(r.errors, chunk.startRow));
         agg.errorsTruncated = (agg.errorsTruncated ?? 0) + (r.errorsTruncated ?? 0);
+        if (trackDuplicates && r.acceptedKeys?.length) {
+          seenKeys.push(...r.acceptedKeys);
+        }
         doneChunks += 1;
         doneRows += chunk.rowCount;
         setProgress({ doneChunks, totalChunks: chunks.length, doneRows, totalRows });

@@ -1,7 +1,8 @@
+import { createHash } from 'node:crypto';
 import type { Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
 import { HttpError, ownerVisiblePredicate, visibleUserIds, type Ctx } from '../access.ts';
-import { emitEvent, extractRequestTargetIds, recordAudit, recordDenied } from '../audit.ts';
+import { emitEvent, emitEventsBatch, extractRequestTargetIds, recordAudit, recordDenied } from '../audit.ts';
 import { check } from '../authz.ts';
 import type { AppEnv } from '../env.ts';
 import { readJson } from '../http.ts';
@@ -14,15 +15,17 @@ import { CsvFormatError, parseCsvRecords } from './admin.ts';
 const MAX_BYTES = 2 * 1024 * 1024;
 const MAX_ROWS = 2500;
 const INSERT_BATCH_SIZE = 500;
-const PER_ROW_EVENT_LIMIT = 100;
 const MAX_RETURNED_ERRORS = 200;
+const MAX_PRIOR_KEYS = 60_000;
+const HASH_KEY_RE = /^[0-9a-f]{24}$/;
+const hashImportKey = (raw: string): string => createHash('sha256').update(raw).digest('hex').slice(0, 24);
 const OPEN_STAGES = ['contact', 'discovery', 'proposal', 'negotiation'];
 const STAGE_MAP: Record<string, string> = { contact: 'contact', discovery: 'discovery', proposal: 'proposal', negotiation: 'negotiation', won: 'won', lost: 'lost', '初回接触': 'contact', 'ヒアリング': 'discovery', '提案': 'proposal', '交渉': 'negotiation', '受注': 'won', '失注': 'lost' };
 
 type ColumnDef = { key: string; label: string; aliases?: string[] };
 type Parsed = { columns: ColumnDef[]; rows: { row: number; fields: string[] }[] };
 type RowError = { row: number; message: string };
-type ImportResult = { dryRun: boolean; total: number; imported: number; skipped: number; errors: RowError[]; errorsTruncated?: number };
+type ImportResult = { dryRun: boolean; total: number; imported: number; skipped: number; errors: RowError[]; errorsTruncated?: number; acceptedKeys?: string[] };
 type Context = { usersByEmail: Map<string, string>; visibleUsers: Set<string>; accounts: { id: string; name: string }[]; existing: Set<string> };
 
 class RowErrorException extends Error {}
@@ -278,7 +281,7 @@ type Importer = {
   adminOnly?: boolean;
   loadExisting: (q: Q, ctx: Ctx) => Promise<string[]>;
   validate: (fields: string[], cols: ColumnDef[], ctx: Ctx, env: Context) => { key: string; extraKeys?: string[]; value: any };
-  insertBatch: (q: Q, ctx: Ctx, values: any[], emitPerRow: boolean) => Promise<void>;
+  insertBatch: (q: Q, ctx: Ctx, values: any[]) => Promise<void>;
 };
 
 const IMPORTERS: Record<string, Importer> = {
@@ -301,7 +304,7 @@ const IMPORTERS: Record<string, Importer> = {
       if (v.corporateNumber) extraKeys.push('corp:' + v.corporateNumber);
       return { key: 'name:' + normText(v.name), extraKeys, value: v };
     },
-    insertBatch: async (q, ctx, values: AccountValue[], emitPerRow) => {
+    insertBatch: async (q, ctx, values: AccountValue[]) => {
       if (values.length === 0) return;
       const res = await q(
         `insert into rock.account (tenant_id, owner_id, name, industry, website, phone, address, description,
@@ -331,11 +334,12 @@ const IMPORTERS: Record<string, Importer> = {
           values.map((v) => v.paymentTerms),
         ],
       );
-      if (emitPerRow) {
-        for (const row of res.rows) {
-          await emitEvent(q, ctx, { type: 'account.created', aggregateType: 'account', aggregateId: row.id, payload: { source: 'import', ownerId: row.owner_id } });
-        }
-      }
+      await emitEventsBatch(q, ctx, res.rows.map((row) => ({
+        type: 'account.created',
+        aggregateType: 'account',
+        aggregateId: String(row.id),
+        payload: { source: 'import', ownerId: row.owner_id },
+      })));
     },
   },
   products: {
@@ -369,7 +373,7 @@ const IMPORTERS: Record<string, Importer> = {
     resource: 'contacts', objectType: 'contact', columns: CONTACT_COLS, auditAction: 'contact.import',
     loadExisting: async (q, ctx) => (await q('select account_id::text as account_id, lower(email) as email, name from rock.contact where tenant_id = $1 and archived_at is null', [ctx.tenantId])).rows.map((r) => r.account_id + '\u0000' + (r.email ? 'email:' + r.email : 'name:' + normText(String(r.name)))),
     validate: (fields, cols, ctx, env) => { const v = validateContact(fields, cols, ctx, env); return { key: v.accountId + '\u0000' + (v.email ? 'email:' + v.email : 'name:' + normText(v.name)), value: v }; },
-    insertBatch: async (q, ctx, values: ContactValue[], emitPerRow) => {
+    insertBatch: async (q, ctx, values: ContactValue[]) => {
       if (values.length === 0) return;
       const res = await q(
         `insert into rock.contact (tenant_id, account_id, owner_id, name, title, department, email, phone, mobile, is_primary)
@@ -391,18 +395,19 @@ const IMPORTERS: Record<string, Importer> = {
           values.map((v) => v.isPrimary),
         ],
       );
-      if (emitPerRow) {
-        for (const row of res.rows) {
-          await emitEvent(q, ctx, { type: 'contact.created', aggregateType: 'contact', aggregateId: row.id, payload: { source: 'import', ownerId: row.owner_id, accountId: row.account_id, isPrimary: row.is_primary } });
-        }
-      }
+      await emitEventsBatch(q, ctx, res.rows.map((row) => ({
+        type: 'contact.created',
+        aggregateType: 'contact',
+        aggregateId: String(row.id),
+        payload: { source: 'import', ownerId: row.owner_id, accountId: row.account_id, isPrimary: row.is_primary },
+      })));
     },
   },
   deals: {
     resource: 'deals', objectType: 'deal', columns: DEAL_COLS, auditAction: 'deal.import',
     loadExisting: async (q, ctx) => (await q('select account_id::text as account_id, name from rock.deal where tenant_id = $1 and archived_at is null', [ctx.tenantId])).rows.map((r) => r.account_id + '\u0000' + normText(String(r.name))),
     validate: (fields, cols, ctx, env) => { const v = validateDeal(fields, cols, ctx, env); return { key: v.accountId + '\u0000' + normText(v.name), value: v }; },
-    insertBatch: async (q, ctx, values: DealValue[], emitPerRow) => {
+    insertBatch: async (q, ctx, values: DealValue[]) => {
       if (values.length === 0) return;
       const res = await q(
         `insert into rock.deal (tenant_id, account_id, owner_id, name, stage, amount, close_date, next_step, next_step_due_date, lost_reason, stage_since)
@@ -425,11 +430,12 @@ const IMPORTERS: Record<string, Importer> = {
           values.map((v) => v.lostReason),
         ],
       );
-      if (emitPerRow) {
-        for (const row of res.rows) {
-          await emitEvent(q, ctx, { type: 'deal.created', aggregateType: 'deal', aggregateId: row.id, payload: { source: 'import', ownerId: row.owner_id } });
-        }
-      }
+      await emitEventsBatch(q, ctx, res.rows.map((row) => ({
+        type: 'deal.created',
+        aggregateType: 'deal',
+        aggregateId: String(row.id),
+        payload: { source: 'import', ownerId: row.owner_id },
+      })));
     },
   },
 };
@@ -449,10 +455,24 @@ function makeImportRoute(db: Db, importer: Importer) {
       }
       throw e;
     }
-    const b = only(await readJson(c), ['csv', 'dryRun']);
+    const b = only(await readJson(c), ['csv', 'dryRun', 'trackDuplicates', 'priorKeys']);
     if (typeof b.csv !== 'string') throw new HttpError(422, 'CSVデータを入力してください。');
     if (b.dryRun !== undefined && typeof b.dryRun !== 'boolean') throw new HttpError(422, 'dryRunは true か false で指定してください。');
     const dryRun = b.dryRun === true;
+    if (b.trackDuplicates !== undefined && typeof b.trackDuplicates !== 'boolean') {
+      throw new HttpError(422, 'trackDuplicatesは true か false で指定してください。');
+    }
+    const trackDuplicates = b.trackDuplicates === true;
+    if ((trackDuplicates || b.priorKeys !== undefined) && !dryRun) {
+      throw new HttpError(422, 'trackDuplicates / priorKeys は dryRun 時のみ指定できます。');
+    }
+    let priorKeys: string[] = [];
+    if (b.priorKeys !== undefined) {
+      if (!Array.isArray(b.priorKeys) || b.priorKeys.length > MAX_PRIOR_KEYS || !b.priorKeys.every((k) => typeof k === 'string' && HASH_KEY_RE.test(k))) {
+        throw new HttpError(422, 'priorKeys の形式が正しくありません。');
+      }
+      priorKeys = b.priorKeys;
+    }
     const parsed = parseImportCsv(b.csv, importer.columns);
     const run = async (q: Q): Promise<ImportResult> => {
       if (!dryRun) {
@@ -460,21 +480,26 @@ function makeImportRoute(db: Db, importer: Importer) {
         await q("set local statement_timeout = '30000'");
       }
       const env = await loadContext(q, ctx);
-      const existing = new Set(await importer.loadExisting(q, ctx));
+      const dbKeys = await importer.loadExisting(q, ctx);
+      const existing = new Set(dbKeys.map(hashImportKey));
+      for (const pk of priorKeys) existing.add(pk);
       const errors: RowError[] = []; const accepted: { key: string; value: any }[] = [];
+      const acceptedKeys: string[] = [];
       for (const rec of parsed.rows) {
         let planned: { key: string; extraKeys?: string[]; value: any };
         try { planned = importer.validate(rec.fields, parsed.columns, ctx, env); } catch (e) { if (e instanceof RowErrorException) { errors.push({ row: rec.row, message: e.message }); continue; } throw e; }
-        const allKeys = [planned.key, ...(planned.extraKeys ?? [])];
+        const allKeys = [planned.key, ...(planned.extraKeys ?? [])].map(hashImportKey);
         if (allKeys.some((k) => existing.has(k))) continue;
-        for (const k of allKeys) existing.add(k);
+        for (const k of allKeys) {
+          existing.add(k);
+          if (dryRun && trackDuplicates) acceptedKeys.push(k);
+        }
         accepted.push(planned);
       }
       if (!dryRun) {
-        const emitPerRow = accepted.length <= PER_ROW_EVENT_LIMIT;
         for (let i = 0; i < accepted.length; i += INSERT_BATCH_SIZE) {
           const slice = accepted.slice(i, i + INSERT_BATCH_SIZE).map((item) => item.value);
-          await importer.insertBatch(q, ctx, slice, emitPerRow);
+          await importer.insertBatch(q, ctx, slice);
         }
         await recordAudit(q, ctx, { action: importer.auditAction, objectType: importer.objectType, objectId: '', outcome: 'success', detail: { total: parsed.rows.length, imported: accepted.length, skipped: parsed.rows.length - accepted.length, errors: errors.length } });
         await emitEvent(q, ctx, { type: importer.resource + '.imported', aggregateType: importer.objectType, aggregateId: ctx.userId, payload: { total: parsed.rows.length, imported: accepted.length, skipped: parsed.rows.length - accepted.length, errors: errors.length } });
@@ -488,6 +513,7 @@ function makeImportRoute(db: Db, importer: Importer) {
         skipped: parsed.rows.length - accepted.length,
         errors: returnedErrors,
         ...(truncated ? { errorsTruncated: truncated } : {}),
+        ...(dryRun && trackDuplicates ? { acceptedKeys } : {}),
       };
     };
     return c.json(dryRun ? await db.read(run) : await db.write(run));

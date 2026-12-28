@@ -217,17 +217,29 @@ export function PipelineSettingsPanel({ changed, say }: { changed: () => void; s
         setFormError(`ステージ「${label}」のチェック項目は1件120文字までです。`);
         return;
       }
-      const prevByLabel = new Map(s.existingChecklist.map((c) => [c.label, c]));
-      const usedIds = new Set<string>();
-      const checklistItems: StageChecklistItem[] = lines.map((line, idx) => {
-        const matched = prevByLabel.get(line);
-        let id = matched && !usedIds.has(matched.id) ? matched.id : `item_${idx + 1}`;
+      const reservedIds = new Set(s.existingChecklist.map((c) => c.id));
+      const existingQueues = new Map<string, StageChecklistItem[]>();
+      for (const c of s.existingChecklist) {
+        const list = existingQueues.get(c.label) ?? [];
+        list.push(c);
+        existingQueues.set(c.label, list);
+      }
+      // First pass: preserve IDs/required flags for retained items before allocating any new IDs.
+      const resolved: Array<StageChecklistItem | null> = lines.map((line) => {
+        const queue = existingQueues.get(line);
+        const matched = queue?.shift();
+        return matched ? { id: matched.id, label: line, required: matched.required ?? false } : null;
+      });
+      // Second pass: assign fresh, non-reused IDs for new items.
+      const checklistItems: StageChecklistItem[] = resolved.map((item, idx) => {
+        if (item) return item;
+        let id = `item_${idx + 1}`;
         let suffix = 1;
-        while (usedIds.has(id)) {
+        while (reservedIds.has(id)) {
           id = `item_${idx + 1}_${suffix++}`;
         }
-        usedIds.add(id);
-        return { id, label: line, required: matched?.required ?? false };
+        reservedIds.add(id);
+        return { id, label: lines[idx], required: false };
       });
       payloadStages.push({
         key: s.key,

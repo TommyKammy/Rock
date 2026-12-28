@@ -285,7 +285,6 @@ export function Contracts({ me, rev, changed, say }: ViewProps) {
         <AssetModal
           asset={editingAsset === 'new' ? null : editingAsset}
           accounts={accounts.data ?? []}
-          contracts={contracts.data ?? []}
           onClose={() => setEditingAsset(null)}
           onSaved={(msg) => {
             setEditingAsset(null);
@@ -575,8 +574,9 @@ function ContractDrawer({ id, say, onClose, onChanged, onOpenRenewed }: { id: st
   );
 }
 
-function AssetModal({ asset, accounts, contracts, onClose, onSaved }: { asset: InstalledAsset | null; accounts: Account[]; contracts: Contract[]; onClose: () => void; onSaved: (msg: string) => void }) {
+function AssetModal({ asset, accounts, onClose, onSaved }: { asset: InstalledAsset | null; accounts: Account[]; onClose: () => void; onSaved: (msg: string) => void }) {
   const products = useData<Product[]>('/products');
+  const allContracts = useData<Contract[]>('/contracts');
   const [accountId, setAccountId] = useState(asset?.account_id ?? '');
   const [contractId, setContractId] = useState(asset?.contract_id ?? '');
   const [productId, setProductId] = useState(asset?.product_id ?? '');
@@ -590,7 +590,7 @@ function AssetModal({ asset, accounts, contracts, onClose, onSaved }: { asset: I
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
-  const accountContracts = contracts.filter((c) => !accountId || c.account_id === accountId);
+  const accountContracts = (allContracts.data ?? []).filter((c) => !accountId || c.account_id === accountId);
 
   const submit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -660,6 +660,9 @@ function AssetModal({ asset, accounts, contracts, onClose, onSaved }: { asset: I
               {(p) => (
                 <select {...p} value={contractId} onChange={(e) => setContractId(e.target.value)} className={inputClass}>
                   <option value="">なし</option>
+                  {asset?.contract_id && !accountContracts.some((c) => c.id === asset.contract_id) && (
+                    <option value={asset.contract_id}>{asset.contract_number ?? '現在の契約'}</option>
+                  )}
                   {accountContracts.map((c) => <option key={c.id} value={c.id}>{c.contract_number} {c.title}</option>)}
                 </select>
               )}

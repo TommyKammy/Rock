@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { CHUNK_MAX_ROWS, CLIENT_MAX_ROWS, buildErrorCsv, remapChunkErrors, splitCsvIntoChunks } from '../src/lib/csvChunk.ts';
+import { CHUNK_MAX_JSON_BYTES, CHUNK_MAX_ROWS, CLIENT_MAX_ROWS, buildErrorCsv, remapChunkErrors, splitCsvIntoChunks } from '../src/lib/csvChunk.ts';
 
 test('splitCsvIntoChunks handles BOM, CRLF, quoted commas, multiline fields, and escaped quotes', () => {
   const csv = [
@@ -54,4 +54,18 @@ test('splitCsvIntoChunks rejects 20,001 data rows and unclosed quotes', () => {
   }
   assert.throws(() => splitCsvIntoChunks(lines.join('\n')), /20,000/);
   assert.throws(() => splitCsvIntoChunks('code,name\n"unclosed,ok'), /引用符/);
+});
+
+test('splitCsvIntoChunks keeps JSON-escaped backslash-heavy chunks within CHUNK_MAX_JSON_BYTES', () => {
+  const lines = ['companyName,notes'];
+  const backslashes = '\\'.repeat(4000);
+  for (let i = 1; i <= 300; i += 1) {
+    lines.push(`Corp ${i},${backslashes}`);
+  }
+  const result = splitCsvIntoChunks(lines.join('\n'));
+  assert.ok(result.chunks.length >= 2, 'expected backslash-heavy CSV to split by JSON byte size');
+  for (const chunk of result.chunks) {
+    const jsonBytes = new TextEncoder().encode(JSON.stringify({ csv: chunk.csv, dryRun: true })).length;
+    assert.ok(jsonBytes <= CHUNK_MAX_JSON_BYTES + 100, `chunk JSON bytes ${jsonBytes} exceeded limit`);
+  }
 });

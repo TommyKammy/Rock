@@ -2,6 +2,7 @@ export const CLIENT_MAX_ROWS = 20_000;
 export const CLIENT_MAX_BYTES = 20 * 1024 * 1024;
 export const CHUNK_MAX_ROWS = 2_000;
 export const CHUNK_MAX_BYTES = 1_500_000;
+export const CHUNK_MAX_JSON_BYTES = 2_000_000;
 
 export type CsvChunk = {
   csv: string;
@@ -79,22 +80,26 @@ export function splitCsvIntoChunks(rawCsv: string): CsvChunkSplitResult {
   }
 
   const headerBytes = utf8Bytes(header) + 1; // + '\n'
-  if (headerBytes > CHUNK_MAX_BYTES) {
+  const headerJsonBytes = utf8Bytes(JSON.stringify(header + '\n'));
+  if (headerBytes > CHUNK_MAX_BYTES || headerJsonBytes > CHUNK_MAX_JSON_BYTES) {
     throw new Error('CSVのヘッダー行が大きすぎます。');
   }
 
   const chunks: CsvChunk[] = [];
   let buf: string[] = [];
   let bufBytes = headerBytes;
+  let bufJsonBytes = headerJsonBytes;
   let chunkStartRow = 2;
 
   for (let i = 0; i < dataRecords.length; i += 1) {
     const rec = dataRecords[i];
     const recBytes = utf8Bytes(rec) + 1;
-    if (headerBytes + recBytes > CHUNK_MAX_BYTES) {
-      throw new Error(`${i + 2}行目のデータが大きすぎます（1チャンク上限 1.5MB 超過）。`);
+    // Account for JSON escaping (e.g. backslashes, quotes, control chars) plus newline escape "\\n".
+    const recJsonBytes = utf8Bytes(JSON.stringify(rec)) + 2;
+    if (headerBytes + recBytes > CHUNK_MAX_BYTES || headerJsonBytes + recJsonBytes > CHUNK_MAX_JSON_BYTES) {
+      throw new Error(`${i + 2}行目のデータが大きすぎます（1チャンク上限 1.5MB / JSON 2MB 超過）。`);
     }
-    if (buf.length > 0 && (buf.length >= CHUNK_MAX_ROWS || bufBytes + recBytes > CHUNK_MAX_BYTES)) {
+    if (buf.length > 0 && (buf.length >= CHUNK_MAX_ROWS || bufBytes + recBytes > CHUNK_MAX_BYTES || bufJsonBytes + recJsonBytes > CHUNK_MAX_JSON_BYTES)) {
       chunks.push({
         csv: header + '\n' + buf.join('\n'),
         startRow: chunkStartRow,
@@ -102,10 +107,12 @@ export function splitCsvIntoChunks(rawCsv: string): CsvChunkSplitResult {
       });
       buf = [];
       bufBytes = headerBytes;
+      bufJsonBytes = headerJsonBytes;
       chunkStartRow = i + 2;
     }
     buf.push(rec);
     bufBytes += recBytes;
+    bufJsonBytes += recJsonBytes;
   }
 
   if (buf.length > 0) {

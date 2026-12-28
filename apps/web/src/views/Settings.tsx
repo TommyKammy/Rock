@@ -176,6 +176,7 @@ function DataPanel({ isAdmin, canExport, canImport, changed, say }: { isAdmin: b
   const [cancelledNote, setCancelledNote] = useState('');
   const [target, setTarget] = useState<'leads' | 'accounts' | 'contacts' | 'deals' | 'products'>('leads');
   const [preview, setPreview] = useState<ImportResult | null>(null);
+  const [previewComplete, setPreviewComplete] = useState(false);
   const [result, setResult] = useState<ImportResult | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const cancelRef = useRef(false);
@@ -221,7 +222,7 @@ function DataPanel({ isAdmin, canExport, canImport, changed, say }: { isAdmin: b
     URL.revokeObjectURL(url);
   };
   const pick = async (file: File | undefined) => {
-    setPreview(null); setResult(null); setError(''); setCancelledNote(''); setProgress(null);
+    setPreview(null); setPreviewComplete(false); setResult(null); setError(''); setCancelledNote(''); setProgress(null);
     if (!file) { setFileName(''); setFileSize(0); setChunks([]); setTotalRows(0); return; }
     setFileName(file.name); setFileSize(file.size);
     if (file.size > CLIENT_MAX_BYTES) {
@@ -249,6 +250,7 @@ function DataPanel({ isAdmin, canExport, canImport, changed, say }: { isAdmin: b
     const ac = new AbortController();
     abortRef.current = ac;
     setBusy(dryRun ? 'dry' : 'import'); setError(''); setCancelledNote('');
+    if (dryRun) setPreviewComplete(false);
     setProgress({ doneChunks: 0, totalChunks: chunks.length, doneRows: 0, totalRows });
     const agg: ImportResult = { total: 0, imported: 0, skipped: 0, errors: [], errorsTruncated: 0 };
     const seenKeys: string[] = [];
@@ -284,16 +286,18 @@ function DataPanel({ isAdmin, canExport, canImport, changed, say }: { isAdmin: b
       if (cancelRef.current) {
         if (dryRun) {
           setPreview(finalResult);
-          setCancelledNote(`確認を中断しました（${doneChunks}/${chunks.length}チャンク完了）。`);
+          setPreviewComplete(false);
+          setCancelledNote(`確認を中断しました（${doneChunks}/${chunks.length}チャンク完了）。全チャンクの確認が完了していないため、そのまま取り込むことはできません。`);
         } else {
-          setResult(finalResult); setPreview(null);
+          setResult(finalResult); setPreview(null); setPreviewComplete(false);
           if (finalResult.imported > 0) changed();
           setCancelledNote(`取込を中断しました（${doneChunks}/${chunks.length}チャンク確定済み・${finalResult.imported}件）。同じファイルで再実行すると既存行は自動スキップされ安全に再開できます。`);
         }
       } else if (dryRun) {
         setPreview(finalResult);
+        setPreviewComplete(doneChunks === chunks.length);
       } else {
-        setResult(finalResult); setPreview(null); changed();
+        setResult(finalResult); setPreview(null); setPreviewComplete(false); changed();
         const label = TARGETS.find((t) => t[0] === target)?.[1] ?? target;
         say(`${finalResult.imported.toLocaleString('ja-JP')}件の${label}を取り込みました。`);
       }
@@ -308,13 +312,15 @@ function DataPanel({ isAdmin, canExport, canImport, changed, say }: { isAdmin: b
         };
         if (dryRun) {
           setPreview(finalResult);
-          setCancelledNote(`確認を中断しました（${doneChunks}/${chunks.length}チャンク完了）。`);
+          setPreviewComplete(false);
+          setCancelledNote(`確認を中断しました（${doneChunks}/${chunks.length}チャンク完了）。全チャンクの確認が完了していないため、そのまま取り込むことはできません。`);
         } else {
-          setResult(finalResult); setPreview(null);
+          setResult(finalResult); setPreview(null); setPreviewComplete(false);
           if (finalResult.imported > 0) changed();
           setCancelledNote(`取込を中断しました（${doneChunks}/${chunks.length}チャンク確定済み・${finalResult.imported}件）。同じファイルで再実行すると既存行は自動スキップされ安全に再開できます。`);
         }
       } else {
+        if (dryRun) setPreviewComplete(false);
         if (!dryRun && agg.imported > 0) {
           setResult({ total: agg.total, imported: agg.imported, skipped: agg.skipped, errors: agg.errors, ...(agg.errorsTruncated ? { errorsTruncated: agg.errorsTruncated } : {}) });
           changed();
@@ -366,7 +372,7 @@ function DataPanel({ isAdmin, canExport, canImport, changed, say }: { isAdmin: b
             </div>
             <div className="min-w-0">
               <div className="flex flex-wrap gap-2" role="tablist" aria-label="取り込むデータ">
-                {TARGETS.map(([id, label]) => <Button key={id} size="sm" disabled={isImporting} variant={target === id ? 'primary' : 'outline'} onClick={() => { setTarget(id); setPreview(null); setResult(null); setError(''); setCancelledNote(''); setProgress(null); }}>{label}</Button>)}
+                {TARGETS.map(([id, label]) => <Button key={id} size="sm" disabled={isImporting} variant={target === id ? 'primary' : 'outline'} onClick={() => { setTarget(id); setPreview(null); setPreviewComplete(false); setResult(null); setError(''); setCancelledNote(''); setProgress(null); }}>{label}</Button>)}
               </div>
               <div className="mt-4 flex flex-wrap items-center gap-2">
                 <label className={cn('inline-flex cursor-pointer items-center gap-2 rounded-full border border-fu-line-strong bg-fu-surface px-3 py-1.5 text-xs font-medium hover:bg-fu-hover', isImporting && 'pointer-events-none opacity-50')}>
@@ -374,7 +380,7 @@ function DataPanel({ isAdmin, canExport, canImport, changed, say }: { isAdmin: b
                 </label>
                 {fileName && <span className="text-xs text-fu-muted">{fileName}（{fileSize.toLocaleString('ja-JP')} バイト{chunks.length > 0 ? `・${totalRows.toLocaleString('ja-JP')}行・${chunks.length}チャンクに自動分割` : ''}）</span>}
                 <Button size="sm" disabled={Boolean(busy) || chunks.length === 0} onClick={() => void runImport(true)}>{busy === 'dry' ? '確認中…' : '取込内容を確認'}</Button>
-                {preview && !isImporting && <Button size="sm" variant="primary" disabled={Boolean(busy) || preview.imported === 0} onClick={() => void runImport(false)}>この内容で取り込む（{preview.imported.toLocaleString('ja-JP')}件）</Button>}
+                {preview && previewComplete && !isImporting && <Button size="sm" variant="primary" disabled={Boolean(busy) || preview.imported === 0} onClick={() => void runImport(false)}>この内容で取り込む（{preview.imported.toLocaleString('ja-JP')}件）</Button>}
                 {isImporting && <Button size="sm" variant="outline" onClick={cancelImport}>中断</Button>}
               </div>
               {isImporting && progress && (

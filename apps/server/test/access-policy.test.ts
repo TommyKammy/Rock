@@ -149,8 +149,8 @@ test('authz: Deal field grants — rep read/write exclude manager-only fields; m
   }
 
   // Other resources: field differences between roles.
-  assert.deepEqual(check(repCtx(), 'Account', 'update').fields, ['name', 'industry', 'website', 'phone', 'address', 'description']);
-  assert.deepEqual(check(managerCtx(), 'Account', 'update').fields, ['name', 'industry', 'website', 'phone', 'address', 'description', 'owner_id']);
+  assert.deepEqual(check(repCtx(), 'Account', 'update').fields, ['name', 'industry', 'website', 'phone', 'address', 'description', 'account_code', 'corporate_number', 'customer_type', 'account_status', 'billing_address', 'payment_terms']);
+  assert.deepEqual(check(managerCtx(), 'Account', 'update').fields, ['name', 'industry', 'website', 'phone', 'address', 'description', 'owner_id', 'account_code', 'corporate_number', 'customer_type', 'account_status', 'billing_address', 'payment_terms']);
   assert.deepEqual(check(adminCtx(), 'Account', 'update').fields, check(managerCtx(), 'Account', 'update').fields);
   assert.deepEqual(check(repCtx(), 'Contact', 'update').fields, ['name', 'title', 'department', 'email', 'phone', 'mobile', 'is_primary']);
   assert.deepEqual(check(managerCtx(), 'Contact', 'update').fields, ['name', 'title', 'department', 'email', 'phone', 'mobile', 'is_primary', 'owner_id']);
@@ -158,10 +158,10 @@ test('authz: Deal field grants — rep read/write exclude manager-only fields; m
   assert.deepEqual(check(managerCtx(), 'Lead', 'update').fields, ['company_name', 'contact_name', 'title', 'email', 'phone', 'source', 'status', 'estimated_amount', 'notes', 'owner_id']);
   assert.deepEqual(check(repCtx(), 'Task', 'update').fields, ['title', 'kind', 'status', 'priority', 'due_date', 'notes', 'deal_id', 'account_id', 'contact_id', 'lead_id']);
   assert.deepEqual(check(managerCtx(), 'Task', 'update').fields, ['title', 'kind', 'status', 'priority', 'due_date', 'notes', 'assignee_id', 'deal_id', 'account_id', 'contact_id', 'lead_id']);
-  assert.deepEqual(check(adminCtx(), 'Product', 'create').fields, ['code', 'name', 'category', 'unit', 'unit_price', 'description', 'active']);
+  assert.deepEqual(check(adminCtx(), 'Product', 'create').fields, ['code', 'name', 'category', 'unit', 'unit_price', 'default_tax_rate_bp', 'description', 'active']);
   assert.deepEqual(check(repCtx(), 'Product', 'create'), { allow: false, fields: [], reasonCode: 'NO_GRANT' });
   assert.deepEqual(check(managerCtx(), 'Product', 'update'), { allow: false, fields: [], reasonCode: 'NO_GRANT' });
-  assert.deepEqual(check(adminCtx(), 'Product', 'update').fields, ['code', 'name', 'category', 'unit', 'unit_price', 'description', 'active']);
+  assert.deepEqual(check(adminCtx(), 'Product', 'update').fields, ['code', 'name', 'category', 'unit', 'unit_price', 'default_tax_rate_bp', 'description', 'active']);
 });
 
 test('authz: unregistered roles, actions and resource types fail closed', () => {

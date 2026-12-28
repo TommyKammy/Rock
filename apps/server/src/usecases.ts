@@ -4,7 +4,7 @@ import { assertAllowed, capabilitiesFor, check, dealAccessValues, projectRow, va
 import { customFieldDefs, normalizeCustomValues } from './modules/admin.ts';
 import { lockAccountHierarchy, validateParentAccount } from './modules/relations.ts';
 import { assertStageExitCriteria } from './modules/pipelines.ts';
-import { amount, bad, day, oneOf, only, optionalDay, text, uuid } from './validation.ts';
+import { amount, bad, day, oneOf, only, optionalDay, text, uuid, validateCorporateNumber } from './validation.ts';
 import type { Db, Q } from '@rock/db';
 
 export const STAGES = ['contact', 'discovery', 'proposal', 'negotiation', 'won', 'lost'] as const;
@@ -303,7 +303,9 @@ export const listAccounts = (db: Db, ctx: Ctx, options: { archived?: boolean } =
   const archived = options.archived === true;
   return (await q(
   `with ${VISIBLE_DEALS}
-   select a.id, a.name, a.industry, a.website, a.phone, a.address, a.description, a.parent_account_id, a.owner_id, u.name as owner_name, a.version, ${archived ? 'a.archived_at,' : ''}
+   select a.id, a.name, a.industry, a.website, a.phone, a.address, a.description,
+     a.account_code, a.corporate_number, a.customer_type, a.account_status, a.billing_address, a.payment_terms,
+     a.parent_account_id, a.owner_id, u.name as owner_name, a.version, ${archived ? 'a.archived_at,' : ''}
      ${ownerVisiblePredicate('a.owner_id', '$1', '$2')} as can_edit,
      count(v.id) filter (where v.is_open)::int as open_count, coalesce(sum(v.amount) filter (where v.is_open), 0)::bigint as open_amount,
      count(v.id) filter (where v.is_stalled)::int as stalled_count, coalesce(sum(v.amount) filter (where v.is_stalled), 0)::bigint as stalled_amount,
@@ -313,33 +315,69 @@ export const listAccounts = (db: Db, ctx: Ctx, options: { archived?: boolean } =
    group by a.id, u.name order by ${archived ? 'a.archived_at desc, a.name' : 'open_amount desc, a.name'}`, P(ctx))).rows;
 });
 
-const ACCOUNT_API_TO_DB: Record<string, string> = { name: 'name', industry: 'industry', website: 'website', phone: 'phone', address: 'address', description: 'description', ownerId: 'owner_id' };
-const ACCOUNT_LIMITS = { industry: 40, website: 300, phone: 40, address: 300, description: 4000 } as const;
-const ACCOUNT_LABELS = { industry: '業種', website: 'Webサイト', phone: '電話番号', address: '所在地', description: '説明' } as const;
+const CUSTOMER_TYPES = ['prospect', 'customer', 'partner', 'vendor', 'other'] as const;
+const ACCOUNT_STATUSES = ['active', 'inactive', 'suspended'] as const;
+const ACCOUNT_API_TO_DB: Record<string, string> = {
+  name: 'name', industry: 'industry', website: 'website', phone: 'phone', address: 'address', description: 'description',
+  accountCode: 'account_code', corporateNumber: 'corporate_number', customerType: 'customer_type', accountStatus: 'account_status',
+  billingAddress: 'billing_address', paymentTerms: 'payment_terms', ownerId: 'owner_id',
+};
+const ACCOUNT_LIMITS = {
+  industry: 40, website: 300, phone: 40, address: 300, description: 4000,
+  account_code: 40, billing_address: 300, payment_terms: 120,
+} as const;
+const ACCOUNT_LABELS = {
+  industry: '業種', website: 'Webサイト', phone: '電話番号', address: '所在地', description: '説明',
+  account_code: '顧客コード', billing_address: '請求先住所', payment_terms: '支払条件',
+} as const;
 const accountText = (k: keyof typeof ACCOUNT_LIMITS, v: unknown) => text(v ?? '', ACCOUNT_LABELS[k], ACCOUNT_LIMITS[k], false);
+function mapAccountUniqueError(err: unknown): never {
+  const e = err as { code?: string; constraint?: string };
+  if (e?.code === '23505') {
+    if (e.constraint === 'idx_account_tenant_code_unique') throw new HttpError(409, 'この顧客コードは既に使われています。', 'DUPLICATE_ACCOUNT_CODE');
+    if (e.constraint === 'idx_account_tenant_corporate_number_unique') throw new HttpError(409, 'この法人番号は既に登録されています。', 'DUPLICATE_CORPORATE_NUMBER');
+  }
+  throw err;
+}
 
 export const createAccount = (db: Db, ctx: Ctx, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'account.create', objectType: 'account' }, async (q) => {
-  const b = only(body, ['name', 'industry', 'website', 'phone', 'address', 'description', 'ownerId', 'parentAccountId', 'custom']);
+  const b = only(body, ['name', 'industry', 'website', 'phone', 'address', 'description', 'accountCode', 'corporateNumber', 'customerType', 'accountStatus', 'billingAddress', 'paymentTerms', 'ownerId', 'parentAccountId', 'custom']);
   const allowed = new Set(assertAllowed(ctx, 'Account', 'create'));
   for (const apiKey of Object.keys(ACCOUNT_API_TO_DB)) {
     if (b[apiKey] !== undefined && !allowed.has(ACCOUNT_API_TO_DB[apiKey])) throw new HttpError(422, 'この項目を指定する権限がありません。', 'FIELD_NOT_ALLOWED');
   }
   const ownerId = b.ownerId === undefined ? ctx.userId : uuid(b.ownerId, '担当者');
   const parentAccountId = b.parentAccountId === undefined || b.parentAccountId === null || b.parentAccountId === '' ? null : uuid(b.parentAccountId, '親取引先');
+  const corporateNumber = b.corporateNumber === undefined ? '' : validateCorporateNumber(b.corporateNumber);
+  const customerType = b.customerType === undefined || b.customerType === '' ? 'prospect' : oneOf(b.customerType, CUSTOMER_TYPES, '顧客区分');
+  const accountStatus = b.accountStatus === undefined || b.accountStatus === '' ? 'active' : oneOf(b.accountStatus, ACCOUNT_STATUSES, '取引ステータス');
   await assertAssignable(q, ctx, ownerId);
   await validateParentAccount(q, ctx.tenantId, null, parentAccountId);
   const customJson = JSON.stringify(normalizeCustomValues(await customFieldDefs(q, ctx.tenantId, 'account'), b.custom ?? {}, {}, { partial: false }));
-  const row = (await q(
-    `insert into rock.account (tenant_id, owner_id, parent_account_id, name, industry, website, phone, address, description, custom) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb)
-       returning id, name, industry, website, phone, address, description, parent_account_id, owner_id, custom, version, created_at`,
-    [ctx.tenantId, ownerId, parentAccountId, text(b.name, '取引先名', 100), accountText('industry', b.industry), accountText('website', b.website), accountText('phone', b.phone), accountText('address', b.address), accountText('description', b.description), customJson])).rows[0];
+  let row: Record<string, any>;
+  try {
+    row = (await q(
+      `insert into rock.account (tenant_id, owner_id, parent_account_id, name, industry, website, phone, address, description, account_code, corporate_number, customer_type, account_status, billing_address, payment_terms, custom)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb)
+       returning id, name, industry, website, phone, address, description, account_code, corporate_number, customer_type, account_status, billing_address, payment_terms, parent_account_id, owner_id, custom, version, created_at`,
+      [
+        ctx.tenantId, ownerId, parentAccountId,
+        text(b.name, '取引先名', 100), accountText('industry', b.industry), accountText('website', b.website),
+        accountText('phone', b.phone), accountText('address', b.address), accountText('description', b.description),
+        accountText('account_code', b.accountCode), corporateNumber, customerType, accountStatus,
+        accountText('billing_address', b.billingAddress), accountText('payment_terms', b.paymentTerms),
+        customJson,
+      ])).rows[0];
+  } catch (err) {
+    mapAccountUniqueError(err);
+  }
   await recordAudit(q, ctx, { action: 'account.create', objectType: 'account', objectId: row.id });
   await emitEvent(q, ctx, { type: 'account.created', aggregateType: 'account', aggregateId: row.id, payload: { name: row.name } });
   return row;
 });
 
 export const updateAccount = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'account.update', objectType: 'account', objectId: id, operation: 'update', existenceCheck: { table: 'account', id } }, async (q) => {
-  const b = only(body, ['version', 'name', 'industry', 'website', 'phone', 'address', 'description', 'ownerId', 'parentAccountId', 'custom']);
+  const b = only(body, ['version', 'name', 'industry', 'website', 'phone', 'address', 'description', 'accountCode', 'corporateNumber', 'customerType', 'accountStatus', 'billingAddress', 'paymentTerms', 'ownerId', 'parentAccountId', 'custom']);
   if (!UUID.test(id)) throw new HttpError(404, '取引先が見つかりません。');
   // Acquire hierarchy advisory lock BEFORE row lock whenever parentAccountId is changing to keep lock order deadlock-free.
   if (b.parentAccountId !== undefined) await lockAccountHierarchy(q, ctx.tenantId);
@@ -354,6 +392,12 @@ export const updateAccount = (db: Db, ctx: Ctx, id: string, body: unknown) => wr
   if (b.phone !== undefined) raw.phone = accountText('phone', b.phone);
   if (b.address !== undefined) raw.address = accountText('address', b.address);
   if (b.description !== undefined) raw.description = accountText('description', b.description);
+  if (b.accountCode !== undefined) raw.account_code = accountText('account_code', b.accountCode);
+  if (b.corporateNumber !== undefined) raw.corporate_number = validateCorporateNumber(b.corporateNumber);
+  if (b.customerType !== undefined) raw.customer_type = oneOf(b.customerType, CUSTOMER_TYPES, '顧客区分');
+  if (b.accountStatus !== undefined) raw.account_status = oneOf(b.accountStatus, ACCOUNT_STATUSES, '取引ステータス');
+  if (b.billingAddress !== undefined) raw.billing_address = accountText('billing_address', b.billingAddress);
+  if (b.paymentTerms !== undefined) raw.payment_terms = accountText('payment_terms', b.paymentTerms);
   if (b.ownerId !== undefined) raw.owner_id = uuid(b.ownerId, '担当者');
   const parentChanged = b.parentAccountId !== undefined;
   const nextParentId = !parentChanged ? (cur.parent_account_id ?? null) : (b.parentAccountId === null || b.parentAccountId === '' ? null : uuid(b.parentAccountId, '親取引先'));
@@ -372,10 +416,23 @@ export const updateAccount = (db: Db, ctx: Ctx, id: string, body: unknown) => wr
   for (const [k, val] of Object.entries(checked)) next[k] = val;
   if (next.owner_id !== cur.owner_id) await assertAssignable(q, ctx, next.owner_id);
   const changed = [...Object.keys(checked).filter((k) => next[k] !== cur[k]), ...(customChanged ? ['custom'] : []), ...(parentChanged && nextParentId !== cur.parent_account_id ? ['parent_account_id'] : [])];
-  const row = (await q(
-    `update rock.account set name = $2, industry = $3, website = $4, phone = $5, address = $6, description = $7, owner_id = $8, parent_account_id = $9, custom = $10::jsonb, version = version + 1, updated_at = now()
-      where id = $1 returning id, name, industry, website, phone, address, description, parent_account_id, owner_id, custom, version, updated_at`,
-    [id, next.name, next.industry, next.website, next.phone, next.address, next.description, next.owner_id, nextParentId, nextCustomJson])).rowCount ? (await q('select id, name, industry, website, phone, address, description, parent_account_id, owner_id, custom, version, updated_at from rock.account where id = $1', [id])).rows[0] : undefined;
+  let row: Record<string, any> | undefined;
+  try {
+    row = (await q(
+      `update rock.account set name = $2, industry = $3, website = $4, phone = $5, address = $6, description = $7,
+         account_code = $8, corporate_number = $9, customer_type = $10, account_status = $11, billing_address = $12, payment_terms = $13,
+         owner_id = $14, parent_account_id = $15, custom = $16::jsonb, version = version + 1, updated_at = now()
+        where id = $1 returning id, name, industry, website, phone, address, description, account_code, corporate_number, customer_type, account_status, billing_address, payment_terms, parent_account_id, owner_id, custom, version, updated_at`,
+      [
+        id, next.name, next.industry, next.website, next.phone, next.address, next.description,
+        next.account_code, next.corporate_number, next.customer_type, next.account_status, next.billing_address, next.payment_terms,
+        next.owner_id, nextParentId, nextCustomJson,
+      ])).rowCount
+      ? (await q('select id, name, industry, website, phone, address, description, account_code, corporate_number, customer_type, account_status, billing_address, payment_terms, parent_account_id, owner_id, custom, version, updated_at from rock.account where id = $1', [id])).rows[0]
+      : undefined;
+  } catch (err) {
+    mapAccountUniqueError(err);
+  }
   await recordAudit(q, ctx, { action: 'account.update', objectType: 'account', objectId: id, detail: { fields: changed } });
   await emitEvent(q, ctx, { type: 'account.updated', aggregateType: 'account', aggregateId: id, payload: { fields: changed } });
   return row;

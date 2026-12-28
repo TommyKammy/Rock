@@ -1,9 +1,11 @@
 // Phase C1: Multi-pipeline, configurable stages, and Exit Criteria enforcement on stage transitions.
+import { randomUUID } from 'node:crypto';
 import type { Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
 import type { AppEnv } from '../env.ts';
-import { HttpError, type Ctx } from '../access.ts';
-import { recordAudit, throwDenied } from '../audit.ts';
+import { HttpError, READABLE_DEAL_PREDICATE, dealForUpdate, type Ctx } from '../access.ts';
+import { readWithDeniedAudit, recordAudit, throwDenied, writeWithDeniedAudit } from '../audit.ts';
+import { assertAllowed } from '../authz.ts';
 import { readJson, requireId } from '../http.ts';
 import { bool, oneOf, only, text } from '../validation.ts';
 import { customFieldDefs } from './admin.ts';
@@ -15,6 +17,32 @@ const CUSTOM_KEY_RE = /^custom\.([a-z][a-z0-9_]{0,39})$/;
 const NOT_FOUND = 'パイプラインが見つかりません。';
 
 export type StageExitCriteria = { requiredFields?: string[]; minAmount?: number };
+export type StageChecklistItem = { id: string; label: string; required?: boolean };
+
+const CHECKLIST_ID_RE = /^[a-zA-Z0-9_-]{1,40}$/;
+
+function normalizeChecklistItems(raw: unknown): StageChecklistItem[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw) || raw.length > 20) {
+    throw new HttpError(422, 'チェックリストは最大20件の配列で指定してください。', 'VALIDATION_ERROR');
+  }
+  const seen = new Set<string>();
+  const out: StageChecklistItem[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const obj = only(raw[i], ['id', 'label', 'required']);
+    const id = typeof obj.id === 'string' && CHECKLIST_ID_RE.test(obj.id.trim())
+      ? obj.id.trim()
+      : `chk_${randomUUID().replaceAll('-', '').slice(0, 16)}`;
+    if (seen.has(id)) {
+      throw new HttpError(422, `チェックリスト項目IDが重複しています: ${id}`, 'VALIDATION_ERROR');
+    }
+    seen.add(id);
+    const label = text(obj.label, 'チェック項目', 120);
+    const required = obj.required === undefined ? false : bool(obj.required, '必須');
+    out.push({ id, label, required });
+  }
+  return out;
+}
 
 function requirePipelineAdmin(ctx: Ctx): boolean {
   const roles = ctx.roles ?? [];
@@ -61,7 +89,7 @@ async function normalizeStages(q: Q, tenantId: string, raw: unknown) {
   const seen = new Set<string>();
   const stages = [];
   for (let i = 0; i < raw.length; i += 1) {
-    const s = only(raw[i], ['key', 'label', 'category', 'probability', 'stallDays', 'sort', 'exitCriteria']);
+    const s = only(raw[i], ['key', 'label', 'category', 'probability', 'stallDays', 'sort', 'exitCriteria', 'checklistItems']);
     const key = oneOf(s.key, STAGE_KEYS, 'ステージキー');
     if (seen.has(key)) throw new HttpError(422, `ステージキーが重複しています: ${key}`, 'VALIDATION_ERROR');
     seen.add(key);
@@ -89,7 +117,8 @@ async function normalizeStages(q: Q, tenantId: string, raw: unknown) {
     }
     const sort = s.sort === undefined ? i : s.sort;
     const exitCriteria = await normalizeExitCriteria(q, tenantId, s.exitCriteria);
-    stages.push({ key, label, category, probability: prob, stallDays, sort, exitCriteria });
+    const checklistItems = normalizeChecklistItems(s.checklistItems);
+    stages.push({ key, label, category, probability: prob, stallDays, sort, exitCriteria, checklistItems });
   }
   if (!stages.some((s) => s.category === 'open')) {
     throw new HttpError(422, '進行中（open）カテゴリのステージを1つ以上含めてください。', 'VALIDATION_ERROR');
@@ -107,6 +136,7 @@ function stageDto(r: Record<string, any>) {
     stallDays: Number(r.stall_days),
     sort: Number(r.sort),
     exitCriteria: r.exit_criteria ?? {},
+    checklistItems: Array.isArray(r.checklist_items) ? r.checklist_items : [],
   };
 }
 
@@ -185,7 +215,7 @@ export function mountPipelines(app: Hono<AppEnv>, db: Db): void {
       if (!pipelines.length) return [];
       const ids = pipelines.map((p) => String(p.id));
       const allStages = (await q(
-        `select id, pipeline_id, key, label, category, probability, stall_days, sort, exit_criteria
+        `select id, pipeline_id, key, label, category, probability, stall_days, sort, exit_criteria, checklist_items
            from rock.pipeline_stage where tenant_id = $1 and pipeline_id = any($2::uuid[]) order by sort asc, key asc`,
         [ctx.tenantId, ids],
       )).rows;
@@ -222,10 +252,10 @@ export function mountPipelines(app: Hono<AppEnv>, db: Db): void {
       const insertedStages = [];
       for (const s of stages) {
         const st = (await q(
-          `insert into rock.pipeline_stage (tenant_id, pipeline_id, key, label, category, probability, stall_days, sort, exit_criteria)
-           values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)
-           returning id, pipeline_id, key, label, category, probability, stall_days, sort, exit_criteria`,
-          [ctx.tenantId, p.id, s.key, s.label, s.category, s.probability, s.stallDays, s.sort, JSON.stringify(s.exitCriteria)],
+          `insert into rock.pipeline_stage (tenant_id, pipeline_id, key, label, category, probability, stall_days, sort, exit_criteria, checklist_items)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb)
+           returning id, pipeline_id, key, label, category, probability, stall_days, sort, exit_criteria, checklist_items`,
+          [ctx.tenantId, p.id, s.key, s.label, s.category, s.probability, s.stallDays, s.sort, JSON.stringify(s.exitCriteria), JSON.stringify(s.checklistItems)],
         )).rows[0];
         insertedStages.push(st);
       }
@@ -277,16 +307,16 @@ export function mountPipelines(app: Hono<AppEnv>, db: Db): void {
         stagesOut = [];
         for (const s of stages) {
           const st = (await q(
-            `insert into rock.pipeline_stage (tenant_id, pipeline_id, key, label, category, probability, stall_days, sort, exit_criteria)
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)
-             returning id, pipeline_id, key, label, category, probability, stall_days, sort, exit_criteria`,
-            [ctx.tenantId, id, s.key, s.label, s.category, s.probability, s.stallDays, s.sort, JSON.stringify(s.exitCriteria)],
+            `insert into rock.pipeline_stage (tenant_id, pipeline_id, key, label, category, probability, stall_days, sort, exit_criteria, checklist_items)
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb)
+             returning id, pipeline_id, key, label, category, probability, stall_days, sort, exit_criteria, checklist_items`,
+            [ctx.tenantId, id, s.key, s.label, s.category, s.probability, s.stallDays, s.sort, JSON.stringify(s.exitCriteria), JSON.stringify(s.checklistItems)],
           )).rows[0];
           stagesOut.push(st);
         }
       } else {
         stagesOut = (await q(
-          'select id, pipeline_id, key, label, category, probability, stall_days, sort, exit_criteria from rock.pipeline_stage where tenant_id = $1 and pipeline_id = $2 order by sort asc, key asc',
+          'select id, pipeline_id, key, label, category, probability, stall_days, sort, exit_criteria, checklist_items from rock.pipeline_stage where tenant_id = $1 and pipeline_id = $2 order by sort asc, key asc',
           [ctx.tenantId, id],
         )).rows;
       }
@@ -308,5 +338,154 @@ export function mountPipelines(app: Hono<AppEnv>, db: Db): void {
       await recordAudit(q, ctx, { action: 'pipeline.archive', objectType: 'pipeline', objectId: id });
     });
     return c.json({ ok: true });
+  });
+
+  // ---- Deal stage checklists (Step 2a) ----
+  app.get('/deals/:id/checklist', async (c) => {
+    const ctx = c.var.ctx;
+    const id = requireId(c.req.param('id'), '商談が見つかりません。');
+    const result = await readWithDeniedAudit(
+      db,
+      ctx,
+      { action: 'deal.checklist_read', objectType: 'deal', objectId: id, operation: 'read', existenceCheck: { table: 'deal', id } },
+      () => db.read(async (q) => {
+        const deal = (await q(
+          `select d.id, d.stage, d.pipeline_id from rock.deal d
+            where d.id = $3 and d.tenant_id = $1 and d.archived_at is null and ${READABLE_DEAL_PREDICATE}`,
+          [ctx.tenantId, ctx.userId, id],
+        )).rows[0];
+        if (!deal) throw new HttpError(404, '商談が見つかりません。');
+
+        let pipelineId: string | null = deal.pipeline_id ?? null;
+        if (!pipelineId) {
+          const defPipe = (await q(
+            'select id from rock.pipeline where tenant_id = $1 and is_default and archived_at is null limit 1',
+            [ctx.tenantId],
+          )).rows[0];
+          pipelineId = defPipe ? String(defPipe.id) : null;
+        }
+        const stageRow = pipelineId
+          ? (await q(
+            'select key, label, checklist_items from rock.pipeline_stage where tenant_id = $1 and pipeline_id = $2 and key = $3',
+            [ctx.tenantId, pipelineId, deal.stage],
+          )).rows[0]
+          : undefined;
+        const defs: StageChecklistItem[] = Array.isArray(stageRow?.checklist_items) ? stageRow.checklist_items : [];
+        const savedRows = (await q(
+          `select item_id, checked, checked_by, checked_at
+             from rock.deal_checklist_item
+            where tenant_id = $1 and deal_id = $2 and stage_key = $3`,
+          [ctx.tenantId, id, deal.stage],
+        )).rows;
+        const byItem = new Map<string, Record<string, any>>();
+        for (const r of savedRows) byItem.set(String(r.item_id), r);
+
+        const items = defs.map((def) => {
+          const st = byItem.get(def.id);
+          return {
+            id: def.id,
+            label: def.label,
+            required: Boolean(def.required),
+            checked: Boolean(st?.checked),
+            checkedBy: st?.checked_by ?? null,
+            checkedAt: st?.checked_at ?? null,
+          };
+        });
+        return {
+          dealId: deal.id,
+          stage: deal.stage,
+          stageLabel: stageRow?.label ?? deal.stage,
+          pipelineId,
+          items,
+          completedCount: items.filter((i) => i.checked).length,
+          totalCount: items.length,
+        };
+      }),
+    );
+    return c.json({
+      dealId: result.dealId,
+      stage: result.stage,
+      stageLabel: result.stageLabel,
+      pipelineId: result.pipelineId,
+      items: result.items,
+      completedCount: result.completedCount,
+      totalCount: result.totalCount,
+    });
+  });
+
+  app.put('/deals/:id/checklist/:itemId', async (c) => {
+    const ctx = c.var.ctx;
+    const id = requireId(c.req.param('id'), '商談が見つかりません。');
+    const itemId = c.req.param('itemId');
+    if (!CHECKLIST_ID_RE.test(itemId)) throw new HttpError(422, 'チェックリスト項目IDが正しくありません。', 'VALIDATION_ERROR');
+    const b = only(await readJson(c), ['checked', 'stage']);
+    const checked = bool(b.checked, 'チェック状態');
+
+    const updated = await writeWithDeniedAudit(
+      db,
+      ctx,
+      { action: 'deal.checklist_update', objectType: 'deal', objectId: id, operation: 'update', existenceCheck: { table: 'deal', id } },
+      async (q) => {
+        const cur = await dealForUpdate(q, ctx, id);
+        assertAllowed(ctx, 'Deal', 'update', cur);
+        const stageKey = b.stage === undefined ? String(cur.stage) : oneOf(b.stage, STAGE_KEYS, 'ステージ');
+        if (stageKey !== cur.stage) {
+          throw new HttpError(409, '現在のステージ以外のチェックリストは更新できません。', 'STAGE_MISMATCH');
+        }
+        let pipelineId: string | null = cur.pipeline_id ?? null;
+        if (!pipelineId) {
+          const defPipe = (await q(
+            'select id from rock.pipeline where tenant_id = $1 and is_default and archived_at is null limit 1',
+            [ctx.tenantId],
+          )).rows[0];
+          pipelineId = defPipe ? String(defPipe.id) : null;
+        }
+        const stageRow = pipelineId
+          ? (await q(
+            'select checklist_items from rock.pipeline_stage where tenant_id = $1 and pipeline_id = $2 and key = $3',
+            [ctx.tenantId, pipelineId, stageKey],
+          )).rows[0]
+          : undefined;
+        const defs: StageChecklistItem[] = Array.isArray(stageRow?.checklist_items) ? stageRow.checklist_items : [];
+        const def = defs.find((d) => d.id === itemId);
+        if (!def) throw new HttpError(404, 'チェックリスト項目が見つかりません。');
+
+        if (!cur.pipeline_id && pipelineId) {
+          await q(
+            'update rock.deal set pipeline_id = $1 where id = $2 and tenant_id = $3 and pipeline_id is null',
+            [pipelineId, id, ctx.tenantId],
+          );
+        }
+
+        const row = (await q(
+          `insert into rock.deal_checklist_item (tenant_id, deal_id, stage_key, item_id, checked, checked_by, checked_at, updated_at)
+           values ($1, $2, $3, $4, $5, case when $5 then $6::uuid else null end, case when $5 then now() else null end, now())
+           on conflict (tenant_id, deal_id, stage_key, item_id) do update
+             set checked = excluded.checked,
+                 checked_by = excluded.checked_by,
+                 checked_at = excluded.checked_at,
+                 updated_at = now()
+           returning item_id, checked, checked_by, checked_at`,
+          [ctx.tenantId, id, stageKey, itemId, checked, ctx.userId],
+        )).rows[0];
+        await recordAudit(q, ctx, {
+          action: 'deal.checklist_update',
+          objectType: 'deal',
+          objectId: id,
+          detail: { stage: stageKey, itemId, checked },
+        });
+        return {
+          dealId: id,
+          stage: stageKey,
+          id: row.item_id,
+          label: def.label,
+          required: Boolean(def.required),
+          checked: Boolean(row.checked),
+          checkedBy: row.checked_by ?? null,
+          checkedAt: row.checked_at ?? null,
+        };
+      },
+    );
+    return c.json(updated);
   });
 }

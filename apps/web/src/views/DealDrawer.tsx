@@ -15,8 +15,10 @@ import { AttachmentsPanel } from '@/ui/AttachmentsPanel';
 import type { PipelineConfig } from '@/views/PipelineSettingsPanel';
 import { changedCustomValues } from '@/lib/proposalUi';
 
-const NOTE = { note: ['メモ', StickyNote], call: ['電話', Phone], meeting: ['面談', Users], email: ['メール', Mail] } as const;
+const NOTE = { note: ['メモ', StickyNote], call: ['電話', Phone], meeting: ['訪問', Users], email: ['メール', Mail] } as const;
 type ContactRow = { id: string; name: string; title: string; department: string; email: string; phone: string };
+type ChecklistItemState = { id: string; label: string; required: boolean; checked: boolean; checkedBy: string | null; checkedAt: string | null };
+type ChecklistResponse = { dealId: string; stage: Stage; stageLabel: string; pipelineId: string | null; items: ChecklistItemState[]; completedCount: number; totalCount: number };
 
 export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: Me; onClose: () => void; changed: () => void; say: (m: string, bad?: boolean) => void }) {
   const [deal, setDeal] = useState<DealDetail>(); const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
@@ -36,6 +38,9 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
   const [parentDirty, setParentDirty] = useState(false);
   const [proposalApplying, setProposalApplying] = useState(false);
   const [pipeline, setPipeline] = useState<PipelineConfig | null>(null);
+  const [checklist, setChecklist] = useState<ChecklistResponse | null>(null);
+  const [checklistBusy, setChecklistBusy] = useState<string | null>(null);
+  const noteSectionRef = useRef<HTMLFormElement>(null);
   const auxSeq = useRef(0);
   const form = useRef<HTMLFormElement>(null);
   // N1: contacts and custom-field definitions must be in state before the uncontrolled form mounts.
@@ -74,6 +79,36 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
     );
     return () => { alive = false; };
   }, [deal?.pipeline_id]);
+  useEffect(() => {
+    if (!deal) { setChecklist(null); return; }
+    let alive = true;
+    api<ChecklistResponse>('GET', `/deals/${deal.id}/checklist`).then(
+      (res) => { if (alive) setChecklist(res); },
+      () => { if (alive) setChecklist(null); },
+    );
+    return () => { alive = false; };
+  }, [deal?.id, deal?.stage, fresh]);
+  const toggleChecklist = async (item: ChecklistItemState) => {
+    if (!deal || !checklist || checklistBusy) return;
+    setChecklistBusy(item.id);
+    setError('');
+    try {
+      const updated = await api<ChecklistItemState>('PUT', `/deals/${deal.id}/checklist/${item.id}`, { checked: !item.checked, stage: checklist.stage });
+      setChecklist((cur) => {
+        if (!cur || cur.stage !== checklist.stage) return cur;
+        const items = cur.items.map((x) => (x.id === updated.id ? { ...x, checked: updated.checked, checkedBy: updated.checkedBy, checkedAt: updated.checkedAt } : x));
+        return { ...cur, items, completedCount: items.filter((x) => x.checked).length, totalCount: items.length };
+      });
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setChecklistBusy(null);
+    }
+  };
+  const jumpQuickNote = (nextKind: keyof typeof NOTE) => {
+    setKind(nextKind);
+    noteSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
   const stageOptions = pipeline && pipeline.stages.length > 0
     ? [...pipeline.stages].sort((a, b) => a.sort - b.sort).map((s) => ({ id: s.key, label: s.label }))
     : STAGES;
@@ -175,10 +210,65 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
               <button key={s.id} type="button" disabled={busy} aria-pressed={deal.stage === s.id} onClick={() => setStage(s.id)} className={cn('h-8 rounded-full border px-1 text-xs font-medium whitespace-nowrap', deal.stage === s.id ? 'border-fu-accent/50 bg-fu-accent-soft text-fu-accent-text' : 'border-fu-line-strong bg-fu-surface text-fu-body hover:bg-fu-hover')}>{s.label}</button>
             ))}</div>
 
-            <form onSubmit={addNote} className="mt-5">
-              <div className="mb-2 flex items-center justify-between"><h3 className="text-sm font-medium">活動を記録</h3><Segments label="種類" value={kind} onChange={setKind} options={(Object.keys(NOTE) as (keyof typeof NOTE)[]).map((k) => { const [label, Icon] = NOTE[k]; return { id: k, label: <><Icon className="size-3.5" />{label}</> }; })} /></div>
-              <NobitaTextInput ariaLabel="活動の内容" value={note} onChange={setNote} maxLength={2000} disabled={proposalApplying} placeholder="話した内容や、分かったこと" minHeight="76px" />
-              <div className="mt-2 flex justify-end"><Button type="submit" disabled={busy || !note.trim()}>記録する</Button></div>
+            {checklist && checklist.items.length > 0 && (
+              <section aria-label="ステージ別チェックリスト" className="mt-4 rounded-fu-md border border-fu-line bg-fu-sunken/60 p-3">
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-medium">ステージ別チェックリスト（{checklist.stageLabel}）</h3>
+                  <Badge tone={checklist.completedCount === checklist.totalCount ? 'green' : 'plain'}>
+                    {checklist.completedCount} / {checklist.totalCount}
+                  </Badge>
+                </div>
+                <ul className="space-y-1.5">
+                  {checklist.items.map((item) => (
+                    <li key={item.id}>
+                      <label className="flex min-h-[44px] cursor-pointer items-center gap-3 rounded-fu-md border border-fu-line bg-fu-surface px-3 py-2 text-[13px] transition-colors hover:bg-fu-hover">
+                        <input
+                          type="checkbox"
+                          className="size-5 shrink-0 accent-fu-accent"
+                          checked={item.checked}
+                          disabled={checklistBusy === item.id || proposalApplying}
+                          onChange={() => void toggleChecklist(item)}
+                        />
+                        <span className={cn('min-w-0 flex-1 leading-5', item.checked && 'text-fu-muted line-through')}>
+                          {item.label}
+                          {item.required && <span className="ml-1.5 text-[11px] font-medium text-fu-negative-text">必須</span>}
+                        </span>
+                      </label>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            )}
+
+            <form ref={noteSectionRef} onSubmit={addNote} className="mt-5">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-medium">活動を記録</h3>
+                <div role="group" aria-label="活動の種類" className="grid w-full grid-cols-4 gap-1.5 sm:hidden">
+                  {(Object.keys(NOTE) as (keyof typeof NOTE)[]).map((k) => {
+                    const [label, Icon] = NOTE[k];
+                    const active = kind === k;
+                    return (
+                      <button
+                        key={k}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => setKind(k)}
+                        className={cn(
+                          'flex min-h-[44px] flex-col items-center justify-center gap-0.5 rounded-fu-md border text-[11px] font-medium',
+                          active ? 'border-fu-accent/50 bg-fu-accent-soft text-fu-accent-text' : 'border-fu-line-strong bg-fu-surface text-fu-body',
+                        )}
+                      >
+                        <Icon className="size-4" />{label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="hidden sm:block">
+                  <Segments label="種類" value={kind} onChange={setKind} options={(Object.keys(NOTE) as (keyof typeof NOTE)[]).map((k) => { const [label, Icon] = NOTE[k]; return { id: k, label: <><Icon className="size-3.5" />{label}</> }; })} />
+                </div>
+              </div>
+              <NobitaTextInput ariaLabel="活動の内容" value={note} onChange={setNote} maxLength={2000} disabled={proposalApplying} placeholder="話した内容や、分かったこと（1行メモでもOK）" minHeight="76px" />
+              <div className="mt-2 flex justify-end"><Button type="submit" disabled={busy || !note.trim()} className="min-h-[44px] px-5 sm:min-h-0 sm:px-3">記録する</Button></div>
             </form>
 
             <form key={fresh} ref={form} noValidate onSubmit={save} onInput={() => bumpFormDirty((x) => x + 1)} className="mt-3 grid grid-cols-2 gap-x-3 gap-y-4 border-t border-fu-line pt-4">
@@ -204,8 +294,28 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
             <ProposalPanel dealId={deal.id} dealVersion={deal.version} dealName={deal.name} onDirtyChange={setProposalDirty} parentUnsaved={parentDirty} checkParentUnsaved={parentFormDirty} onApplyingChange={setProposalApplying} onApplied={reloadAfterProposalApply} />
 
             <h3 className="mt-3 border-t border-fu-line pt-4 text-sm font-medium">活動と経緯</h3>
-            <div className="mt-1"><TimelineFeed dealId={id} refreshToken={feedRev} onDraftChange={setCommentDraft} onChanged={() => changed()} /></div>
+            <div className="mt-1 pb-20 sm:pb-0"><TimelineFeed dealId={id} refreshToken={feedRev} onDraftChange={setCommentDraft} onChanged={() => changed()} /></div>
           </div>
+        )}
+        {deal && auxReady && (
+          <nav aria-label="クイック操作" className="sticky bottom-0 z-10 grid grid-cols-4 gap-1 border-t border-fu-line bg-fu-surface/95 px-2 py-1.5 backdrop-blur sm:hidden">
+            {(Object.keys(NOTE) as (keyof typeof NOTE)[]).map((k) => {
+              const [label, Icon] = NOTE[k];
+              return (
+                <button
+                  key={k}
+                  type="button"
+                  onClick={() => jumpQuickNote(k)}
+                  className={cn(
+                    'flex min-h-[44px] flex-col items-center justify-center gap-0.5 rounded-fu-md text-[11px] font-medium',
+                    kind === k ? 'bg-fu-accent-soft text-fu-accent-text' : 'text-fu-body active:bg-fu-hover',
+                  )}
+                >
+                  <Icon className="size-4" />{label}
+                </button>
+              );
+            })}
+          </nav>
         )}
       </div>
     </Modal>

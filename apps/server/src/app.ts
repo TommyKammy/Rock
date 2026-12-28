@@ -71,10 +71,14 @@ export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean }
     return jsonError(c, 413, '送信データが大きすぎます。', 'PAYLOAD_TOO_LARGE', { errorId, alreadyLogged: true });
   };
   const jsonBodyLimit = bodyLimit({ maxSize: 1024 * 1024, onError: onBodyTooLarge });
+  const importBodyLimit = bodyLimit({ maxSize: 6 * 1024 * 1024, onError: onBodyTooLarge });
   const uploadBodyLimit = bodyLimit({ maxSize: 21 * 1024 * 1024, onError: onBodyTooLarge });
   const bodyLimitMiddleware = async (c: Context<AppEnv>, next: () => Promise<void>) => {
     if (c.req.method === 'POST' && c.req.path === '/api/attachments') {
       return uploadBodyLimit(c, next);
+    }
+    if (c.req.method === 'POST' && c.req.path.startsWith('/api/imports/')) {
+      return importBodyLimit(c, next);
     }
     return jsonBodyLimit(c, next);
   };

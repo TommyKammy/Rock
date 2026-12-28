@@ -35,7 +35,7 @@ type QuoteRow = {
   archived_at?: string | null; parent_deal_archived_at?: string | null;
 };
 type QuoteDetail = QuoteRow & { lines: LineRow[]; approvals: ApprovalRow[]; tax_breakdown?: TaxBreakdownRow[] };
-type Product = { id: string; code: string; name: string; category: string; unit: string; unit_price: number; active: boolean };
+type Product = { id: string; code: string; name: string; category: string; unit: string; unit_price: number; default_tax_rate_bp?: number; active: boolean };
 type DraftLine = { productId: string; description: string; quantity: string; unitPrice: string; discountPercent: string; taxRatePercent: string };
 
 const QUOTE_STATUS: Record<string, { label: string; tone: 'plain' | 'blue' | 'green' | 'red' | 'yellow' }> = {
@@ -301,7 +301,18 @@ function QuoteForm({ me, quote, onClose, onSaved }: { me: Me; quote: QuoteDetail
             <div className="mb-2 flex items-center justify-between"><h3 className="text-sm font-medium">明細</h3><Button size="sm" onClick={() => setLines((xs) => [...xs, emptyLine()])}><Plus />行を追加</Button></div>
             <div className="space-y-2">{lines.map((l, i) => (
               <div key={i} className="grid grid-cols-12 items-end gap-2 rounded-fu-md border border-fu-line p-2">
-                <div className="col-span-12 sm:col-span-4"><label className="text-xs text-fu-muted">商品（空欄は自由明細）<select value={l.productId} onChange={(e) => update(i, { productId: e.target.value })} className={cn(inputClass, 'mt-1')}><option value="">自由明細</option>{productList.map((pr) => <option key={pr.id} value={pr.id}>{pr.code} {pr.name}（{money(pr.unit_price)}）</option>)}</select></label></div>
+                <div className="col-span-12 sm:col-span-4"><label className="text-xs text-fu-muted">商品（空欄は自由明細）<select value={l.productId} onChange={(e) => {
+                  const nextId = e.target.value;
+                  const chosen = productList.find((pr) => pr.id === nextId);
+                  if (chosen) {
+                    update(i, {
+                      productId: nextId,
+                      taxRatePercent: String(Math.round((chosen.default_tax_rate_bp ?? 0) / 100)),
+                    });
+                  } else {
+                    update(i, { productId: nextId });
+                  }
+                }} className={cn(inputClass, 'mt-1')}><option value="">自由明細</option>{productList.map((pr) => <option key={pr.id} value={pr.id}>{pr.code} {pr.name}（{money(pr.unit_price)}）</option>)}</select></label></div>
                 <div className="col-span-6 sm:col-span-3"><label className="text-xs text-fu-muted">説明{l.productId === '' ? '（必須）' : '（任意）'}<input value={l.description} onChange={(e) => update(i, { description: e.target.value })} maxLength={200} className={cn(inputClass, 'mt-1')} placeholder={l.productId ? '商品名を使用' : '例：特別対応費'} /></label></div>
                 <div className="col-span-3 sm:col-span-1"><label className="text-xs text-fu-muted">数量<input type="number" min={1} max={1_000_000} step={1} value={l.quantity} onChange={(e) => update(i, { quantity: e.target.value })} className={cn(inputClass, 'mt-1')} /></label></div>
                 <div className="col-span-4 sm:col-span-2"><label className="text-xs text-fu-muted">販売単価（円）<input type="number" min={0} max={1_000_000_000_000} step={1} value={l.unitPrice} onChange={(e) => update(i, { unitPrice: e.target.value })} className={cn(inputClass, 'mt-1')} placeholder={l.productId ? '定価を使用' : '必須'} /></label></div>

@@ -13,10 +13,18 @@ export type Deal = {
 export type DealEvent = { id: number; kind: string; body: string; old_value: string | null; new_value: string | null; created_at: string; actor: string };
 export type DealDetail = Deal & { events: DealEvent[] };
 export type Account = {
-  id: string; name: string; industry: string; website: string; phone: string; address: string; description: string; parent_account_id?: string | null; custom?: Record<string, unknown>;
+  id: string; name: string; industry: string; website: string; phone: string; address: string; description: string;
+  account_code?: string; corporate_number?: string; customer_type?: 'prospect' | 'customer' | 'partner' | 'vendor' | 'other';
+  account_status?: 'active' | 'inactive' | 'suspended'; billing_address?: string; payment_terms?: string;
+  parent_account_id?: string | null; custom?: Record<string, unknown>;
   owner_id: string; owner_name: string; version: number; can_edit: boolean;
   open_count: number; open_amount: number; stalled_count: number; stalled_amount?: number; last_touched: string | null;
   archived_at?: string | null;
+};
+export type Product = {
+  id: string; code: string; name: string; category: string; unit: string;
+  unit_price: number; default_tax_rate_bp: number; description: string; active: boolean;
+  version: number; created_at: string; updated_at: string;
 };
 export type Overview = {
   kpi: Record<'open' | 'stalled' | 'overdue' | 'closing' | 'won' extends infer K ? `${K & string}_count` | `${K & string}_amount` : never, number>;

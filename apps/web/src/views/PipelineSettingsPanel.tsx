@@ -5,6 +5,12 @@ import { cn } from '@/lib/utils';
 import { Badge, Button, Empty, Loading, Stale, inputClass, table } from '@/ui/kit';
 import { SettingsBody, SettingsHeader } from '@/ui/SettingsChrome';
 
+export type StageChecklistItem = {
+  id: string;
+  label: string;
+  required?: boolean;
+};
+
 export type PipelineStageConfig = {
   id?: string;
   key: Stage;
@@ -14,6 +20,7 @@ export type PipelineStageConfig = {
   stallDays: number;
   sort: number;
   exitCriteria?: { requiredFields?: string[]; minAmount?: number };
+  checklistItems?: StageChecklistItem[];
 };
 
 export type PipelineConfig = {
@@ -44,15 +51,17 @@ type DraftStage = {
   sort: string;
   requiredFields: string[];
   minAmount: string;
+  checklistText: string;
+  existingChecklist: StageChecklistItem[];
 };
 
 const DEFAULT_STAGES: DraftStage[] = [
-  { key: 'contact', enabled: true, label: '初回接触', category: 'open', probability: '10', stallDays: '14', sort: '0', requiredFields: [], minAmount: '' },
-  { key: 'discovery', enabled: true, label: 'ヒアリング', category: 'open', probability: '25', stallDays: '14', sort: '1', requiredFields: [], minAmount: '' },
-  { key: 'proposal', enabled: true, label: '提案', category: 'open', probability: '50', stallDays: '14', sort: '2', requiredFields: [], minAmount: '' },
-  { key: 'negotiation', enabled: true, label: '交渉', category: 'open', probability: '75', stallDays: '14', sort: '3', requiredFields: [], minAmount: '' },
-  { key: 'won', enabled: true, label: '受注', category: 'won', probability: '100', stallDays: '14', sort: '4', requiredFields: [], minAmount: '' },
-  { key: 'lost', enabled: true, label: '失注', category: 'lost', probability: '0', stallDays: '14', sort: '5', requiredFields: ['lost_reason'], minAmount: '' },
+  { key: 'contact', enabled: true, label: '初回接触', category: 'open', probability: '10', stallDays: '14', sort: '0', requiredFields: [], minAmount: '', checklistText: '', existingChecklist: [] },
+  { key: 'discovery', enabled: true, label: 'ヒアリング', category: 'open', probability: '25', stallDays: '14', sort: '1', requiredFields: [], minAmount: '', checklistText: '', existingChecklist: [] },
+  { key: 'proposal', enabled: true, label: '提案', category: 'open', probability: '50', stallDays: '14', sort: '2', requiredFields: [], minAmount: '', checklistText: '', existingChecklist: [] },
+  { key: 'negotiation', enabled: true, label: '交渉', category: 'open', probability: '75', stallDays: '14', sort: '3', requiredFields: [], minAmount: '', checklistText: '', existingChecklist: [] },
+  { key: 'won', enabled: true, label: '受注', category: 'won', probability: '100', stallDays: '14', sort: '4', requiredFields: [], minAmount: '', checklistText: '', existingChecklist: [] },
+  { key: 'lost', enabled: true, label: '失注', category: 'lost', probability: '0', stallDays: '14', sort: '5', requiredFields: ['lost_reason'], minAmount: '', checklistText: '', existingChecklist: [] },
 ];
 
 const CATEGORY_LABEL: Record<DraftStage['category'], string> = {
@@ -66,6 +75,7 @@ function draftFromPipeline(p: PipelineConfig): DraftStage[] {
   return DEFAULT_STAGES.map((def) => {
     const existing = byKey.get(def.key);
     if (!existing) return { ...def, enabled: false };
+    const existingChecklist = [...(existing.checklistItems ?? [])];
     return {
       key: def.key,
       enabled: true,
@@ -76,6 +86,8 @@ function draftFromPipeline(p: PipelineConfig): DraftStage[] {
       sort: String(existing.sort),
       requiredFields: [...(existing.exitCriteria?.requiredFields ?? [])],
       minAmount: existing.exitCriteria?.minAmount !== undefined ? String(existing.exitCriteria.minAmount) : '',
+      checklistText: existingChecklist.map((c) => c.label).join('\n'),
+      existingChecklist,
     };
   });
 }
@@ -193,6 +205,47 @@ export function PipelineSettingsPanel({ changed, say }: { changed: () => void; s
         }
         exitCriteria.minAmount = minAmount;
       }
+      const lines = s.checklistText
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      if (lines.length > 20) {
+        setFormError(`ステージ「${label}」のチェック項目は最大20件までです。`);
+        return;
+      }
+      if (lines.some((line) => line.length > 120)) {
+        setFormError(`ステージ「${label}」のチェック項目は1件120文字までです。`);
+        return;
+      }
+      const reservedIds = new Set(s.existingChecklist.map((c) => c.id));
+      const existingQueues = new Map<string, StageChecklistItem[]>();
+      for (const c of s.existingChecklist) {
+        const list = existingQueues.get(c.label) ?? [];
+        list.push(c);
+        existingQueues.set(c.label, list);
+      }
+      // First pass: preserve IDs/required flags for retained items before allocating any new IDs.
+      const resolved: Array<StageChecklistItem | null> = lines.map((line) => {
+        const queue = existingQueues.get(line);
+        const matched = queue?.shift();
+        return matched ? { id: matched.id, label: line, required: matched.required ?? false } : null;
+      });
+      // Second pass: assign globally fresh, non-recycled IDs for new items so deleted IDs never collide with saved completions.
+      const makeFreshChecklistId = (): string => {
+        if (typeof globalThis.crypto?.randomUUID === 'function') {
+          return `chk_${globalThis.crypto.randomUUID().replaceAll('-', '').slice(0, 16)}`;
+        }
+        return `chk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+      };
+      const checklistItems: StageChecklistItem[] = resolved.map((item) => {
+        if (item) return item;
+        let id = makeFreshChecklistId();
+        while (reservedIds.has(id)) {
+          id = makeFreshChecklistId();
+        }
+        reservedIds.add(id);
+        return { id, label: '', required: false };
+      }).map((item, idx) => ({ ...item, label: lines[idx] }));
       payloadStages.push({
         key: s.key,
         label,
@@ -201,6 +254,7 @@ export function PipelineSettingsPanel({ changed, say }: { changed: () => void; s
         stallDays,
         sort,
         exitCriteria,
+        checklistItems,
       });
     }
 
@@ -521,6 +575,18 @@ export function PipelineSettingsPanel({ changed, say }: { changed: () => void; s
                                 />
                               </label>
                             </div>
+                            <label className="mt-2 block text-[11px] text-fu-muted">
+                              ステージ別チェックリスト（1行1項目・最大20件）
+                              <textarea
+                                aria-label={`${s.key}のチェックリスト`}
+                                rows={2}
+                                disabled={!s.enabled}
+                                value={s.checklistText}
+                                onChange={(e) => updateStage(s.key, { checklistText: e.target.value })}
+                                placeholder={'例：\n決裁者を確認\n課題・予算をヒアリング'}
+                                className={cn(inputClass, 'mt-1 h-auto min-h-[52px] w-full py-1.5 text-xs leading-5')}
+                              />
+                            </label>
                           </td>
                         </tr>
                       );

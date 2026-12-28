@@ -79,7 +79,7 @@ function assertCleanPayload(label: string, rawText: string, json?: unknown): voi
   }
 }
 
-const PRODUCT_KEYS = ['id', 'code', 'name', 'category', 'unit', 'unit_price', 'description', 'active', 'version', 'created_at', 'updated_at'] as const;
+const PRODUCT_KEYS = ['id', 'code', 'name', 'category', 'unit', 'unit_price', 'default_tax_rate_bp', 'description', 'active', 'version', 'created_at', 'updated_at'] as const;
 const QUOTE_LINE_KEYS = ['id', 'line_no', 'product_id', 'description', 'quantity', 'list_unit_price', 'unit_price', 'discount_bp', 'discount_amount', 'gross_amount', 'net_amount', 'tax_rate_bp'] as const;
 const QUOTE_APPROVAL_SUMMARY_KEYS = ['id', 'quote_id', 'content_revision', 'content_hash', 'policy_version', 'engine', 'run_id', 'status', 'step_no', 'total_steps', 'requested_by', 'requested_by_name', 'requested_at', 'decided_by', 'decided_by_name', 'decided_at', 'decision_note', 'updated_at'] as const;
 const QUOTE_BASE_KEYS = ['id', 'deal_id', 'quote_number', 'title', 'status', 'valid_until', 'notes', 'subtotal', 'discount_total', 'total', 'tax_rounding', 'tax_total', 'grand_total', 'is_adopted', 'requires_approval', 'content_revision', 'version', 'confirmed_by', 'confirmed_at', 'created_by', 'created_at', 'updated_at', 'archived_at', 'deal_name', 'deal_owner_id', 'owner_name', 'creator_name'] as const;
@@ -90,7 +90,7 @@ const APPROVAL_DETAIL_KEYS = [...APPROVAL_KEYS, 'lines'] as const;
 const APPROVAL_DECIDE_KEYS = [...APPROVAL_DETAIL_KEYS, 'draflow_delivery'] as const;
 const APPROVAL_DELIVERY_KEYS = ['id', 'approval_id', 'quote_id', 'quote_number', 'quote_title', 'deal_id', 'deal_name', 'kind', 'decision', 'run_id', 'event_id', 'status', 'attempt_seq', 'attempts', 'last_attempt_at', 'delivered_at', 'last_error_code', 'last_error_id', 'created_at', 'updated_at'] as const;
 const DEAL_KEYS = ['id', 'version', 'account_id', 'account_name', 'name', 'stage', 'amount', 'close_date', 'next_step', 'next_step_due_date', 'pipeline_id', 'owner_id', 'owner_name', 'primary_contact_id', 'lost_reason', 'custom', 'stage_since', 'touched_at', 'last_contact_at', 'is_open', 'quiet_days', 'is_stalled', 'is_overdue', 'is_next_step_overdue'] as const;
-const ACCOUNT_KEYS = ['id', 'name', 'industry', 'website', 'phone', 'address', 'description', 'parent_account_id', 'custom', 'owner_id', 'owner_name', 'version', 'created_at', 'updated_at', 'can_edit', 'open_count', 'open_amount', 'stalled_count', 'contacts'] as const;
+const ACCOUNT_KEYS = ['id', 'name', 'industry', 'website', 'phone', 'address', 'description', 'account_code', 'corporate_number', 'customer_type', 'account_status', 'billing_address', 'payment_terms', 'parent_account_id', 'custom', 'owner_id', 'owner_name', 'version', 'created_at', 'updated_at', 'can_edit', 'open_count', 'open_amount', 'stalled_count', 'contacts'] as const;
 const NOTIFICATION_KEYS = ['id', 'kind', 'title', 'body', 'link_type', 'link_id', 'read_at', 'created_at'] as const;
 const PROPOSAL_KEYS = ['id', 'dealId', 'effectKind', 'originKind', 'status', 'decisionReasonCode', 'baseVersion', 'fieldNames', 'baseValues', 'proposedValues', 'reasons', 'derivedFromId', 'humanEditedFields', 'expiresAt', 'createdAt', 'updatedAt', 'payloadPurgedAt', 'isExpired'] as const;
 const APPLY_RESPONSE_KEYS = ['applied', 'status', 'proposalId', 'effectKind', 'appliedAt', 'appliedBy', 'resultVersion', 'resultRef', 'result', 'idempotentReplay', 'proposal'] as const;

@@ -170,15 +170,17 @@ async function validateLines(q: Q, tenantId: string, rawLines: unknown): Promise
     const raw = only(rawLines[i], ['productId', 'description', 'quantity', 'unitPrice', 'discountPercent', 'taxRatePercent']);
     const label = `明細${i + 1}`;
     const quantity = integer(raw.quantity, `${label}の数量`, 1, 1_000_000);
-    const taxRateBp = parseTaxRateBp(raw.taxRatePercent, label);
     let product: Row | undefined;
     let productId: string | null = null;
     if (raw.productId !== undefined && raw.productId !== null && raw.productId !== '') {
       productId = uuid(raw.productId, `${label}の商品`);
-      product = (await q('select id, code, name, unit_price, active from rock.product where id = $1 and tenant_id = $2', [productId, tenantId])).rows[0];
+      product = (await q('select id, code, name, unit_price, default_tax_rate_bp, active from rock.product where id = $1 and tenant_id = $2', [productId, tenantId])).rows[0];
       if (!product) throw bad(`${label}の商品が見つかりません。`);
       if (!product.active) throw bad(`${label}の商品はアーカイブ済みのため選択できません。`);
     }
+    const taxRateBp = (raw.taxRatePercent === undefined || raw.taxRatePercent === null || raw.taxRatePercent === '') && product
+      ? Number(product.default_tax_rate_bp ?? 0)
+      : parseTaxRateBp(raw.taxRatePercent, label);
     let description: string;
     if (product) {
       const provided = raw.description === undefined || raw.description === null ? '' : text(raw.description, `${label}の説明`, 200, false);
@@ -345,12 +347,13 @@ async function readQuote(q: Q, ctx: Ctx, id: string): Promise<Dto> {
 
 // ---- products ----
 
-const PRODUCT_COLUMNS = 'id, code, name, category, unit, unit_price, description, active, version, created_at, updated_at';
+const PRODUCT_COLUMNS = 'id, code, name, category, unit, unit_price, default_tax_rate_bp, description, active, version, created_at, updated_at';
 
 function productDto(row: Row): Dto {
   return {
     id: row.id, code: row.code, name: row.name, category: row.category, unit: row.unit,
-    unit_price: Number(row.unit_price), description: row.description, active: Boolean(row.active),
+    unit_price: Number(row.unit_price), default_tax_rate_bp: Number(row.default_tax_rate_bp ?? 0),
+    description: row.description, active: Boolean(row.active),
     version: Number(row.version), created_at: row.created_at, updated_at: row.updated_at,
   };
 }
@@ -391,21 +394,22 @@ async function getProduct(db: Db, ctx: Ctx, id: string): Promise<Dto> {
 
 export async function createProduct(db: Db, ctx: Ctx, body: unknown): Promise<Dto> {
   return writeWithDeniedAudit(db, ctx, { action: 'product.create', objectType: 'product' }, async (q) => {
-    const b = only(body, ['code', 'name', 'category', 'unit', 'unitPrice', 'description', 'active']);
+    const b = only(body, ['code', 'name', 'category', 'unit', 'unitPrice', 'defaultTaxRate', 'description', 'active']);
     assertAllowed(ctx, 'Product', 'create');
     const code = text(b.code, '商品コード', PRODUCT_LIMITS.code);
     const name = text(b.name, '商品名', PRODUCT_LIMITS.name);
     const category = text(b.category ?? '', 'カテゴリ', PRODUCT_LIMITS.category, false);
     const unit = text(b.unit ?? '式', '単位', PRODUCT_LIMITS.unit, false) || '式';
     const unitPrice = money(b.unitPrice, '定価');
+    const defaultTaxRateBp = parseTaxRateBp(b.defaultTaxRate, '既定消費税率');
     const description = text(b.description ?? '', '説明', PRODUCT_LIMITS.description, false);
     const active = b.active === undefined ? true : bool(b.active, '有効');
     const exists = await q('select 1 from rock.product where tenant_id = $1 and code = $2', [ctx.tenantId, code]);
     if (exists.rowCount) throw new HttpError(409, '同じ商品コードが既に登録されています。');
     const row = (await q(
-      `insert into rock.product (tenant_id, code, name, category, unit, unit_price, description, active) values ($1,$2,$3,$4,$5,$6,$7,$8)
+      `insert into rock.product (tenant_id, code, name, category, unit, unit_price, default_tax_rate_bp, description, active) values ($1,$2,$3,$4,$5,$6,$7,$8,$9)
        on conflict (tenant_id, code) do nothing returning ${PRODUCT_COLUMNS}`,
-      [ctx.tenantId, code, name, category, unit, unitPrice, description, active],
+      [ctx.tenantId, code, name, category, unit, unitPrice, defaultTaxRateBp, description, active],
     )).rows[0];
     if (!row) throw new HttpError(409, '同じ商品コードが既に登録されています。');
     await recordAudit(q, ctx, { action: 'product.create', objectType: 'product', objectId: row.id, detail: {} });
@@ -415,7 +419,7 @@ export async function createProduct(db: Db, ctx: Ctx, body: unknown): Promise<Dt
 
 export async function updateProduct(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Dto> {
   return writeWithDeniedAudit(db, ctx, { action: 'product.update', objectType: 'product', objectId: id }, async (q) => {
-    const b = only(body, ['version', 'code', 'name', 'category', 'unit', 'unitPrice', 'description', 'active']);
+    const b = only(body, ['version', 'code', 'name', 'category', 'unit', 'unitPrice', 'defaultTaxRate', 'description', 'active']);
     const cur = (await q(`select * from rock.product where id = $1 and tenant_id = $2 for update`, [id, ctx.tenantId])).rows[0];
     if (!cur) throw new HttpError(404, '商品が見つかりません。');
     if (b.version !== cur.version) throw new HttpError(409, 'ほかの人が先に更新しました。最新の内容を読み直してください。');
@@ -425,6 +429,7 @@ export async function updateProduct(db: Db, ctx: Ctx, id: string, body: unknown)
     if (b.category !== undefined) raw.category = text(b.category, 'カテゴリ', PRODUCT_LIMITS.category, false);
     if (b.unit !== undefined) raw.unit = text(b.unit, '単位', PRODUCT_LIMITS.unit, false) || '式';
     if (b.unitPrice !== undefined) raw.unit_price = money(b.unitPrice, '定価');
+    if (b.defaultTaxRate !== undefined) raw.default_tax_rate_bp = parseTaxRateBp(b.defaultTaxRate, '既定消費税率');
     if (b.description !== undefined) raw.description = text(b.description, '説明', PRODUCT_LIMITS.description, false);
     if (b.active !== undefined) raw.active = bool(b.active, '有効');
     if (Object.keys(raw).length === 0) { assertAllowed(ctx, 'Product', 'update', cur); return productDto(cur); }
@@ -438,9 +443,9 @@ export async function updateProduct(db: Db, ctx: Ctx, id: string, body: unknown)
     }
     try {
       const updated = (await q(
-        `update rock.product set code=$2, name=$3, category=$4, unit=$5, unit_price=$6, description=$7, active=$8,
+        `update rock.product set code=$2, name=$3, category=$4, unit=$5, unit_price=$6, default_tax_rate_bp=$7, description=$8, active=$9,
            version = version + 1, updated_at = now() where id = $1 returning ${PRODUCT_COLUMNS}`,
-        [id, next.code, next.name, next.category, next.unit, Number(next.unit_price), next.description, Boolean(next.active)],
+        [id, next.code, next.name, next.category, next.unit, Number(next.unit_price), Number(next.default_tax_rate_bp ?? 0), next.description, Boolean(next.active)],
       )).rows[0];
       await recordAudit(q, ctx, { action: 'product.update', objectType: 'product', objectId: id, detail: { fields: changed } });
       return productDto(updated);

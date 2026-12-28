@@ -208,7 +208,9 @@ export const getAccountDetail = (db: Db, ctx: Ctx, id: string) => readWithDenied
   () => db.read(async (q) => {
   const row = (await q(
     `with ${VISIBLE_DEALS}
-     select a.id, a.name, a.industry, a.website, a.phone, a.address, a.description, a.parent_account_id, a.custom,
+     select a.id, a.name, a.industry, a.website, a.phone, a.address, a.description,
+       a.account_code, a.corporate_number, a.customer_type, a.account_status, a.billing_address, a.payment_terms,
+       a.parent_account_id, a.custom,
        a.owner_id, u.name as owner_name, a.version,
        (${ownerVisiblePredicate('a.owner_id', '$1', '$2')}) as can_edit,
        a.created_at, a.updated_at,
@@ -227,7 +229,11 @@ export const getAccountDetail = (db: Db, ctx: Ctx, id: string) => readWithDenied
     [ctx.tenantId, ctx.userId, id])).rows.map((c) => contactDto(ctx, c));
   return {
     id: row.id, name: row.name, industry: row.industry, website: row.website,
-    phone: row.phone, address: row.address, description: row.description, parent_account_id: row.parent_account_id ?? null, custom: row.custom ?? {},
+    phone: row.phone, address: row.address, description: row.description,
+    account_code: row.account_code ?? '', corporate_number: row.corporate_number ?? '',
+    customer_type: row.customer_type ?? 'prospect', account_status: row.account_status ?? 'active',
+    billing_address: row.billing_address ?? '', payment_terms: row.payment_terms ?? '',
+    parent_account_id: row.parent_account_id ?? null, custom: row.custom ?? {},
     owner_id: row.owner_id, owner_name: row.owner_name, version: Number(row.version),
     can_edit: Boolean(row.can_edit), created_at: row.created_at, updated_at: row.updated_at,
     open_count: Number(row.open_count), open_amount: Number(row.open_amount), stalled_count: Number(row.stalled_count),
@@ -288,7 +294,21 @@ export const restoreAccount = (db: Db, ctx: Ctx, id: string, body: unknown) => w
   assertAllowed(ctx, 'Account', 'archive', cur);
   const mergedAccount = (await q("select 1 from rock.audit_event where tenant_id = $1 and action = 'account.merge' and outcome = 'success' and detail->'mergedIds' ? $2 limit 1", [ctx.tenantId, id])).rowCount;
   if (mergedAccount) throw new HttpError(409, 'この取引先は重複統合済みのため復元できません。統合先の取引先を利用してください。');
-  const updated = await q('update rock.account set archived_at = null, updated_at = now(), version = version + 1 where id = $1 and tenant_id = $2', [id, ctx.tenantId]);
+  let updated;
+  try {
+    updated = await q('update rock.account set archived_at = null, updated_at = now(), version = version + 1 where id = $1 and tenant_id = $2', [id, ctx.tenantId]);
+  } catch (err) {
+    const e = err as { code?: string; constraint?: string };
+    if (e?.code === '23505') {
+      if (e.constraint === 'idx_account_tenant_code_unique') {
+        throw new HttpError(409, '同じ顧客コードの取引先が既に有効なため復元できません。', 'DUPLICATE_ACCOUNT_CODE');
+      }
+      if (e.constraint === 'idx_account_tenant_corporate_number_unique') {
+        throw new HttpError(409, '同じ法人番号の取引先が既に有効なため復元できません。', 'DUPLICATE_CORPORATE_NUMBER');
+      }
+    }
+    throw err;
+  }
   if (!updated.rowCount) throw new HttpError(404, ACCOUNT_NOT_FOUND);
   await recordAudit(q, ctx, { action: 'account.restore', objectType: 'account', objectId: id, detail: { name: cur.name } });
   await emitEvent(q, ctx, { type: 'account.restored', aggregateType: 'account', aggregateId: id, payload: { name: cur.name } });

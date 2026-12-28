@@ -10,8 +10,17 @@ import { AccountForm } from './AccountForm';
 import type { CustomDef } from '@/ui/CustomFields';
 
 type ContactRow = { id: string; name: string; title: string; department: string; email: string; phone: string; mobile: string };
+const CUSTOMER_TYPE_LABEL: Record<string, string> = { prospect: '見込み', customer: '既存顧客', partner: 'パートナー', vendor: '仕入先', other: 'その他' };
+const ACCOUNT_STATUS_META: Record<string, { label: string; tone: 'green' | 'yellow' | 'red' | 'plain' }> = {
+  active: { label: '取引中', tone: 'green' },
+  inactive: { label: '非稼働', tone: 'plain' },
+  suspended: { label: '取引停止', tone: 'red' },
+};
+
 type AccountDetail = {
   id: string; name: string; industry: string; website: string; phone: string; address: string; description: string;
+  account_code?: string; corporate_number?: string; customer_type?: string; account_status?: string;
+  billing_address?: string; payment_terms?: string;
   custom?: Record<string, unknown>; owner_id: string; owner_name: string; version: number; can_edit: boolean;
   created_at: string; updated_at: string; contacts: ContactRow[]; open_count: number; open_amount: number; stalled_count: number;
 };
@@ -42,7 +51,7 @@ export function AccountDrawer({ accountId, open, onClose, onChanged, me, say }: 
           <div className="min-w-0 flex-1">
             <p className="text-xs text-fu-muted">{a?.industry || '業種未記入'}</p>
             <h2 className="text-lg leading-6 font-medium tracking-[-0.02em]">{a?.name ?? '読み込んでいます…'}</h2>
-            {a && <p className="mt-2 flex flex-wrap items-center gap-2 text-[13px] text-fu-body"><Avatar id={a.owner_id} name={a.owner_name} />{a.owner_name}{a.stalled_count > 0 && <Badge tone="red">停滞 {a.stalled_count}件</Badge>}</p>}
+            {a && <p className="mt-2 flex flex-wrap items-center gap-2 text-[13px] text-fu-body"><Avatar id={a.owner_id} name={a.owner_name} />{a.owner_name}{a.customer_type && <Badge tone="plain">{CUSTOMER_TYPE_LABEL[a.customer_type] ?? a.customer_type}</Badge>}{a.account_status && (() => { const m = ACCOUNT_STATUS_META[a.account_status] ?? { label: a.account_status, tone: 'plain' as const }; return <Badge tone={m.tone}>{m.label}</Badge>; })()}{a.stalled_count > 0 && <Badge tone="red">停滞 {a.stalled_count}件</Badge>}</p>}
           </div>
           {a?.can_edit && <Button size="sm" onClick={() => setShowEdit(true)}>編集</Button>}
           {a?.can_edit && <Button size="sm" className="text-fu-negative-text" onClick={() => setShowArchive(true)}>アーカイブ</Button>}
@@ -56,6 +65,14 @@ export function AccountDrawer({ accountId, open, onClose, onChanged, me, say }: 
             <dl className="grid grid-cols-2 gap-3">
               <div className="rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-2"><dt className="text-xs text-fu-muted">進行中の商談</dt><dd className="mt-0.5 text-sm font-medium tabular-nums">{a.open_count}件・{money(a.open_amount)}</dd></div>
               <div className="rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-3"><dt className="text-xs text-fu-muted">基本情報</dt><dd className="mt-0.5 text-xs leading-5 text-fu-body">{a.website && <span className="flex items-center gap-1.5"><ExternalLink className="size-3" />{a.website}</span>}{a.phone && <span className="flex items-center gap-1.5"><Phone className="size-3" />{a.phone}</span>}{a.address && <span>{a.address}</span>}{!a.website && !a.phone && !a.address && <span className="text-fu-muted">未登録</span>}</dd></div>
+              {(a.account_code || a.corporate_number || a.billing_address || a.payment_terms) && (
+                <div className="col-span-2 grid grid-cols-1 gap-2 rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-2.5 text-xs sm:grid-cols-2">
+                  <div><dt className="text-fu-muted">顧客コード</dt><dd className="mt-0.5 font-mono text-fu-body">{a.account_code || '—'}</dd></div>
+                  <div><dt className="text-fu-muted">法人番号（13桁）</dt><dd className="mt-0.5 font-mono tabular-nums text-fu-body">{a.corporate_number || '—'}</dd></div>
+                  <div><dt className="text-fu-muted">請求先住所</dt><dd className="mt-0.5 text-fu-body">{a.billing_address || '—'}</dd></div>
+                  <div><dt className="text-fu-muted">支払条件</dt><dd className="mt-0.5 text-fu-body">{a.payment_terms || '—'}</dd></div>
+                </div>
+              )}
             </dl>
             {a.description && <p className="mt-3 rounded-fu-md bg-fu-sunken px-3 py-2 text-[13px] leading-5 whitespace-pre-wrap">{a.description}</p>}
             {defs.filter((d) => d.active && a.custom?.[d.key] !== undefined).length > 0 && <dl className="mt-3 grid grid-cols-2 gap-2 rounded-fu-md border border-fu-line px-3 py-2">{defs.filter((d) => d.active && a.custom?.[d.key] !== undefined).map((d) => { const v = a.custom?.[d.key]; return <div key={d.key}><dt className="text-xs text-fu-muted">{d.label}</dt><dd className="mt-0.5 text-[13px]">{typeof v === 'boolean' ? (v ? 'はい' : 'いいえ') : String(v)}</dd></div>; })}</dl>}

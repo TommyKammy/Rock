@@ -1,10 +1,11 @@
 // Admin module: custom fields (definitions + value validation helpers for other modules),
 // read-only audit log, admin user list, CSV export (deals / accounts / contacts / leads / quotes) and lead CSV import.
+import { createHash } from 'node:crypto';
 import type { Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
 import type { AppEnv } from '../env.ts';
 import { HttpError, assertAdmin, VISIBLE_DEALS, ownerVisiblePredicate, type Ctx } from '../access.ts';
-import { emitEvent, recordAudit, recordDenied } from '../audit.ts';
+import { emitEvent, emitEventsBatch, recordAudit, recordDenied } from '../audit.ts';
 import { assertAllowed, check, dealAccessValues, projectRow, type AccessType } from '../authz.ts';
 import { readJson, requireId } from '../http.ts';
 import { EMAIL_RE, bad, bool, isUuid, only } from '../validation.ts';
@@ -423,8 +424,13 @@ type ImportHeader = (typeof IMPORT_HEADERS)[number];
 const HEADER_LOOKUP = new Map<string, ImportHeader>(IMPORT_HEADERS.map((h) => [h.toLowerCase(), h]));
 const LEAD_SOURCES = ['web', 'referral', 'event', 'outbound', 'phone', 'other'] as const;
 const IMPORT_STATUSES = ['new', 'working', 'qualified', 'unqualified'] as const;
-const MAX_IMPORT_ROWS = 500;
-const MAX_IMPORT_BYTES = 512 * 1024;
+const MAX_IMPORT_ROWS = 2500;
+const MAX_IMPORT_BYTES = 2 * 1024 * 1024;
+const LEAD_INSERT_BATCH_SIZE = 500;
+const LEAD_MAX_RETURNED_ERRORS = 200;
+const LEAD_MAX_PRIOR_KEYS = 60_000;
+const LEAD_HASH_KEY_RE = /^[0-9a-f]{24}$/;
+const hashLeadKey = (raw: string): string => createHash('sha256').update(raw).digest('hex').slice(0, 24);
 
 export class CsvFormatError extends Error {
   line: number;
@@ -914,27 +920,98 @@ export function mountAdmin(app: Hono<AppEnv>, db: Db): void {
       if (e instanceof HttpError) { await recordDenied(db, ctx, 'lead.import', 'lead', '', { reason: e.code ?? 'NO_GRANT' }); e.denialAudited = true; }
       throw e;
     }
-    const b = only(await readJson(c), ['csv', 'dryRun']);
+    const b = only(await readJson(c), ['csv', 'dryRun', 'trackDuplicates', 'priorKeys']);
     if (typeof b.csv !== 'string') throw bad('CSVデータを入力してください。');
     if (b.dryRun !== undefined && typeof b.dryRun !== 'boolean') throw bad('dryRunは true か false で指定してください。');
     const dryRun = b.dryRun === true;
+    if (b.trackDuplicates !== undefined && typeof b.trackDuplicates !== 'boolean') {
+      throw bad('trackDuplicatesは true か false で指定してください。');
+    }
+    const trackDuplicates = b.trackDuplicates === true;
+    if ((trackDuplicates || b.priorKeys !== undefined) && !dryRun) {
+      throw bad('trackDuplicates / priorKeys は dryRun 時のみ指定できます。');
+    }
+    let priorKeys: string[] = [];
+    if (b.priorKeys !== undefined) {
+      if (!Array.isArray(b.priorKeys) || b.priorKeys.length > LEAD_MAX_PRIOR_KEYS || !b.priorKeys.every((k) => typeof k === 'string' && LEAD_HASH_KEY_RE.test(k))) {
+        throw bad('priorKeys の形式が正しくありません。');
+      }
+      priorKeys = b.priorKeys;
+    }
     let csv = b.csv;
     if (csv.charCodeAt(0) === 0xFEFF) csv = csv.slice(1);
-    if (Buffer.byteLength(csv, 'utf8') > MAX_IMPORT_BYTES) throw new HttpError(413, 'CSVが大きすぎます。512KB以内にしてください。');
+    if (Buffer.byteLength(csv, 'utf8') > MAX_IMPORT_BYTES) throw new HttpError(413, 'CSVが大きすぎます。2MB以内にしてください。');
     if (!csv.trim()) throw bad('CSVデータを入力してください。');
     const parsed = parseLeadCsv(csv);
-    if (parsed.rows.length > MAX_IMPORT_ROWS) throw bad('CSVのデータ行は500行までです。');
+    if (parsed.rows.length > MAX_IMPORT_ROWS) throw bad('CSVのデータ行は2,500行までです。');
     const run = async (q: Q) => {
-      // Duplicate detection covers every non-archived lead in the tenant, plus rows accepted earlier in this file.
-      const existing = (await q(`select lower(email) as email, lower(company_name) as company, lower(contact_name) as contact from rock.lead where tenant_id = $1 and archived_at is null`, [ctx.tenantId])).rows as ExistingLead[];
-      const sets = makeDupSets(existing);
-      const { errors, accepted } = planImport(parsed.rows, parsed.columns, sets);
       if (!dryRun) {
-        for (const lead of accepted) {
-          const ins = (await q(
-            `insert into rock.lead (tenant_id, company_name, contact_name, title, email, phone, source, status, estimated_amount, notes, owner_id) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) returning id`,
-            [ctx.tenantId, lead.companyName, lead.contactName, lead.title, lead.email, lead.phone, lead.source, lead.status, lead.estimatedAmount, lead.notes, ctx.userId])).rows[0];
-          await emitEvent(q, ctx, { type: 'lead.created', aggregateType: 'lead', aggregateId: ins.id, payload: { source: 'import', ownerId: ctx.userId } });
+        await q('select pg_advisory_xact_lock(hashtext($1))', [`rock:import:${ctx.tenantId}:leads`]);
+        await q("set local statement_timeout = '30000'");
+      }
+      // Duplicate detection covers every non-archived lead in the tenant, plus rows accepted earlier in this file (and prior dry-run chunks when supplied).
+      const existing = (await q(`select lower(email) as email, lower(company_name) as company, lower(contact_name) as contact from rock.lead where tenant_id = $1 and archived_at is null`, [ctx.tenantId])).rows as ExistingLead[];
+      const hashedSet = new Set<string>();
+      for (const r of existing) {
+        if (r.email) hashedSet.add(hashLeadKey('e:' + r.email));
+        if (r.company) {
+          hashedSet.add(hashLeadKey('c:' + r.company));
+          hashedSet.add(hashLeadKey('p:' + r.company + '\u0000' + (r.contact ?? '')));
+        }
+      }
+      for (const pk of priorKeys) hashedSet.add(pk);
+      const errors: { row: number; message: string }[] = [];
+      const accepted: LeadImportValue[] = [];
+      const acceptedKeys: string[] = [];
+      for (const rec of parsed.rows) {
+        const checked = validateImportRow(rec.fields, parsed.columns);
+        if (!checked.ok) { errors.push({ row: rec.row, message: checked.message }); continue; }
+        const lead = checked.value;
+        const company = lead.companyName.toLowerCase();
+        const contact = lead.contactName.toLowerCase();
+        const emailHash = lead.email ? hashLeadKey('e:' + lead.email) : null;
+        const companyHash = hashLeadKey('c:' + company);
+        const pairHash = hashLeadKey('p:' + company + '\u0000' + contact);
+        if ((emailHash && hashedSet.has(emailHash)) || (contact === '' ? hashedSet.has(companyHash) : hashedSet.has(pairHash))) {
+          continue;
+        }
+        const added: string[] = [];
+        if (emailHash && !hashedSet.has(emailHash)) { hashedSet.add(emailHash); added.push(emailHash); }
+        if (!hashedSet.has(companyHash)) { hashedSet.add(companyHash); added.push(companyHash); }
+        if (!hashedSet.has(pairHash)) { hashedSet.add(pairHash); added.push(pairHash); }
+        if (dryRun && trackDuplicates) acceptedKeys.push(...added);
+        accepted.push(lead);
+      }
+      if (!dryRun) {
+        for (let i = 0; i < accepted.length; i += LEAD_INSERT_BATCH_SIZE) {
+          const slice = accepted.slice(i, i + LEAD_INSERT_BATCH_SIZE);
+          const ins = await q(
+            `insert into rock.lead (tenant_id, company_name, contact_name, title, email, phone, source, status, estimated_amount, notes, owner_id)
+             select $1::uuid, u.company_name, u.contact_name, u.title, u.email, u.phone, u.source, u.status, u.estimated_amount, u.notes, $2::uuid
+             from unnest(
+               $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::text[], $10::bigint[], $11::text[]
+             ) as u(company_name, contact_name, title, email, phone, source, status, estimated_amount, notes)
+             returning id`,
+            [
+              ctx.tenantId,
+              ctx.userId,
+              slice.map((l) => l.companyName),
+              slice.map((l) => l.contactName),
+              slice.map((l) => l.title),
+              slice.map((l) => l.email),
+              slice.map((l) => l.phone),
+              slice.map((l) => l.source),
+              slice.map((l) => l.status),
+              slice.map((l) => String(l.estimatedAmount)),
+              slice.map((l) => l.notes),
+            ],
+          );
+          await emitEventsBatch(q, ctx, ins.rows.map((row) => ({
+            type: 'lead.created',
+            aggregateType: 'lead',
+            aggregateId: String(row.id),
+            payload: { source: 'import', ownerId: ctx.userId },
+          })));
         }
       }
       const total = parsed.rows.length;
@@ -944,9 +1021,27 @@ export function mountAdmin(app: Hono<AppEnv>, db: Db): void {
         await recordAudit(q, ctx, { action: 'lead.import', objectType: 'lead', objectId: '', outcome: 'success', detail: { total, imported, skipped } });
         await emitEvent(q, ctx, { type: 'leads.imported', aggregateType: 'lead', aggregateId: ctx.userId, payload: { total, imported, skipped } });
       }
-      return { dryRun, total, imported, skipped, errors };
+      const truncated = errors.length > LEAD_MAX_RETURNED_ERRORS ? errors.length - LEAD_MAX_RETURNED_ERRORS : 0;
+      const returnedErrors = truncated ? errors.slice(0, LEAD_MAX_RETURNED_ERRORS) : errors;
+      return {
+        dryRun,
+        total,
+        imported,
+        skipped,
+        errors: returnedErrors,
+        ...(truncated ? { errorsTruncated: truncated } : {}),
+        ...(dryRun && trackDuplicates ? { acceptedKeys } : {}),
+      };
     };
     const result = dryRun ? await db.read(run) : await db.write(run);
-    return c.json(result);
+    return c.json({
+      dryRun: result.dryRun,
+      total: result.total,
+      imported: result.imported,
+      skipped: result.skipped,
+      errors: result.errors,
+      ...(result.errorsTruncated ? { errorsTruncated: result.errorsTruncated } : {}),
+      ...(result.acceptedKeys ? { acceptedKeys: result.acceptedKeys } : {}),
+    });
   });
 }

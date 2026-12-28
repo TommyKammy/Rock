@@ -1,25 +1,31 @@
+import { createHash } from 'node:crypto';
 import type { Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
 import { HttpError, ownerVisiblePredicate, visibleUserIds, type Ctx } from '../access.ts';
-import { emitEvent, extractRequestTargetIds, recordAudit, recordDenied } from '../audit.ts';
+import { emitEvent, emitEventsBatch, extractRequestTargetIds, recordAudit, recordDenied } from '../audit.ts';
 import { check } from '../authz.ts';
 import type { AppEnv } from '../env.ts';
 import { readJson } from '../http.ts';
-import { EMAIL_RE, only, uuid } from '../validation.ts';
+import { EMAIL_RE, only, uuid, validateCorporateNumber } from '../validation.ts';
 import { CsvFormatError, parseCsvRecords } from './admin.ts';
 
 // CSV migration for accounts, contacts and deals, plus duplicate detection and safe merge.
 // Only admins/managers may import or merge; managers are limited to their visible team for contacts/leads and owner assignment.
 
-const MAX_BYTES = 512 * 1024;
-const MAX_ROWS = 500;
+const MAX_BYTES = 2 * 1024 * 1024;
+const MAX_ROWS = 2500;
+const INSERT_BATCH_SIZE = 500;
+const MAX_RETURNED_ERRORS = 200;
+const MAX_PRIOR_KEYS = 60_000;
+const HASH_KEY_RE = /^[0-9a-f]{24}$/;
+const hashImportKey = (raw: string): string => createHash('sha256').update(raw).digest('hex').slice(0, 24);
 const OPEN_STAGES = ['contact', 'discovery', 'proposal', 'negotiation'];
 const STAGE_MAP: Record<string, string> = { contact: 'contact', discovery: 'discovery', proposal: 'proposal', negotiation: 'negotiation', won: 'won', lost: 'lost', '初回接触': 'contact', 'ヒアリング': 'discovery', '提案': 'proposal', '交渉': 'negotiation', '受注': 'won', '失注': 'lost' };
 
 type ColumnDef = { key: string; label: string; aliases?: string[] };
 type Parsed = { columns: ColumnDef[]; rows: { row: number; fields: string[] }[] };
 type RowError = { row: number; message: string };
-type ImportResult = { dryRun: boolean; total: number; imported: number; skipped: number; errors: RowError[] };
+type ImportResult = { dryRun: boolean; total: number; imported: number; skipped: number; errors: RowError[]; errorsTruncated?: number; acceptedKeys?: string[] };
 type Context = { usersByEmail: Map<string, string>; visibleUsers: Set<string>; accounts: { id: string; name: string }[]; existing: Set<string> };
 
 class RowErrorException extends Error {}
@@ -33,7 +39,7 @@ function requireDataRole(ctx: Ctx): void {
 function parseImportCsv(csvRaw: string, defs: ColumnDef[]): Parsed {
   let csv = csvRaw;
   if (csv.charCodeAt(0) === 0xFEFF) csv = csv.slice(1);
-  if (Buffer.byteLength(csv, 'utf8') > MAX_BYTES) throw new HttpError(413, 'CSVが大きすぎます。512KB以内にしてください。');
+  if (Buffer.byteLength(csv, 'utf8') > MAX_BYTES) throw new HttpError(413, 'CSVが大きすぎます。2MB以内にしてください。');
   if (!csv.trim()) throw new HttpError(422, 'CSVデータを入力してください。');
   let records: { line: number; fields: string[] }[];
   try { records = parseCsvRecords(csv); } catch (e) {
@@ -55,7 +61,7 @@ function parseImportCsv(csvRaw: string, defs: ColumnDef[]): Parsed {
     seen.add(def.key); columns.push(def);
   }
   const rows = nonEmpty.slice(1).map((r, i) => ({ row: i + 2, fields: r.fields }));
-  if (rows.length > MAX_ROWS) throw new HttpError(422, 'CSVのデータ行は500行までです。');
+  if (rows.length > MAX_ROWS) throw new HttpError(422, 'CSVのデータ行は2,500行までです。');
   return { columns, rows };
 }
 
@@ -119,16 +125,99 @@ function checkRecord(fields: string[], columns: ColumnDef[]): void {
 // ---- accounts
 const ACCOUNT_COLS: ColumnDef[] = [
   { key: 'name', label: '取引先名' }, { key: 'industry', label: '業種' }, { key: 'website', label: 'Webサイト', aliases: ['websiteUrl'] },
-  { key: 'phone', label: '電話番号' }, { key: 'address', label: '所在地' }, { key: 'description', label: '説明' }, { key: 'ownerEmail', label: '担当者メール' },
+  { key: 'phone', label: '電話番号' }, { key: 'address', label: '所在地' }, { key: 'description', label: '説明' },
+  { key: 'accountCode', label: '顧客コード', aliases: ['account_code'] },
+  { key: 'corporateNumber', label: '法人番号', aliases: ['corporate_number'] },
+  { key: 'customerType', label: '顧客区分', aliases: ['customer_type'] },
+  { key: 'accountStatus', label: '取引ステータス', aliases: ['account_status'] },
+  { key: 'billingAddress', label: '請求先住所', aliases: ['billing_address'] },
+  { key: 'paymentTerms', label: '支払条件', aliases: ['payment_terms'] },
+  { key: 'ownerEmail', label: '担当者メール' },
 ];
-type AccountValue = { name: string; industry: string; website: string; phone: string; address: string; description: string; ownerId: string };
+const CUSTOMER_TYPE_MAP: Record<string, string> = {
+  prospect: 'prospect', '見込み': 'prospect', customer: 'customer', '既存顧客': 'customer', '顧客': 'customer',
+  partner: 'partner', 'パートナー': 'partner', vendor: 'vendor', '仕入先': 'vendor', other: 'other', 'その他': 'other',
+};
+const ACCOUNT_STATUS_MAP: Record<string, string> = {
+  active: 'active', '有効': 'active', '取引中': 'active', inactive: 'inactive', '非稼働': 'inactive', '停止': 'inactive', suspended: 'suspended', '休止': 'suspended', '取引停止': 'suspended',
+};
+type AccountValue = {
+  name: string; industry: string; website: string; phone: string; address: string; description: string;
+  accountCode: string; corporateNumber: string; customerType: string; accountStatus: string; billingAddress: string; paymentTerms: string;
+  ownerId: string;
+};
 function validateAccount(fields: string[], columns: ColumnDef[], ctx: Ctx, env: Context): AccountValue {
   checkRecord(fields, columns);
   const f = fieldMap(fields, columns); const name = (f.name ?? '').trim();
   if (!name) fail('取引先名を入力してください。');
   if (name.length > 100) fail('取引先名は100文字までです。');
   const lim = (key: string, label: string, max: number) => { const v = (f[key] ?? '').trim(); if (v.length > max) fail(label + 'は' + max + '文字までです。'); return v; };
-  return { name, industry: lim('industry', '業種', 40), website: lim('website', 'Webサイト', 300), phone: lim('phone', '電話番号', 40), address: lim('address', '所在地', 300), description: lim('description', '説明', 4000), ownerId: resolveOwner(f.ownerEmail ?? '', ctx, env) };
+  let corporateNumber = '';
+  try { corporateNumber = validateCorporateNumber(f.corporateNumber ?? ''); } catch (e) { fail((e as Error).message); }
+  const ctRaw = normText(f.customerType ?? '');
+  const customerType = ctRaw ? (CUSTOMER_TYPE_MAP[ctRaw] ?? fail('顧客区分が正しくありません（prospect/customer/partner/vendor/other）。')) : 'prospect';
+  const stRaw = normText(f.accountStatus ?? '');
+  const accountStatus = stRaw ? (ACCOUNT_STATUS_MAP[stRaw] ?? fail('取引ステータスが正しくありません（active/inactive/suspended）。')) : 'active';
+  return {
+    name,
+    industry: lim('industry', '業種', 40),
+    website: lim('website', 'Webサイト', 300),
+    phone: lim('phone', '電話番号', 40),
+    address: lim('address', '所在地', 300),
+    description: lim('description', '説明', 4000),
+    accountCode: lim('accountCode', '顧客コード', 40),
+    corporateNumber,
+    customerType,
+    accountStatus,
+    billingAddress: lim('billingAddress', '請求先住所', 300),
+    paymentTerms: lim('paymentTerms', '支払条件', 120),
+    ownerId: resolveOwner(f.ownerEmail ?? '', ctx, env),
+  };
+}
+
+// ---- products
+const PRODUCT_COLS: ColumnDef[] = [
+  { key: 'code', label: '商品コード' },
+  { key: 'name', label: '商品名' },
+  { key: 'category', label: 'カテゴリ' },
+  { key: 'unit', label: '単位' },
+  { key: 'unitPrice', label: '定価', aliases: ['unit_price'] },
+  { key: 'defaultTaxRate', label: '既定税率', aliases: ['default_tax_rate', '税率'] },
+  { key: 'description', label: '説明' },
+  { key: 'active', label: '有効' },
+];
+type ProductValue = { code: string; name: string; category: string; unit: string; unitPrice: number; defaultTaxRateBp: number; description: string; active: boolean };
+function validateProduct(fields: string[], columns: ColumnDef[]): ProductValue {
+  checkRecord(fields, columns);
+  const f = fieldMap(fields, columns);
+  const code = (f.code ?? '').trim();
+  if (!code) fail('商品コードを入力してください。');
+  if (code.length > 40) fail('商品コードは40文字までです。');
+  const name = (f.name ?? '').trim();
+  if (!name) fail('商品名を入力してください。');
+  if (name.length > 120) fail('商品名は120文字までです。');
+  const lim = (key: string, label: string, max: number) => { const v = (f[key] ?? '').trim(); if (v.length > max) fail(label + 'は' + max + '文字までです。'); return v; };
+  const priceRaw = (f.unitPrice ?? '').trim().replaceAll(',', '');
+  if (!/^\d+$/.test(priceRaw)) fail('定価は0以上の整数で入力してください。');
+  const unitPrice = Number(priceRaw);
+  if (!Number.isSafeInteger(unitPrice) || unitPrice < 0 || unitPrice > 1e12) fail('定価は0〜1兆円の整数で入力してください。');
+  const taxRaw = (f.defaultTaxRate ?? '').trim().replace('%', '');
+  let defaultTaxRateBp = 0;
+  if (taxRaw !== '') {
+    if (!['0', '8', '10'].includes(taxRaw)) fail('既定税率は 0 / 8 / 10 のいずれかで指定してください。');
+    defaultTaxRateBp = Number(taxRaw) * 100;
+  }
+  const activeRaw = (f.active ?? '').trim();
+  const active = activeRaw === '' ? true : parseBool(activeRaw, '有効');
+  return {
+    code, name,
+    category: lim('category', 'カテゴリ', 40),
+    unit: lim('unit', '単位', 20) || '式',
+    unitPrice,
+    defaultTaxRateBp,
+    description: lim('description', '説明', 1000),
+    active,
+  };
 }
 
 // ---- contacts
@@ -188,38 +277,165 @@ function validateDeal(fields: string[], columns: ColumnDef[], ctx: Ctx, env: Con
 }
 
 type Importer = {
-  resource: 'accounts' | 'contacts' | 'deals'; objectType: 'account' | 'contact' | 'deal'; columns: ColumnDef[]; auditAction: string;
+  resource: 'accounts' | 'contacts' | 'deals' | 'products'; objectType: 'account' | 'contact' | 'deal' | 'product'; columns: ColumnDef[]; auditAction: string;
+  adminOnly?: boolean;
   loadExisting: (q: Q, ctx: Ctx) => Promise<string[]>;
-  validate: (fields: string[], cols: ColumnDef[], ctx: Ctx, env: Context) => { key: string; value: any };
-  insert: (q: Q, ctx: Ctx, value: any) => Promise<void>;
+  validate: (fields: string[], cols: ColumnDef[], ctx: Ctx, env: Context) => { key: string; extraKeys?: string[]; value: any };
+  insertBatch: (q: Q, ctx: Ctx, values: any[]) => Promise<void>;
 };
 
 const IMPORTERS: Record<string, Importer> = {
   accounts: {
     resource: 'accounts', objectType: 'account', columns: ACCOUNT_COLS, auditAction: 'account.import',
-    loadExisting: async (q, ctx) => (await q('select name from rock.account where tenant_id = $1 and archived_at is null', [ctx.tenantId])).rows.map((r) => 'name:' + normText(String(r.name))),
-    validate: (fields, cols, ctx, env) => { const v = validateAccount(fields, cols, ctx, env); return { key: 'name:' + normText(v.name), value: v }; },
-    insert: async (q, ctx, v: AccountValue) => {
-      const row = (await q('insert into rock.account (tenant_id, owner_id, name, industry, website, phone, address, description) values ($1,$2,$3,$4,$5,$6,$7,$8) returning id', [ctx.tenantId, v.ownerId, v.name, v.industry, v.website, v.phone, v.address, v.description])).rows[0];
-      await emitEvent(q, ctx, { type: 'account.created', aggregateType: 'account', aggregateId: row.id, payload: { source: 'import', ownerId: v.ownerId } });
+    loadExisting: async (q, ctx) => {
+      const rows = (await q('select name, account_code, corporate_number from rock.account where tenant_id = $1 and archived_at is null', [ctx.tenantId])).rows;
+      const keys: string[] = [];
+      for (const r of rows) {
+        keys.push('name:' + normText(String(r.name)));
+        if (r.account_code) keys.push('code:' + normText(String(r.account_code)));
+        if (r.corporate_number) keys.push('corp:' + String(r.corporate_number));
+      }
+      return keys;
+    },
+    validate: (fields, cols, ctx, env) => {
+      const v = validateAccount(fields, cols, ctx, env);
+      const extraKeys: string[] = [];
+      if (v.accountCode) extraKeys.push('code:' + normText(v.accountCode));
+      if (v.corporateNumber) extraKeys.push('corp:' + v.corporateNumber);
+      return { key: 'name:' + normText(v.name), extraKeys, value: v };
+    },
+    insertBatch: async (q, ctx, values: AccountValue[]) => {
+      if (values.length === 0) return;
+      const res = await q(
+        `insert into rock.account (tenant_id, owner_id, name, industry, website, phone, address, description,
+           account_code, corporate_number, customer_type, account_status, billing_address, payment_terms)
+         select $1::uuid, u.owner_id, u.name, u.industry, u.website, u.phone, u.address, u.description,
+           u.account_code, u.corporate_number, u.customer_type, u.account_status, u.billing_address, u.payment_terms
+         from unnest(
+           $2::uuid[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[],
+           $9::text[], $10::text[], $11::text[], $12::text[], $13::text[], $14::text[]
+         ) as u(owner_id, name, industry, website, phone, address, description,
+                account_code, corporate_number, customer_type, account_status, billing_address, payment_terms)
+         returning id, owner_id`,
+        [
+          ctx.tenantId,
+          values.map((v) => v.ownerId),
+          values.map((v) => v.name),
+          values.map((v) => v.industry),
+          values.map((v) => v.website),
+          values.map((v) => v.phone),
+          values.map((v) => v.address),
+          values.map((v) => v.description),
+          values.map((v) => v.accountCode),
+          values.map((v) => v.corporateNumber),
+          values.map((v) => v.customerType),
+          values.map((v) => v.accountStatus),
+          values.map((v) => v.billingAddress),
+          values.map((v) => v.paymentTerms),
+        ],
+      );
+      await emitEventsBatch(q, ctx, res.rows.map((row) => ({
+        type: 'account.created',
+        aggregateType: 'account',
+        aggregateId: String(row.id),
+        payload: { source: 'import', ownerId: row.owner_id },
+      })));
+    },
+  },
+  products: {
+    resource: 'products', objectType: 'product', columns: PRODUCT_COLS, auditAction: 'product.import', adminOnly: true,
+    loadExisting: async (q, ctx) => (await q('select code from rock.product where tenant_id = $1', [ctx.tenantId])).rows.map((r) => 'code:' + normText(String(r.code))),
+    validate: (fields, cols) => { const v = validateProduct(fields, cols); return { key: 'code:' + normText(v.code), value: v }; },
+    insertBatch: async (q, ctx, values: ProductValue[]) => {
+      if (values.length === 0) return;
+      await q(
+        `insert into rock.product (tenant_id, code, name, category, unit, unit_price, default_tax_rate_bp, description, active)
+         select $1::uuid, u.code, u.name, u.category, u.unit, u.unit_price, u.default_tax_rate_bp, u.description, u.active
+         from unnest(
+           $2::text[], $3::text[], $4::text[], $5::text[], $6::bigint[], $7::int[], $8::text[], $9::boolean[]
+         ) as u(code, name, category, unit, unit_price, default_tax_rate_bp, description, active)
+         on conflict (tenant_id, code) do nothing`,
+        [
+          ctx.tenantId,
+          values.map((v) => v.code),
+          values.map((v) => v.name),
+          values.map((v) => v.category),
+          values.map((v) => v.unit),
+          values.map((v) => String(v.unitPrice)),
+          values.map((v) => v.defaultTaxRateBp),
+          values.map((v) => v.description),
+          values.map((v) => v.active),
+        ],
+      );
     },
   },
   contacts: {
     resource: 'contacts', objectType: 'contact', columns: CONTACT_COLS, auditAction: 'contact.import',
     loadExisting: async (q, ctx) => (await q('select account_id::text as account_id, lower(email) as email, name from rock.contact where tenant_id = $1 and archived_at is null', [ctx.tenantId])).rows.map((r) => r.account_id + '\u0000' + (r.email ? 'email:' + r.email : 'name:' + normText(String(r.name)))),
     validate: (fields, cols, ctx, env) => { const v = validateContact(fields, cols, ctx, env); return { key: v.accountId + '\u0000' + (v.email ? 'email:' + v.email : 'name:' + normText(v.name)), value: v }; },
-    insert: async (q, ctx, v: ContactValue) => {
-      const row = (await q('insert into rock.contact (tenant_id, account_id, owner_id, name, title, department, email, phone, mobile, is_primary) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning id', [ctx.tenantId, v.accountId, v.ownerId, v.name, v.title, v.department, v.email, v.phone, v.mobile, v.isPrimary])).rows[0];
-      await emitEvent(q, ctx, { type: 'contact.created', aggregateType: 'contact', aggregateId: row.id, payload: { source: 'import', ownerId: v.ownerId, accountId: v.accountId, isPrimary: v.isPrimary } });
+    insertBatch: async (q, ctx, values: ContactValue[]) => {
+      if (values.length === 0) return;
+      const res = await q(
+        `insert into rock.contact (tenant_id, account_id, owner_id, name, title, department, email, phone, mobile, is_primary)
+         select $1::uuid, u.account_id, u.owner_id, u.name, u.title, u.department, u.email, u.phone, u.mobile, u.is_primary
+         from unnest(
+           $2::uuid[], $3::uuid[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::text[], $10::boolean[]
+         ) as u(account_id, owner_id, name, title, department, email, phone, mobile, is_primary)
+         returning id, owner_id, account_id, is_primary`,
+        [
+          ctx.tenantId,
+          values.map((v) => v.accountId),
+          values.map((v) => v.ownerId),
+          values.map((v) => v.name),
+          values.map((v) => v.title),
+          values.map((v) => v.department),
+          values.map((v) => v.email),
+          values.map((v) => v.phone),
+          values.map((v) => v.mobile),
+          values.map((v) => v.isPrimary),
+        ],
+      );
+      await emitEventsBatch(q, ctx, res.rows.map((row) => ({
+        type: 'contact.created',
+        aggregateType: 'contact',
+        aggregateId: String(row.id),
+        payload: { source: 'import', ownerId: row.owner_id, accountId: row.account_id, isPrimary: row.is_primary },
+      })));
     },
   },
   deals: {
     resource: 'deals', objectType: 'deal', columns: DEAL_COLS, auditAction: 'deal.import',
     loadExisting: async (q, ctx) => (await q('select account_id::text as account_id, name from rock.deal where tenant_id = $1 and archived_at is null', [ctx.tenantId])).rows.map((r) => r.account_id + '\u0000' + normText(String(r.name))),
     validate: (fields, cols, ctx, env) => { const v = validateDeal(fields, cols, ctx, env); return { key: v.accountId + '\u0000' + normText(v.name), value: v }; },
-    insert: async (q, ctx, v: DealValue) => {
-      const row = (await q(`insert into rock.deal (tenant_id, account_id, owner_id, name, stage, amount, close_date, next_step, next_step_due_date, lost_reason, stage_since) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10, case when $5 in ('won','lost') then $7::date::timestamptz else now() end) returning id`, [ctx.tenantId, v.accountId, v.ownerId, v.name, v.stage, v.amount, v.closeDate, v.nextStep, v.nextStepDueDate, v.lostReason])).rows[0];
-      await emitEvent(q, ctx, { type: 'deal.created', aggregateType: 'deal', aggregateId: row.id, payload: { source: 'import', ownerId: v.ownerId } });
+    insertBatch: async (q, ctx, values: DealValue[]) => {
+      if (values.length === 0) return;
+      const res = await q(
+        `insert into rock.deal (tenant_id, account_id, owner_id, name, stage, amount, close_date, next_step, next_step_due_date, lost_reason, stage_since)
+         select $1::uuid, u.account_id, u.owner_id, u.name, u.stage, u.amount, u.close_date, u.next_step, u.next_step_due_date, u.lost_reason,
+           case when u.stage in ('won','lost') then u.close_date::timestamptz else now() end
+         from unnest(
+           $2::uuid[], $3::uuid[], $4::text[], $5::text[], $6::bigint[], $7::date[], $8::text[], $9::date[], $10::text[]
+         ) as u(account_id, owner_id, name, stage, amount, close_date, next_step, next_step_due_date, lost_reason)
+         returning id, owner_id`,
+        [
+          ctx.tenantId,
+          values.map((v) => v.accountId),
+          values.map((v) => v.ownerId),
+          values.map((v) => v.name),
+          values.map((v) => v.stage),
+          values.map((v) => String(v.amount)),
+          values.map((v) => v.closeDate),
+          values.map((v) => v.nextStep),
+          values.map((v) => v.nextStepDueDate),
+          values.map((v) => v.lostReason),
+        ],
+      );
+      await emitEventsBatch(q, ctx, res.rows.map((row) => ({
+        type: 'deal.created',
+        aggregateType: 'deal',
+        aggregateId: String(row.id),
+        payload: { source: 'import', ownerId: row.owner_id },
+      })));
     },
   },
 };
@@ -227,34 +443,78 @@ const IMPORTERS: Record<string, Importer> = {
 function makeImportRoute(db: Db, importer: Importer) {
   return async function handler(c: any) {
     const ctx = c.var.ctx as Ctx;
-    try { requireDataRole(ctx); } catch (e) {
+    try {
+      if (importer.adminOnly && !ctx.isAdmin) {
+        throw new HttpError(403, 'この操作には管理者の権限が必要です。', 'NOT_ADMIN');
+      }
+      requireDataRole(ctx);
+    } catch (e) {
       if (e instanceof HttpError) {
         await recordDenied(db, ctx, importer.auditAction, importer.objectType, '', { reason: e.code ?? 'NO_GRANT' });
         e.denialAudited = true;
       }
       throw e;
     }
-    const b = only(await readJson(c), ['csv', 'dryRun']);
+    const b = only(await readJson(c), ['csv', 'dryRun', 'trackDuplicates', 'priorKeys']);
     if (typeof b.csv !== 'string') throw new HttpError(422, 'CSVデータを入力してください。');
     if (b.dryRun !== undefined && typeof b.dryRun !== 'boolean') throw new HttpError(422, 'dryRunは true か false で指定してください。');
     const dryRun = b.dryRun === true;
+    if (b.trackDuplicates !== undefined && typeof b.trackDuplicates !== 'boolean') {
+      throw new HttpError(422, 'trackDuplicatesは true か false で指定してください。');
+    }
+    const trackDuplicates = b.trackDuplicates === true;
+    if ((trackDuplicates || b.priorKeys !== undefined) && !dryRun) {
+      throw new HttpError(422, 'trackDuplicates / priorKeys は dryRun 時のみ指定できます。');
+    }
+    let priorKeys: string[] = [];
+    if (b.priorKeys !== undefined) {
+      if (!Array.isArray(b.priorKeys) || b.priorKeys.length > MAX_PRIOR_KEYS || !b.priorKeys.every((k) => typeof k === 'string' && HASH_KEY_RE.test(k))) {
+        throw new HttpError(422, 'priorKeys の形式が正しくありません。');
+      }
+      priorKeys = b.priorKeys;
+    }
     const parsed = parseImportCsv(b.csv, importer.columns);
     const run = async (q: Q): Promise<ImportResult> => {
+      if (!dryRun) {
+        await q('select pg_advisory_xact_lock(hashtext($1))', [`rock:import:${ctx.tenantId}:${importer.resource}`]);
+        await q("set local statement_timeout = '30000'");
+      }
       const env = await loadContext(q, ctx);
-      const existing = new Set(await importer.loadExisting(q, ctx));
+      const dbKeys = await importer.loadExisting(q, ctx);
+      const existing = new Set(dbKeys.map(hashImportKey));
+      for (const pk of priorKeys) existing.add(pk);
       const errors: RowError[] = []; const accepted: { key: string; value: any }[] = [];
+      const acceptedKeys: string[] = [];
       for (const rec of parsed.rows) {
-        let planned: { key: string; value: any };
+        let planned: { key: string; extraKeys?: string[]; value: any };
         try { planned = importer.validate(rec.fields, parsed.columns, ctx, env); } catch (e) { if (e instanceof RowErrorException) { errors.push({ row: rec.row, message: e.message }); continue; } throw e; }
-        if (existing.has(planned.key)) continue;
-        existing.add(planned.key); accepted.push(planned);
+        const allKeys = [planned.key, ...(planned.extraKeys ?? [])].map(hashImportKey);
+        if (allKeys.some((k) => existing.has(k))) continue;
+        for (const k of allKeys) {
+          existing.add(k);
+          if (dryRun && trackDuplicates) acceptedKeys.push(k);
+        }
+        accepted.push(planned);
       }
       if (!dryRun) {
-        for (const item of accepted) await importer.insert(q, ctx, item.value);
+        for (let i = 0; i < accepted.length; i += INSERT_BATCH_SIZE) {
+          const slice = accepted.slice(i, i + INSERT_BATCH_SIZE).map((item) => item.value);
+          await importer.insertBatch(q, ctx, slice);
+        }
         await recordAudit(q, ctx, { action: importer.auditAction, objectType: importer.objectType, objectId: '', outcome: 'success', detail: { total: parsed.rows.length, imported: accepted.length, skipped: parsed.rows.length - accepted.length, errors: errors.length } });
         await emitEvent(q, ctx, { type: importer.resource + '.imported', aggregateType: importer.objectType, aggregateId: ctx.userId, payload: { total: parsed.rows.length, imported: accepted.length, skipped: parsed.rows.length - accepted.length, errors: errors.length } });
       }
-      return { dryRun, total: parsed.rows.length, imported: accepted.length, skipped: parsed.rows.length - accepted.length, errors };
+      const truncated = errors.length > MAX_RETURNED_ERRORS ? errors.length - MAX_RETURNED_ERRORS : 0;
+      const returnedErrors = truncated ? errors.slice(0, MAX_RETURNED_ERRORS) : errors;
+      return {
+        dryRun,
+        total: parsed.rows.length,
+        imported: accepted.length,
+        skipped: parsed.rows.length - accepted.length,
+        errors: returnedErrors,
+        ...(truncated ? { errorsTruncated: truncated } : {}),
+        ...(dryRun && trackDuplicates ? { acceptedKeys } : {}),
+      };
     };
     return c.json(dryRun ? await db.read(run) : await db.write(run));
   };
@@ -282,6 +542,7 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
   app.post('/imports/accounts', makeImportRoute(db, IMPORTERS.accounts));
   app.post('/imports/contacts', makeImportRoute(db, IMPORTERS.contacts));
   app.post('/imports/deals', makeImportRoute(db, IMPORTERS.deals));
+  app.post('/imports/products', makeImportRoute(db, IMPORTERS.products));
 
   app.get('/duplicates', async (c) => {
     const ctx = c.var.ctx;
@@ -294,9 +555,14 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
     }
     const groups = await db.read(async (q) => {
       const out: { entity: 'account' | 'contact' | 'lead'; match: string; key: string; records: any[] }[] = [];
-      const accounts = (await q('select a.id, a.name, a.website, a.phone, a.industry, a.owner_id, u.name as owner_name from rock.account a join rock.app_user u on u.id = a.owner_id where a.tenant_id = $1 and a.archived_at is null order by a.name, a.id', [ctx.tenantId])).rows;
-      for (const [match, fn] of [['name', (a: any) => normText(String(a.name))], ['domain', (a: any) => websiteDomain(String(a.website ?? ''))]] as const) {
-        for (const [key, list] of groupBy(accounts, fn as any)) if (list.length > 1) out.push({ entity: 'account', match, key, records: list.slice(0, 20).map((a: any) => ({ id: a.id, name: a.name, website: a.website, phone: a.phone, industry: a.industry, owner_id: a.owner_id, owner_name: a.owner_name })) });
+      const accounts = (await q('select a.id, a.name, a.website, a.phone, a.industry, a.account_code, a.corporate_number, a.owner_id, u.name as owner_name from rock.account a join rock.app_user u on u.id = a.owner_id where a.tenant_id = $1 and a.archived_at is null order by a.name, a.id', [ctx.tenantId])).rows;
+      for (const [match, fn] of [
+        ['name', (a: any) => normText(String(a.name))],
+        ['domain', (a: any) => websiteDomain(String(a.website ?? ''))],
+        ['corporate_number', (a: any) => String(a.corporate_number ?? '').trim() || null],
+        ['account_code', (a: any) => normText(String(a.account_code ?? '')) || null],
+      ] as const) {
+        for (const [key, list] of groupBy(accounts, fn as any)) if (list.length > 1) out.push({ entity: 'account', match, key, records: list.slice(0, 20).map((a: any) => ({ id: a.id, name: a.name, website: a.website, phone: a.phone, industry: a.industry, account_code: a.account_code ?? '', corporate_number: a.corporate_number ?? '', owner_id: a.owner_id, owner_name: a.owner_name })) });
       }
       const contacts = (await q(`select c.id, c.name, c.email, c.phone, c.account_id, a.name as account_name, c.owner_id, u.name as owner_name from rock.contact c join rock.account a on a.id = c.account_id join rock.app_user u on u.id = c.owner_id where c.tenant_id = $1 and c.archived_at is null and ${ownerVisiblePredicate('c.owner_id', '$1', '$2')} order by c.name, c.id`, [ctx.tenantId, ctx.userId])).rows;
       for (const [match, fn] of [['email', (r: any) => String(r.email ?? '').trim().toLowerCase() || null], ['phone', (r: any) => phoneKey(String(r.phone ?? ''))]] as const) {

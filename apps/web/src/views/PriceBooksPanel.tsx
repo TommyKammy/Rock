@@ -106,8 +106,9 @@ export function PriceBooksPanel({ isAdmin, changed, say }: { isAdmin: boolean; c
     setFormError('');
     try {
       if (editing) {
+        const editedStartVersion = editing.version;
         const updated = await api<PriceBook>('PATCH', `/price-books/${editing.id}`, {
-          version: editing.version,
+          version: editedStartVersion,
           code: code.trim(),
           name: name.trim(),
           description: description.trim(),
@@ -124,12 +125,12 @@ export function PriceBooksPanel({ isAdmin, changed, say }: { isAdmin: boolean; c
               description: updated.description,
               is_default: updated.is_default,
               active: updated.active,
-              version: updated.version,
+              version: cur.version === editedStartVersion ? updated.version : cur.version,
               updated_at: updated.updated_at,
             };
           }
           if (updated.is_default && updated.active && cur.is_default && cur.active) {
-            return { ...cur, is_default: false, version: cur.version + 1 };
+            return { ...cur, is_default: false };
           }
           return cur;
         });
@@ -144,7 +145,7 @@ export function PriceBooksPanel({ isAdmin, changed, say }: { isAdmin: boolean; c
         });
         if (created.is_default && created.active) {
           setDetail((cur) => (cur && cur.id !== created.id && cur.is_default && cur.active
-            ? { ...cur, is_default: false, version: cur.version + 1 }
+            ? { ...cur, is_default: false }
             : cur));
         }
         setSelectedId(created.id);

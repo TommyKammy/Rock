@@ -378,10 +378,10 @@ function QuoteForm({ me, quote, onClose, onSaved }: { me: Me; quote: QuoteDetail
           <Field label="消費税端数処理">{(p) => <select {...p} value={taxRounding} onChange={(e) => setTaxRounding(e.target.value as 'floor' | 'round' | 'ceil')} className={inputClass}><option value="floor">切り捨て</option><option value="round">四捨五入</option><option value="ceil">切り上げ</option></select>}</Field>
           <div className="sm:col-span-2"><Field label="備考（任意）">{(p) => <NobitaTextInput {...p} name="notes" value={notes} onChange={setNotes} maxLength={4000} placeholder="見積の備考" minHeight="76px" />}</Field></div>
           <div className="sm:col-span-2">
-            <div className="mb-2 flex items-center justify-between"><h3 className="text-sm font-medium">明細</h3><Button size="sm" onClick={() => setLines((xs) => [...xs, emptyLine()])}><Plus />行を追加</Button></div>
+            <div className="mb-2 flex items-center justify-between"><h3 className="text-sm font-medium">明細</h3><Button size="sm" disabled={pbLoading} onClick={() => setLines((xs) => [...xs, emptyLine()])}><Plus />行を追加</Button></div>
             <div className="space-y-2">{lines.map((l, i) => (
               <div key={i} className="grid grid-cols-12 items-end gap-2 rounded-fu-md border border-fu-line p-2">
-                <div className="col-span-12 sm:col-span-4"><label className="text-xs text-fu-muted">商品（空欄は自由明細）<select value={l.productId} onChange={(e) => {
+                <div className="col-span-12 sm:col-span-4"><label className="text-xs text-fu-muted">商品（空欄は自由明細）<select disabled={pbLoading} value={l.productId} onChange={(e) => {
                   const nextId = e.target.value;
                   const chosen = productList.find((pr) => pr.id === nextId);
                   if (chosen) {

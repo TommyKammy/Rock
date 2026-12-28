@@ -755,7 +755,7 @@ async function replacePriceBookEntries(db: Db, ctx: Ctx, id: string, body: unkno
   if (!ctx.isAdmin) {
     await throwDenied(db, ctx, { action: 'price_book.entries_update', objectType: 'price_book', objectId: id, detail: { reason: 'NOT_ADMIN' } }, new HttpError(403, '価格表明細の更新は管理者の権限が必要です。', 'NOT_ADMIN'));
   }
-  const b = only(body, ['entries']);
+  const b = only(body, ['version', 'entries']);
   if (!Array.isArray(b.entries) || b.entries.length > 500) {
     throw bad('entries は最大500件の配列で指定してください。');
   }
@@ -771,8 +771,9 @@ async function replacePriceBookEntries(db: Db, ctx: Ctx, id: string, body: unkno
     normalized.push({ productId, unitPrice, active });
   }
   return db.write(async (q) => {
-    const pb = (await q('select id from rock.price_book where id = $1 and tenant_id = $2 for update', [id, ctx.tenantId])).rows[0];
+    const pb = (await q('select id, version from rock.price_book where id = $1 and tenant_id = $2 for update', [id, ctx.tenantId])).rows[0];
     if (!pb) throw new HttpError(404, '価格表が見つかりません。');
+    if (b.version !== Number(pb.version)) throw new HttpError(409, 'ほかの人が先に更新しました。最新の内容を読み直してください。');
     if (normalized.length > 0) {
       const productIds = normalized.map((n) => n.productId);
       const found = (await q('select id from rock.product where tenant_id = $1 and id = any($2::uuid[])', [ctx.tenantId, productIds])).rows;
@@ -797,7 +798,7 @@ async function replacePriceBookEntries(db: Db, ctx: Ctx, id: string, body: unkno
         [ctx.tenantId, id, item.productId, item.unitPrice, item.active],
       );
     }
-    await q('update rock.price_book set version = version + 1, updated_at = now() where id = $1 and tenant_id = $2', [id, ctx.tenantId]);
+    const updatedPb = (await q('update rock.price_book set version = version + 1, updated_at = now() where id = $1 and tenant_id = $2 returning version', [id, ctx.tenantId])).rows[0];
     await recordAudit(q, ctx, { action: 'price_book.entries_update', objectType: 'price_book', objectId: id, detail: { count: normalized.length } });
     const canSeeCost = canReadProductCost(ctx);
     const entries = (await q(
@@ -809,7 +810,7 @@ async function replacePriceBookEntries(db: Db, ctx: Ctx, id: string, body: unkno
        order by p.code asc, e.id asc`,
       [ctx.tenantId, id],
     )).rows.map((r) => priceBookEntryDto(r, canSeeCost));
-    return { price_book_id: id, entries };
+    return { price_book_id: id, version: Number(updatedPb.version), entries };
   });
 }
 

@@ -1,5 +1,5 @@
 import { Tags } from 'lucide-react';
-import { type FormEvent, useCallback, useEffect, useId, useState } from 'react';
+import { type FormEvent, useCallback, useEffect, useId, useRef, useState } from 'react';
 import { type PriceBook, type PriceBookDetail, type Product, api, useData } from '@/lib/api';
 import { money } from '@/lib/format';
 import { cn } from '@/lib/utils';
@@ -30,10 +30,14 @@ export function PriceBooksPanel({ isAdmin, changed, say }: { isAdmin: boolean; c
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<PriceBookDetail | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
   const [entryPrices, setEntryPrices] = useState<Record<string, string>>({});
   const [entryActive, setEntryActive] = useState<Record<string, boolean>>({});
   const [entryError, setEntryError] = useState('');
   const [entryBusy, setEntryBusy] = useState(false);
+  const detailReqSeqRef = useRef(0);
+  const selectedIdRef = useRef<string | null>(null);
+  selectedIdRef.current = selectedId;
 
   const resetForm = () => {
     setEditing(null);
@@ -56,8 +60,11 @@ export function PriceBooksPanel({ isAdmin, changed, say }: { isAdmin: boolean; c
   };
 
   const loadDetail = useCallback(async (id: string) => {
+    const seq = ++detailReqSeqRef.current;
+    setDetailLoading(true);
     try {
       const d = await api<PriceBookDetail>('GET', `/price-books/${id}`);
+      if (seq !== detailReqSeqRef.current) return;
       setDetail(d);
       const next: Record<string, string> = {};
       const nextActive: Record<string, boolean> = {};
@@ -69,13 +76,24 @@ export function PriceBooksPanel({ isAdmin, changed, say }: { isAdmin: boolean; c
       setEntryActive(nextActive);
       setEntryError('');
     } catch (e) {
+      if (seq !== detailReqSeqRef.current) return;
       setEntryError((e as Error).message);
+    } finally {
+      if (seq === detailReqSeqRef.current) setDetailLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    if (selectedId) void loadDetail(selectedId);
-    else { setDetail(null); setEntryPrices({}); setEntryActive({}); }
+    detailReqSeqRef.current += 1;
+    setDetail(null);
+    setEntryPrices({});
+    setEntryActive({});
+    setEntryError('');
+    if (selectedId) {
+      void loadDetail(selectedId);
+    } else {
+      setDetailLoading(false);
+    }
   }, [selectedId, loadDetail]);
 
   const submitBook = async (e: FormEvent) => {
@@ -119,7 +137,10 @@ export function PriceBooksPanel({ isAdmin, changed, say }: { isAdmin: boolean; c
   };
 
   const saveEntries = async () => {
-    if (!detail || !products.data) return;
+    if (!detail || detail.id !== selectedId || detailLoading || !products.data) return;
+    const targetId = detail.id;
+    const targetName = detail.name;
+    const targetVersion = detail.version;
     const payload: Array<{ productId: string; unitPrice: number; active: boolean }> = [];
     for (const p of products.data) {
       const raw = (entryPrices[p.id] ?? '').trim();
@@ -134,13 +155,17 @@ export function PriceBooksPanel({ isAdmin, changed, say }: { isAdmin: boolean; c
     setEntryBusy(true);
     setEntryError('');
     try {
-      await api('PUT', `/price-books/${detail.id}/entries`, { entries: payload });
-      await loadDetail(detail.id);
+      await api('PUT', `/price-books/${targetId}/entries`, { version: targetVersion, entries: payload });
+      if (selectedIdRef.current === targetId) {
+        await loadDetail(targetId);
+      }
       books.reload();
       changed();
-      say(`価格表「${detail.name}」の適用単価を保存しました。`);
+      say(`価格表「${targetName}」の適用単価を保存しました。`);
     } catch (err) {
-      setEntryError((err as Error).message);
+      if (selectedIdRef.current === targetId) {
+        setEntryError((err as Error).message);
+      }
     } finally {
       setEntryBusy(false);
     }
@@ -230,6 +255,12 @@ export function PriceBooksPanel({ isAdmin, changed, say }: { isAdmin: boolean; c
           </div>
         )}
 
+        {selectedId && detailLoading && !detail && (
+          <div className="mt-6 rounded-fu-md border border-fu-line bg-fu-surface p-4">
+            <Loading error={entryError} />
+          </div>
+        )}
+
         {detail && products.data && (
           <div className="mt-6 rounded-fu-md border border-fu-line bg-fu-surface p-4">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -238,7 +269,7 @@ export function PriceBooksPanel({ isAdmin, changed, say }: { isAdmin: boolean; c
                 <p className="mt-0.5 text-xs text-fu-muted">空欄の製品は基準定価がそのまま適用されます。承認は常に基準定価との差・粗利率で判定されます。</p>
               </div>
               {isAdmin && (
-                <Button type="button" size="sm" variant="primary" disabled={entryBusy} onClick={() => void saveEntries()}>
+                <Button type="button" size="sm" variant="primary" disabled={entryBusy || detailLoading || detail.id !== selectedId} onClick={() => void saveEntries()}>
                   {entryBusy ? '保存中…' : '適用単価を保存'}
                 </Button>
               )}

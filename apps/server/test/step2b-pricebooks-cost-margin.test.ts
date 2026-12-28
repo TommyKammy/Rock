@@ -99,9 +99,11 @@ test('price book CRUD is admin-only with denied audit, and cheaper price book CA
   assert.equal(pb.status, 201);
 
   const entries = await api(USER.director, 'PUT', `/price-books/${pb.body.id}/entries`, {
+    version: pb.body.version,
     entries: [{ productId: prod.body.id, unitPrice: 75000 }],
   });
   assert.equal(entries.status, 200);
+  assert.equal(entries.body.version, pb.body.version + 1);
   assert.equal(entries.body.entries.length, 1);
 
   // Rep creates quote using price book with 0% extra discount: must STILL require approval!
@@ -290,13 +292,22 @@ test('price book entry_count, entry replacement deletion, inactive default norma
 
   // Put 2 entries into pb1
   const put2 = await api(USER.director, 'PUT', `/price-books/${pb1.body.id}/entries`, {
+    version: pb1.body.version,
     entries: [
       { productId: prodA.body.id, unitPrice: 90000 },
       { productId: prodB.body.id, unitPrice: 40000 },
     ],
   });
   assert.equal(put2.status, 200);
+  assert.equal(put2.body.version, pb1.body.version + 1);
   assert.equal(put2.body.entries.length, 2);
+
+  // Stale version entry replacement returns 409 without overwriting newer entries
+  const stalePut = await api(USER.director, 'PUT', `/price-books/${pb1.body.id}/entries`, {
+    version: pb1.body.version,
+    entries: [],
+  });
+  assert.equal(stalePut.status, 409);
 
   // Create inactive book with isDefault: true -> normalized to is_default: false
   const pb2 = await api(USER.director, 'POST', '/price-books', { code: 'REG-DEFAULT-2', name: '非有効既定候補', isDefault: true, active: false });
@@ -314,15 +325,21 @@ test('price book entry_count, entry replacement deletion, inactive default norma
 
   // Replace entries omitting prodB deletes prodB
   const put1 = await api(USER.director, 'PUT', `/price-books/${pb1.body.id}/entries`, {
+    version: put2.body.version,
     entries: [{ productId: prodA.body.id, unitPrice: 88000 }],
   });
   assert.equal(put1.status, 200);
+  assert.equal(put1.body.version, put2.body.version + 1);
   assert.equal(put1.body.entries.length, 1);
   assert.equal(put1.body.entries[0].product_id, prodA.body.id);
 
   // Clear entries with []
-  const put0 = await api(USER.director, 'PUT', `/price-books/${pb1.body.id}/entries`, { entries: [] });
+  const put0 = await api(USER.director, 'PUT', `/price-books/${pb1.body.id}/entries`, {
+    version: put1.body.version,
+    entries: [],
+  });
   assert.equal(put0.status, 200);
+  assert.equal(put0.body.version, put1.body.version + 1);
   assert.equal(put0.body.entries.length, 0);
 
   // Activating pb2 and setting it as default cleanly demotes pb1 without unique violation

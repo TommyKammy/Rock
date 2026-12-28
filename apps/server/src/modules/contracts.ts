@@ -271,7 +271,9 @@ export async function processContractRenewalAlerts(
   for (const tenantId of tenantIds) {
     try {
       await runWithTenant(tenantId, async () => {
-        await db.write(async (q) => {
+        const tenantCounts = await db.write(async (q) => {
+          let tenantTransitioned = 0;
+          let tenantAlertsSent = 0;
           const candidates = (await q(
             `select c.id, c.contract_number, c.title, c.status, c.end_date, c.renewal_notice_days, c.owner_id,
                u.active as owner_active
@@ -296,7 +298,7 @@ export async function processContractRenewalAlerts(
                 'update rock.contract set status = $2, version = version + 1, updated_at = now() where id = $1 and tenant_id = $3',
                 [c.id, nextStatus, tenantId],
               );
-              transitioned += 1;
+              tenantTransitioned += 1;
               await q(
                 `insert into rock.audit_event (tenant_id, actor_id, actor_label, action, object_type, object_id, outcome, detail)
                  values ($1, null, 'system:renewal-alerts', 'contract.status_transition', 'contract', $2, 'success', $3::jsonb)`,
@@ -328,9 +330,12 @@ export async function processContractRenewalAlerts(
               linkId: String(c.id),
               dedupeKey: `contract_renewal:${c.id}:${endDate}:${alertWindowDays}`,
             });
-            if (created) alertsSent += 1;
+            if (created) tenantAlertsSent += 1;
           }
+          return { tenantTransitioned, tenantAlertsSent };
         });
+        transitioned += tenantCounts.tenantTransitioned;
+        alertsSent += tenantCounts.tenantAlertsSent;
       });
     } catch (e) {
       errors += 1;

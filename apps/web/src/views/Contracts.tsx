@@ -97,7 +97,11 @@ export function Contracts({ me, rev, changed, say }: ViewProps) {
     setRunningAlerts(true);
     try {
       const res = await api<{ transitioned: number; alertsSent: number; errors: number }>('POST', '/contracts/renewal-alerts/run', {});
-      say(`更新アラートを確認しました（状態更新 ${res.transitioned}件 / 通知送信 ${res.alertsSent}件）。`);
+      if (res.errors > 0) {
+        say(`更新アラートの確認で一部エラーが発生しました（エラー ${res.errors}件 / 状態更新 ${res.transitioned}件 / 通知送信 ${res.alertsSent}件）。`, true);
+      } else {
+        say(`更新アラートを確認しました（状態更新 ${res.transitioned}件 / 通知送信 ${res.alertsSent}件）。`);
+      }
       refresh();
     } catch (e) {
       say((e as Error).message, true);

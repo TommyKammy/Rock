@@ -416,8 +416,8 @@ test('SCIM group role sync is opt-in: enabling applies mapped members, membershi
   // Admin and manager sessions in SSO mode for the settings API.
   const adminSess = await db.write((q) => createSession(q, { tenantId: TENANT, userId: USER.director, authMethod: 'oidc', provider: 'test' }));
   const managerSess = await db.write((q) => createSession(q, { tenantId: TENANT, userId: USER.east, authMethod: 'oidc', provider: 'test' }));
-  const adminHeaders = { cookie: cookieHeader(adminSess.token), 'content-type': 'application/json', 'x-rock-csrf': '1' };
-  const managerHeaders = { cookie: cookieHeader(managerSess.token), 'content-type': 'application/json', 'x-rock-csrf': '1' };
+  const adminHeaders = { cookie: cookieHeader(adminSess.token), 'content-type': 'application/json', origin: new URL(localUrl).origin };
+  const managerHeaders = { cookie: cookieHeader(managerSess.token), 'content-type': 'application/json', origin: new URL(localUrl).origin };
   const api = async (headers: Record<string, string>, method: string, path: string, body?: unknown) => { const r = await fetch(localUrl + '/api' + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) }); return { status: r.status, body: await readJsonSafe(r) }; };
   assert.equal((await fetch(localUrl + '/api/admin/scim-settings')).status, 401);
   assert.equal((await api(managerHeaders, 'GET', '/admin/scim-settings')).status, 403);

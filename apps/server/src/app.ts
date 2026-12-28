@@ -50,6 +50,7 @@ import { authMiddleware } from './request-auth.ts';
 import { ERROR_ID_HEADER, defaultErrorCode, jsonError, logServerError, newErrorId } from './error-response.ts';
 import { extractRequestTargetIds, recordDenied } from './audit.ts';
 import { recordHttp5xx } from './ops-metrics.ts';
+import { ROCK_API_CSP, ROCK_WEB_CSP, applySecurityHeaders } from './security-headers.ts';
 
 export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean } = {}) {
   // Every HTTP handler runs on the least-privilege app role; RLS receives the tenant from AsyncLocalStorage.
@@ -84,6 +85,7 @@ export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean }
       c.header('X-Rock-Trace-Id', traceId);
       await next();
     });
+    applySecurityHeaders(c, c.req.path === '/api/v1/docs' ? ROCK_WEB_CSP : ROCK_API_CSP);
     if (c.req.path !== '/api/ops/monitor') {
       recordHttpLatencyMs(performance.now() - start);
       if (c.res.status >= 500) recordHttp5xx(c.res.status);

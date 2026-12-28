@@ -6,7 +6,7 @@ import { type Db, runWithTenant } from '@rock/db';
 import type { AppEnv } from '../env.ts';
 import { recordUnknownAuthAttempt } from '../audit.ts';
 import { constantTimeEqual } from '../request-auth.ts';
-import { getOpsErrorMetrics } from '../ops-metrics.ts';
+import { getOpsErrorMetrics, getWorkerHealthSnapshot } from '../ops-metrics.ts';
 import { getHttpLatencySnapshot } from '../observability.ts';
 import { jsonError } from '../error-response.ts';
 
@@ -144,6 +144,7 @@ export function mountOpsMonitor(app: Hono<AppEnv>, db: Db): void {
         stalePendingCount: outboxStalePending,
         oldestPendingAgeSeconds: outboxOldestPendingAge,
       },
+      workers: getWorkerHealthSnapshot(),
       latency: getHttpLatencySnapshot(errors.windowSeconds),
     });
   });

@@ -8,6 +8,7 @@ import { validateRuntimeConfig, verifyRuntimeDbRole } from './runtime-config.ts'
 import { startOutboxWorker } from './outbox.ts';
 import { startJobRunner } from './jobs.ts';
 import { jsonError, logServerError, newErrorId } from './error-response.ts';
+import { ROCK_WEB_CSP, applySecurityHeaders } from './security-headers.ts';
 
 // Fail before opening a listener or database pool when environment/secrets are missing or insecure.
 const configErrors = validateRuntimeConfig(process.env);
@@ -34,6 +35,12 @@ try {
   process.exit(1);
 }
 const root = new Hono();
+root.use('*', async (c, next) => {
+  await next();
+  if (!c.req.path.startsWith('/api/')) {
+    applySecurityHeaders(c, ROCK_WEB_CSP);
+  }
+});
 root.route('/', createApp(db, { enforceDevRuntimeGate: true }));
 root.all('/api/*', (c) => jsonError(c, 404, '見つかりません。', 'NOT_FOUND')); // never answer an API path with the page
 root.use('*', serveStatic({ root: web }));

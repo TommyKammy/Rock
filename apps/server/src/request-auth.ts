@@ -154,22 +154,20 @@ export function isUnsafeMethod(method: string): boolean {
 }
 
 /**
- * CSRF defence for cookie-authenticated state changes in SSO mode.
- * A browser request must carry Origin equal to ROCK_PUBLIC_URL's origin.
- * Non-browser clients may instead send X-Rock-CSRF: 1 (a custom header that a
- * cross-site HTML form cannot set). Missing both is rejected.
+ * CSRF defence for cookie-authenticated state changes in SSO mode (CCS v1.0 C-02e).
+ * Requires Origin header to be present, non-"null", and strictly equal to ROCK_PUBLIC_URL's origin.
  */
 export function assertSameOriginOrCsrf(c: Context<AppEnv>): void {
   const origin = c.req.header('origin');
-  const expected = new URL(publicUrl()).origin;
-  if (origin !== undefined) {
-    let got: string;
-    try { got = new URL(origin).origin; } catch { throw new HttpError(403, 'リクエスト元を確認できませんでした。'); }
-    if (got !== expected) throw new HttpError(403, 'リクエスト元を確認できませんでした。');
-    return;
+  if (!origin || origin.trim().toLowerCase() === 'null') {
+    throw new HttpError(403, 'リクエスト元を確認できませんでした。');
   }
-  if (c.req.header('x-rock-csrf') === '1') return;
-  throw new HttpError(403, 'リクエスト元を確認できませんでした。');
+  const expected = new URL(publicUrl()).origin;
+  let parsed: URL;
+  try { parsed = new URL(origin); } catch { throw new HttpError(403, 'リクエスト元を確認できませんでした。'); }
+  if (parsed.origin !== expected || origin !== expected) {
+    throw new HttpError(403, 'リクエスト元を確認できませんでした。');
+  }
 }
 
 /**

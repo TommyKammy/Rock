@@ -1,0 +1,148 @@
+import assert from 'node:assert/strict';
+import { after, before, test } from 'node:test';
+import { openDb, runWithTenant } from '@rock/db';
+import { TENANT, USER } from '@rock/db/seed';
+import { setup } from '@rock/db/setup';
+import { createApp } from '../src/app.ts';
+import { linkOidcIdentity, resolveOidcSubject } from '../src/modules/auth.ts';
+import { recordWorkerSuccess, resetOpsMetricsForTest } from '../src/ops-metrics.ts';
+import { createSession } from '../src/request-auth.ts';
+import { ROCK_API_CSP, ROCK_WEB_CSP } from '../src/security-headers.ts';
+import { verifyRuntimeDbRole } from '../src/runtime-config.ts';
+
+const DB = 'rock_mvp_test_ccs_phase_a';
+process.env.ROCK_DB = DB;
+
+let db: ReturnType<typeof openDb>;
+let app: ReturnType<typeof createApp>;
+
+before(async () => {
+  await setup(DB, true);
+  db = openDb(DB);
+  app = createApp(db);
+});
+
+after(async () => {
+  await db.close();
+});
+
+test('C-02e: CSP and security headers are applied and script-src forbids unsafe-inline / unsafe-eval', async () => {
+  const scriptSrc = ROCK_WEB_CSP.split(';').map((s) => s.trim()).find((d) => d.startsWith('script-src')) ?? '';
+  assert.ok(scriptSrc.includes("'self'"), `missing script-src 'self' in ${ROCK_WEB_CSP}`);
+  assert.equal(scriptSrc.includes("'unsafe-inline'"), false);
+  assert.equal(scriptSrc.includes("'unsafe-eval'"), false);
+
+  const health = await app.request('/api/healthz');
+  assert.equal(health.status, 200);
+  assert.equal(health.headers.get('Content-Security-Policy'), ROCK_API_CSP);
+  assert.equal(health.headers.get('X-Content-Type-Options'), 'nosniff');
+  assert.equal(health.headers.get('X-Frame-Options'), 'DENY');
+  assert.equal(health.headers.get('Referrer-Policy'), 'no-referrer');
+
+  const docs = await app.request('/api/v1/docs');
+  assert.equal(docs.headers.get('Content-Security-Policy'), ROCK_WEB_CSP);
+});
+
+test('C-02e: cookie-authenticated mutations require exact Origin and reject missing, null, and X-Rock-CSRF-only requests', async () => {
+  const prevAuthMode = process.env.ROCK_AUTH_MODE;
+  const prevPublicUrl = process.env.ROCK_PUBLIC_URL;
+  process.env.ROCK_AUTH_MODE = 'sso';
+  process.env.ROCK_PUBLIC_URL = 'https://rock.example.test';
+  try {
+    const sess = await runWithTenant(TENANT, () =>
+      db.write((q) => createSession(q, { tenantId: TENANT, userId: USER.director, authMethod: 'oidc', provider: 'test' })),
+    );
+    const cookie = `rock_session=${encodeURIComponent(sess.token)}`;
+
+    // Missing Origin (even with legacy X-Rock-CSRF: 1) must be denied.
+    const noOrigin = await app.request('/api/auth/logout', { method: 'POST', headers: { cookie, 'x-rock-csrf': '1' } });
+    assert.equal(noOrigin.status, 403);
+
+    // Origin: null must be denied.
+    const nullOrigin = await app.request('/api/auth/logout', { method: 'POST', headers: { cookie, origin: 'null' } });
+    assert.equal(nullOrigin.status, 403);
+
+    // Cross-site Origin must be denied.
+    const evilOrigin = await app.request('/api/auth/logout', { method: 'POST', headers: { cookie, origin: 'https://evil.example' } });
+    assert.equal(evilOrigin.status, 403);
+
+    // Exact matching Origin succeeds.
+    const ok = await app.request('/api/auth/logout', { method: 'POST', headers: { cookie, origin: 'https://rock.example.test' } });
+    assert.equal(ok.status, 200);
+  } finally {
+    if (prevAuthMode === undefined) delete process.env.ROCK_AUTH_MODE; else process.env.ROCK_AUTH_MODE = prevAuthMode;
+    if (prevPublicUrl === undefined) delete process.env.ROCK_PUBLIC_URL; else process.env.ROCK_PUBLIC_URL = prevPublicUrl;
+  }
+});
+
+test('C-02c: resolveOidcSubject uses Entra tid+oid and migrates existing pairwise sub without email matching', async () => {
+  const okta = resolveOidcSubject({ sub: '00u123abc' });
+  assert.deepEqual(okta, { subject: '00u123abc' });
+
+  const entra = resolveOidcSubject({ sub: 'pairwise-old-sub', tid: 'tenant-111', oid: 'object-222' });
+  assert.deepEqual(entra, { subject: 'entra:tenant-111:object-222', legacySub: 'pairwise-old-sub' });
+
+  const issuer = 'https://login.microsoftonline.com/tenant-111/v2.0';
+  await runWithTenant(TENANT, () => db.write(async (q) => {
+    await q("delete from rock.user_identity where issuer = $1 and tenant_id = $2", [issuer, TENANT]);
+    await q(
+      `insert into rock.user_identity (tenant_id, user_id, provider, issuer, subject, email, last_login_at)
+       values ($1, $2, 'oidc', $3, $4, 'old-mail@example.test', now())`,
+      [TENANT, USER.aoki, issuer, 'pairwise-old-sub'],
+    );
+  }));
+
+  const res = await runWithTenant(TENANT, () =>
+    db.write((q) => linkOidcIdentity(q, TENANT, issuer, entra.subject, '', false, entra.legacySub)),
+  );
+  assert.equal(res.denied, false);
+  if (!res.denied) assert.equal(res.userId, USER.aoki);
+
+  const migrated = (await runWithTenant(TENANT, () =>
+    db.read((q) => q("select subject from rock.user_identity where issuer = $1 and tenant_id = $2", [issuer, TENANT])),
+  )).rows;
+  assert.equal(migrated.length, 1);
+  assert.equal(migrated[0].subject, 'entra:tenant-111:object-222');
+});
+
+test('C-09d: verifyRuntimeDbRole checks table ownership across non-system schemas while excluding pgboss', async () => {
+  assert.deepEqual(await verifyRuntimeDbRole(db.app!), []);
+
+  const tableName = 'ccs_role_owner_probe';
+  await db.write((q) => q(`create table if not exists public.${tableName} (id int)`));
+  await db.write((q) => q(`alter table public.${tableName} owner to rock_app`));
+  try {
+    const errors = await verifyRuntimeDbRole(db.app!);
+    assert.ok(errors.some((e) => e.includes('所有')), `expected table owner error, got: ${errors.join('; ')}`);
+    const excludedOk = await verifyRuntimeDbRole(db.app!, { excludedSchemas: ['pgboss', 'public'] });
+    assert.deepEqual(excludedOk, []);
+  } finally {
+    await db.write((q) => q(`drop table if exists public.${tableName}`));
+  }
+});
+
+test('C-12c: /api/ops/monitor exposes worker last-success timestamps without PII', async () => {
+  const prevToken = process.env.ROCK_MONITOR_TOKEN;
+  process.env.ROCK_MONITOR_TOKEN = 'test_monitor_token_1234567890';
+  resetOpsMetricsForTest();
+  try {
+    const fixed = Date.parse('2026-12-28T01:00:00.000Z');
+    recordWorkerSuccess('outbox', fixed);
+    recordWorkerSuccess('webhook', fixed + 5000);
+    recordWorkerSuccess('notification', fixed + 10000);
+
+    const res = await app.request('/api/ops/monitor', {
+      headers: { authorization: 'Bearer test_monitor_token_1234567890' },
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json() as any;
+    assert.deepEqual(body.workers, {
+      outboxLastSuccessAt: '2026-12-28T01:00:00.000Z',
+      webhookLastSuccessAt: '2026-12-28T01:00:05.000Z',
+      notificationLastSuccessAt: '2026-12-28T01:00:10.000Z',
+    });
+  } finally {
+    resetOpsMetricsForTest();
+    if (prevToken === undefined) delete process.env.ROCK_MONITOR_TOKEN; else process.env.ROCK_MONITOR_TOKEN = prevToken;
+  }
+});

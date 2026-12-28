@@ -3,6 +3,7 @@ import { ownerVisiblePredicate } from './access.ts';
 import { createNotification } from './modules/notifications.ts';
 import { deliverWebhookDeliveries, enqueueWebhookDeliveries } from './modules/webhooks.ts';
 import { logServerError, newErrorId } from './error-response.ts';
+import { recordWorkerSuccess } from './ops-metrics.ts';
 
 // Durable outbox dispatcher. Runs inside the least-privilege app role and processes each tenant inside its
 // RLS context. Unknown event types are acknowledged (future workers may handle them); handler errors retry with backoff.
@@ -180,6 +181,7 @@ export async function dispatchOutbox(db: Db, options: { limit?: number } = {}): 
       logServerError(newErrorId(), 'outbox.worker.tenant', e, { tenantId });
     }
   }
+  if (failed === 0) recordWorkerSuccess('outbox');
   return { processed, failed, notifications };
 }
 
@@ -198,7 +200,9 @@ export function startOutboxWorker(db: Db, options: { intervalMs?: number; limit?
       try {
         await dispatchOutbox(db, { limit: options.limit ?? 100 });
         await deliverWebhookDeliveries(db, { limit: 50 });
+        recordWorkerSuccess('webhook');
         await deliverExternalNotifications(db, { limit: 50 });
+        recordWorkerSuccess('notification');
       }
       catch (e) { logServerError(newErrorId(), 'outbox.worker', e); }
       finally { running = null; }

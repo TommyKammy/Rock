@@ -5,6 +5,7 @@ import { type Db, appDbUrl } from '@rock/db';
 import { ROCK_JOB_SCHEMA, type RockJobQueue } from '@rock/db/pgboss-setup';
 import { PgBoss, type SendOptions } from 'pg-boss';
 import { logServerError, newErrorId } from './error-response.ts';
+import { recordWorkerSuccess } from './ops-metrics.ts';
 import { deliverWebhookDeliveries } from './modules/webhooks.ts';
 import { deliverExternalNotifications } from './external-notifications.ts';
 import { dispatchOutbox } from './outbox.ts';
@@ -84,6 +85,7 @@ export async function startJobRunner(db: Db, options: StartJobRunnerOptions = {}
       const payload = (job.data ?? {}) as { limit?: number };
       const limit = Number.isInteger(payload.limit) && payload.limit! >= 1 ? Math.min(payload.limit!, 200) : webhookLimit;
       await deliverWebhookDeliveries(db, { limit });
+      recordWorkerSuccess('webhook');
     }
   });
 
@@ -92,6 +94,7 @@ export async function startJobRunner(db: Db, options: StartJobRunnerOptions = {}
       const payload = (job.data ?? {}) as { limit?: number };
       const limit = Number.isInteger(payload.limit) && payload.limit! >= 1 ? Math.min(payload.limit!, 200) : notificationLimit;
       await notificationJobHandler(db, limit);
+      recordWorkerSuccess('notification');
     }
   });
 

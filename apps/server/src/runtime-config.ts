@@ -399,10 +399,14 @@ export function validateRuntimeConfig(env: RuntimeEnv = process.env, now: Date =
 /**
  * Verifies the live PostgreSQL runtime role is strictly least-privilege:
  * not superuser, no BYPASSRLS, no CREATEROLE, not a member of any such role,
- * not owner of any rock.* table, not a member of any rock.* table owner role,
- * and row_security=on.
+ * not owner of any table across non-system schemas (except excluded job schemas such as pgboss),
+ * not a member of any such table owner role, and row_security=on.
  */
-export async function verifyRuntimeDbRole(db: DbCore): Promise<string[]> {
+export async function verifyRuntimeDbRole(
+  db: DbCore,
+  opts: { excludedSchemas?: string[] } = {},
+): Promise<string[]> {
+  const excludedSchemas = opts.excludedSchemas ?? ['pgboss'];
   const row = (await db.read((q) => q(`
     with me as (
       select r.oid, r.rolname, r.rolsuper, r.rolbypassrls, r.rolcreaterole
@@ -413,7 +417,11 @@ export async function verifyRuntimeDbRole(db: DbCore): Promise<string[]> {
       select distinct c.relowner as owner_oid
         from pg_class c
         join pg_namespace n on n.oid = c.relnamespace
-       where n.nspname = 'rock' and c.relkind in ('r', 'p')
+       where n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast')
+         and n.nspname not like 'pg_temp_%'
+         and n.nspname not like 'pg_toast_temp_%'
+         and n.nspname <> all($1::text[])
+         and c.relkind in ('r', 'p')
     ),
     admins as (
       select r.oid
@@ -430,7 +438,7 @@ export async function verifyRuntimeDbRole(db: DbCore): Promise<string[]> {
       exists (select 1 from owners o where o.owner_oid <> me.oid and pg_has_role(me.oid, o.owner_oid, 'member')) as member_of_table_owner,
       current_setting('row_security') as row_security
     from me
-  `))).rows[0];
+  `, [excludedSchemas]))).rows[0];
 
   const errors: string[] = [];
   if (!row) {
@@ -442,8 +450,8 @@ export async function verifyRuntimeDbRole(db: DbCore): Promise<string[]> {
   if (row.has_bypassrls) errors.push(`実行用DBロール（${roleName}）に BYPASSRLS 権限があります。`);
   if (row.has_createrole) errors.push(`実行用DBロール（${roleName}）に CREATEROLE 権限があります。`);
   if (row.member_of_admin) errors.push(`実行用DBロール（${roleName}）が管理者権限ロール（SUPERUSER/BYPASSRLS/CREATEROLE）の一員になっています。`);
-  if (row.is_table_owner) errors.push(`実行用DBロール（${roleName}）が rock スキーマの表を所有しています（RLS をバイパスする恐れがあります）。`);
-  if (row.member_of_table_owner) errors.push(`実行用DBロール（${roleName}）が rock スキーマの表所有者ロールの一員になっています。`);
+  if (row.is_table_owner) errors.push(`実行用DBロール（${roleName}）が対象スキーマの表を所有しています（RLS をバイパスする恐れがあります）。`);
+  if (row.member_of_table_owner) errors.push(`実行用DBロール（${roleName}）が対象スキーマの表所有者ロールの一員になっています。`);
   if (String(row.row_security).toLowerCase() !== 'on') {
     errors.push(`実行用DB接続で row_security が有効（on）ではありません（現在: ${String(row.row_security)}）。`);
   }

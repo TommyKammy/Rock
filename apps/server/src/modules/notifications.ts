@@ -5,6 +5,7 @@ import { HttpError } from '../access.ts';
 import { recordAudit } from '../audit.ts';
 import { currentSlackMode } from '../external-notifications.ts';
 import { readJson } from '../http.ts';
+import { NOTIFICATION_TARGET_VISIBLE_SQL } from '../notification-access.ts';
 import { bool, isUuid, only } from '../validation.ts';
 
 // In-app notifications are private to their recipient. Creation is internal (outbox worker / services);
@@ -59,7 +60,7 @@ export async function createNotification(q: Q, tenantId: string, n: Notification
   return true;
 }
 
-const NOTIF_COLS = 'id, kind, title, body, link_type, link_id, read_at, created_at';
+const NOTIF_COLS = 'n.id, n.kind, n.title, n.body, n.link_type, n.link_id, n.read_at, n.created_at';
 const NOT_FOUND = '通知が見つかりません。';
 
 function notificationDto(row: Record<string, any>) {
@@ -115,8 +116,22 @@ export function mountNotifications(app: Hono<AppEnv>, db: Db): void {
     const limit = Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= 100 ? parsed : 30;
     const unreadOnly = c.req.query('unread') === '1' || c.req.query('unread') === 'true';
     const result = await db.read(async (q) => {
-      const items = (await q(`select ${NOTIF_COLS} from rock.notification where tenant_id = $1 and user_id = $2 ${unreadOnly ? 'and read_at is null' : ''} order by created_at desc, id desc limit $3`, [ctx.tenantId, ctx.userId, limit])).rows.map(notificationDto);
-      const unread = (await q('select count(*)::int as n from rock.notification where tenant_id = $1 and user_id = $2 and read_at is null', [ctx.tenantId, ctx.userId])).rows[0].n as number;
+      const items = (await q(
+        `select ${NOTIF_COLS}
+           from rock.notification n
+          where n.tenant_id = $1 and n.user_id = $2
+            and ${NOTIFICATION_TARGET_VISIBLE_SQL}
+            ${unreadOnly ? 'and n.read_at is null' : ''}
+          order by n.created_at desc, n.id desc limit $3`,
+        [ctx.tenantId, ctx.userId, limit],
+      )).rows.map(notificationDto);
+      const unread = (await q(
+        `select count(*)::int as n
+           from rock.notification n
+          where n.tenant_id = $1 and n.user_id = $2 and n.read_at is null
+            and ${NOTIFICATION_TARGET_VISIBLE_SQL}`,
+        [ctx.tenantId, ctx.userId],
+      )).rows[0].n as number;
       return { items, unread };
     });
     return c.json(result);
@@ -208,7 +223,7 @@ export function mountNotifications(app: Hono<AppEnv>, db: Db): void {
     const ctx = c.var.ctx; const id = c.req.param('id');
     if (!isUuid(id)) throw new HttpError(404, NOT_FOUND);
     const notification = await db.write(async (q) => {
-      const r = await q(`update rock.notification set read_at = coalesce(read_at, now()) where id = $1 and tenant_id = $2 and user_id = $3 returning ${NOTIF_COLS}`, [id, ctx.tenantId, ctx.userId]);
+      const r = await q(`update rock.notification n set read_at = coalesce(n.read_at, now()) where n.id = $1 and n.tenant_id = $2 and n.user_id = $3 returning ${NOTIF_COLS}`, [id, ctx.tenantId, ctx.userId]);
       if (!r.rows[0]) throw new HttpError(404, NOT_FOUND);
       return notificationDto(r.rows[0]);
     });

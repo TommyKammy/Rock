@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import http from 'node:http';
 import net from 'node:net';
 import { after, before, test } from 'node:test';
@@ -32,11 +33,17 @@ let app: ReturnType<typeof createApp>;
 let redirectServer: http.Server;
 let redirectPort = 0;
 let targetHits = 0;
+let aokiTaskId = '';
 
 before(async () => {
   await setup(DB, true);
   db = openDb(DB);
   app = createApp(db);
+  aokiTaskId = randomUUID();
+  await runWithTenant(TENANT, () => db.write((q) => q(
+    "insert into rock.task (id, tenant_id, title, kind, status, assignee_id, created_by) values ($1, $2, '通知テスト用タスク', 'todo', 'open', $3, $4)",
+    [aokiTaskId, TENANT, USER.aoki, USER.east],
+  )));
 
   redirectServer = http.createServer((req, res) => {
     if (req.url === '/target') {
@@ -171,7 +178,7 @@ test('createNotification enqueues only opted-in channels/kinds; fail-closed skip
       userId: USER.aoki, kind: 'system', title: 'Ignored kind', body: 'No external send', dedupeKey: 'ext-test-ignored',
     });
     await createNotification(q, TENANT, {
-      userId: USER.aoki, kind: 'task_assigned', title: 'Task Assigned <test>', body: 'Check deal', dedupeKey: 'ext-test-match-1',
+      userId: USER.aoki, kind: 'task_assigned', title: 'Task Assigned <test>', body: 'Check deal', linkType: 'task', linkId: aokiTaskId, dedupeKey: 'ext-test-match-1',
     });
   }));
 
@@ -214,7 +221,7 @@ test('createNotification enqueues only opted-in channels/kinds; fail-closed skip
 
   await runWithTenant(TENANT, () => db.write(async (q) => {
     await createNotification(q, TENANT, {
-      userId: USER.aoki, kind: 'task_assigned', title: 'Task Assigned 2', body: '<b>Safe</b>', dedupeKey: 'ext-test-match-2',
+      userId: USER.aoki, kind: 'task_assigned', title: 'Task Assigned 2', body: '<b>Safe</b>', linkType: 'task', linkId: aokiTaskId, dedupeKey: 'ext-test-match-2',
     });
   }));
 
@@ -248,7 +255,7 @@ test('post-send DB failure marks unknown without resending', async () => {
   });
   await runWithTenant(TENANT, () => db.write(async (q) => {
     await createNotification(q, TENANT, {
-      userId: USER.aoki, kind: 'task_assigned', title: 'DB failure test', body: 'Once only', dedupeKey: 'ext-test-post-send-db',
+      userId: USER.aoki, kind: 'task_assigned', title: 'DB failure test', body: 'Once only', linkType: 'task', linkId: aokiTaskId, dedupeKey: 'ext-test-post-send-db',
     });
   }));
 
@@ -284,7 +291,7 @@ test('opting out skips already queued deliveries both immediately and at deliver
   });
   await runWithTenant(TENANT, () => db.write(async (q) => {
     await createNotification(q, TENANT, {
-      userId: USER.aoki, kind: 'task_assigned', title: 'Opt out test', body: 'Should skip', dedupeKey: 'ext-test-optout-1',
+      userId: USER.aoki, kind: 'task_assigned', title: 'Opt out test', body: 'Should skip', linkType: 'task', linkId: aokiTaskId, dedupeKey: 'ext-test-optout-1',
     });
   }));
 
@@ -302,13 +309,13 @@ test('opting out skips already queued deliveries both immediately and at deliver
   });
   await runWithTenant(TENANT, () => db.write(async (q) => {
     await createNotification(q, TENANT, {
-      userId: USER.aoki, kind: 'task_assigned', title: 'Opt out test 2', body: 'Should skip at send', dedupeKey: 'ext-test-optout-2',
+      userId: USER.aoki, kind: 'task_assigned', title: 'Opt out test 2', body: 'Should skip at send', linkType: 'task', linkId: aokiTaskId, dedupeKey: 'ext-test-optout-2',
     });
     await createNotification(q, TENANT, {
-      userId: USER.aoki, kind: 'task_assigned', title: 'Opt out mid-batch 1', body: 'First sends', dedupeKey: 'ext-test-optout-mid-1',
+      userId: USER.aoki, kind: 'task_assigned', title: 'Opt out mid-batch 1', body: 'First sends', linkType: 'task', linkId: aokiTaskId, dedupeKey: 'ext-test-optout-mid-1',
     });
     await createNotification(q, TENANT, {
-      userId: USER.aoki, kind: 'task_assigned', title: 'Opt out mid-batch 2', body: 'Second skips', dedupeKey: 'ext-test-optout-mid-2',
+      userId: USER.aoki, kind: 'task_assigned', title: 'Opt out mid-batch 2', body: 'Second skips', linkType: 'task', linkId: aokiTaskId, dedupeKey: 'ext-test-optout-mid-2',
     });
   }));
   let sendCount = 0;
@@ -337,7 +344,7 @@ test('transient send failure applies exponential backoff and stops after MAX_DEL
   });
   await runWithTenant(TENANT, () => db.write(async (q) => {
     await createNotification(q, TENANT, {
-      userId: USER.aoki, kind: 'task_assigned', title: 'Backoff test', body: 'Retry', dedupeKey: 'ext-test-backoff',
+      userId: USER.aoki, kind: 'task_assigned', title: 'Backoff test', body: 'Retry', linkType: 'task', linkId: aokiTaskId, dedupeKey: 'ext-test-backoff',
     });
   }));
 
@@ -400,7 +407,7 @@ test('interval fallback worker delivers pending external notifications', async (
   });
   await runWithTenant(TENANT, () => db.write(async (q) => {
     await createNotification(q, TENANT, {
-      userId: USER.aoki, kind: 'task_assigned', title: 'Interval test', body: 'Fallback path', dedupeKey: 'ext-test-interval',
+      userId: USER.aoki, kind: 'task_assigned', title: 'Interval test', body: 'Fallback path', linkType: 'task', linkId: aokiTaskId, dedupeKey: 'ext-test-interval',
     });
   }));
 
@@ -444,7 +451,7 @@ test('stale sending deliveries converge to unknown without resending', async () 
   });
   await runWithTenant(TENANT, () => db.write(async (q) => {
     await createNotification(q, TENANT, {
-      userId: USER.aoki, kind: 'task_assigned', title: 'Stale test', body: 'Abandoned', dedupeKey: 'ext-test-stale-sending',
+      userId: USER.aoki, kind: 'task_assigned', title: 'Stale test', body: 'Abandoned', linkType: 'task', linkId: aokiTaskId, dedupeKey: 'ext-test-stale-sending',
     });
     await q(
       "update rock.notification_delivery set status = 'sending', attempts = 1, updated_at = now() - interval '600 seconds' where tenant_id = $1",
@@ -473,7 +480,7 @@ test('stale sending deliveries converge to unknown without resending', async () 
     emailEnabled: true, slackEnabled: false, slackChannel: '', digestEnabled: false, kinds: ['task_assigned'],
   });
   await runWithTenant(TENANT, () => db.write((q) => createNotification(q, TENANT, {
-    userId: USER.aoki, kind: 'task_assigned', title: 'CAS race test', body: 'Stale beats late fail', dedupeKey: 'ext-test-cas-race',
+    userId: USER.aoki, kind: 'task_assigned', title: 'CAS race test', body: 'Stale beats late fail', linkType: 'task', linkId: aokiTaskId, dedupeKey: 'ext-test-cas-race',
   })));
   setEmailTransportForTest(async () => {
     await runWithTenant(TENANT, () => db.write((q) => q(
@@ -622,6 +629,8 @@ test('isValidEmailAddress and real nodemailer 11 SMTP delivery enforce validatio
       kind: 'task_assigned',
       title: 'SMTP OK\r\nInjected: nope',
       body: '<script>alert(1)</script>',
+      linkType: 'task',
+      linkId: aokiTaskId,
       dedupeKey: 'smtp-real-ok',
     })));
     const okRes = await deliverExternalNotifications(db.app!);
@@ -642,7 +651,7 @@ test('isValidEmailAddress and real nodemailer 11 SMTP delivery enforce validatio
       emailEnabled: true, slackEnabled: false, slackChannel: '', digestEnabled: false, kinds: ['task_assigned'],
     });
     await runWithTenant(TENANT, () => db.write((q) => createNotification(q, TENANT, {
-      userId: USER.aoki, kind: 'task_assigned', title: 'SMTP Unknown', body: 'Once', dedupeKey: 'smtp-real-unknown',
+      userId: USER.aoki, kind: 'task_assigned', title: 'SMTP Unknown', body: 'Once', linkType: 'task', linkId: aokiTaskId, dedupeKey: 'smtp-real-unknown',
     })));
     setAfterSendBeforeCommitForTest(async () => { throw new Error('simulated post-send db failure'); });
     const unkRes = await deliverExternalNotifications(db.app!);
@@ -664,7 +673,7 @@ test('isValidEmailAddress and real nodemailer 11 SMTP delivery enforce validatio
     await db.write((q) => q('update rock.app_user set email = $1 where id = $2', ['bad@rock.local, evil@example.com', USER.aoki]));
     try {
       await runWithTenant(TENANT, () => db.write((q) => createNotification(q, TENANT, {
-        userId: USER.aoki, kind: 'task_assigned', title: 'Bad Rcpt', body: 'Skip', dedupeKey: 'smtp-bad-rcpt',
+        userId: USER.aoki, kind: 'task_assigned', title: 'Bad Rcpt', body: 'Skip', linkType: 'task', linkId: aokiTaskId, dedupeKey: 'smtp-bad-rcpt',
       })));
       const badRcptRes = await deliverExternalNotifications(db.app!);
       assert.equal(badRcptRes.skipped, 1);
@@ -683,7 +692,7 @@ test('isValidEmailAddress and real nodemailer 11 SMTP delivery enforce validatio
       emailEnabled: true, slackEnabled: false, slackChannel: '', digestEnabled: false, kinds: ['task_assigned'],
     });
     await runWithTenant(TENANT, () => db.write((q) => createNotification(q, TENANT, {
-      userId: USER.aoki, kind: 'task_assigned', title: 'Bad From', body: 'Skip', dedupeKey: 'smtp-bad-from',
+      userId: USER.aoki, kind: 'task_assigned', title: 'Bad From', body: 'Skip', linkType: 'task', linkId: aokiTaskId, dedupeKey: 'smtp-bad-from',
     })));
     process.env.ROCK_SMTP_FROM = 'bad sender <noreply@rock.local>';
     const badFromRes = await deliverExternalNotifications(db.app!);
@@ -708,7 +717,7 @@ test('isValidEmailAddress and real nodemailer 11 SMTP delivery enforce validatio
       emailEnabled: true, slackEnabled: false, slackChannel: '', digestEnabled: false, kinds: ['task_assigned'],
     });
     await runWithTenant(TENANT, () => db.write((q) => createNotification(q, TENANT, {
-      userId: USER.aoki, kind: 'task_assigned', title: 'SMTP Down', body: 'Retry', dedupeKey: 'smtp-conn-fail',
+      userId: USER.aoki, kind: 'task_assigned', title: 'SMTP Down', body: 'Retry', linkType: 'task', linkId: aokiTaskId, dedupeKey: 'smtp-conn-fail',
     })));
     const failRes = await deliverExternalNotifications(db.app!);
     assert.equal(failRes.failed, 1);

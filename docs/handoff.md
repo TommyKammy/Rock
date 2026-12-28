@@ -140,6 +140,7 @@ curl -sS -m 5 http://127.0.0.1:8790/api/healthz
 
 - **標準試行指摘 Issues #3〜#13**：PR #15〜#20 で**全件実装・レビュー通過・`main` マージ完了（Open Issue 0件）**。
 - **Phase A〜D（PR #21）**：`main` `5929ccd` でマージ完了（`pg-boss`・既定 `host` 承認・見積PDF/消費税・外部通知・保存ビュー・関係者ロール/階層・S3添付・Excel・マルチパイプライン・Public API v1・`cel-js` 自動化［Issue #26 で `@marcbachmann/cel-js` へ置換］・Google/M365同期・商談チーム/共有ルール・セマンティック分析・AIガバナンス基盤・OTel/Pino/i18n）。
+- **Composable Core Standard v1.0 フェーズ A（ブランチ `feat/ccs-v1-phase-a`）**：[docs/profile.md](profile.md) 作成、CSP ヘッダー（`script-src 'self'`）・厳密 `Origin` 必須化（`X-Rock-CSRF` フォールバック廃止）・Entra ID `tid+oid` 安定識別子・全スキーマ DB ロール検証・ワーカー最終成功時刻、`pnpm audit:deps`（未来日拒否＋ライセンス自動検査）・`pnpm check:arch`・`pnpm check:secrets`（全履歴）・`pnpm check:mutations` を追加。
 - **Step 0（本ブランチ `feat/step0-foundation-hardening`）**：Claude Opus 5.6 独立レビュー（`APPROVE_WITH_CHANGES`）を踏まえ、SQL 可視性共通述語一本化＋`visible_users` 禁止ガード＋OpenFGA 撤去、自動化スコープ/可視性再判定/無効作成者停止/`deal_event`+監査、`/api/ai-assistant` の D3 ガバナンス統合（`endpoint_origin` 照合・`management_note` 無条件除外・失注理由/活動本文の既定除外+オプトイン+DLP・`real` モード Presidio fail-closed）、外部送信ポリシー 5 系統分離（`rock.egress_channel_policy`）、正本ドキュメント同期＋整合性自動テストを実施。
 - **次期工程（Step 1a → 2a → 1b → 2b → 2c → 3a → 3b［SURF 疎結合連携・合意後］→ 4a → 4b）**：Vault `04_次期開発計画_Step1-4_SURF連携方針.md` を参照。
 

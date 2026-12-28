@@ -184,13 +184,47 @@ type LinkResult =
   | { denied: true; reason: string }
   | { denied: false; userId: string; session: SessionRecord; linkedNow: boolean };
 
-async function linkOidcIdentity(q: Q, tenantId: string, issuer: string, subject: string, email: string, emailVerified: unknown): Promise<LinkResult> {
-  const existing = (await q(
+/**
+ * Resolves a stable OIDC subject identifier (CCS v1.0 C-02c / 6).
+ * For Microsoft Entra ID tokens that carry both `tid` and `oid`, uses `entra:<tid>:<oid>`
+ * and preserves the raw `sub` as `legacySub` for one-time migration of existing pairwise rows.
+ */
+export function resolveOidcSubject(claims: Record<string, unknown>): { subject: string; legacySub?: string } {
+  const rawSub = typeof claims.sub === 'string' ? claims.sub.trim() : '';
+  const tid = typeof claims.tid === 'string' ? claims.tid.trim() : '';
+  const oid = typeof claims.oid === 'string' ? claims.oid.trim() : '';
+  if (tid && oid && tid.length <= 128 && oid.length <= 128) {
+    const stable = `entra:${tid}:${oid}`;
+    return rawSub && rawSub !== stable ? { subject: stable, legacySub: rawSub } : { subject: stable };
+  }
+  return { subject: rawSub };
+}
+
+export async function linkOidcIdentity(
+  q: Q,
+  tenantId: string,
+  issuer: string,
+  subject: string,
+  email: string,
+  emailVerified: unknown,
+  legacySub?: string,
+): Promise<LinkResult> {
+  let existing = (await q(
     `select ui.id, ui.user_id, ui.tenant_id, u.active, u.tenant_id as user_tenant
        from rock.user_identity ui join rock.app_user u on u.id = ui.user_id
       where ui.provider = 'oidc' and ui.issuer = $1 and ui.subject = $2`,
     [issuer, subject],
   )).rows[0];
+  let migratedFromLegacy = false;
+  if (!existing && legacySub && legacySub !== subject) {
+    existing = (await q(
+      `select ui.id, ui.user_id, ui.tenant_id, u.active, u.tenant_id as user_tenant
+         from rock.user_identity ui join rock.app_user u on u.id = ui.user_id
+        where ui.provider = 'oidc' and ui.issuer = $1 and ui.subject = $2`,
+      [issuer, legacySub],
+    )).rows[0];
+    if (existing) migratedFromLegacy = true;
+  }
   let userId: string;
   let linkedNow = false;
   if (existing) {
@@ -198,7 +232,11 @@ async function linkOidcIdentity(q: Q, tenantId: string, issuer: string, subject:
       return { denied: true, reason: 'identity_user_inactive_or_other_tenant' };
     }
     userId = existing.user_id;
-    await q('update rock.user_identity set last_login_at = now() where id = $1', [existing.id]);
+    if (migratedFromLegacy) {
+      await q('update rock.user_identity set subject = $2, last_login_at = now() where id = $1', [existing.id, subject]);
+    } else {
+      await q('update rock.user_identity set last_login_at = now() where id = $1', [existing.id]);
+    }
   } else {
     if (!email) return { denied: true, reason: 'email_missing' };
     // Entra does not send email_verified. An explicit false (or any non-true value) is rejected;
@@ -637,11 +675,11 @@ export function mountAuth(app: Hono<AppEnv>, db: Db): void {
       return authError(c, 401, 'ログインに失敗しました。', 'OIDC_LOGIN_FAILED');
     }
     const issuer = claims.iss;
-    const subject = claims.sub;
+    const { subject, legacySub } = resolveOidcSubject(claims as Record<string, unknown>);
     const email = typeof claims.email === 'string' ? claims.email.trim().toLowerCase() : '';
     let linked: LinkResult;
     try {
-      linked = await db.write((q) => linkOidcIdentity(q, tenantId, issuer, subject, email, claims.email_verified));
+      linked = await db.write((q) => linkOidcIdentity(q, tenantId, issuer, subject, email, claims.email_verified, legacySub));
     } catch (err) {
       await auditAuthFailure(db, tenantId, 'auth.oidc.login_failed', 'failure', { provider: 'oidc', issuer, subject, reason: 'identity_store_failed' });
       return authError(c, 500, 'ログインに失敗しました。', 'OIDC_LOGIN_FAILED', err, 'auth.oidc.callback.identity_link');

@@ -219,6 +219,38 @@ pnpm monitor -- --once --state-file .local/monitor/state.json
 4. **`draflow_backlog`（`warning` / `critical`）**: `GET /api/approvals/deliveries`（上長以上）で `pending` / `unknown` / `DRAFLOW_DECISION_CONFLICT` を確認。`pending` は復旧後に `POST /api/approvals/deliveries/:id/retry` で再試行し、`DRAFLOW_DECISION_CONFLICT` は Rock の `quote_approval`（正本）と Draflow 台帳を運用担当者が手動照合する。
 5. **`outbox_backlog`（`warning`）**: インプロセスワーカー（`ROCK_OUTBOX_INTERVAL_MS`）の停止・例外ログ（`outbox.worker`）と DB ロック状況を確認。プロセス再起動後に滞留件数が減少することを確認。
 
+### 6.5 運用体制の様式（C-12b・未記入テンプレート）
+
+> [!important]
+> 配る製品では本様式に個人名・連絡先をコミットしません。導入組織が非公開の場所（アプリ停止中でも読める場所）に複製・記入して保管してください。
+
+| 項目 | 記入欄（導入組織が非公開で記入） |
+|---|---|
+| 運用担当者（一次対応） | （未記入） |
+| 代理担当者（置かない場合はその扱い） | （未記入） |
+| 復旧・再開を判断する責任者 | （未記入） |
+| 利用者への窓口・案内担当 | （未記入） |
+| 連絡先の保管場所 | （未記入） |
+| アプリ停止時の連絡手段 | （未記入） |
+| 対応時間・エスカレーション基準 | （未記入） |
+
+### 6.6 外部監視ツールの設定例（C-12c）
+
+`/api/ops/monitor` は数値集計および `workers.{outbox,webhook,notification}LastSuccessAt`（各ワーカー最終正常完了時刻 ISO-8601 または `null`）のみを返します。
+
+```bash
+# 1. 死活・DB 接続確認（認証不要、30〜60秒間隔）
+curl -fsS --max-time 5 https://rock.example.jp/api/healthz
+
+# 2. 集計指標・ワーカー鮮度取得（ROCK_MONITOR_TOKEN は監視ツールのシークレットから注入）
+curl -fsS --max-time 10 \
+  -H "Authorization: Bearer ${ROCK_MONITOR_TOKEN}" \
+  "https://rock.example.jp/api/ops/monitor?windowSeconds=300"
+```
+
+- 推奨アラート条件：`/api/healthz` 非 2xx、`errors.deniedAuditWriteFailures > 0`（critical）、`errors.http5xx >= 5`（warning）、`webhook.pendingCount + webhook.processingCount >= 10` または `stalePendingCount > 0`、`draflow.conflictCount > 0`（critical）、`outbox.pendingCount >= 20`、`workers.*LastSuccessAt` が稼働中に `ROCK_OUTBOX_INTERVAL_MS * 4` 以上更新されない場合。
+- Uptime Kuma / Datadog / CloudWatch Synthetics / Grafana Synthetic Monitoring 等から上記 2 エンドポイントを監視し、通知重複抑制・エスカレーションは監視ツール側で設定してください（`pnpm monitor` は任意の見本 CLI）。
+
 ## 7. Step 1a 機能（商談チーム・共有ルール・パイプライン設定・定型レポート）の権限と運用手順
 
 ### 7.1 役割別の操作可否
@@ -277,14 +309,23 @@ pnpm monitor -- --once --state-file .local/monitor/state.json
   | 40 段の括弧入れ子 `((((...true...))))` | 評価成功 | `ParseError: Exceeded maxDepth (32)` で拒否 | DoS 対策として 422 拒否 |
   | 未定義キー（`deal.nonexistent == "x"`） | 評価エラー | `EvaluationError: No such key` | 従来どおり fail-closed |
 
-### 8.3 依存脆弱性・`vendor/` 監査ゲート（`pnpm audit:deps`）
+### 8.3 依存脆弱性・ライセンス・`vendor/` 監査ゲート（`pnpm audit:deps`）
 
 - `scripts/audit-deps.mjs` が以下を検査し、1 件でも違反があれば終了コード `1` で失敗します。
   1. `pnpm audit --json` の結果から **Critical / High** を直接依存・間接依存・`vendor/` 由来を含め全件抽出。
-  2. `security/audit-waivers.json` に記載のない重大脆弱性、**期限切れの項目（該当脆弱性が消えていても不合格）**、SLA 超過（発見日から **Critical 7 日以内 / High 30 日以内**）、理由空欄を拒否。
+  2. `security/audit-waivers.json` に記載のない重大脆弱性、**未来の発見日（UTC 基準 +1 日超）**、**期限切れの項目（該当脆弱性が消えていても不合格）**、SLA 超過（発見日から **Critical 7 日以内 / High 30 日以内**）、理由空欄を拒否。
   3. `vendor/` 配下の全 `SHA256SUMS` 整合性、`.tgz` 内 `node_modules` / `bundledDependencies` 不在、全外部依存・`vendor/**/package.json` の `pnpm-lock.yaml` 登録有無、`apps/web/vendor/nobita/LICENSE` 存在を検証。
+  4. `pnpm -r licenses list --prod --json` の全本番依存（間接含む）が `security/license-policy.json` の許可リスト（`MIT` / `MIT-0` / `Apache-2.0` / `BSD*` / `0BSD` / `ISC`）または理由付き例外（フォント `OFL-1.1`、`pako`、`graceful-fs`、`sax`）に適合することを検証（`C-11c`）。
 - `exceljs@4.4.0` の間接依存 `unzipper`（High `GHSA-2756-j7rr-9464`）は `pnpm-workspace.yaml` の `overrides: { unzipper: '>=0.12.5' }` で解消済み（現時点の `pnpm audit:deps`：Critical 0 / High 0 / Moderate 1 [`uuid`] / Low 0、waiver 0 件）。
+
+### 8.4 Composable Core Standard v1.0 自動検査・Profile（フェーズ A）
+
+- `docs/profile.md`：環境宣言・正本・保持期間・全入口・操作・監視指標・導入組織が決めること・全 38 項目自己評価を記録。
+- `pnpm check:arch`（`scripts/check-architecture.mjs`）：`C-01b`（他 DB 禁止）、`C-02a`（`app.ts` 入口と `docs/profile.md` 突き合わせ）、`C-02b`（画面→サーバー/DB 参照・入口直書き SQL・`eval`/`Function`・無許可 `psql`）、`C-07a`（`db.write`/`db.read` 内外部通信）を自己検査付きで検証。
+- `pnpm check:secrets`（`scripts/check-secrets.mjs`）：`C-09a` として Git 全履歴（shallow clone 拒否）・追跡ファイル・`apps/web/dist` の秘密（非ローカル DB URL 埋め込み認証情報含む）を自己検査付きで検出（テスト用ダミーのみ `security/secrets-allowlist.json` に SHA-256 と理由を登録）。
+- `pnpm check:mutations`（`scripts/check-mutations.mjs`）：`C-12d` として認可・CSRF・監査・事前開示監査・DB ロール検査・Webhook 送信ゲートの 6 箇所を 1 件ずつ破壊し、事前ベースライン合格を確認したうえで対象テストが正常な失敗（タイムアウト／実行エラーを除く）を返すことを検証。
+- Web UI の CSP（`apps/server/src/security-headers.ts`）は `script-src 'self'`（`'unsafe-inline'`・`'unsafe-eval'` 禁止）としつつ、Nobita 議事録のリモート画像互換のため `img-src 'self' data: blob: https:` を許可（平文 `http:` の混在コンテンツは遮断）。
 - **CI・定期実行**：
-  - `.github/workflows/ci.yml`：PR / `main` push ごとに `mise exec -- pnpm audit:deps` を必須実行。
+  - `.github/workflows/ci.yml`：`fetch-depth: 0` で全履歴を取得し、`pnpm audit:deps`・`pnpm check:arch`・`pnpm typecheck`・`pnpm test`・`pnpm build`・`pnpm check:secrets -- --require-build` を必須実行。
   - `.github/workflows/dependency-audit.yml`：毎日 `00:00 UTC`（`09:00 JST`）および手動実行で再監査。
   - `.github/dependabot.yml`：`npm` と `github-actions` の週次更新 PR を設定。

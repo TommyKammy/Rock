@@ -1,7 +1,6 @@
 // Phase C2: Write-capable Public API v1 with scoped bearer tokens, rate limiting (hono-rate-limiter MIT),
-// Idempotency-Key persistence, OpenAPI 3.1 spec (hono-openapi MIT), and Scalar API reference UI (@scalar/hono-api-reference MIT).
+// Idempotency-Key persistence, OpenAPI 3.1 spec, and a self-hosted strict-CSP API reference UI (no external CDN or inline scripts).
 // All CRM routes reuse existing usecases so AccessKit, Layer-2 visibility, RLS, dto-guard, and audits apply identically.
-import { Scalar } from '@scalar/hono-api-reference';
 import { type Context, Hono } from 'hono';
 import { rateLimiter } from 'hono-rate-limiter';
 import { type Db, runWithTenant } from '@rock/db';
@@ -213,16 +212,227 @@ async function withIdempotency(
   return c.json(outcome.data, statusOnCreate);
 }
 
+const API_DOCS_HTML = `<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Rock CRM Public API Reference</title>
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; line-height: 1.5; }
+    body { margin: 0; padding: 24px; max-width: 960px; margin-inline: auto; }
+    header { border-bottom: 1px solid color-mix(in srgb, currentColor 18%, transparent); padding-bottom: 16px; margin-bottom: 24px; }
+    h1 { margin: 0 0 4px; font-size: 1.5rem; }
+    .meta { opacity: 0.75; font-size: 0.9rem; margin: 0; }
+    .card { border: 1px solid color-mix(in srgb, currentColor 18%, transparent); border-radius: 8px; padding: 14px 16px; margin-bottom: 14px; }
+    .op-head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .badge { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.75rem; font-weight: 700; padding: 2px 8px; border-radius: 4px; border: 1px solid currentColor; text-transform: uppercase; }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.85rem; }
+    pre { overflow-x: auto; padding: 10px; border-radius: 6px; background: color-mix(in srgb, currentColor 8%, transparent); margin: 8px 0 0; }
+    label { display: block; font-size: 0.85rem; font-weight: 600; margin: 10px 0 4px; }
+    input, select, textarea { width: 100%; box-sizing: border-box; font: inherit; padding: 6px 8px; border-radius: 6px; border: 1px solid color-mix(in srgb, currentColor 28%, transparent); background: transparent; color: inherit; }
+    textarea { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; min-height: 88px; }
+    button { margin-top: 12px; padding: 8px 14px; border-radius: 6px; border: 1px solid currentColor; background: transparent; color: inherit; cursor: pointer; font-weight: 600; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+    .muted { opacity: 0.75; font-size: 0.85rem; }
+  </style>
+</head>
+<body>
+  <main id="app">
+    <p>OpenAPI 仕様を読み込み中です…</p>
+    <noscript>
+      <p>JavaScript が無効な場合は <a href="/api/v1/openapi.json">OpenAPI 3.1 JSON</a> を直接参照してください。</p>
+    </noscript>
+  </main>
+  <script type="module" src="/api/v1/docs/app.js"></script>
+</body>
+</html>`;
+
+const API_DOCS_JS = `const root = document.getElementById('app');
+
+function el(tag, attrs = {}, children = []) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (key === 'className') node.className = value;
+    else if (key === 'text') node.textContent = value;
+    else if (value !== undefined && value !== null) node.setAttribute(key, String(value));
+  }
+  for (const child of children) {
+    if (child === null || child === undefined) continue;
+    node.append(typeof child === 'string' ? document.createTextNode(child) : child);
+  }
+  return node;
+}
+
+function renderList(title, items) {
+  if (!items.length) return null;
+  return el('div', {}, [
+    el('div', { className: 'muted', text: title }),
+    el('ul', {}, items.map((item) => el('li', { text: item }))),
+  ]);
+}
+
+async function main() {
+  if (!root) return;
+  const res = await fetch('/api/v1/openapi.json', { headers: { accept: 'application/json' } });
+  if (!res.ok) {
+    root.replaceChildren(el('p', { text: 'OpenAPI 仕様の取得に失敗しました: HTTP ' + res.status }));
+    return;
+  }
+  const spec = await res.json();
+  const basePath = (spec.servers && spec.servers[0] && typeof spec.servers[0].url === 'string')
+    ? spec.servers[0].url.replace(/\\/$/, '')
+    : '/api/v1';
+
+  const header = el('header', {}, [
+    el('h1', { text: spec.info?.title || 'Rock CRM Public API' }),
+    el('p', { className: 'meta', text: 'Version ' + (spec.info?.version || '-') + ' — OpenAPI ' + (spec.openapi || '3.1.0') }),
+    spec.info?.description ? el('p', { text: spec.info.description }) : null,
+    el('p', { className: 'muted', text: '認証方式: Bearer トークン（スコープ: api:read / api:write）。仕様 JSON: ' }),
+  ]);
+  header.lastElementChild?.append(el('a', { href: '/api/v1/openapi.json', text: '/api/v1/openapi.json' }));
+
+  const operations = [];
+  const pathCards = [];
+  for (const [pathKey, methods] of Object.entries(spec.paths || {})) {
+    for (const [method, op] of Object.entries(methods || {})) {
+      const upper = method.toUpperCase();
+      operations.push({ method: upper, path: pathKey });
+      const params = (op.parameters || []).map((p) => {
+        const req = p.required ? ' (required)' : '';
+        const desc = p.description ? ' — ' + p.description : '';
+        return p.in + ' ' + p.name + req + desc;
+      });
+      const responses = Object.entries(op.responses || {}).map(([code, detail]) =>
+        code + ': ' + (detail && detail.description ? detail.description : '')
+      );
+      const bodyNote = op.requestBody ? ['application/json'] : [];
+      pathCards.push(el('section', { className: 'card' }, [
+        el('div', { className: 'op-head' }, [
+          el('span', { className: 'badge', text: upper }),
+          el('code', { text: basePath + pathKey }),
+          op.summary ? el('span', { className: 'muted', text: op.summary }) : null,
+        ]),
+        renderList('Parameters', params),
+        renderList('Request Body', bodyNote),
+        renderList('Responses', responses),
+      ]));
+    }
+  }
+
+  const methodSelect = el('select', { id: 'try-method' }, [
+    ...['GET', 'POST', 'PATCH', 'PUT', 'DELETE'].map((m) => el('option', { value: m, text: m })),
+  ]);
+  const pathInput = el('input', {
+    id: 'try-path',
+    type: 'text',
+    value: operations[0] ? basePath + operations[0].path : basePath + '/deals',
+    placeholder: '/api/v1/deals',
+  });
+  const tokenInput = el('input', {
+    id: 'try-token',
+    type: 'password',
+    autocomplete: 'off',
+    placeholder: '任意: Bearer トークン',
+  });
+  const idemInput = el('input', {
+    id: 'try-idem',
+    type: 'text',
+    autocomplete: 'off',
+    placeholder: '任意: Idempotency-Key',
+  });
+  const bodyInput = el('textarea', {
+    id: 'try-body',
+    placeholder: '{"name": "Example"}',
+  });
+  const outputPre = el('pre', { text: 'まだリクエストは送信されていません。' });
+  const sendBtn = el('button', { type: 'submit', text: '送信（同一オリジン）' });
+
+  const form = el('form', { className: 'card' }, [
+    el('h2', { text: 'インタラクティブ試行（同一オリジン）' }),
+    el('p', { className: 'muted', text: 'トークンはブラウザのメモリ上でのみ使用し、保存しません。' }),
+    el('div', { className: 'grid' }, [
+      el('div', {}, [el('label', { for: 'try-method', text: 'Method' }), methodSelect]),
+      el('div', {}, [el('label', { for: 'try-path', text: 'Path' }), pathInput]),
+    ]),
+    el('div', { className: 'grid' }, [
+      el('div', {}, [el('label', { for: 'try-token', text: 'Bearer Token' }), tokenInput]),
+      el('div', {}, [el('label', { for: 'try-idem', text: 'Idempotency-Key' }), idemInput]),
+    ]),
+    el('label', { for: 'try-body', text: 'JSON Body（POST/PATCH/PUT）' }),
+    bodyInput,
+    sendBtn,
+    outputPre,
+  ]);
+
+  form.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const targetPath = pathInput.value.trim();
+    if (!targetPath.startsWith('/api/v1/')) {
+      outputPre.textContent = '同一オリジンの /api/v1/ パスのみ送信できます。';
+      return;
+    }
+    const method = methodSelect.value;
+    const headers = { accept: 'application/json' };
+    const token = tokenInput.value.trim();
+    if (token) headers.authorization = 'Bearer ' + token;
+    const idem = idemInput.value.trim();
+    if (idem) headers['idempotency-key'] = idem;
+
+    const init = { method, headers };
+    if (method !== 'GET' && method !== 'HEAD') {
+      const rawBody = bodyInput.value.trim();
+      if (rawBody) {
+        headers['content-type'] = 'application/json';
+        init.body = rawBody;
+      }
+    }
+    outputPre.textContent = '送信中…';
+    try {
+      const resp = await fetch(targetPath, init);
+      const text = await resp.text();
+      let formatted = text;
+      try { formatted = JSON.stringify(JSON.parse(text), null, 2); } catch { /* leave raw */ }
+      outputPre.textContent = 'HTTP ' + resp.status + ' ' + resp.statusText + '\\n\\n' + formatted;
+    } catch (err) {
+      outputPre.textContent = '通信エラー: ' + (err && err.message ? err.message : String(err));
+    }
+  });
+
+  const rawDetails = el('details', { className: 'card' }, [
+    el('summary', { text: 'OpenAPI 3.1 JSON を表示' }),
+    el('pre', { text: JSON.stringify(spec, null, 2) }),
+  ]);
+
+  root.replaceChildren(
+    header,
+    el('h2', { text: 'Endpoints' }),
+    ...pathCards,
+    form,
+    rawDetails,
+  );
+}
+
+main().catch((err) => {
+  if (root) root.replaceChildren(el('p', { text: '初期化エラー: ' + (err && err.message ? err.message : String(err)) }));
+});
+`;
+
 export function mountPublicApi(app: Hono<AppEnv>, db: Db): void {
   const v1 = new Hono<AppEnv>();
 
-  // OpenAPI 3.1 JSON & Scalar interactive reference UI (no tenant data exposed).
+  // OpenAPI 3.1 JSON & self-hosted strict-CSP interactive reference UI (no tenant data, CDN, or inline script).
   v1.get('/openapi.json', (c) => c.json(OPENAPI_DOC));
-  v1.get('/docs', Scalar({ url: '/api/v1/openapi.json', theme: 'default' }));
+  v1.get('/docs', (c) => c.html(API_DOCS_HTML));
+  v1.get('/docs/app.js', (c) => {
+    c.header('Content-Type', 'application/javascript; charset=utf-8');
+    c.header('Cache-Control', 'public, max-age=300');
+    return c.body(API_DOCS_JS);
+  });
 
   // Channel-separated egress gate (decoupled from AI/MCP) + scoped bearer auth for all /api/v1/* CRM endpoints.
   v1.use('*', async (c, next) => {
-    if (c.req.path.endsWith('/openapi.json') || c.req.path.endsWith('/docs')) return next();
+    if (c.req.path === '/api/v1/openapi.json' || c.req.path === '/api/v1/docs' || c.req.path === '/api/v1/docs/app.js') return next();
     const envGate = await evaluatePublicApiGate(db);
     if (!envGate.allowed) {
       throw new HttpError(403, envGate.message ?? '外部 API は現在無効です。', envGate.reason === 'emergency_stopped' ? 'EMERGENCY_STOPPED' : 'EXTERNAL_API_DISABLED');

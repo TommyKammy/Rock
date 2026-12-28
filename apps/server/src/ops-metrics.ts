@@ -40,6 +40,31 @@ const http5xxCounter = new SecondRingCounter();
 const serverErrorCounter = new SecondRingCounter();
 const deniedAuditWriteFailureCounter = new SecondRingCounter();
 
+export type WorkerKind = 'outbox' | 'webhook' | 'notification';
+const workerLastSuccessMs: Record<WorkerKind, number | null> = {
+  outbox: null,
+  webhook: null,
+  notification: null,
+};
+
+export function recordWorkerSuccess(worker: WorkerKind, nowMs = Date.now()): void {
+  if (!Number.isFinite(nowMs)) return;
+  workerLastSuccessMs[worker] = nowMs;
+}
+
+export function getWorkerHealthSnapshot(): {
+  outboxLastSuccessAt: string | null;
+  webhookLastSuccessAt: string | null;
+  notificationLastSuccessAt: string | null;
+} {
+  const fmt = (ms: number | null) => (ms === null ? null : new Date(ms).toISOString());
+  return {
+    outboxLastSuccessAt: fmt(workerLastSuccessMs.outbox),
+    webhookLastSuccessAt: fmt(workerLastSuccessMs.webhook),
+    notificationLastSuccessAt: fmt(workerLastSuccessMs.notification),
+  };
+}
+
 export function recordHttp5xx(status: number, nowMs = Date.now()): void {
   if (status < 500 || status >= 600) return;
   http5xxCounter.increment(nowMs);
@@ -68,9 +93,12 @@ export function getOpsErrorMetrics(windowSeconds: number, nowMs = Date.now()): {
   };
 }
 
-/** Test seam only: reset ring-buffer counters between test cases. */
+/** Test seam only: reset ring-buffer counters and worker timestamps between test cases. */
 export function resetOpsMetricsForTest(): void {
   http5xxCounter.reset();
   serverErrorCounter.reset();
   deniedAuditWriteFailureCounter.reset();
+  workerLastSuccessMs.outbox = null;
+  workerLastSuccessMs.webhook = null;
+  workerLastSuccessMs.notification = null;
 }

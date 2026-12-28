@@ -5,6 +5,7 @@ import { type Db, appDbUrl } from '@rock/db';
 import { ROCK_JOB_SCHEMA, type RockJobQueue } from '@rock/db/pgboss-setup';
 import { PgBoss, type SendOptions } from 'pg-boss';
 import { logServerError, newErrorId } from './error-response.ts';
+import { recordWorkerSuccess } from './ops-metrics.ts';
 import { deliverWebhookDeliveries } from './modules/webhooks.ts';
 import { deliverExternalNotifications } from './external-notifications.ts';
 import { dispatchOutbox } from './outbox.ts';
@@ -65,10 +66,16 @@ export async function startJobRunner(db: Db, options: StartJobRunnerOptions = {}
     boss.send(queue, data, sendOpts);
 
   await boss.work('rock.outbox.dispatch', { batchSize: 1 }, async (jobs) => {
+    let totalProcessed = 0;
+    let totalFailed = 0;
+    let allSucceeded = true;
     for (const job of jobs) {
       const payload = (job.data ?? {}) as { limit?: number };
       const limit = Number.isInteger(payload.limit) && payload.limit! >= 1 ? Math.min(payload.limit!, 500) : outboxLimit;
-      await dispatchOutbox(db, { limit });
+      const res = await dispatchOutbox(db, { limit });
+      totalProcessed += res.processed;
+      totalFailed += res.failed;
+      if (res.failed > 0) allSucceeded = false;
       // Chain webhook delivery and external notification delivery immediately after outbox claims new rows.
       await boss.send('rock.webhook.deliver', { limit: webhookLimit }, { singletonKey: 'rock.webhook.deliver' }).catch((e) => {
         logServerError(newErrorId(), 'pgboss.enqueue_webhook', e);
@@ -77,22 +84,42 @@ export async function startJobRunner(db: Db, options: StartJobRunnerOptions = {}
         logServerError(newErrorId(), 'pgboss.enqueue_notification', e);
       });
     }
+    return { ok: allSucceeded, processed: totalProcessed, failed: totalFailed };
   });
 
   await boss.work('rock.webhook.deliver', { batchSize: 1 }, async (jobs) => {
+    let delivered = 0;
+    let failed = 0;
+    let pending = 0;
+    let workerErrors = 0;
     for (const job of jobs) {
       const payload = (job.data ?? {}) as { limit?: number };
       const limit = Number.isInteger(payload.limit) && payload.limit! >= 1 ? Math.min(payload.limit!, 200) : webhookLimit;
-      await deliverWebhookDeliveries(db, { limit });
+      const res = await deliverWebhookDeliveries(db, { limit });
+      delivered += res.delivered;
+      failed += res.failed;
+      pending += res.pending;
+      workerErrors += res.workerErrors;
     }
+    const ok = workerErrors === 0;
+    if (ok) recordWorkerSuccess('webhook');
+    return { ok, delivered, failed, pending, workerErrors };
   });
 
   await boss.work('rock.notification.send', { batchSize: 1 }, async (jobs) => {
+    let unknownErrors = 0;
     for (const job of jobs) {
       const payload = (job.data ?? {}) as { limit?: number };
       const limit = Number.isInteger(payload.limit) && payload.limit! >= 1 ? Math.min(payload.limit!, 200) : notificationLimit;
-      await notificationJobHandler(db, limit);
+      const res = await notificationJobHandler(db, limit);
+      if (res && typeof res === 'object' && 'unknown' in res) {
+        const val = Number((res as { unknown?: unknown }).unknown);
+        if (Number.isFinite(val) && val > 0) unknownErrors += val;
+      }
     }
+    const ok = unknownErrors === 0;
+    if (ok) recordWorkerSuccess('notification');
+    return { ok, unknown: unknownErrors };
   });
 
   let timer: NodeJS.Timeout | null = null;

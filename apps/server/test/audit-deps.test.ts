@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { evaluateAudit, inspectVendorArtifacts, validateWaivers } from '../../../scripts/audit-deps.mjs';
+import { evaluateAudit, evaluateLicenses, inspectVendorArtifacts, isLicenseAllowed, validateWaivers } from '../../../scripts/audit-deps.mjs';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..', '..');
 
@@ -128,4 +128,48 @@ test('inspectVendorArtifacts catches SHA-256 mismatch and unlocked vendor depend
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('C-11b/C-11c: validateWaivers rejects future foundOn and evaluateLicenses enforces allowed list and reasoned exceptions', () => {
+  const future = validateWaivers({
+    policy: { criticalMaxDays: 7, highMaxDays: 30 },
+    waivers: [
+      { advisoryId: 'GHSA-future-1', package: 'pkg-f', severity: 'high', foundOn: '2027-01-05', expiresOn: '2027-01-20', reason: 'future date' },
+    ],
+  }, '2026-12-28');
+  assert.equal(future.ok, false);
+  assert.ok(future.errors.some((e) => e.includes('in the future')));
+
+  // UTC/JST 1-day skew is tolerated.
+  const skewOk = validateWaivers({
+    policy: { criticalMaxDays: 7, highMaxDays: 30 },
+    waivers: [
+      { advisoryId: 'GHSA-jst-1', package: 'pkg-j', severity: 'high', foundOn: '2026-12-29', expiresOn: '2027-01-10', reason: 'jst morning' },
+    ],
+  }, '2026-12-28');
+  assert.equal(skewOk.ok, true, skewOk.errors.join('; '));
+
+  assert.equal(isLicenseAllowed('MIT', ['MIT']), true);
+  assert.equal(isLicenseAllowed('(MIT OR GPL-3.0-or-later)', ['MIT']), true);
+  assert.equal(isLicenseAllowed('(MIT AND ISC)', ['MIT', 'ISC']), true);
+  assert.equal(isLicenseAllowed('(MIT OR GPL-3.0-only) AND Zlib', ['MIT', 'Zlib']), false);
+  assert.equal(isLicenseAllowed('GPL-3.0-only', ['MIT']), false);
+
+  const licFail = evaluateLicenses({ 'GPL-3.0-only': [{ name: 'evil-pkg' }] }, { allowed: ['MIT'], exceptions: [] });
+  assert.equal(licFail.ok, false);
+  assert.ok(licFail.errors.some((e) => e.includes('evil-pkg')));
+
+  const licMissingReason = evaluateLicenses(
+    { 'BlueOak-1.0.0': [{ name: 'sax' }] },
+    { allowed: ['MIT'], exceptions: [{ name: 'sax', license: 'BlueOak-1.0.0', reason: '' }] },
+  );
+  assert.equal(licMissingReason.ok, false);
+  assert.ok(licMissingReason.errors.some((e) => e.includes('reason')));
+
+  const licOk = evaluateLicenses(
+    { MIT: [{ name: 'a' }], 'BlueOak-1.0.0': [{ name: 'sax' }] },
+    { allowed: ['MIT'], exceptions: [{ name: 'sax', license: 'BlueOak-1.0.0', reason: 'Permissive XML parser' }] },
+  );
+  assert.equal(licOk.ok, true, licOk.errors.join('; '));
+  assert.equal(licOk.exceptionsUsed, 1);
 });

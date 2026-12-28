@@ -39,7 +39,7 @@ async function issueToken(userId: string, scopes: string[]): Promise<string> {
   return raw;
 }
 
-test('OpenAPI 3.1 JSON and Scalar docs load without auth', async () => {
+test('OpenAPI 3.1 JSON and self-hosted docs load without auth and satisfy strict CSP', async () => {
   const spec = await app.request('/api/v1/openapi.json');
   assert.equal(spec.status, 200);
   const doc = await spec.json() as any;
@@ -49,6 +49,26 @@ test('OpenAPI 3.1 JSON and Scalar docs load without auth', async () => {
   const docs = await app.request('/api/v1/docs');
   assert.equal(docs.status, 200);
   assert.ok((docs.headers.get('content-type') ?? '').includes('text/html'));
+  const html = await docs.text();
+  assert.ok(html.includes('<script type="module" src="/api/v1/docs/app.js"></script>'));
+  assert.equal(html.includes('cdn.jsdelivr.net'), false);
+  const scriptTags = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+  assert.equal(scriptTags.length, 1);
+  assert.match(scriptTags[0][1], /\bsrc="\/api\/v1\/docs\/app\.js"/);
+  assert.equal(scriptTags[0][2].trim(), '');
+
+  const docsJs = await app.request('/api/v1/docs/app.js');
+  assert.equal(docsJs.status, 200);
+  assert.ok((docsJs.headers.get('content-type') ?? '').includes('javascript'));
+  assert.equal(docsJs.headers.get('x-content-type-options'), 'nosniff');
+  const jsBody = await docsJs.text();
+  assert.ok(jsBody.includes('/api/v1/openapi.json'));
+  assert.equal(jsBody.includes('innerHTML'), false);
+  assert.equal(jsBody.includes('eval('), false);
+  assert.equal(jsBody.includes('cdn.jsdelivr.net'), false);
+
+  // Exact bypass check: other paths ending in /docs must still require bearer auth.
+  assert.equal((await app.request('/api/v1/deals/docs')).status, 401);
 });
 
 test('Public API v1 enforces bearer auth, scopes, Idempotency-Key replay/conflict, and rate limiting', async () => {

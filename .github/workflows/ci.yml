@@ -34,6 +34,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: jdx/mise-action@v5
       - name: Wait for mock-idp
         run: |
@@ -50,9 +51,13 @@ jobs:
       - name: Install Japanese font for quote PDF tests
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-ipafont-gothic
       - run: mise exec -- pnpm install --frozen-lockfile
-      - name: Dependency vulnerability & vendor audit
+      - name: Dependency vulnerability, license & vendor audit
         run: mise exec -- pnpm audit:deps
+      - name: Architecture & boundary checks (C-01b/C-02a/C-02b/C-07a)
+        run: mise exec -- pnpm check:arch
       - run: mise exec -- pnpm typecheck
       # All apps/server/test/*.test.ts, including real OIDC/SAML flows and SCIM conformance against mock-idp.
       - run: mise exec -- pnpm test
       - run: mise exec -- pnpm build
+      - name: Secret scan across full git history, source, and build (C-09a)
+        run: mise exec -- pnpm check:secrets -- --require-build

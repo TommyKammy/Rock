@@ -49,6 +49,24 @@ export interface AuditEvaluationResult {
   errors: string[];
 }
 
+export interface LicenseException {
+  name: string;
+  license: string;
+  reason: string;
+}
+
+export interface LicensePolicyConfig {
+  allowed: string[];
+  exceptions?: LicenseException[];
+}
+
+export interface LicenseEvaluationResult {
+  ok: boolean;
+  totalPackages: number;
+  exceptionsUsed: number;
+  errors: string[];
+}
+
 export function todayIsoUtc(): string;
 export function validateWaivers(waiverConfig: unknown, todayIso?: string): WaiverValidationResult;
 export function inspectVendorArtifacts(repoRoot: string): VendorCheckResult;
@@ -58,3 +76,5 @@ export function evaluateAudit(args: {
   todayIso?: string;
   vendorCheck?: VendorCheckResult;
 }): AuditEvaluationResult;
+export function isLicenseAllowed(expr: string, allowedList: string[]): boolean;
+export function evaluateLicenses(licenseMap: unknown, policyConfig: unknown): LicenseEvaluationResult;

@@ -17,7 +17,11 @@ const TYPE_LABEL: Record<string, string> = { text: 'テキスト', textarea: '�
 const OUTCOME: Record<string, { label: string; tone: 'green' | 'red' | 'yellow' }> = {
   success: { label: '成功', tone: 'green' }, denied: { label: '拒否', tone: 'red' }, failure: { label: '失敗', tone: 'yellow' },
 };
-type AuditRow = { id: number; occurred_at: string; actor_id: string | null; actor_name: string | null; actor_label: string; action: string; object_type: string; object_id: string; outcome: string; detail: Record<string, unknown> };
+type AuditRow = {
+  id: number; occurred_at: string; actor_id: string | null; actor_name: string | null; actor_label: string;
+  action: string; object_type: string; object_id: string; outcome: string; detail: Record<string, unknown>;
+  auth_method?: string | null; token_id?: string | null; token_name?: string | null;
+};
 type AdminUser = { id: string; name: string; role: string; email: string | null; active: boolean; is_admin: boolean };
 type ImportResult = { total: number; imported: number; skipped: number; errors: { row: number; message: string }[] };
 
@@ -43,6 +47,7 @@ const SETTINGS_GROUPS: SettingsGroup[] = [
     { id: 'scim', label: 'SCIMロール同期', icon: Link2 },
   ] },
   { label: '組織・監査', items: [
+    { id: 'my-tokens', label: '自分名義のAPIトークン', icon: KeyRound },
     { id: 'users', label: '利用者とロール', icon: Users },
     { id: 'handover', label: '担当の一括移管', icon: ArrowRightLeft },
     { id: 'audit', label: '監査ログ', icon: ShieldCheck },
@@ -53,7 +58,7 @@ const ADMIN_ONLY_NOTICE = 'カスタム項目の定義、監査ログ、利用�
 export function Settings({ me, rev, changed, say }: ViewProps) {
   const canExport = Boolean(me.capabilities.Deal?.export);
   const canImport = Boolean(me.capabilities.Lead?.import) || Boolean(me.isManager);
-  const allowed = new Set<string>();
+  const allowed = new Set<string>(['my-tokens']);
   if (me.isManager || me.isAdmin) { allowed.add('sales-process'); allowed.add('pipelines'); allowed.add('sharing-rules'); }
   if (me.isAdmin) { allowed.add('ai-gateway'); allowed.add('proposal-control'); allowed.add('custom-fields'); allowed.add('retention'); allowed.add('webhooks'); allowed.add('tokens'); allowed.add('scim'); allowed.add('users'); allowed.add('handover'); allowed.add('audit'); }
   if (canExport || canImport) allowed.add('data');
@@ -94,6 +99,7 @@ export function Settings({ me, rev, changed, say }: ViewProps) {
       case 'duplicates': return <DuplicatePanel changed={changed} say={say} />;
       case 'webhooks': return <WebhooksPanel say={say} />;
       case 'tokens': return <TokensPanel say={say} />;
+      case 'my-tokens': return <MyTokensPanel say={say} />;
       case 'scim': return <ScimSettingsPanel changed={changed} say={say} />;
       case 'users': return <UsersPanel rev={rev} changed={changed} say={say} />;
       case 'handover': return <HandoverPage rev={rev} changed={changed} say={say} />;
@@ -625,22 +631,69 @@ function CustomFieldForm({ def, onClose, onSaved }: { def: CustomDef | null; onC
   );
 }
 
+type MyTokenRow = { id: string; name: string; user_id: string; scopes: string[]; expires_at: string; revoked_at: string | null; last_used_at: string | null; created_at: string; created_by_name: string | null; active: boolean; expired: boolean };
+
+function MyTokensPanel({ say }: { say: (m: string, bad?: boolean) => void }) {
+  const { data, error, reload } = useData<{ items: MyTokenRow[] }>('/tokens/mine');
+  const revoke = async (t: MyTokenRow) => {
+    if (!window.confirm(t.name + 'を失効させますか？ このトークンを使う外部クライアントは直ちにアクセスできなくなります。')) return;
+    try { await api('DELETE', '/tokens/mine/' + t.id); await reload(); say('APIトークンを失効させました。'); }
+    catch (x) { say((x as Error).message, true); }
+  };
+  return (
+    <section className="min-w-0">
+      <SettingsHeader icon={KeyRound} title="自分名義のAPIトークン" description="あなた名義で発行されたAPI/MCPトークンの一覧です。心当たりのないトークンはここから直ちに失効できます。連携用には個人の名義ではなく専用アカウントの利用を推奨します。" actions={<Button size="sm" onClick={() => void reload()}><RefreshCw className="size-3.5" />読み直す</Button>} />
+      <SettingsBody>
+        <Stale error={error} />
+        {!data ? <Loading error={error} /> : data.items.length === 0 ? <Empty>あなた名義で発行されたAPIトークンはありません。</Empty> : (
+          <div className={cn(table.wrap)}><table className={cn(table.table, 'min-w-[720px]')}>
+            <thead><tr className={table.head}><th className={table.th}>名前</th><th className={table.th}>発行者</th><th className={table.th}>範囲</th><th className={table.th}>有効期限</th><th className={table.th}>最終使用</th><th className={table.th}>状態</th><th className={table.th}>操作</th></tr></thead>
+            <tbody>{data.items.map((t) => (
+              <tr key={t.id} className={table.row}>
+                <td className={cn(table.td, 'font-medium')}>{t.name}</td>
+                <td className={table.td}>{t.created_by_name ?? '—'}</td>
+                <td className={cn(table.td, 'font-mono text-xs')}>{t.scopes.join(', ')}</td>
+                <td className={cn(table.td, 'whitespace-nowrap text-xs tabular-nums')}>{when(t.expires_at)}</td>
+                <td className={cn(table.td, 'whitespace-nowrap text-xs tabular-nums')}>{t.last_used_at ? when(t.last_used_at) : '未使用'}</td>
+                <td className={table.td}><Badge tone={t.active ? 'green' : t.revoked_at ? 'red' : 'yellow'}>{t.active ? '有効' : t.revoked_at ? '失効済み' : '期限切れ'}</Badge></td>
+                <td className={table.td}>{!t.revoked_at && <Button size="sm" variant="outline" onClick={() => void revoke(t)}>失効</Button>}</td>
+              </tr>
+            ))}</tbody>
+          </table></div>
+        )}
+      </SettingsBody>
+    </section>
+  );
+}
+
 function AuditPanel({ rev }: { rev: number }) {
   const [outcome, setOutcome] = useState('');
-  const { data, error, reload } = useData<AuditRow[]>('/audit?limit=100' + (outcome ? '&outcome=' + outcome : ''), { preserveDataAcross: ['outcome'] });
+  const [authMethod, setAuthMethod] = useState('');
+  const [tokenId, setTokenId] = useState('');
+  const qs = new URLSearchParams({ limit: '100' });
+  if (outcome) qs.set('outcome', outcome);
+  if (authMethod) qs.set('authMethod', authMethod);
+  const trimmedTokenId = tokenId.trim();
+  const tokenIdValid = !trimmedTokenId || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(trimmedTokenId);
+  if (trimmedTokenId && tokenIdValid) qs.set('tokenId', trimmedTokenId);
+  const exportQs = new URLSearchParams(qs);
+  exportQs.set('limit', '500');
+  const { data, error, reload } = useData<AuditRow[]>('/audit?' + qs.toString(), { preserveDataAcross: ['outcome', 'authMethod', 'tokenId'] });
   useEffect(() => { if (rev) reload(); }, [rev, reload]);
   return (
     <section className="min-w-0">
-      <SettingsHeader icon={ShieldCheck} title="監査ログ" description="更新・拒否・ログイン・取込などを新しい順に最大100件表示します。金額や入力値そのものは記録しません。" actions={<><select aria-label="結果で絞り込む" value={outcome} onChange={(e) => setOutcome(e.target.value)} className={selectClass}><option value="">すべての結果</option><option value="success">成功</option><option value="denied">拒否</option><option value="failure">失敗</option></select><Button size="sm" onClick={() => void reload()}><RefreshCw className="size-3.5" />読み直す</Button></>} />
+      <SettingsHeader icon={ShieldCheck} title="監査ログ" description="更新・拒否・ログイン・取込などを新しい順に最大100件表示します。APIトークンによる操作は認証方式とトークンIDで画面操作と見分けられます。" actions={<><select aria-label="結果で絞り込む" value={outcome} onChange={(e) => setOutcome(e.target.value)} className={selectClass}><option value="">すべての結果</option><option value="success">成功</option><option value="denied">拒否</option><option value="failure">失敗</option></select><select aria-label="認証方式で絞り込む" value={authMethod} onChange={(e) => setAuthMethod(e.target.value)} className={selectClass}><option value="">すべての認証</option><option value="api_token">APIトークン</option><option value="oidc">OIDC</option><option value="saml">SAML</option><option value="dev">開発</option></select><input aria-label="トークンIDで絞り込む" value={tokenId} onChange={(e) => setTokenId(e.target.value)} placeholder="トークンID (UUID)" className={cn(inputClass, 'w-44 font-mono text-xs')} /><a href={'/api/audit/export?' + exportQs.toString()} className="inline-flex h-8 items-center gap-1.5 rounded-fu-sm border border-fu-line bg-fu-surface px-2.5 text-xs font-medium text-fu-ink hover:bg-fu-hover"><Download className="size-3.5" />CSV書き出し</a><Button size="sm" onClick={() => void reload()}><RefreshCw className="size-3.5" />読み直す</Button></>} />
       <SettingsBody>
+        {!tokenIdValid && <p className="mb-3 text-xs text-fu-danger-text">トークンIDはUUID形式で入力してください。</p>}
         {error && <Stale error={error} />}
         {!data ? <Loading /> : data.length === 0 ? <Empty>条件に合う監査イベントはありません。</Empty> : (
-          <div className={cn(table.wrap)}><table className={cn(table.table, 'min-w-[820px]')}>
-            <thead><tr className={table.head}><th className={table.th}>時刻</th><th className={table.th}>実行者</th><th className={table.th}>操作</th><th className={table.th}>対象</th><th className={table.th}>結果</th><th className={table.th}>補足</th></tr></thead>
+          <div className={cn(table.wrap)}><table className={cn(table.table, 'min-w-[920px]')}>
+            <thead><tr className={table.head}><th className={table.th}>時刻</th><th className={table.th}>実行者</th><th className={table.th}>認証</th><th className={table.th}>操作</th><th className={table.th}>対象</th><th className={table.th}>結果</th><th className={table.th}>補足</th></tr></thead>
             <tbody>{data.map((a) => { const o = OUTCOME[a.outcome] ?? { label: a.outcome, tone: 'plain' as const }; const detail = a.detail && Object.keys(a.detail).length ? JSON.stringify(a.detail) : ''; return (
               <tr key={a.id} className="border-t border-fu-line align-top">
                 <td className={cn(table.td, 'py-2.5 whitespace-nowrap text-xs text-fu-muted')}>{when(a.occurred_at)}</td>
                 <td className={cn(table.td, 'py-2.5 whitespace-nowrap')}>{a.actor_name ?? (a.actor_label || 'システム')}</td>
+                <td className={cn(table.td, 'py-2.5 whitespace-nowrap text-xs')}>{a.auth_method === 'api_token' ? <><Badge tone="yellow">APIトークン</Badge>{a.token_id && <span className="ml-1.5 font-mono text-[11px] text-fu-muted">{a.token_id.slice(0, 8)}</span>}</> : (a.auth_method ?? '—')}</td>
                 <td className={cn(table.td, 'py-2.5 font-mono text-xs')}>{a.action}</td>
                 <td className={cn(table.td, 'py-2.5 text-xs text-fu-muted')}>{a.object_type}{a.object_id ? ' ' + a.object_id.slice(0, 8) : ''}</td>
                 <td className={cn(table.td, 'py-2.5')}><Badge tone={o.tone}>{o.label}</Badge></td>

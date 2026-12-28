@@ -66,7 +66,8 @@ export const AUDIT_WRITE_FAILED_MESSAGES = {
 } as const;
 
 export type AuditOutcome = 'success' | 'denied' | 'failure';
-export type Actor = { tenantId: string; userId?: string | null };
+export type AuthMethod = 'oidc' | 'saml' | 'dev' | 'api_token';
+export type Actor = { tenantId: string; userId?: string | null; authMethod?: AuthMethod; tokenId?: string };
 export type AuditEntry = {
   action: string; objectType?: string; objectId?: string | null; outcome?: AuditOutcome;
   detail?: Record<string, unknown>; actorLabel?: string;
@@ -240,12 +241,28 @@ export async function recordPreDisclosureAudit(db: Db, actorCtx: Actor, input: P
   }
 }
 
+const SECRET_AUDIT_KEYS = new Set(['token', 'rawToken', 'tokenHash', 'token_hash', 'tokenPrefix', 'token_prefix']);
+
+function sanitizeAuditDetail(raw?: Record<string, unknown>): Record<string, unknown> {
+  const detail: Record<string, unknown> = {};
+  if (raw && typeof raw === 'object') {
+    for (const [key, value] of Object.entries(raw)) {
+      if (SECRET_AUDIT_KEYS.has(key)) continue;
+      detail[key] = value;
+    }
+  }
+  return detail;
+}
+
 /** Append one audit event. Call inside the same db.write transaction as the business change. */
 export async function recordAudit(q: Q, actor: Actor, e: AuditEntry): Promise<void> {
+  const detail = sanitizeAuditDetail(e.detail);
+  const authMethod = actor.authMethod ?? null;
+  const tokenId = actor.authMethod === 'api_token' && actor.tokenId && isUuid(actor.tokenId) ? actor.tokenId : null;
   await q(
-    `insert into rock.audit_event (tenant_id, actor_id, actor_label, action, object_type, object_id, outcome, detail)
-     values ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)`,
-    [actor.tenantId, actor.userId ?? null, e.actorLabel ?? '', e.action, e.objectType ?? '', e.objectId ?? '', e.outcome ?? 'success', JSON.stringify(e.detail ?? {})],
+    `insert into rock.audit_event (tenant_id, actor_id, actor_label, action, object_type, object_id, outcome, detail, auth_method, token_id)
+     values ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10::uuid)`,
+    [actor.tenantId, actor.userId ?? null, e.actorLabel ?? '', e.action, e.objectType ?? '', e.objectId ?? '', e.outcome ?? 'success', JSON.stringify(detail), authMethod, tokenId],
   );
 }
 

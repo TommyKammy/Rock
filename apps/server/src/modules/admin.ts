@@ -7,7 +7,7 @@ import { HttpError, assertAdmin, VISIBLE_DEALS, ownerVisiblePredicate, type Ctx 
 import { emitEvent, recordAudit, recordDenied } from '../audit.ts';
 import { assertAllowed, check, dealAccessValues, projectRow, type AccessType } from '../authz.ts';
 import { readJson, requireId } from '../http.ts';
-import { EMAIL_RE, bad, bool, only } from '../validation.ts';
+import { EMAIL_RE, bad, bool, isUuid, only } from '../validation.ts';
 
 // ============================================================================
 // Custom fields
@@ -192,7 +192,13 @@ function parseSort(v: unknown): number {
 // ============================================================================
 const AUDIT_OUTCOMES = ['success', 'denied', 'failure'] as const;
 
-async function listAudit(db: Db, ctx: Ctx, params: { limit?: string; action?: string; outcome?: string; objectType?: string; objectId?: string }) {
+const AUTH_METHODS = ['oidc', 'saml', 'dev', 'api_token'] as const;
+
+async function listAudit(
+  db: Db,
+  ctx: Ctx,
+  params: { limit?: string; action?: string; outcome?: string; objectType?: string; objectId?: string; authMethod?: string; tokenId?: string },
+) {
   assertAdmin(ctx);
   let limit = 100;
   if (params.limit !== undefined && params.limit !== '') {
@@ -203,16 +209,41 @@ async function listAudit(db: Db, ctx: Ctx, params: { limit?: string; action?: st
   }
   const where = ['e.tenant_id = $1'];
   const vals: unknown[] = [ctx.tenantId];
-  const add = (sql: string, v: string) => { vals.push(v); where.push(sql.replace('?', `$${vals.length}`)); };
+  const add = (sql: string, v: string) => { vals.push(v); where.push(sql.replaceAll('?', `$${vals.length}`)); };
   if (params.action) add('e.action = ?', params.action);
   if (params.outcome) { if (!(AUDIT_OUTCOMES as readonly string[]).includes(params.outcome)) throw bad('outcomeの指定が正しくありません。'); add('e.outcome = ?', params.outcome); }
   if (params.objectType) add('e.object_type = ?', params.objectType);
   if (params.objectId) add('e.object_id = ?', params.objectId);
+  if (params.authMethod) {
+    if (!(AUTH_METHODS as readonly string[]).includes(params.authMethod)) throw bad('authMethodの指定が正しくありません。');
+    add("coalesce(e.auth_method, nullif(e.detail->>'authMethod', ''), '') = ?", params.authMethod);
+  }
+  if (params.tokenId) {
+    if (!isUuid(params.tokenId)) throw bad('tokenIdはUUID形式で指定してください。');
+    add("(e.token_id = ?::uuid or e.detail->>'tokenId' = ?::text or e.detail->'actor'->>'tokenId' = ?::text or (e.object_type = 'api_token' and e.object_id = ?::text))", params.tokenId.toLowerCase());
+  }
   vals.push(limit);
   return db.read(async (q) => (await q(
     `select e.id, e.occurred_at, e.actor_id, coalesce(nullif(u.name, ''), e.actor_label) as actor_name, e.actor_label,
-       e.action, e.object_type, e.object_id, e.outcome, e.detail
-     from rock.audit_event e left join rock.app_user u on u.id = e.actor_id and u.tenant_id = e.tenant_id
+       e.action, e.object_type, e.object_id, e.outcome, e.detail,
+       coalesce(e.auth_method, nullif(e.detail->>'authMethod', '')) as auth_method,
+       coalesce(e.token_id::text, nullif(e.detail->>'tokenId', ''), nullif(e.detail->'actor'->>'tokenId', '')) as token_id,
+       t.name as token_name,
+       tu.name as token_owner_name,
+       tcu.name as token_created_by_name,
+       t.scopes as token_scopes,
+       t.expires_at as token_expires_at,
+       t.revoked_at as token_revoked_at
+     from rock.audit_event e
+     left join rock.app_user u on u.id = e.actor_id and u.tenant_id = e.tenant_id
+     left join rock.api_token t on t.tenant_id = e.tenant_id and t.id::text = coalesce(
+       e.token_id::text,
+       nullif(e.detail->>'tokenId', ''),
+       nullif(e.detail->'actor'->>'tokenId', ''),
+       case when e.object_type = 'api_token' then nullif(e.object_id, '') end
+     )
+     left join rock.app_user tu on tu.id = t.user_id and tu.tenant_id = t.tenant_id
+     left join rock.app_user tcu on tcu.id = t.created_by and tcu.tenant_id = t.tenant_id
      where ${where.join(' and ')} order by e.occurred_at desc, e.id desc limit $${vals.length}`,
     vals)).rows);
 }
@@ -681,7 +712,43 @@ export function mountAdmin(app: Hono<AppEnv>, db: Db): void {
   app.get('/audit', async (c) => c.json(await listAudit(db, c.var.ctx, {
     limit: c.req.query('limit'), action: c.req.query('action'), outcome: c.req.query('outcome'),
     objectType: c.req.query('objectType'), objectId: c.req.query('objectId'),
+    authMethod: c.req.query('authMethod'), tokenId: c.req.query('tokenId'),
   })));
+  app.get('/audit/export', async (c) => {
+    const rows = await listAudit(db, c.var.ctx, {
+      limit: c.req.query('limit') ?? '500', action: c.req.query('action'), outcome: c.req.query('outcome'),
+      objectType: c.req.query('objectType'), objectId: c.req.query('objectId'),
+      authMethod: c.req.query('authMethod'), tokenId: c.req.query('tokenId'),
+    });
+    const columns: ExportColumn[] = [
+      { key: 'id', numeric: true },
+      { key: 'occurred_at' },
+      { key: 'actor_id' },
+      { key: 'actor_name' },
+      { key: 'actor_label' },
+      { key: 'auth_method' },
+      { key: 'token_id' },
+      { key: 'token_name' },
+      { key: 'token_owner_name' },
+      { key: 'token_created_by_name' },
+      { key: 'action' },
+      { key: 'object_type' },
+      { key: 'object_id' },
+      { key: 'outcome' },
+      { key: 'detail' },
+    ];
+    const formatted = rows.map((r) => ({
+      ...r,
+      id: Number(r.id),
+      detail: r.detail ? JSON.stringify(r.detail) : '',
+    }));
+    const csv = toCsv(columns, formatted, { bom: true });
+    return c.body(csv, 200, {
+      'Content-Type': 'text/csv; charset=utf-8',
+      'Content-Disposition': 'attachment; filename="audit-log.csv"',
+      'Cache-Control': 'no-store',
+    });
+  });
 
   // ---- admin: users (active and inactive)
   app.get('/admin/users', async (c) => {

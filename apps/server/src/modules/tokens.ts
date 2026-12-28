@@ -8,6 +8,7 @@ import {
   collectUniqueUuids,
   recordAudit,
   recordDenied,
+  recordDeniedIfExists,
   recordPreDisclosureAudit,
   recordUnknownAuthAttempt,
   throwDenied,
@@ -17,6 +18,7 @@ import {
 import { check } from '../authz.ts';
 import type { AppEnv } from '../env.ts';
 import { readJson } from '../http.ts';
+import { createNotification } from './notifications.ts';
 import { sha256Hex } from '../request-auth.ts';
 import { getDeal, listAccounts, listDeals, me, overview } from '../usecases.ts';
 import { only, text, uuid } from '../validation.ts';
@@ -226,6 +228,86 @@ export function mountTokens(app: Hono<AppEnv>, db: Db): void {
     const gate = await evaluateMcpGate(db);
     return c.json({ items, mcp: { available: gate.allowed, reason: gate.reason, message: gate.message } });
   });
+  app.get('/tokens/mine', async (c) => {
+    const ctx = c.var.ctx;
+    const items = await db.read(async (q) => (await q(
+      `select t.id, t.name, t.user_id, t.scopes, t.expires_at, t.revoked_at, t.last_used_at, t.created_at, cu.name as created_by_name
+         from rock.api_token t
+         left join rock.app_user cu on cu.id = t.created_by and cu.tenant_id = t.tenant_id
+        where t.tenant_id = $1 and t.user_id = $2
+        order by t.created_at desc, t.id desc limit 200`,
+      [ctx.tenantId, ctx.userId],
+    )).rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      user_id: r.user_id,
+      scopes: r.scopes,
+      expires_at: r.expires_at,
+      revoked_at: r.revoked_at,
+      last_used_at: r.last_used_at,
+      created_at: r.created_at,
+      created_by_name: r.created_by_name,
+      expired: new Date(r.expires_at).getTime() <= Date.now(),
+      active: !r.revoked_at && new Date(r.expires_at).getTime() > Date.now(),
+    })));
+    return c.json({ items });
+  });
+  app.delete('/tokens/mine/:id', async (c) => {
+    const ctx = c.var.ctx;
+    const id = c.req.param('id');
+    if (!UUID_RE.test(id)) throw new HttpError(404, 'トークンが見つかりません。');
+    const row = await db.write(async (q) => {
+      const r = (await q(
+        'update rock.api_token set revoked_at = coalesce(revoked_at, now()) where id = $1 and tenant_id = $2 and user_id = $3 returning id, name, revoked_at',
+        [id, ctx.tenantId, ctx.userId],
+      )).rows[0];
+      if (!r) return null;
+      await recordAudit(q, ctx, { action: 'api_token.revoke_self', objectType: 'api_token', objectId: id, detail: { name: r.name } });
+      return r;
+    });
+    if (!row) {
+      await recordDeniedIfExists(db, ctx, {
+        table: 'api_token',
+        id,
+        action: 'api_token.revoke_self',
+        objectType: 'api_token',
+        operation: 'delete',
+      });
+      throw new HttpError(404, 'トークンが見つかりません。');
+    }
+    return c.json({ revoked: true, id: row.id, revoked_at: row.revoked_at });
+  });
+  app.get('/tokens/:id', async (c) => {
+    const ctx = c.var.ctx;
+    const id = c.req.param('id');
+    if (!UUID_RE.test(id)) throw new HttpError(404, 'トークンが見つかりません。');
+    await requireAdmin(ctx, 'api_token.read', id);
+    const row = await db.read(async (q) => (await q(
+      `select t.id, t.name, t.user_id, u.name as user_name, t.created_by, cu.name as created_by_name,
+              t.scopes, t.expires_at, t.revoked_at, t.last_used_at, t.created_at
+         from rock.api_token t
+         join rock.app_user u on u.id = t.user_id and u.tenant_id = t.tenant_id
+         left join rock.app_user cu on cu.id = t.created_by and cu.tenant_id = t.tenant_id
+        where t.tenant_id = $1 and t.id = $2`,
+      [ctx.tenantId, id],
+    )).rows[0]);
+    if (!row) throw new HttpError(404, 'トークンが見つかりません。');
+    return c.json({
+      id: row.id,
+      name: row.name,
+      user_id: row.user_id,
+      user_name: row.user_name,
+      created_by: row.created_by,
+      created_by_name: row.created_by_name,
+      scopes: row.scopes,
+      expires_at: row.expires_at,
+      revoked_at: row.revoked_at,
+      last_used_at: row.last_used_at,
+      created_at: row.created_at,
+      expired: new Date(row.expires_at).getTime() <= Date.now(),
+      active: !row.revoked_at && new Date(row.expires_at).getTime() > Date.now(),
+    });
+  });
   app.post('/tokens', async (c) => {
     const ctx = c.var.ctx; await requireAdmin(ctx, 'api_token.create');
     const gate = await evaluateMcpGate(db);
@@ -252,6 +334,17 @@ export function mountTokens(app: Hono<AppEnv>, db: Db): void {
       if (!target) throw new HttpError(422, '有効な利用者を指定してください。');
       const r = (await q('insert into rock.api_token (tenant_id, user_id, name, token_hash, token_prefix, scopes, expires_at, created_by) values ($1,$2,$3,$4,$5,$6::jsonb, now() + make_interval(days => $7::int), $8) returning id, name, user_id, token_prefix, scopes, expires_at, created_at', [ctx.tenantId, userId, name, hash, prefix, JSON.stringify(scopes), days, ctx.userId])).rows[0];
       await recordAudit(q, ctx, { action: 'api_token.create', objectType: 'api_token', objectId: r.id, detail: { name, userId, expiresInDays: days, scopes } });
+      if (userId !== ctx.userId) {
+        const issuer = ctx.name ? ctx.name : '管理者';
+        const expiresStr = new Date(r.expires_at).toISOString().slice(0, 10);
+        await createNotification(q, ctx.tenantId, {
+          userId,
+          kind: 'system',
+          title: 'あなた名義のAPIトークンが発行されました',
+          body: `${issuer}があなた名義でAPIトークン「${name}」（スコープ: ${scopes.join(', ')}、有効期限: ${expiresStr}）を発行しました。心当たりがない場合は、設定の「自分名義のAPIトークン」から直ちに失効してください。`,
+          dedupeKey: 'api_token_issued:' + r.id,
+        });
+      }
       return { id: r.id, name: r.name, user_id: r.user_id, token_prefix: r.token_prefix, scopes: r.scopes, expires_at: r.expires_at, created_at: r.created_at, userId };
     });
     // The raw token is returned exactly once; only its SHA-256 hash is stored.

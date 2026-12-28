@@ -318,6 +318,7 @@ function CaseDrawer({ id, say, onClose, onChanged }: { id: string; say: (m: stri
   const [correctiveAction, setCorrectiveAction] = useState('');
   const [actionDueDate, setActionDueDate] = useState('');
   const [rmaNumber, setRmaNumber] = useState('');
+  const [capaVersion, setCapaVersion] = useState(1);
   const [noteKind, setNoteKind] = useState<'comment' | 'customer_reply' | 'internal_note'>('comment');
   const [noteBody, setNoteBody] = useState('');
 
@@ -326,6 +327,7 @@ function CaseDrawer({ id, say, onClose, onChanged }: { id: string; say: (m: stri
     setCorrectiveAction(d.corrective_action ?? '');
     setActionDueDate(d.action_due_date ?? '');
     setRmaNumber(d.rma_number ?? '');
+    setCapaVersion(d.version);
   };
 
   const load = (syncCapa = false) =>
@@ -360,7 +362,7 @@ function CaseDrawer({ id, say, onClose, onChanged }: { id: string; say: (m: stri
     setBusy(true); setError('');
     try {
       const updated = await api<CaseDetail>('PATCH', `/cases/${detail.id}`, {
-        version: detail.version,
+        version: capaVersion,
         rootCause,
         correctiveAction,
         actionDueDate: actionDueDate || null,
@@ -440,7 +442,10 @@ function CaseDrawer({ id, say, onClose, onChanged }: { id: string; say: (m: stri
               <Field label="対策期限">{(p) => <input {...p} type="date" value={actionDueDate} onChange={(e) => setActionDueDate(e.target.value)} className={inputClass} />}</Field>
               <Field label="返品・RMA番号">{(p) => <input {...p} maxLength={80} value={rmaNumber} onChange={(e) => setRmaNumber(e.target.value)} className={inputClass} />}</Field>
             </div>
-            <div className="flex justify-end">
+            <div className="flex justify-end gap-2">
+              {detail.version !== capaVersion && (
+                <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void load(true)}>最新を読み直す</Button>
+              )}
               <Button type="submit" size="sm" variant="primary" disabled={busy}>原因・対策を保存</Button>
             </div>
           </form>

@@ -123,6 +123,7 @@ async function readCaseDetail(q: Q, ctx: Ctx, id: string): Promise<Dto> {
      join rock.account a on a.id = cs.account_id and a.tenant_id = cs.tenant_id
      join rock.app_user u on u.id = cs.owner_id and u.tenant_id = cs.tenant_id
      left join rock.contact ct on ct.id = cs.contact_id and ct.tenant_id = cs.tenant_id
+       and ct.archived_at is null and ${ownerVisiblePredicate('ct.owner_id', '$1', '$2')}
      left join rock.contract c2 on c2.id = cs.contract_id and c2.tenant_id = cs.tenant_id
      left join rock.installed_asset ia on ia.id = cs.asset_id and ia.tenant_id = cs.tenant_id
      left join rock.product p on p.id = cs.product_id and p.tenant_id = cs.tenant_id
@@ -274,6 +275,7 @@ async function listCases(db: Db, ctx: Ctx, query: Record<string, string | undefi
        join rock.account a on a.id = cs.account_id and a.tenant_id = cs.tenant_id
        join rock.app_user u on u.id = cs.owner_id and u.tenant_id = cs.tenant_id
        left join rock.contact ct on ct.id = cs.contact_id and ct.tenant_id = cs.tenant_id
+         and ct.archived_at is null and ${ownerVisiblePredicate('ct.owner_id', '$1', '$2')}
        left join rock.contract c2 on c2.id = cs.contract_id and c2.tenant_id = cs.tenant_id
        left join rock.installed_asset ia on ia.id = cs.asset_id and ia.tenant_id = cs.tenant_id
        left join rock.product p on p.id = cs.product_id and p.tenant_id = cs.tenant_id

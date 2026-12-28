@@ -160,4 +160,45 @@ test('case Layer-1 RBAC, Layer-2 shared contract visibility, and case_assigned n
   const aokiReload = await api(USER.aoki, 'GET', `/cases/${csW.body.id}`);
   assert.equal(aokiReload.status, 200);
   assert.equal(aokiReload.body.contract_id, null);
+
+  // Hidden contact name is masked on shared case; account/contact merges reparent case references
+  const ct1 = await api(USER.aoki, 'POST', '/contacts', { accountId: acc.id, name: '非公開担当者A', email: 'ct-a@example.test' });
+  const ct2 = await api(USER.aoki, 'POST', '/contacts', { accountId: acc.id, name: '非公開担当者B', email: 'ct-b@example.test' });
+  const dealC = await api(USER.aoki, 'POST', '/deals', {
+    accountId: acc.id, name: '連絡先非表示検証商談', stage: 'proposal', amount: 10000, closeDate: '2027-10-01',
+  });
+  const contractC = await api(USER.aoki, 'POST', '/contracts', {
+    accountId: acc.id, dealId: dealC.body.id, title: '連絡先非表示検証契約',
+    startDate: '2027-01-01', endDate: '2027-12-31', totalAmount: 10000,
+  });
+  const csC = await api(USER.aoki, 'POST', '/cases', {
+    accountId: acc.id, contactId: ct2.body.id, contractId: contractC.body.id, subject: '連絡先マスク確認',
+  });
+  assert.equal(csC.status, 201);
+  assert.equal((await api(USER.aoki, 'POST', `/deals/${dealC.body.id}/team`, { userId: USER.hayase, accessLevel: 'read' })).status, 201);
+  const aokiCaseView = await api(USER.aoki, 'GET', `/cases/${csC.body.id}`);
+  assert.equal(aokiCaseView.body.contact_name, '非公開担当者B');
+  const hayaseCaseView = await api(USER.hayase, 'GET', `/cases/${csC.body.id}`);
+  assert.equal(hayaseCaseView.status, 200);
+  assert.equal(hayaseCaseView.body.contact_name, null);
+
+  // Merge duplicate contact ct2 -> ct1 updates case.contact_id
+  const mergeContact = await api(USER.director, 'POST', '/duplicates/merge', {
+    entity: 'contact', primaryId: ct1.body.id, duplicateIds: [ct2.body.id],
+  });
+  assert.equal(mergeContact.status, 200);
+  assert.equal((await api(USER.aoki, 'GET', `/cases/${csC.body.id}`)).body.contact_id, ct1.body.id);
+
+  // Merge duplicate account into another account updates case.account_id
+  const acc2 = await api(USER.director, 'POST', '/accounts', { name: '統合先テスト取引先' });
+  assert.equal(acc2.status, 201);
+  const dupAcc = await api(USER.director, 'POST', '/accounts', { name: '統合元テスト取引先' });
+  assert.equal(dupAcc.status, 201);
+  const csAcc = await api(USER.director, 'POST', '/cases', { accountId: dupAcc.body.id, subject: '取引先統合テストケース' });
+  assert.equal(csAcc.status, 201);
+  const mergeAccount = await api(USER.director, 'POST', '/duplicates/merge', {
+    entity: 'account', primaryId: acc2.body.id, duplicateIds: [dupAcc.body.id],
+  });
+  assert.equal(mergeAccount.status, 200);
+  assert.equal((await api(USER.director, 'GET', `/cases/${csAcc.body.id}`)).body.account_id, acc2.body.id);
 });

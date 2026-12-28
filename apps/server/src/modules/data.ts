@@ -634,6 +634,7 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
           leads: await count('update rock.lead set converted_account_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and converted_account_id = any($3::uuid[])'),
           tasks: await count('update rock.task set account_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and account_id = any($3::uuid[])'),
           documents: await count('update rock.note_document set account_id = $2 where tenant_id = $1 and account_id = any($3::uuid[])'),
+          cases: await count('update rock."case" set account_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and account_id = any($3::uuid[])'),
         };
         await q('update rock.account set version = version + 1, updated_at = now(), custom = $3::jsonb where tenant_id = $1 and id = $2', [ctx.tenantId, primaryId, custom]);
         await q('update rock.account set archived_at = now(), version = version + 1, updated_at = now() where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null', [ctx.tenantId, duplicateIds]);
@@ -652,6 +653,7 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
           deals: await count('update rock.deal set primary_contact_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and primary_contact_id = any($3::uuid[])'),
           tasks: await count('update rock.task set contact_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and contact_id = any($3::uuid[])'),
           leads: await count('update rock.lead set converted_contact_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and converted_contact_id = any($3::uuid[])'),
+          cases: await count('update rock."case" set contact_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and contact_id = any($3::uuid[])'),
         };
         await q('update rock.contact set version = version + 1, updated_at = now(), title = $3, department = $4, email = $5, phone = $6, mobile = $7, custom = $8::jsonb where tenant_id = $1 and id = $2', [ctx.tenantId, primaryId, filled.title, filled.department, filled.email, filled.phone, filled.mobile, fillCustom(primary.custom, dups.map((d) => d.custom))]);
         await q('update rock.contact set archived_at = now(), version = version + 1, updated_at = now() where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null', [ctx.tenantId, duplicateIds]);

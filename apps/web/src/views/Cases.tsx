@@ -350,9 +350,12 @@ function CaseDrawer({ id, say, onClose, onChanged }: { id: string; say: (m: stri
 
   const updateStatus = async (status: CaseStatus) => {
     setBusy(true); setError('');
+    const submittedVersion = detail.version;
     try {
-      const updated = await api<CaseDetail>('PATCH', `/cases/${detail.id}`, { version: detail.version, status });
-      setDetail(updated); onChanged();
+      const updated = await api<CaseDetail>('PATCH', `/cases/${detail.id}`, { version: submittedVersion, status });
+      setDetail(updated);
+      setCapaVersion((cur) => (cur === submittedVersion ? updated.version : cur));
+      onChanged();
       say(`ステータスを「${STATUS_META[status].label}」に更新しました。`);
     } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
   };

@@ -1,5 +1,5 @@
 import { Plus } from 'lucide-react';
-import { type FormEvent, useEffect, useState } from 'react';
+import { type FormEvent, useEffect, useRef, useState } from 'react';
 import type { ViewProps } from '@/App';
 import { type BillingCycle, type Deal, type Me, type PriceBook, type PriceBookDetail, api, currentUser, useData } from '@/lib/api';
 import { money, when } from '@/lib/format';
@@ -298,8 +298,29 @@ function QuoteForm({ me, quote, onClose, onSaved }: { me: Me; quote: QuoteDetail
   const [taxRounding, setTaxRounding] = useState<'floor' | 'round' | 'ceil'>(quote?.tax_rounding ?? 'floor');
   const [lines, setLines] = useState<DraftLine[]>(() => quote ? quote.lines.map((l) => ({ productId: l.product_id ?? '', description: l.description, quantity: String(l.quantity), unitPrice: String(l.unit_price), discountPercent: String(l.discount_bp / 100), taxRatePercent: String(Math.round((l.tax_rate_bp ?? 0) / 100)) })) : [emptyLine()]);
   const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
+  const productList = products.data ?? [];
+  const prevPriceBookIdRef = useRef(priceBookId);
+  const productListRef = useRef(productList);
+  productListRef.current = productList;
+  const repriceLines = (nextPrices: Map<string, number>) => {
+    const byId = new Map(productListRef.current.map((p) => [p.id, p]));
+    setLines((xs) => xs.map((l) => {
+      if (!l.productId) return l;
+      const chosen = byId.get(l.productId);
+      if (!chosen) return l;
+      const pbUnit = nextPrices.get(l.productId);
+      return { ...l, unitPrice: pbUnit !== undefined ? String(pbUnit) : String(chosen.unit_price) };
+    }));
+  };
   useEffect(() => {
-    if (!priceBookId) { setPbPrices(new Map()); return; }
+    const changed = prevPriceBookIdRef.current !== priceBookId;
+    prevPriceBookIdRef.current = priceBookId;
+    if (!priceBookId) {
+      const empty = new Map<string, number>();
+      setPbPrices(empty);
+      if (changed) repriceLines(empty);
+      return;
+    }
     let live = true;
     api<PriceBookDetail>('GET', `/price-books/${priceBookId}`).then(
       (d) => {
@@ -307,8 +328,14 @@ function QuoteForm({ me, quote, onClose, onSaved }: { me: Me; quote: QuoteDetail
         const m = new Map<string, number>();
         for (const e of d.entries) if (e.active) m.set(e.product_id, e.unit_price);
         setPbPrices(m);
+        if (changed) repriceLines(m);
       },
-      () => { if (live) setPbPrices(new Map()); },
+      () => {
+        if (!live) return;
+        const empty = new Map<string, number>();
+        setPbPrices(empty);
+        if (changed) repriceLines(empty);
+      },
     );
     return () => { live = false; };
   }, [priceBookId]);
@@ -331,7 +358,6 @@ function QuoteForm({ me, quote, onClose, onSaved }: { me: Me; quote: QuoteDetail
     } catch (x) { setError((x as Error).message); } finally { setBusy(false); }
   };
   const openDeals = (deals.data ?? []).filter((d) => ['contact', 'discovery', 'proposal', 'negotiation'].includes(d.stage));
-  const productList = products.data ?? [];
   return (
     <Modal wide label={quote ? '見積を編集' : '見積を作成'} onClose={onClose}>
       <form noValidate onSubmit={submit} className="flex max-h-[calc(100dvh-24px)] flex-col">

@@ -201,7 +201,11 @@ export function summarizeQuote(
     throw new HttpError(422, '金額の上限（1兆円）を超えています。');
   }
   const grossProfit = net - cost;
-  const grossMarginBp = net > 0n ? Number((grossProfit * 10000n) / net) : null;
+  const maxSafeBigInt = BigInt(Number.MAX_SAFE_INTEGER);
+  const rawMarginBp = net > 0n ? (grossProfit * 10000n) / net : null;
+  const grossMarginBp = rawMarginBp === null
+    ? null
+    : Number(rawMarginBp < -maxSafeBigInt ? -maxSafeBigInt : rawMarginBp > maxSafeBigInt ? maxSafeBigInt : rawMarginBp);
   const { tax_total, tax_breakdown } = computeTaxBreakdown(lines, taxRounding);
   const grandTotalBig = net + BigInt(tax_total);
   if (grandTotalBig > MAX_MONEY) throw new HttpError(422, '税込合計の上限（1兆円）を超えています。');
@@ -658,7 +662,7 @@ async function listPriceBooks(db: Db, ctx: Ctx, query: Record<string, string | u
        order by pb.is_default desc, pb.code asc, pb.id asc`,
       params,
     )).rows;
-    return rows.map(priceBookDto);
+    return rows.map((r) => priceBookDto(r));
   });
 }
 
@@ -695,19 +699,20 @@ async function createPriceBook(db: Db, ctx: Ctx, body: unknown): Promise<Dto> {
   const description = text(b.description ?? '', '説明', 1000, false);
   const isDefault = b.isDefault === undefined ? false : bool(b.isDefault, '既定');
   const active = b.active === undefined ? true : bool(b.active, '有効');
+  const effectiveDefault = active ? isDefault : false;
   return db.write(async (q) => {
     const dup = await q('select 1 from rock.price_book where tenant_id = $1 and code = $2', [ctx.tenantId, code]);
     if (dup.rowCount) throw new HttpError(409, '同じ価格表コードが既に登録されています。', 'DUPLICATE_PRICE_BOOK_CODE');
-    if (isDefault && active) {
+    if (effectiveDefault) {
       await q('update rock.price_book set is_default = false, updated_at = now() where tenant_id = $1 and is_default = true and active = true', [ctx.tenantId]);
     }
     const row = (await q(
       `insert into rock.price_book (tenant_id, code, name, description, is_default, active, created_by)
        values ($1,$2,$3,$4,$5,$6,$7)
        returning id, code, name, description, is_default, active, version, created_at, updated_at`,
-      [ctx.tenantId, code, name, description, isDefault, active, ctx.userId],
+      [ctx.tenantId, code, name, description, effectiveDefault, active, ctx.userId],
     )).rows[0];
-    await recordAudit(q, ctx, { action: 'price_book.create', objectType: 'price_book', objectId: row.id, detail: { code, isDefault } });
+    await recordAudit(q, ctx, { action: 'price_book.create', objectType: 'price_book', objectId: row.id, detail: { code, isDefault: effectiveDefault } });
     return priceBookDto(row, 0);
   });
 }
@@ -731,7 +736,7 @@ async function updatePriceBook(db: Db, ctx: Ctx, id: string, body: unknown): Pro
       if (dup.rowCount) throw new HttpError(409, '同じ価格表コードが既に登録されています。', 'DUPLICATE_PRICE_BOOK_CODE');
     }
     const effectiveDefault = nextActive ? nextDefault : false;
-    if (effectiveDefault && !cur.is_default) {
+    if (effectiveDefault && !(cur.is_default && cur.active)) {
       await q('update rock.price_book set is_default = false, updated_at = now() where tenant_id = $1 and is_default = true and active = true and id <> $2', [ctx.tenantId, id]);
     }
     const updated = (await q(
@@ -774,6 +779,12 @@ async function replacePriceBookEntries(db: Db, ctx: Ctx, id: string, body: unkno
       if (found.length !== productIds.length) {
         throw bad('存在しない商品が含まれています。');
       }
+      await q(
+        'delete from rock.price_book_entry where tenant_id = $1 and price_book_id = $2 and not (product_id = any($3::uuid[]))',
+        [ctx.tenantId, id, productIds],
+      );
+    } else {
+      await q('delete from rock.price_book_entry where tenant_id = $1 and price_book_id = $2', [ctx.tenantId, id]);
     }
     for (const item of normalized) {
       await q(

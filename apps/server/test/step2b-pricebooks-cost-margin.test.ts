@@ -273,3 +273,80 @@ test('validateApprovalConfig rejects invalid ROCK_MIN_GROSS_MARGIN_BP and minGro
   assert.equal(minGrossMarginBp({ ROCK_MIN_GROSS_MARGIN_BP: '2000' }), 2000);
   assert.equal(minGrossMarginBp({}), 0);
 });
+
+test('price book entry_count, entry replacement deletion, inactive default normalization, and bigint gross_margin_bp', async () => {
+  const prodA = await api(USER.director, 'POST', '/products', {
+    code: 'REG-PB-A', name: '回帰検証製品A', unitPrice: 100000, costPrice: 300000, defaultTaxRate: 10,
+  });
+  const prodB = await api(USER.director, 'POST', '/products', {
+    code: 'REG-PB-B', name: '回帰検証製品B', unitPrice: 50000, costPrice: 10000, defaultTaxRate: 10,
+  });
+  assert.equal(prodA.status, 201);
+  assert.equal(prodB.status, 201);
+
+  const pb1 = await api(USER.director, 'POST', '/price-books', { code: 'REG-DEFAULT-1', name: '既定1', isDefault: true, active: true });
+  assert.equal(pb1.status, 201);
+  assert.equal(pb1.body.is_default, true);
+
+  // Put 2 entries into pb1
+  const put2 = await api(USER.director, 'PUT', `/price-books/${pb1.body.id}/entries`, {
+    entries: [
+      { productId: prodA.body.id, unitPrice: 90000 },
+      { productId: prodB.body.id, unitPrice: 40000 },
+    ],
+  });
+  assert.equal(put2.status, 200);
+  assert.equal(put2.body.entries.length, 2);
+
+  // Create inactive book with isDefault: true -> normalized to is_default: false
+  const pb2 = await api(USER.director, 'POST', '/price-books', { code: 'REG-DEFAULT-2', name: '非有効既定候補', isDefault: true, active: false });
+  assert.equal(pb2.status, 201);
+  assert.equal(pb2.body.is_default, false);
+  assert.equal(pb2.body.active, false);
+
+  // List returns actual entry_count (not array index)
+  const listRes = await api(USER.director, 'GET', '/price-books?active=all');
+  assert.equal(listRes.status, 200);
+  const foundPb1 = listRes.body.find((b: any) => b.id === pb1.body.id);
+  const foundPb2 = listRes.body.find((b: any) => b.id === pb2.body.id);
+  assert.equal(foundPb1.entry_count, 2);
+  assert.equal(foundPb2.entry_count, 0);
+
+  // Replace entries omitting prodB deletes prodB
+  const put1 = await api(USER.director, 'PUT', `/price-books/${pb1.body.id}/entries`, {
+    entries: [{ productId: prodA.body.id, unitPrice: 88000 }],
+  });
+  assert.equal(put1.status, 200);
+  assert.equal(put1.body.entries.length, 1);
+  assert.equal(put1.body.entries[0].product_id, prodA.body.id);
+
+  // Clear entries with []
+  const put0 = await api(USER.director, 'PUT', `/price-books/${pb1.body.id}/entries`, { entries: [] });
+  assert.equal(put0.status, 200);
+  assert.equal(put0.body.entries.length, 0);
+
+  // Activating pb2 and setting it as default cleanly demotes pb1 without unique violation
+  const activatePb2 = await api(USER.director, 'PATCH', `/price-books/${pb2.body.id}`, {
+    version: pb2.body.version, active: true, isDefault: true,
+  });
+  assert.equal(activatePb2.status, 200);
+  assert.equal(activatePb2.body.active, true);
+  assert.equal(activatePb2.body.is_default, true);
+  const reloadPb1 = await api(USER.director, 'GET', `/price-books/${pb1.body.id}`);
+  assert.equal(reloadPb1.body.is_default, false);
+
+  // Extreme loss-making quote outside 32-bit int range persists as bigint and triggers margin_floor
+  const deal = (await api(USER.aoki, 'GET', '/deals')).body.find((d: any) => d.is_open);
+  assert.ok(deal);
+  const extremeLoss = await api(USER.aoki, 'POST', '/quotes', {
+    dealId: deal.id,
+    title: '大幅赤字見積（int32範囲外粗利率）',
+    lines: [{ productId: prodA.body.id, quantity: 1, unitPrice: 1 }],
+  });
+  assert.equal(extremeLoss.status, 201);
+  assert.ok(extremeLoss.body.approval_reasons.includes('margin_floor'));
+  const mgrExtreme = await api(USER.east, 'GET', `/quotes/${extremeLoss.body.id}`);
+  assert.equal(mgrExtreme.status, 200);
+  assert.equal(mgrExtreme.body.gross_margin_bp, -2999990000);
+  assert.equal(mgrExtreme.body.gross_profit, -299999);
+});

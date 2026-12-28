@@ -70,10 +70,13 @@ alter table rock.quote
   add column if not exists cost_total bigint not null default 0
     check (cost_total between 0 and 1000000000000),
   add column if not exists gross_profit bigint not null default 0,
-  add column if not exists gross_margin_bp int,
+  add column if not exists gross_margin_bp bigint,
   add column if not exists hash_version int not null default 1
     check (hash_version in (1, 2)),
   add column if not exists approval_reasons jsonb not null default '[]'::jsonb;
+
+alter table rock.quote
+  alter column gross_margin_bp type bigint;
 
 do $$ begin
   alter table rock.quote
@@ -94,3 +97,12 @@ alter table rock.quote_line
 update rock.quote_line
   set base_list_unit_price = list_unit_price
   where base_list_unit_price is null;
+
+update rock.quote q
+  set cost_total = coalesce((select sum(l.cost_unit_price * l.quantity)::bigint from rock.quote_line l where l.quote_id = q.id and l.tenant_id = q.tenant_id), 0),
+      gross_profit = q.total - coalesce((select sum(l.cost_unit_price * l.quantity)::bigint from rock.quote_line l where l.quote_id = q.id and l.tenant_id = q.tenant_id), 0),
+      gross_margin_bp = case
+        when q.total > 0 then greatest(-9007199254740991::bigint, least(9007199254740991::bigint, trunc(((q.total::numeric - coalesce((select sum(l.cost_unit_price * l.quantity)::numeric from rock.quote_line l where l.quote_id = q.id and l.tenant_id = q.tenant_id), 0)) * 10000) / q.total::numeric)::bigint))
+        else null
+      end
+  where q.hash_version = 1;

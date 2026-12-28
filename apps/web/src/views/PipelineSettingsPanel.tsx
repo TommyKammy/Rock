@@ -230,17 +230,22 @@ export function PipelineSettingsPanel({ changed, say }: { changed: () => void; s
         const matched = queue?.shift();
         return matched ? { id: matched.id, label: line, required: matched.required ?? false } : null;
       });
-      // Second pass: assign fresh, non-reused IDs for new items.
-      const checklistItems: StageChecklistItem[] = resolved.map((item, idx) => {
+      // Second pass: assign globally fresh, non-recycled IDs for new items so deleted IDs never collide with saved completions.
+      const makeFreshChecklistId = (): string => {
+        if (typeof globalThis.crypto?.randomUUID === 'function') {
+          return `chk_${globalThis.crypto.randomUUID().replaceAll('-', '').slice(0, 16)}`;
+        }
+        return `chk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+      };
+      const checklistItems: StageChecklistItem[] = resolved.map((item) => {
         if (item) return item;
-        let id = `item_${idx + 1}`;
-        let suffix = 1;
+        let id = makeFreshChecklistId();
         while (reservedIds.has(id)) {
-          id = `item_${idx + 1}_${suffix++}`;
+          id = makeFreshChecklistId();
         }
         reservedIds.add(id);
-        return { id, label: lines[idx], required: false };
-      });
+        return { id, label: '', required: false };
+      }).map((item, idx) => ({ ...item, label: lines[idx] }));
       payloadStages.push({
         key: s.key,
         label,

@@ -424,3 +424,48 @@ test('cross-chunk dryRun duplicate detection carries hashed keys across chunks f
   });
   assert.equal(bad.status, 422);
 });
+
+test('checklist completion binds pipeline_id on deals created without one so changing default pipeline never leaks completions', async () => {
+  const pipeA = await api(USER.east, 'POST', '/pipelines', {
+    name: '既定パイプラインA',
+    isDefault: true,
+    stages: [
+      { key: 'contact', label: '初回接触A', category: 'open', probability: 10, sort: 0, checklistItems: [{ id: 'item_1', label: 'Aの確認項目' }] },
+      { key: 'won', label: '受注', category: 'won', probability: 100, sort: 1 },
+      { key: 'lost', label: '失注', category: 'lost', probability: 0, sort: 2 },
+    ],
+  });
+  assert.equal(pipeA.status, 201);
+
+  const acc = (await api(USER.aoki, 'GET', '/accounts')).body[0];
+  const importedDeal = await db.write(async (q) => (
+    await q(
+      `insert into rock.deal (tenant_id, account_id, owner_id, name, stage, amount, close_date, pipeline_id)
+       values ((select tenant_id from rock.app_user where id = $1), $2, $1, 'パイプライン未設定商談', 'contact', 100000, '2027-10-01', null)
+       returning id`,
+      [USER.aoki, acc.id],
+    )
+  ).rows[0]);
+
+  const put = await api(USER.aoki, 'PUT', `/deals/${importedDeal.id}/checklist/item_1`, { checked: true, stage: 'contact' });
+  assert.equal(put.status, 200);
+  assert.equal(put.body.checked, true);
+
+  // Switch tenant default to pipeline B which also happens to define item_1 with a different label.
+  const pipeB = await api(USER.east, 'POST', '/pipelines', {
+    name: '既定パイプラインB',
+    isDefault: true,
+    stages: [
+      { key: 'contact', label: '初回接触B', category: 'open', probability: 10, sort: 0, checklistItems: [{ id: 'item_1', label: 'Bの別確認項目' }] },
+      { key: 'won', label: '受注', category: 'won', probability: 100, sort: 1 },
+      { key: 'lost', label: '失注', category: 'lost', probability: 0, sort: 2 },
+    ],
+  });
+  assert.equal(pipeB.status, 201);
+
+  const after = await api(USER.aoki, 'GET', `/deals/${importedDeal.id}/checklist`);
+  assert.equal(after.status, 200);
+  assert.equal(after.body.pipelineId, pipeA.body.id);
+  assert.equal(after.body.items[0].label, 'Aの確認項目');
+  assert.equal(after.body.items[0].checked, true);
+});

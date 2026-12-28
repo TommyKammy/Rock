@@ -1,4 +1,5 @@
 // Phase C1: Multi-pipeline, configurable stages, and Exit Criteria enforcement on stage transitions.
+import { randomUUID } from 'node:crypto';
 import type { Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
 import type { AppEnv } from '../env.ts';
@@ -31,7 +32,7 @@ function normalizeChecklistItems(raw: unknown): StageChecklistItem[] {
     const obj = only(raw[i], ['id', 'label', 'required']);
     const id = typeof obj.id === 'string' && CHECKLIST_ID_RE.test(obj.id.trim())
       ? obj.id.trim()
-      : `item_${i + 1}`;
+      : `chk_${randomUUID().replaceAll('-', '').slice(0, 16)}`;
     if (seen.has(id)) {
       throw new HttpError(422, `チェックリスト項目IDが重複しています: ${id}`, 'VALIDATION_ERROR');
     }
@@ -448,6 +449,13 @@ export function mountPipelines(app: Hono<AppEnv>, db: Db): void {
         const defs: StageChecklistItem[] = Array.isArray(stageRow?.checklist_items) ? stageRow.checklist_items : [];
         const def = defs.find((d) => d.id === itemId);
         if (!def) throw new HttpError(404, 'チェックリスト項目が見つかりません。');
+
+        if (!cur.pipeline_id && pipelineId) {
+          await q(
+            'update rock.deal set pipeline_id = $1 where id = $2 and tenant_id = $3 and pipeline_id is null',
+            [pipelineId, id, ctx.tenantId],
+          );
+        }
 
         const row = (await q(
           `insert into rock.deal_checklist_item (tenant_id, deal_id, stage_key, item_id, checked, checked_by, checked_at, updated_at)

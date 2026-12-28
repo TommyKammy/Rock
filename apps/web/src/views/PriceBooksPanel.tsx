@@ -106,13 +106,32 @@ export function PriceBooksPanel({ isAdmin, changed, say }: { isAdmin: boolean; c
     setFormError('');
     try {
       if (editing) {
-        await api('PATCH', `/price-books/${editing.id}`, {
+        const updated = await api<PriceBook>('PATCH', `/price-books/${editing.id}`, {
           version: editing.version,
           code: code.trim(),
           name: name.trim(),
           description: description.trim(),
           isDefault,
           active,
+        });
+        setDetail((cur) => {
+          if (!cur) return cur;
+          if (cur.id === updated.id) {
+            return {
+              ...cur,
+              code: updated.code,
+              name: updated.name,
+              description: updated.description,
+              is_default: updated.is_default,
+              active: updated.active,
+              version: updated.version,
+              updated_at: updated.updated_at,
+            };
+          }
+          if (updated.is_default && updated.active && cur.is_default && cur.active) {
+            return { ...cur, is_default: false, version: cur.version + 1 };
+          }
+          return cur;
         });
         say(`価格表「${name.trim()}」を更新しました。`);
       } else {
@@ -123,6 +142,11 @@ export function PriceBooksPanel({ isAdmin, changed, say }: { isAdmin: boolean; c
           isDefault,
           active,
         });
+        if (created.is_default && created.active) {
+          setDetail((cur) => (cur && cur.id !== created.id && cur.is_default && cur.active
+            ? { ...cur, is_default: false, version: cur.version + 1 }
+            : cur));
+        }
         setSelectedId(created.id);
         say(`価格表「${name.trim()}」を作成しました。`);
       }

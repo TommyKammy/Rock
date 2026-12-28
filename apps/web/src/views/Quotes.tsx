@@ -298,6 +298,7 @@ function QuoteForm({ me, quote, onClose, onSaved }: { me: Me; quote: QuoteDetail
   const [taxRounding, setTaxRounding] = useState<'floor' | 'round' | 'ceil'>(quote?.tax_rounding ?? 'floor');
   const [lines, setLines] = useState<DraftLine[]>(() => quote ? quote.lines.map((l) => ({ productId: l.product_id ?? '', description: l.description, quantity: String(l.quantity), unitPrice: String(l.unit_price), discountPercent: String(l.discount_bp / 100), taxRatePercent: String(Math.round((l.tax_rate_bp ?? 0) / 100)), billingCycle: l.billing_cycle ?? 'one_time' })) : [emptyLine()]);
   const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
+  const [pbLoading, setPbLoading] = useState(false);
   const productList = products.data ?? [];
   const prevPriceBookIdRef = useRef(priceBookId);
   const productListRef = useRef(productList);
@@ -318,10 +319,12 @@ function QuoteForm({ me, quote, onClose, onSaved }: { me: Me; quote: QuoteDetail
     if (!priceBookId) {
       const empty = new Map<string, number>();
       setPbPrices(empty);
+      setPbLoading(false);
       if (changed) repriceLines(empty);
       return;
     }
     let live = true;
+    setPbLoading(true);
     api<PriceBookDetail>('GET', `/price-books/${priceBookId}`).then(
       (d) => {
         if (!live) return;
@@ -329,19 +332,21 @@ function QuoteForm({ me, quote, onClose, onSaved }: { me: Me; quote: QuoteDetail
         for (const e of d.entries) if (e.active) m.set(e.product_id, e.unit_price);
         setPbPrices(m);
         if (changed) repriceLines(m);
+        setPbLoading(false);
       },
       () => {
         if (!live) return;
         const empty = new Map<string, number>();
         setPbPrices(empty);
         if (changed) repriceLines(empty);
+        setPbLoading(false);
       },
     );
     return () => { live = false; };
   }, [priceBookId]);
   const update = (i: number, patch: Partial<DraftLine>) => setLines((xs) => xs.map((x, j) => (j === i ? { ...x, ...patch } : x)));
   const submit = async (e: FormEvent<HTMLFormElement>) => {
-    e.preventDefault(); if (!formOk(e.currentTarget)) return;
+    e.preventDefault(); if (pbLoading || !formOk(e.currentTarget)) return;
     const bodyLines = lines.map((l) => {
       const quantity = Number(l.quantity); const dp = l.discountPercent.trim() === '' ? undefined : Number(l.discountPercent);
       const taxRatePercent = Number(l.taxRatePercent);
@@ -398,7 +403,7 @@ function QuoteForm({ me, quote, onClose, onSaved }: { me: Me; quote: QuoteDetail
             ))}</div>
           </div>
         </div>
-        <FormFooter error={error} busy={busy} submit={quote ? '変更を保存' : '下書きを作成'} onCancel={onClose} />
+        <FormFooter error={error} busy={busy || pbLoading} submit={quote ? '変更を保存' : '下書きを作成'} onCancel={onClose} />
       </form>
     </Modal>
   );

@@ -31,6 +31,7 @@ export function PriceBooksPanel({ isAdmin, changed, say }: { isAdmin: boolean; c
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<PriceBookDetail | null>(null);
   const [entryPrices, setEntryPrices] = useState<Record<string, string>>({});
+  const [entryActive, setEntryActive] = useState<Record<string, boolean>>({});
   const [entryError, setEntryError] = useState('');
   const [entryBusy, setEntryBusy] = useState(false);
 
@@ -59,8 +60,13 @@ export function PriceBooksPanel({ isAdmin, changed, say }: { isAdmin: boolean; c
       const d = await api<PriceBookDetail>('GET', `/price-books/${id}`);
       setDetail(d);
       const next: Record<string, string> = {};
-      for (const e of d.entries) next[e.product_id] = String(e.unit_price);
+      const nextActive: Record<string, boolean> = {};
+      for (const e of d.entries) {
+        next[e.product_id] = String(e.unit_price);
+        nextActive[e.product_id] = Boolean(e.active);
+      }
       setEntryPrices(next);
+      setEntryActive(nextActive);
       setEntryError('');
     } catch (e) {
       setEntryError((e as Error).message);
@@ -69,7 +75,7 @@ export function PriceBooksPanel({ isAdmin, changed, say }: { isAdmin: boolean; c
 
   useEffect(() => {
     if (selectedId) void loadDetail(selectedId);
-    else { setDetail(null); setEntryPrices({}); }
+    else { setDetail(null); setEntryPrices({}); setEntryActive({}); }
   }, [selectedId, loadDetail]);
 
   const submitBook = async (e: FormEvent) => {
@@ -123,7 +129,7 @@ export function PriceBooksPanel({ isAdmin, changed, say }: { isAdmin: boolean; c
         setEntryError(`商品「${p.name}」の適用単価は0〜1兆円の整数で入力してください。`);
         return;
       }
-      payload.push({ productId: p.id, unitPrice: num, active: true });
+      payload.push({ productId: p.id, unitPrice: num, active: entryActive[p.id] ?? true });
     }
     setEntryBusy(true);
     setEntryError('');
@@ -261,18 +267,21 @@ export function PriceBooksPanel({ isAdmin, changed, say }: { isAdmin: boolean; c
                         <td className={cn(table.td, 'text-right tabular-nums whitespace-nowrap')}>{money(p.unit_price)}</td>
                         <td className={cn(table.td, 'text-right tabular-nums whitespace-nowrap text-xs text-fu-muted')}>{p.cost_price !== undefined ? money(p.cost_price) : '—'}</td>
                         <td className={cn(table.td, 'text-right')}>
-                          <input
-                            type="number"
-                            min={0}
-                            max={1_000_000_000_000}
-                            step={1}
-                            disabled={!isAdmin}
-                            value={rawVal}
-                            placeholder={String(p.unit_price)}
-                            onChange={(e) => setEntryPrices((cur) => ({ ...cur, [p.id]: e.target.value }))}
-                            aria-label={`${p.name}の適用単価`}
-                            className={cn(inputClass, 'ml-auto w-36 text-right tabular-nums')}
-                          />
+                          <div className="flex items-center justify-end gap-1.5">
+                            {entryActive[p.id] === false && rawVal.trim() !== '' && <Badge tone="plain">無効</Badge>}
+                            <input
+                              type="number"
+                              min={0}
+                              max={1_000_000_000_000}
+                              step={1}
+                              disabled={!isAdmin}
+                              value={rawVal}
+                              placeholder={String(p.unit_price)}
+                              onChange={(e) => setEntryPrices((cur) => ({ ...cur, [p.id]: e.target.value }))}
+                              aria-label={`${p.name}の適用単価`}
+                              className={cn(inputClass, 'w-36 text-right tabular-nums')}
+                            />
+                          </div>
                         </td>
                         <td className={cn(table.td, 'text-right tabular-nums whitespace-nowrap text-xs')}>
                           {parsed !== null ? diffRateLabel(p.unit_price, parsed) : '0.0%'}

@@ -43,7 +43,7 @@ type QuoteRow = {
 };
 type QuoteDetail = QuoteRow & { lines: LineRow[]; approvals: ApprovalRow[]; tax_breakdown?: TaxBreakdownRow[] };
 type Product = { id: string; code: string; name: string; category: string; unit: string; unit_price: number; cost_price?: number; default_tax_rate_bp?: number; billing_cycle?: BillingCycle; active: boolean };
-type DraftLine = { productId: string; description: string; quantity: string; unitPrice: string; discountPercent: string; taxRatePercent: string };
+type DraftLine = { productId: string; description: string; quantity: string; unitPrice: string; discountPercent: string; taxRatePercent: string; billingCycle: BillingCycle };
 
 const APPROVAL_REASON_LABEL: Record<string, string> = {
   free_form_line: '自由明細',
@@ -70,7 +70,7 @@ const QuoteStatusBadge = ({ status }: { status: string }) => { const s = QUOTE_S
 const ApprovalStatusBadge = ({ status }: { status: string }) => { const s = APPROVAL_STATUS[status] ?? { label: status, tone: 'plain' as const }; return <Badge tone={s.tone}>{s.label}</Badge>; };
 const rateText = (bp: number) => `${(bp / 100).toFixed(bp % 100 === 0 ? 0 : 2)}%`;
 const effectiveBp = (subtotal: number, discountTotal: number) => (subtotal > 0 ? Math.round((discountTotal * 10000) / subtotal) : 0);
-const emptyLine = (): DraftLine => ({ productId: '', description: '', quantity: '1', unitPrice: '', discountPercent: '0', taxRatePercent: '10' });
+const emptyLine = (): DraftLine => ({ productId: '', description: '', quantity: '1', unitPrice: '', discountPercent: '0', taxRatePercent: '10', billingCycle: 'one_time' });
 const TAX_ROUNDING_LABEL: Record<'floor' | 'round' | 'ceil', string> = { floor: '切り捨て', round: '四捨五入', ceil: '切り上げ' };
 
 export function Quotes({ me, rev, changed, say }: ViewProps) {
@@ -296,7 +296,7 @@ function QuoteForm({ me, quote, onClose, onSaved }: { me: Me; quote: QuoteDetail
   const [validUntil, setValidUntil] = useState(quote?.valid_until ?? '');
   const [notes, setNotes] = useState(quote?.notes ?? '');
   const [taxRounding, setTaxRounding] = useState<'floor' | 'round' | 'ceil'>(quote?.tax_rounding ?? 'floor');
-  const [lines, setLines] = useState<DraftLine[]>(() => quote ? quote.lines.map((l) => ({ productId: l.product_id ?? '', description: l.description, quantity: String(l.quantity), unitPrice: String(l.unit_price), discountPercent: String(l.discount_bp / 100), taxRatePercent: String(Math.round((l.tax_rate_bp ?? 0) / 100)) })) : [emptyLine()]);
+  const [lines, setLines] = useState<DraftLine[]>(() => quote ? quote.lines.map((l) => ({ productId: l.product_id ?? '', description: l.description, quantity: String(l.quantity), unitPrice: String(l.unit_price), discountPercent: String(l.discount_bp / 100), taxRatePercent: String(Math.round((l.tax_rate_bp ?? 0) / 100)), billingCycle: l.billing_cycle ?? 'one_time' })) : [emptyLine()]);
   const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
   const productList = products.data ?? [];
   const prevPriceBookIdRef = useRef(priceBookId);
@@ -348,7 +348,7 @@ function QuoteForm({ me, quote, onClose, onSaved }: { me: Me; quote: QuoteDetail
       if (l.productId) {
         return { productId: l.productId, ...(l.description.trim() ? { description: l.description.trim() } : {}), quantity, ...(l.unitPrice.trim() !== '' ? { unitPrice: Number(l.unitPrice) } : {}), ...(dp !== undefined ? { discountPercent: dp } : {}), taxRatePercent };
       }
-      return { productId: null, description: l.description.trim(), quantity, unitPrice: Number(l.unitPrice), ...(dp !== undefined ? { discountPercent: dp } : {}), taxRatePercent };
+      return { productId: null, description: l.description.trim(), quantity, unitPrice: Number(l.unitPrice), ...(dp !== undefined ? { discountPercent: dp } : {}), taxRatePercent, billingCycle: l.billingCycle };
     });
     setBusy(true); setError('');
     try {
@@ -382,6 +382,7 @@ function QuoteForm({ me, quote, onClose, onSaved }: { me: Me; quote: QuoteDetail
                       productId: nextId,
                       taxRatePercent: String(Math.round((chosen.default_tax_rate_bp ?? 0) / 100)),
                       unitPrice: pbUnit !== undefined ? String(pbUnit) : String(chosen.unit_price),
+                      billingCycle: chosen.billing_cycle ?? 'one_time',
                     });
                   } else {
                     update(i, { productId: nextId });

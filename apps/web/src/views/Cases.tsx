@@ -328,8 +328,15 @@ function CaseDrawer({ id, say, onClose, onChanged }: { id: string; say: (m: stri
     setRmaNumber(d.rma_number ?? '');
   };
 
-  const load = () => api<CaseDetail>('GET', `/cases/${id}`).then((d) => { setDetail(d); syncFields(d); }, (e) => setError((e as Error).message));
-  useEffect(() => { void load(); }, [id]);
+  const load = (syncCapa = false) =>
+    api<CaseDetail>('GET', `/cases/${id}`).then(
+      (d) => { setDetail(d); if (syncCapa) syncFields(d); },
+      (e) => setError((e as Error).message),
+    );
+  useEffect(() => {
+    setDetail(null); setError('');
+    void load(true);
+  }, [id]);
 
   if (!detail) {
     return (
@@ -343,7 +350,7 @@ function CaseDrawer({ id, say, onClose, onChanged }: { id: string; say: (m: stri
     setBusy(true); setError('');
     try {
       const updated = await api<CaseDetail>('PATCH', `/cases/${detail.id}`, { version: detail.version, status });
-      setDetail(updated); syncFields(updated); onChanged();
+      setDetail(updated); onChanged();
       say(`ステータスを「${STATUS_META[status].label}」に更新しました。`);
     } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
   };
@@ -371,7 +378,7 @@ function CaseDrawer({ id, say, onClose, onChanged }: { id: string; say: (m: stri
     try {
       await api('POST', `/cases/${detail.id}/events`, { kind: noteKind, body: noteBody.trim() });
       setNoteBody('');
-      await load();
+      await load(false);
       onChanged();
       say('対応記録を追加しました。');
     } catch (err) { setError((err as Error).message); } finally { setBusy(false); }

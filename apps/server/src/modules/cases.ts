@@ -509,6 +509,13 @@ async function updateCase(db: Db, ctx: Ctx, id: string, body: unknown): Promise<
     }
 
     await recordAudit(q, ctx, { action: 'case.update', objectType: 'case', objectId: id, detail: { fields: Object.keys(checked) } });
+    const stillVisible = await q(
+      `select 1 from rock."case" cs where cs.id = $3 and cs.tenant_id = $1 and cs.archived_at is null and ${caseReadablePredicate('cs', '$1', '$2')}`,
+      [ctx.tenantId, ctx.userId, id],
+    );
+    if (!stillVisible.rowCount) {
+      return { id, version: nextVersion, visible: false };
+    }
     return readCaseDetail(q, ctx, id);
   });
 }

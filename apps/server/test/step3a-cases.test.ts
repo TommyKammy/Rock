@@ -138,4 +138,26 @@ test('case Layer-1 RBAC, Layer-2 shared contract visibility, and case_assigned n
   assert.equal((await api(USER.hayase, 'POST', `/cases/${assigned.body.id}/archive`, { version: assigned.body.version })).status, 200);
   const notifsAfter = await api(USER.hayase, 'GET', '/notifications?limit=50');
   assert.equal(notifsAfter.body.items.some((n: any) => n.link_id === assigned.body.id), false);
+
+  // Write-shared caller unlinking the contract commits cleanly without rolling back on post-update visibility check
+  const dealW = await api(USER.aoki, 'POST', '/deals', {
+    accountId: acc.id, name: '契約解除テスト商談', stage: 'proposal', amount: 50000, closeDate: '2027-09-01',
+  });
+  const contractW = await api(USER.aoki, 'POST', '/contracts', {
+    accountId: acc.id, dealId: dealW.body.id, title: '契約解除テスト契約',
+    startDate: '2027-01-01', endDate: '2027-12-31', totalAmount: 50000,
+  });
+  const csW = await api(USER.aoki, 'POST', '/cases', {
+    accountId: acc.id, contractId: contractW.body.id, subject: '契約紐付解除検証ケース',
+  });
+  assert.equal((await api(USER.aoki, 'POST', `/deals/${dealW.body.id}/team`, { userId: USER.hayase, accessLevel: 'write' })).status, 201);
+  const unlinkRes = await api(USER.hayase, 'PATCH', `/cases/${csW.body.id}`, {
+    version: csW.body.version, contractId: null,
+  });
+  assert.equal(unlinkRes.status, 200);
+  assert.equal(unlinkRes.body.visible, false);
+  assert.equal((await api(USER.hayase, 'GET', `/cases/${csW.body.id}`)).status, 404);
+  const aokiReload = await api(USER.aoki, 'GET', `/cases/${csW.body.id}`);
+  assert.equal(aokiReload.status, 200);
+  assert.equal(aokiReload.body.contract_id, null);
 });

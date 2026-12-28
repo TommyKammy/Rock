@@ -322,8 +322,9 @@ curl -fsS --max-time 10 \
 
 - `docs/profile.md`：環境宣言・正本・保持期間・全入口・操作・監視指標・導入組織が決めること・全 38 項目自己評価を記録。
 - `pnpm check:arch`（`scripts/check-architecture.mjs`）：`C-01b`（他 DB 禁止）、`C-02a`（`app.ts` 入口と `docs/profile.md` 突き合わせ）、`C-02b`（画面→サーバー/DB 参照・入口直書き SQL・`eval`/`Function`・無許可 `psql`）、`C-07a`（`db.write`/`db.read` 内外部通信）を自己検査付きで検証。
-- `pnpm check:secrets`（`scripts/check-secrets.mjs`）：`C-09a` として Git 全履歴（shallow clone 拒否）・追跡ファイル・`apps/web/dist` の秘密を自己検査付きで検出（テスト用ダミーのみ `security/secrets-allowlist.json` に SHA-256 と理由を登録）。
-- `pnpm check:mutations`（`scripts/check-mutations.mjs`）：`C-12d` として認可・CSRF・監査・事前開示監査・DB ロール検査・Webhook 送信ゲートの 6 箇所を 1 件ずつ破壊し、対象テストが失敗することを検証。
+- `pnpm check:secrets`（`scripts/check-secrets.mjs`）：`C-09a` として Git 全履歴（shallow clone 拒否）・追跡ファイル・`apps/web/dist` の秘密（非ローカル DB URL 埋め込み認証情報含む）を自己検査付きで検出（テスト用ダミーのみ `security/secrets-allowlist.json` に SHA-256 と理由を登録）。
+- `pnpm check:mutations`（`scripts/check-mutations.mjs`）：`C-12d` として認可・CSRF・監査・事前開示監査・DB ロール検査・Webhook 送信ゲートの 6 箇所を 1 件ずつ破壊し、事前ベースライン合格を確認したうえで対象テストが正常な失敗（タイムアウト／実行エラーを除く）を返すことを検証。
+- Web UI の CSP（`apps/server/src/security-headers.ts`）は `script-src 'self'`（`'unsafe-inline'`・`'unsafe-eval'` 禁止）としつつ、Nobita 議事録のリモート画像互換のため `img-src 'self' data: blob: https:` を許可（平文 `http:` の混在コンテンツは遮断）。
 - **CI・定期実行**：
   - `.github/workflows/ci.yml`：`fetch-depth: 0` で全履歴を取得し、`pnpm audit:deps`・`pnpm check:arch`・`pnpm typecheck`・`pnpm test`・`pnpm build`・`pnpm check:secrets -- --require-build` を必須実行。
   - `.github/workflows/dependency-audit.yml`：毎日 `00:00 UTC`（`09:00 JST`）および手動実行で再監査。

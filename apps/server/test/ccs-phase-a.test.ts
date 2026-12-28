@@ -31,6 +31,8 @@ test('C-02e: CSP and security headers are applied and script-src forbids unsafe-
   assert.ok(scriptSrc.includes("'self'"), `missing script-src 'self' in ${ROCK_WEB_CSP}`);
   assert.equal(scriptSrc.includes("'unsafe-inline'"), false);
   assert.equal(scriptSrc.includes("'unsafe-eval'"), false);
+  const imgSrc = ROCK_WEB_CSP.split(';').map((s) => s.trim()).find((d) => d.startsWith('img-src')) ?? '';
+  assert.equal(imgSrc, "img-src 'self' data: blob: https:");
 
   const health = await app.request('/api/healthz');
   assert.equal(health.status, 200);
@@ -141,7 +143,24 @@ test('C-12c: /api/ops/monitor exposes worker last-success timestamps without PII
       webhookLastSuccessAt: '2026-12-28T01:00:05.000Z',
       notificationLastSuccessAt: '2026-12-28T01:00:10.000Z',
     });
+
+    // Multi-instance check: another healthy instance with empty in-memory timestamps
+    // reads shared pg-boss completion timestamps from pgboss.job.
+    resetOpsMetricsForTest();
+    const sharedTs = '2026-12-28T02:30:00.000Z';
+    await db.write((q) => q(
+      `insert into pgboss.job (name, state, completed_on, keep_until)
+       values ('rock.outbox.dispatch', 'completed', $1::timestamptz, now() + interval '1 day')`,
+      [sharedTs],
+    ));
+    const sharedRes = await app.request('/api/ops/monitor', {
+      headers: { authorization: 'Bearer test_monitor_token_1234567890' },
+    });
+    assert.equal(sharedRes.status, 200);
+    const sharedBody = await sharedRes.json() as any;
+    assert.equal(sharedBody.workers.outboxLastSuccessAt, sharedTs);
   } finally {
+    await db.write((q) => q("delete from pgboss.job where name = 'rock.outbox.dispatch' and state = 'completed'")).catch(() => undefined);
     resetOpsMetricsForTest();
     if (prevToken === undefined) delete process.env.ROCK_MONITOR_TOKEN; else process.env.ROCK_MONITOR_TOKEN = prevToken;
   }

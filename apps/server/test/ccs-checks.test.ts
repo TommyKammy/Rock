@@ -21,6 +21,11 @@ test('C-09a: check-secrets detects shaped and unshaped secrets and masks only ex
 
   const remote = maskLocalUrls('postgres://admin:S3cr3tPass12345@db.prod.example.com:5432/rock');
   assert.equal(remote.includes('S3cr3tPass12345'), true);
+
+  const urlHits = scanTextForSecrets('ROCK_ADMIN_URL=postgres://admin:S3cr3tPass12345@db.prod.example.com:5432/rock', 'sample.env');
+  assert.ok(urlHits.some((h) => h.kind === 'db_url_credential'));
+  assert.equal(scanTextForSecrets('postgres://postgres:rock_local_only@127.0.0.1:55440/rock_mvp', 'sample.env').length, 0);
+  assert.equal(scanTextForSecrets('postgres://rock_app:...@host/db', 'docs.md').length, 0);
 });
 
 test('C-01b/C-02a/C-02b/C-07a: check-architecture catches DB, boundary, eval, tx-outbound, and profile gaps', () => {

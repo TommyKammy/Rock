@@ -114,6 +114,34 @@ export function mountOpsMonitor(app: Hono<AppEnv>, db: Db): void {
       outboxOldestPendingAge = Math.max(outboxOldestPendingAge, Math.floor(Number(snap.ob?.oldest_pending_age_seconds ?? 0)));
     }
 
+    const localWorkers = getWorkerHealthSnapshot();
+    const maxIso = (a: string | null, b: string | null): string | null => {
+      if (!a) return b;
+      if (!b) return a;
+      return Date.parse(b) > Date.parse(a) ? b : a;
+    };
+    let dbOutbox: string | null = null;
+    let dbWebhook: string | null = null;
+    let dbNotification: string | null = null;
+    try {
+      const jobRows = (await db.read((q) => q(
+        `select name, max(completed_on) as last_completed_at
+           from pgboss.job
+          where state = 'completed'
+            and name = any($1::text[])
+          group by name`,
+        [['rock.outbox.dispatch', 'rock.webhook.deliver', 'rock.notification.send']],
+      ))).rows;
+      for (const r of jobRows) {
+        const ts = r.last_completed_at ? new Date(r.last_completed_at).toISOString() : null;
+        if (r.name === 'rock.outbox.dispatch') dbOutbox = ts;
+        else if (r.name === 'rock.webhook.deliver') dbWebhook = ts;
+        else if (r.name === 'rock.notification.send') dbNotification = ts;
+      }
+    } catch {
+      // Fallback to in-process timestamps when pgboss schema is not present (e.g. minimal unit test DB).
+    }
+
     const errors = getOpsErrorMetrics(windowSeconds);
     c.header('Cache-Control', 'no-store');
     return c.json({
@@ -144,7 +172,11 @@ export function mountOpsMonitor(app: Hono<AppEnv>, db: Db): void {
         stalePendingCount: outboxStalePending,
         oldestPendingAgeSeconds: outboxOldestPendingAge,
       },
-      workers: getWorkerHealthSnapshot(),
+      workers: {
+        outboxLastSuccessAt: maxIso(localWorkers.outboxLastSuccessAt, dbOutbox),
+        webhookLastSuccessAt: maxIso(localWorkers.webhookLastSuccessAt, dbWebhook),
+        notificationLastSuccessAt: maxIso(localWorkers.notificationLastSuccessAt, dbNotification),
+      },
       latency: getHttpLatencySnapshot(errors.windowSeconds),
     });
   });

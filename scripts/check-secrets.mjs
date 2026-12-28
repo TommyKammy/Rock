@@ -12,6 +12,8 @@ const SECRET_NAME = '[\\w.-]*(?:secret|passw(?:or)?d|passphrase|token|api[_-]?ke
 const QUOTED_RE = new RegExp(`(${SECRET_NAME})["'\`]?\\s*(?::\\s*string\\s*)?[:=]\\s*(["'\`])([\\x21-\\x7e]{12,}?)\\2`, 'gi');
 const BARE_RE = new RegExp(`(${SECRET_NAME})["'\`]?\\s*[:=]\\s*([A-Za-z0-9+/_=~-]{16,})(?![\\w.(\\[])`, 'gi');
 const BEARER_RE = /\b(Bearer)\s+([A-Za-z0-9+/_=.~-]{20,})/g;
+const DB_URL_CRED_RE = /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?):\/\/[^:\s"'`<>/@]+:([^@\s"'`<>)]+)@[^\s"'`<>)]+/gi;
+const URL_PASSWORD_PLACEHOLDER_RE = /^(?:\.{2,}|…|\[REDACTED\]|<[^>]+>|\$\{[^}]+\}|pass(?:word)?|secret|xxx+|\*+)$/i;
 
 const SHAPED_PATTERNS = [
   { id: 'pem_private_key', re: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----/g },
@@ -99,6 +101,14 @@ export function scanTextForSecrets(text, place, allowHashes = new Set()) {
       if (allowHashes.has(hash)) continue;
       findings.push({ location: loc, kind: 'unshaped_secret', label: name.slice(-40), sha256: hash });
     }
+    DB_URL_CRED_RE.lastIndex = 0;
+    for (const m of line.matchAll(DB_URL_CRED_RE)) {
+      const password = m[1];
+      if (!password || URL_PASSWORD_PLACEHOLDER_RE.test(password)) continue;
+      const hash = sha256(password);
+      if (allowHashes.has(hash)) continue;
+      findings.push({ location: loc, kind: 'db_url_credential', label: 'db_url_credential', sha256: hash });
+    }
   }
   return findings;
 }
@@ -117,13 +127,18 @@ function walkFiles(dir) {
 function runSelfTest() {
   const shapedSample = `AKIA${'1234567890ABCDEF'}`;
   const unshapedSample = `const clientSecret = "r4nD0m_${'A9b8C7d6E5f4G3h2'}";`;
+  const dbUrlSample = `ROCK_ADMIN_URL=postgres${'://'}admin:S3cr3tPass12345@db.prod.example.com:5432/rock`;
   const shapedHits = scanTextForSecrets(shapedSample, 'self-test');
   const unshapedHits = scanTextForSecrets(unshapedSample, 'self-test');
+  const dbUrlHits = scanTextForSecrets(dbUrlSample, 'self-test');
   if (!shapedHits.some((h) => h.kind === 'aws_access_key')) {
     throw new Error('check-secrets self-test failed: shaped AWS key was not detected');
   }
   if (!unshapedHits.some((h) => h.kind === 'unshaped_secret')) {
     throw new Error('check-secrets self-test failed: unshaped random secret was not detected');
+  }
+  if (!dbUrlHits.some((h) => h.kind === 'db_url_credential')) {
+    throw new Error('check-secrets self-test failed: non-local DB URL credential was not detected');
   }
 }
 

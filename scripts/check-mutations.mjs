@@ -70,8 +70,31 @@ function runCli() {
     }
   }
 
+  const serverCwd = path.join(repoRoot, 'apps', 'server');
+  const testEnv = { ...process.env, ROCK_ENV: 'test' };
+
+  // Verify every targeted suite passes unmodified before counting any mutation as killed.
+  const baselineFiles = [...new Set(MUTATION_CASES.map((c) => c.testFile))];
+  for (const tf of baselineFiles) {
+    const baseRes = spawnSync(process.execPath, ['--test', '--test-concurrency=1', tf], {
+      cwd: serverCwd,
+      env: testEnv,
+      encoding: 'utf8',
+      timeout: 60_000,
+    });
+    if (baseRes.error || baseRes.signal || baseRes.status !== 0) {
+      const reason = baseRes.error?.message || (baseRes.signal ? `signal ${baseRes.signal}` : `exit ${baseRes.status}`);
+      console.error(`[check:mutations] FAIL: baseline suite failed for ${tf} (${reason})`);
+      const detail = `${baseRes.stdout ?? ''}\n${baseRes.stderr ?? ''}`.trim();
+      if (detail) console.error(detail.slice(-1200));
+      process.exit(1);
+    }
+    console.log(`[check:mutations] BASELINE PASS ${tf}`);
+  }
+
   let killed = 0;
   const survived = [];
+  const errored = [];
   for (const mc of MUTATION_CASES) {
     const absFile = path.join(repoRoot, mc.file);
     const original = fs.readFileSync(absFile, 'utf8');
@@ -83,12 +106,16 @@ function runCli() {
     try {
       fs.writeFileSync(absFile, mutated, 'utf8');
       const res = spawnSync(process.execPath, ['--test', '--test-concurrency=1', mc.testFile], {
-        cwd: path.join(repoRoot, 'apps', 'server'),
-        env: { ...process.env, ROCK_ENV: 'test' },
+        cwd: serverCwd,
+        env: testEnv,
         encoding: 'utf8',
         timeout: 60_000,
       });
-      if (res.status !== 0) {
+      if (res.error || res.signal || typeof res.status !== 'number') {
+        errored.push(mc.id);
+        const reason = res.error?.message || (res.signal ? `signal ${res.signal}` : `status ${res.status}`);
+        console.error(`[check:mutations] ERROR ${mc.id} (${mc.category}) — ${mc.testFile} did not finish cleanly (${reason})`);
+      } else if (res.status !== 0) {
         killed += 1;
         console.log(`[check:mutations] KILLED ${mc.id} (${mc.category}) by ${mc.testFile}`);
       } else {
@@ -100,9 +127,10 @@ function runCli() {
     }
   }
 
-  console.log(`[check:mutations] killed=${killed}/${MUTATION_CASES.length} survived=${survived.length}`);
-  if (survived.length > 0) {
-    console.error(`[check:mutations] FAIL: surviving mutations: ${survived.join(', ')}`);
+  console.log(`[check:mutations] killed=${killed}/${MUTATION_CASES.length} survived=${survived.length} errored=${errored.length}`);
+  if (errored.length > 0 || survived.length > 0) {
+    if (errored.length > 0) console.error(`[check:mutations] FAIL: errored mutations: ${errored.join(', ')}`);
+    if (survived.length > 0) console.error(`[check:mutations] FAIL: surviving mutations: ${survived.join(', ')}`);
     process.exit(1);
   }
   console.log('[check:mutations] PASS');

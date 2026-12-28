@@ -1,11 +1,12 @@
 import type { Context } from 'hono';
 
 // Browser UI CSP: strictly forbids 'unsafe-inline' and 'unsafe-eval' in script-src (CCS v1.0 C-02e).
+// Allows HTTPS remote images so Nobita document images continue to render while blocking cleartext HTTP mixed content.
 export const ROCK_WEB_CSP = [
   "default-src 'self'",
   "script-src 'self'",
   "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' data: blob:",
+  "img-src 'self' data: blob: https:",
   "font-src 'self' data:",
   "connect-src 'self'",
   "object-src 'none'",

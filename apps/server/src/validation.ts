@@ -56,3 +56,28 @@ export const idList = (v: unknown, label: string, max = 500): string[] => {
   if (!Array.isArray(v) || v.length > max) throw bad(`${label}の指定が正しくありません。`);
   return v.map((x) => uuid(x, label));
 };
+
+/**
+ * Validates a 13-digit Japanese corporate number (法人番号) using the official NTA check-digit algorithm.
+ * Empty string / null / undefined returns '' (optional field).
+ */
+export function validateCorporateNumber(raw: unknown): string {
+  if (raw === undefined || raw === null) return '';
+  if (typeof raw !== 'string') throw bad('法人番号は13桁の半角数字で入力してください。');
+  const s = raw.trim();
+  if (!s) return '';
+  if (!/^\d{13}$/.test(s)) throw bad('法人番号は13桁の半角数字で入力してください。');
+  const checkDigit = Number(s[0]);
+  let sum = 0;
+  for (let i = 1; i < 13; i += 1) {
+    const digit = Number(s[i]);
+    // Weight alternates 1, 2 starting from the rightmost digit (index 12 -> weight 1, index 11 -> weight 2, ...).
+    const weight = (12 - i) % 2 === 0 ? 1 : 2;
+    sum += digit * weight;
+  }
+  const expected = 9 - (sum % 9);
+  if (checkDigit !== expected) {
+    throw bad('法人番号のチェックデジットが正しくありません。');
+  }
+  return s;
+}

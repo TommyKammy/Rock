@@ -208,7 +208,9 @@ export const getAccountDetail = (db: Db, ctx: Ctx, id: string) => readWithDenied
   () => db.read(async (q) => {
   const row = (await q(
     `with ${VISIBLE_DEALS}
-     select a.id, a.name, a.industry, a.website, a.phone, a.address, a.description, a.parent_account_id, a.custom,
+     select a.id, a.name, a.industry, a.website, a.phone, a.address, a.description,
+       a.account_code, a.corporate_number, a.customer_type, a.account_status, a.billing_address, a.payment_terms,
+       a.parent_account_id, a.custom,
        a.owner_id, u.name as owner_name, a.version,
        (${ownerVisiblePredicate('a.owner_id', '$1', '$2')}) as can_edit,
        a.created_at, a.updated_at,
@@ -227,7 +229,11 @@ export const getAccountDetail = (db: Db, ctx: Ctx, id: string) => readWithDenied
     [ctx.tenantId, ctx.userId, id])).rows.map((c) => contactDto(ctx, c));
   return {
     id: row.id, name: row.name, industry: row.industry, website: row.website,
-    phone: row.phone, address: row.address, description: row.description, parent_account_id: row.parent_account_id ?? null, custom: row.custom ?? {},
+    phone: row.phone, address: row.address, description: row.description,
+    account_code: row.account_code ?? '', corporate_number: row.corporate_number ?? '',
+    customer_type: row.customer_type ?? 'prospect', account_status: row.account_status ?? 'active',
+    billing_address: row.billing_address ?? '', payment_terms: row.payment_terms ?? '',
+    parent_account_id: row.parent_account_id ?? null, custom: row.custom ?? {},
     owner_id: row.owner_id, owner_name: row.owner_name, version: Number(row.version),
     can_edit: Boolean(row.can_edit), created_at: row.created_at, updated_at: row.updated_at,
     open_count: Number(row.open_count), open_amount: Number(row.open_amount), stalled_count: Number(row.stalled_count),

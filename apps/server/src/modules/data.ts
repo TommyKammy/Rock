@@ -5,7 +5,7 @@ import { emitEvent, extractRequestTargetIds, recordAudit, recordDenied } from '.
 import { check } from '../authz.ts';
 import type { AppEnv } from '../env.ts';
 import { readJson } from '../http.ts';
-import { EMAIL_RE, only, uuid } from '../validation.ts';
+import { EMAIL_RE, only, uuid, validateCorporateNumber } from '../validation.ts';
 import { CsvFormatError, parseCsvRecords } from './admin.ts';
 
 // CSV migration for accounts, contacts and deals, plus duplicate detection and safe merge.
@@ -119,16 +119,99 @@ function checkRecord(fields: string[], columns: ColumnDef[]): void {
 // ---- accounts
 const ACCOUNT_COLS: ColumnDef[] = [
   { key: 'name', label: '取引先名' }, { key: 'industry', label: '業種' }, { key: 'website', label: 'Webサイト', aliases: ['websiteUrl'] },
-  { key: 'phone', label: '電話番号' }, { key: 'address', label: '所在地' }, { key: 'description', label: '説明' }, { key: 'ownerEmail', label: '担当者メール' },
+  { key: 'phone', label: '電話番号' }, { key: 'address', label: '所在地' }, { key: 'description', label: '説明' },
+  { key: 'accountCode', label: '顧客コード', aliases: ['account_code'] },
+  { key: 'corporateNumber', label: '法人番号', aliases: ['corporate_number'] },
+  { key: 'customerType', label: '顧客区分', aliases: ['customer_type'] },
+  { key: 'accountStatus', label: '取引ステータス', aliases: ['account_status'] },
+  { key: 'billingAddress', label: '請求先住所', aliases: ['billing_address'] },
+  { key: 'paymentTerms', label: '支払条件', aliases: ['payment_terms'] },
+  { key: 'ownerEmail', label: '担当者メール' },
 ];
-type AccountValue = { name: string; industry: string; website: string; phone: string; address: string; description: string; ownerId: string };
+const CUSTOMER_TYPE_MAP: Record<string, string> = {
+  prospect: 'prospect', '見込み': 'prospect', customer: 'customer', '既存顧客': 'customer', '顧客': 'customer',
+  partner: 'partner', 'パートナー': 'partner', vendor: 'vendor', '仕入先': 'vendor', other: 'other', 'その他': 'other',
+};
+const ACCOUNT_STATUS_MAP: Record<string, string> = {
+  active: 'active', '有効': 'active', '取引中': 'active', inactive: 'inactive', '非稼働': 'inactive', '停止': 'inactive', suspended: 'suspended', '休止': 'suspended', '取引停止': 'suspended',
+};
+type AccountValue = {
+  name: string; industry: string; website: string; phone: string; address: string; description: string;
+  accountCode: string; corporateNumber: string; customerType: string; accountStatus: string; billingAddress: string; paymentTerms: string;
+  ownerId: string;
+};
 function validateAccount(fields: string[], columns: ColumnDef[], ctx: Ctx, env: Context): AccountValue {
   checkRecord(fields, columns);
   const f = fieldMap(fields, columns); const name = (f.name ?? '').trim();
   if (!name) fail('取引先名を入力してください。');
   if (name.length > 100) fail('取引先名は100文字までです。');
   const lim = (key: string, label: string, max: number) => { const v = (f[key] ?? '').trim(); if (v.length > max) fail(label + 'は' + max + '文字までです。'); return v; };
-  return { name, industry: lim('industry', '業種', 40), website: lim('website', 'Webサイト', 300), phone: lim('phone', '電話番号', 40), address: lim('address', '所在地', 300), description: lim('description', '説明', 4000), ownerId: resolveOwner(f.ownerEmail ?? '', ctx, env) };
+  let corporateNumber = '';
+  try { corporateNumber = validateCorporateNumber(f.corporateNumber ?? ''); } catch (e) { fail((e as Error).message); }
+  const ctRaw = normText(f.customerType ?? '');
+  const customerType = ctRaw ? (CUSTOMER_TYPE_MAP[ctRaw] ?? fail('顧客区分が正しくありません（prospect/customer/partner/vendor/other）。')) : 'prospect';
+  const stRaw = normText(f.accountStatus ?? '');
+  const accountStatus = stRaw ? (ACCOUNT_STATUS_MAP[stRaw] ?? fail('取引ステータスが正しくありません（active/inactive/suspended）。')) : 'active';
+  return {
+    name,
+    industry: lim('industry', '業種', 40),
+    website: lim('website', 'Webサイト', 300),
+    phone: lim('phone', '電話番号', 40),
+    address: lim('address', '所在地', 300),
+    description: lim('description', '説明', 4000),
+    accountCode: lim('accountCode', '顧客コード', 40),
+    corporateNumber,
+    customerType,
+    accountStatus,
+    billingAddress: lim('billingAddress', '請求先住所', 300),
+    paymentTerms: lim('paymentTerms', '支払条件', 120),
+    ownerId: resolveOwner(f.ownerEmail ?? '', ctx, env),
+  };
+}
+
+// ---- products
+const PRODUCT_COLS: ColumnDef[] = [
+  { key: 'code', label: '商品コード' },
+  { key: 'name', label: '商品名' },
+  { key: 'category', label: 'カテゴリ' },
+  { key: 'unit', label: '単位' },
+  { key: 'unitPrice', label: '定価', aliases: ['unit_price'] },
+  { key: 'defaultTaxRate', label: '既定税率', aliases: ['default_tax_rate', '税率'] },
+  { key: 'description', label: '説明' },
+  { key: 'active', label: '有効' },
+];
+type ProductValue = { code: string; name: string; category: string; unit: string; unitPrice: number; defaultTaxRateBp: number; description: string; active: boolean };
+function validateProduct(fields: string[], columns: ColumnDef[]): ProductValue {
+  checkRecord(fields, columns);
+  const f = fieldMap(fields, columns);
+  const code = (f.code ?? '').trim();
+  if (!code) fail('商品コードを入力してください。');
+  if (code.length > 40) fail('商品コードは40文字までです。');
+  const name = (f.name ?? '').trim();
+  if (!name) fail('商品名を入力してください。');
+  if (name.length > 120) fail('商品名は120文字までです。');
+  const lim = (key: string, label: string, max: number) => { const v = (f[key] ?? '').trim(); if (v.length > max) fail(label + 'は' + max + '文字までです。'); return v; };
+  const priceRaw = (f.unitPrice ?? '').trim().replaceAll(',', '');
+  if (!/^\d+$/.test(priceRaw)) fail('定価は0以上の整数で入力してください。');
+  const unitPrice = Number(priceRaw);
+  if (!Number.isSafeInteger(unitPrice) || unitPrice < 0 || unitPrice > 1e12) fail('定価は0〜1兆円の整数で入力してください。');
+  const taxRaw = (f.defaultTaxRate ?? '').trim().replace('%', '');
+  let defaultTaxRateBp = 0;
+  if (taxRaw !== '') {
+    if (!['0', '8', '10'].includes(taxRaw)) fail('既定税率は 0 / 8 / 10 のいずれかで指定してください。');
+    defaultTaxRateBp = Number(taxRaw) * 100;
+  }
+  const activeRaw = (f.active ?? '').trim();
+  const active = activeRaw === '' ? true : parseBool(activeRaw, '有効');
+  return {
+    code, name,
+    category: lim('category', 'カテゴリ', 40),
+    unit: lim('unit', '単位', 20) || '式',
+    unitPrice,
+    defaultTaxRateBp,
+    description: lim('description', '説明', 1000),
+    active,
+  };
 }
 
 // ---- contacts
@@ -188,20 +271,54 @@ function validateDeal(fields: string[], columns: ColumnDef[], ctx: Ctx, env: Con
 }
 
 type Importer = {
-  resource: 'accounts' | 'contacts' | 'deals'; objectType: 'account' | 'contact' | 'deal'; columns: ColumnDef[]; auditAction: string;
+  resource: 'accounts' | 'contacts' | 'deals' | 'products'; objectType: 'account' | 'contact' | 'deal' | 'product'; columns: ColumnDef[]; auditAction: string;
+  adminOnly?: boolean;
   loadExisting: (q: Q, ctx: Ctx) => Promise<string[]>;
-  validate: (fields: string[], cols: ColumnDef[], ctx: Ctx, env: Context) => { key: string; value: any };
+  validate: (fields: string[], cols: ColumnDef[], ctx: Ctx, env: Context) => { key: string; extraKeys?: string[]; value: any };
   insert: (q: Q, ctx: Ctx, value: any) => Promise<void>;
 };
 
 const IMPORTERS: Record<string, Importer> = {
   accounts: {
     resource: 'accounts', objectType: 'account', columns: ACCOUNT_COLS, auditAction: 'account.import',
-    loadExisting: async (q, ctx) => (await q('select name from rock.account where tenant_id = $1 and archived_at is null', [ctx.tenantId])).rows.map((r) => 'name:' + normText(String(r.name))),
-    validate: (fields, cols, ctx, env) => { const v = validateAccount(fields, cols, ctx, env); return { key: 'name:' + normText(v.name), value: v }; },
+    loadExisting: async (q, ctx) => {
+      const rows = (await q('select name, account_code, corporate_number from rock.account where tenant_id = $1 and archived_at is null', [ctx.tenantId])).rows;
+      const keys: string[] = [];
+      for (const r of rows) {
+        keys.push('name:' + normText(String(r.name)));
+        if (r.account_code) keys.push('code:' + normText(String(r.account_code)));
+        if (r.corporate_number) keys.push('corp:' + String(r.corporate_number));
+      }
+      return keys;
+    },
+    validate: (fields, cols, ctx, env) => {
+      const v = validateAccount(fields, cols, ctx, env);
+      const extraKeys: string[] = [];
+      if (v.accountCode) extraKeys.push('code:' + normText(v.accountCode));
+      if (v.corporateNumber) extraKeys.push('corp:' + v.corporateNumber);
+      return { key: 'name:' + normText(v.name), extraKeys, value: v };
+    },
     insert: async (q, ctx, v: AccountValue) => {
-      const row = (await q('insert into rock.account (tenant_id, owner_id, name, industry, website, phone, address, description) values ($1,$2,$3,$4,$5,$6,$7,$8) returning id', [ctx.tenantId, v.ownerId, v.name, v.industry, v.website, v.phone, v.address, v.description])).rows[0];
+      const row = (await q(
+        `insert into rock.account (tenant_id, owner_id, name, industry, website, phone, address, description,
+           account_code, corporate_number, customer_type, account_status, billing_address, payment_terms)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) returning id`,
+        [ctx.tenantId, v.ownerId, v.name, v.industry, v.website, v.phone, v.address, v.description,
+          v.accountCode, v.corporateNumber, v.customerType, v.accountStatus, v.billingAddress, v.paymentTerms],
+      )).rows[0];
       await emitEvent(q, ctx, { type: 'account.created', aggregateType: 'account', aggregateId: row.id, payload: { source: 'import', ownerId: v.ownerId } });
+    },
+  },
+  products: {
+    resource: 'products', objectType: 'product', columns: PRODUCT_COLS, auditAction: 'product.import', adminOnly: true,
+    loadExisting: async (q, ctx) => (await q('select code from rock.product where tenant_id = $1', [ctx.tenantId])).rows.map((r) => 'code:' + normText(String(r.code))),
+    validate: (fields, cols) => { const v = validateProduct(fields, cols); return { key: 'code:' + normText(v.code), value: v }; },
+    insert: async (q, ctx, v: ProductValue) => {
+      await q(
+        `insert into rock.product (tenant_id, code, name, category, unit, unit_price, default_tax_rate_bp, description, active)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9) on conflict (tenant_id, code) do nothing`,
+        [ctx.tenantId, v.code, v.name, v.category, v.unit, v.unitPrice, v.defaultTaxRateBp, v.description, v.active],
+      );
     },
   },
   contacts: {
@@ -227,7 +344,12 @@ const IMPORTERS: Record<string, Importer> = {
 function makeImportRoute(db: Db, importer: Importer) {
   return async function handler(c: any) {
     const ctx = c.var.ctx as Ctx;
-    try { requireDataRole(ctx); } catch (e) {
+    try {
+      if (importer.adminOnly && !ctx.isAdmin) {
+        throw new HttpError(403, 'この操作には管理者の権限が必要です。', 'NOT_ADMIN');
+      }
+      requireDataRole(ctx);
+    } catch (e) {
       if (e instanceof HttpError) {
         await recordDenied(db, ctx, importer.auditAction, importer.objectType, '', { reason: e.code ?? 'NO_GRANT' });
         e.denialAudited = true;
@@ -244,10 +366,12 @@ function makeImportRoute(db: Db, importer: Importer) {
       const existing = new Set(await importer.loadExisting(q, ctx));
       const errors: RowError[] = []; const accepted: { key: string; value: any }[] = [];
       for (const rec of parsed.rows) {
-        let planned: { key: string; value: any };
+        let planned: { key: string; extraKeys?: string[]; value: any };
         try { planned = importer.validate(rec.fields, parsed.columns, ctx, env); } catch (e) { if (e instanceof RowErrorException) { errors.push({ row: rec.row, message: e.message }); continue; } throw e; }
-        if (existing.has(planned.key)) continue;
-        existing.add(planned.key); accepted.push(planned);
+        const allKeys = [planned.key, ...(planned.extraKeys ?? [])];
+        if (allKeys.some((k) => existing.has(k))) continue;
+        for (const k of allKeys) existing.add(k);
+        accepted.push(planned);
       }
       if (!dryRun) {
         for (const item of accepted) await importer.insert(q, ctx, item.value);
@@ -282,6 +406,7 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
   app.post('/imports/accounts', makeImportRoute(db, IMPORTERS.accounts));
   app.post('/imports/contacts', makeImportRoute(db, IMPORTERS.contacts));
   app.post('/imports/deals', makeImportRoute(db, IMPORTERS.deals));
+  app.post('/imports/products', makeImportRoute(db, IMPORTERS.products));
 
   app.get('/duplicates', async (c) => {
     const ctx = c.var.ctx;
@@ -294,9 +419,14 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
     }
     const groups = await db.read(async (q) => {
       const out: { entity: 'account' | 'contact' | 'lead'; match: string; key: string; records: any[] }[] = [];
-      const accounts = (await q('select a.id, a.name, a.website, a.phone, a.industry, a.owner_id, u.name as owner_name from rock.account a join rock.app_user u on u.id = a.owner_id where a.tenant_id = $1 and a.archived_at is null order by a.name, a.id', [ctx.tenantId])).rows;
-      for (const [match, fn] of [['name', (a: any) => normText(String(a.name))], ['domain', (a: any) => websiteDomain(String(a.website ?? ''))]] as const) {
-        for (const [key, list] of groupBy(accounts, fn as any)) if (list.length > 1) out.push({ entity: 'account', match, key, records: list.slice(0, 20).map((a: any) => ({ id: a.id, name: a.name, website: a.website, phone: a.phone, industry: a.industry, owner_id: a.owner_id, owner_name: a.owner_name })) });
+      const accounts = (await q('select a.id, a.name, a.website, a.phone, a.industry, a.account_code, a.corporate_number, a.owner_id, u.name as owner_name from rock.account a join rock.app_user u on u.id = a.owner_id where a.tenant_id = $1 and a.archived_at is null order by a.name, a.id', [ctx.tenantId])).rows;
+      for (const [match, fn] of [
+        ['name', (a: any) => normText(String(a.name))],
+        ['domain', (a: any) => websiteDomain(String(a.website ?? ''))],
+        ['corporate_number', (a: any) => String(a.corporate_number ?? '').trim() || null],
+        ['account_code', (a: any) => normText(String(a.account_code ?? '')) || null],
+      ] as const) {
+        for (const [key, list] of groupBy(accounts, fn as any)) if (list.length > 1) out.push({ entity: 'account', match, key, records: list.slice(0, 20).map((a: any) => ({ id: a.id, name: a.name, website: a.website, phone: a.phone, industry: a.industry, account_code: a.account_code ?? '', corporate_number: a.corporate_number ?? '', owner_id: a.owner_id, owner_name: a.owner_name })) });
       }
       const contacts = (await q(`select c.id, c.name, c.email, c.phone, c.account_id, a.name as account_name, c.owner_id, u.name as owner_name from rock.contact c join rock.account a on a.id = c.account_id join rock.app_user u on u.id = c.owner_id where c.tenant_id = $1 and c.archived_at is null and ${ownerVisiblePredicate('c.owner_id', '$1', '$2')} order by c.name, c.id`, [ctx.tenantId, ctx.userId])).rows;
       for (const [match, fn] of [['email', (r: any) => String(r.email ?? '').trim().toLowerCase() || null], ['phone', (r: any) => phoneKey(String(r.phone ?? ''))]] as const) {

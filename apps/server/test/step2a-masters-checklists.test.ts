@@ -1,0 +1,297 @@
+import assert from 'node:assert/strict';
+import { after, before, test } from 'node:test';
+import { openDb } from '@rock/db';
+import { USER } from '@rock/db/seed';
+import { setup } from '@rock/db/setup';
+import { createApp } from '../src/app.ts';
+
+const DB = 'rock_mvp_test_step2a';
+process.env.ROCK_DB = DB;
+
+let db: ReturnType<typeof openDb>;
+let app: ReturnType<typeof createApp>;
+
+before(async () => {
+  await setup(DB, true);
+  db = openDb(DB);
+  app = createApp(db);
+});
+
+after(async () => {
+  await db.close();
+});
+
+async function api(user: string, method: string, path: string, body?: unknown) {
+  const res = await app.request(`/api${path}`, {
+    method,
+    headers: { 'content-type': 'application/json', 'x-rock-user': user },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  return { status: res.status, body: (await res.json()) as any };
+}
+
+function makeCorpNumber(body12: string): string {
+  let sum = 0;
+  for (let i = 0; i < 12; i += 1) {
+    const digit = Number(body12[i]);
+    const weight = (11 - i) % 2 === 0 ? 1 : 2;
+    sum += digit * weight;
+  }
+  const check = 9 - (sum % 9);
+  return `${check}${body12}`;
+}
+
+test('customer master fields CRUD, corporate number check digit, and duplicate 409 conflict', async () => {
+  const validCorp1 = makeCorpNumber('010001008846');
+  const validCorp2 = makeCorpNumber('020001012345');
+  const badCorp = `${(Number(validCorp1[0]) + 1) % 9}${validCorp1.slice(1)}`;
+
+  // Invalid format / check digit rejected with 422
+  const badFormat = await api(USER.east, 'POST', '/accounts', {
+    name: '不正桁株式会社',
+    corporateNumber: '12345',
+  });
+  assert.equal(badFormat.status, 422);
+
+  const badCheck = await api(USER.east, 'POST', '/accounts', {
+    name: '不正チェック株式会社',
+    corporateNumber: badCorp,
+  });
+  assert.equal(badCheck.status, 422);
+
+  // Create account with full customer master fields
+  const created = await api(USER.east, 'POST', '/accounts', {
+    name: 'ステップ2aテスト株式会社',
+    industry: 'IT',
+    accountCode: 'CUST-2A-001',
+    corporateNumber: validCorp1,
+    customerType: 'customer',
+    accountStatus: 'active',
+    billingAddress: '東京都港区1-2-3 請求ビル',
+    paymentTerms: '月末締め翌月末払い',
+  });
+  assert.equal(created.status, 201);
+  assert.equal(created.body.account_code, 'CUST-2A-001');
+  assert.equal(created.body.corporate_number, validCorp1);
+  assert.equal(created.body.customer_type, 'customer');
+  assert.equal(created.body.account_status, 'active');
+  assert.equal(created.body.billing_address, '東京都港区1-2-3 請求ビル');
+  assert.equal(created.body.payment_terms, '月末締め翌月末払い');
+
+  // Detail & list expose the new fields
+  const detail = await api(USER.east, 'GET', `/accounts/${created.body.id}`);
+  assert.equal(detail.status, 200);
+  assert.equal(detail.body.account_code, 'CUST-2A-001');
+  assert.equal(detail.body.corporate_number, validCorp1);
+  assert.equal(detail.body.payment_terms, '月末締め翌月末払い');
+
+  const list = await api(USER.east, 'GET', '/accounts');
+  assert.equal(list.status, 200);
+  const found = list.body.find((a: any) => a.id === created.body.id);
+  assert.ok(found);
+  assert.equal(found.account_code, 'CUST-2A-001');
+  assert.equal(found.corporate_number, validCorp1);
+
+  // Duplicate account_code (case-insensitive) -> 409 DUPLICATE_ACCOUNT_CODE
+  const dupCode = await api(USER.east, 'POST', '/accounts', {
+    name: '別会社コード重複株式会社',
+    accountCode: 'cust-2a-001',
+  });
+  assert.equal(dupCode.status, 409);
+  assert.equal(dupCode.body.code, 'DUPLICATE_ACCOUNT_CODE');
+
+  // Duplicate corporate_number -> 409 DUPLICATE_CORPORATE_NUMBER
+  const dupCorp = await api(USER.east, 'POST', '/accounts', {
+    name: '別会社法人番号重複株式会社',
+    corporateNumber: validCorp1,
+  });
+  assert.equal(dupCorp.status, 409);
+  assert.equal(dupCorp.body.code, 'DUPLICATE_CORPORATE_NUMBER');
+
+  // Update customer master fields
+  const updated = await api(USER.east, 'PATCH', `/accounts/${created.body.id}`, {
+    version: created.body.version,
+    customerType: 'partner',
+    accountStatus: 'inactive',
+    corporateNumber: validCorp2,
+    paymentTerms: '翌々月10日払い',
+  });
+  assert.equal(updated.status, 200);
+  assert.equal(updated.body.customer_type, 'partner');
+  assert.equal(updated.body.account_status, 'inactive');
+  assert.equal(updated.body.corporate_number, validCorp2);
+  assert.equal(updated.body.payment_terms, '翌々月10日払い');
+});
+
+test('account CSV import accepts customer master fields and duplicate detection matches NFKC account_code', async () => {
+  const corp = makeCorpNumber('030001055512');
+  const csv = [
+    '取引先名,業種,顧客コード,法人番号,顧客区分,取引ステータス,請求先住所,支払条件',
+    `CSV取込テスト社,製造,CUST-CSV-01,${corp},既存顧客,取引中,大阪府大阪市1-1-1,月末締め翌月末`,
+    `重複コードテスト社,製造,CUST-CSV-01,,見込み,有効,,`,
+  ].join('\n');
+
+  const dry = await api(USER.east, 'POST', '/imports/accounts', { csv, dryRun: true });
+  assert.equal(dry.status, 200);
+  assert.equal(dry.body.total, 2);
+  assert.equal(dry.body.imported, 1);
+  assert.equal(dry.body.skipped, 1);
+
+  const imported = await api(USER.east, 'POST', '/imports/accounts', { csv, dryRun: false });
+  assert.equal(imported.status, 200);
+  assert.equal(imported.body.imported, 1);
+
+  // Full-width account code bypasses ASCII lower() unique index, so /duplicates surfaces it via NFKC normalization.
+  const fw = await api(USER.east, 'POST', '/accounts', {
+    name: '全角コード社',
+    accountCode: 'ＣＵＳＴ-CSV-01',
+  });
+  assert.equal(fw.status, 201);
+
+  const dups = await api(USER.east, 'GET', '/duplicates');
+  assert.equal(dups.status, 200);
+  const codeGroup = dups.body.groups.find((g: any) => g.entity === 'account' && g.match === 'account_code' && g.key === 'cust-csv-01');
+  assert.ok(codeGroup, 'expected duplicate group on NFKC-normalized account_code');
+  assert.equal(codeGroup.records.length, 2);
+});
+
+test('product default_tax_rate_bp inherits into quote lines and product CSV import is admin-only', async () => {
+  // Rep and manager denied for product CSV import
+  const prodCsv = [
+    '商品コード,商品名,カテゴリ,単位,定価,既定税率,説明,有効',
+    'PRD-CSV-10,標準サポート年額,保守,年,120000,10,年額保守パック,true',
+    'PRD-CSV-08,軽減税率サンプル,物販,個,1000,8,軽減税率対象,true',
+  ].join('\n');
+
+  const repDenied = await api(USER.aoki, 'POST', '/imports/products', { csv: prodCsv, dryRun: false });
+  assert.equal(repDenied.status, 403);
+  const mgrDenied = await api(USER.east, 'POST', '/imports/products', { csv: prodCsv, dryRun: false });
+  assert.equal(mgrDenied.status, 403);
+
+  // Admin can import products
+  const admImp = await api(USER.director, 'POST', '/imports/products', { csv: prodCsv, dryRun: false });
+  assert.equal(admImp.status, 200);
+  assert.equal(admImp.body.imported, 2);
+
+  // Verify denied audits were recorded for product import attempts
+  const audits = await api(USER.director, 'GET', '/audit?action=product.import&outcome=denied');
+  assert.equal(audits.status, 200);
+  assert.ok(audits.body.length >= 2, 'expected denied audit entries for rep/manager product import');
+
+  const products = await api(USER.aoki, 'GET', '/products');
+  assert.equal(products.status, 200);
+  const p10 = products.body.find((p: any) => p.code === 'PRD-CSV-10');
+  const p08 = products.body.find((p: any) => p.code === 'PRD-CSV-08');
+  assert.equal(p10.default_tax_rate_bp, 1000);
+  assert.equal(p08.default_tax_rate_bp, 800);
+
+  // Create quote omitting taxRatePercent on line 1 (inherits 10%) and overriding line 2 (0% overrides 8%)
+  const deal = (await api(USER.aoki, 'GET', '/deals')).body.find((d: any) => d.is_open);
+  assert.ok(deal);
+
+  const quote = await api(USER.aoki, 'POST', '/quotes', {
+    dealId: deal.id,
+    title: '既定税率テスト見積',
+    lines: [
+      { productId: p10.id, quantity: 1 },
+      { productId: p08.id, quantity: 1, taxRatePercent: 0 },
+    ],
+  });
+  assert.equal(quote.status, 201);
+  assert.equal(quote.body.lines[0].tax_rate_bp, 1000);
+  assert.equal(quote.body.lines[1].tax_rate_bp, 0);
+  assert.equal(quote.body.tax_total, 12000);
+  assert.equal(quote.body.grand_total, 133000);
+});
+
+test('stage checklist config, deal checklist RBAC (owner/write-shared vs read-shared/invisible), and audit logging', async () => {
+  // Rep cannot configure pipeline
+  const repPipe = await api(USER.aoki, 'POST', '/pipelines', {
+    name: 'Rep Forbidden Pipe',
+    stages: [{ key: 'contact', label: '接触', category: 'open', probability: 10, sort: 0 }],
+  });
+  assert.equal(repPipe.status, 403);
+
+  // Manager creates pipeline with checklistItems on discovery
+  const pipe = await api(USER.east, 'POST', '/pipelines', {
+    name: 'チェックリスト検証パイプライン',
+    isDefault: false,
+    stages: [
+      {
+        key: 'contact',
+        label: '初回接触',
+        category: 'open',
+        probability: 10,
+        sort: 0,
+        checklistItems: [
+          { id: 'c1', label: '決裁者を確認する', required: true },
+          { id: 'c2', label: '課題をメモする', required: false },
+        ],
+      },
+      { key: 'won', label: '受注', category: 'won', probability: 100, sort: 1 },
+      { key: 'lost', label: '失注', category: 'lost', probability: 0, sort: 2 },
+    ],
+  });
+  assert.equal(pipe.status, 201);
+  assert.equal(pipe.body.stages[0].checklistItems.length, 2);
+
+  const acc = (await api(USER.aoki, 'GET', '/accounts')).body[0];
+  const deal = await api(USER.aoki, 'POST', '/deals', {
+    accountId: acc.id,
+    pipelineId: pipe.body.id,
+    name: 'チェックリスト対象商談',
+    stage: 'contact',
+    amount: 500000,
+    closeDate: '2027-09-01',
+  });
+  assert.equal(deal.status, 201);
+
+  // Owner reads and updates checklist
+  const cl0 = await api(USER.aoki, 'GET', `/deals/${deal.body.id}/checklist`);
+  assert.equal(cl0.status, 200);
+  assert.equal(cl0.body.totalCount, 2);
+  assert.equal(cl0.body.completedCount, 0);
+
+  const put1 = await api(USER.aoki, 'PUT', `/deals/${deal.body.id}/checklist/c1`, { checked: true, stage: 'contact' });
+  assert.equal(put1.status, 200);
+  assert.equal(put1.body.checked, true);
+
+  // Another user without visibility gets 404 on both GET and PUT
+  const outsiderGet = await api(USER.west, 'GET', `/deals/${deal.body.id}/checklist`);
+  assert.equal(outsiderGet.status, 404);
+  const outsiderPut = await api(USER.west, 'PUT', `/deals/${deal.body.id}/checklist/c2`, { checked: true, stage: 'contact' });
+  assert.equal(outsiderPut.status, 404);
+
+  // Share with USER.hayase as read-only: can GET, cannot PUT (404 from dealForUpdate)
+  const shareRead = await api(USER.aoki, 'POST', `/deals/${deal.body.id}/team`, {
+    userId: USER.hayase,
+    role: 'viewer',
+    accessLevel: 'read',
+  });
+  assert.equal(shareRead.status, 201);
+  const readSharedGet = await api(USER.hayase, 'GET', `/deals/${deal.body.id}/checklist`);
+  assert.equal(readSharedGet.status, 200);
+  assert.equal(readSharedGet.body.completedCount, 1);
+  const readSharedPut = await api(USER.hayase, 'PUT', `/deals/${deal.body.id}/checklist/c2`, { checked: true, stage: 'contact' });
+  assert.equal(readSharedPut.status, 404);
+
+  // Share with USER.fujino as write: can PUT
+  const shareWrite = await api(USER.aoki, 'POST', `/deals/${deal.body.id}/team`, {
+    userId: USER.fujino,
+    role: 'co_owner',
+    accessLevel: 'write',
+  });
+  assert.equal(shareWrite.status, 201);
+  const writeSharedPut = await api(USER.fujino, 'PUT', `/deals/${deal.body.id}/checklist/c2`, { checked: true, stage: 'contact' });
+  assert.equal(writeSharedPut.status, 200);
+  assert.equal(writeSharedPut.body.checked, true);
+
+  const clFinal = await api(USER.aoki, 'GET', `/deals/${deal.body.id}/checklist`);
+  assert.equal(clFinal.status, 200);
+  assert.equal(clFinal.body.completedCount, 2);
+
+  // Verify audit event for checklist update exists
+  const auditRes = await api(USER.director, 'GET', `/audit?action=deal.checklist_update&objectId=${deal.body.id}`);
+  assert.equal(auditRes.status, 200);
+  assert.ok(auditRes.body.length >= 2, 'expected deal.checklist_update audit logs');
+});

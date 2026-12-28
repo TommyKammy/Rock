@@ -50,6 +50,8 @@ const SPECS: Record<AccessType, Record<string, FieldSpec>> = {
   Account: {
     id: F('string'), name: W('string'), industry: W('string'), website: W('string'), phone: W('string'),
     address: W('string'), description: W('string'), owner_id: W('string'),
+    account_code: W('string'), corporate_number: W('string'), customer_type: W('enum', { values: ['prospect', 'customer', 'partner', 'vendor', 'other'] }),
+    account_status: W('enum', { values: ['active', 'inactive', 'suspended'] }), billing_address: W('string'), payment_terms: W('string'),
   },
   Contact: {
     id: F('string'), account_id: F('string'), name: W('string'), title: W('string'), department: W('string'),
@@ -74,7 +76,7 @@ const SPECS: Record<AccessType, Record<string, FieldSpec>> = {
   },
   Product: {
     id: F('string'), code: W('string'), name: W('string'), category: W('string'), unit: W('string'),
-    unit_price: W('integer'), description: W('string'), active: W('boolean'),
+    unit_price: W('integer'), default_tax_rate_bp: W('integer'), description: W('string'), active: W('boolean'),
   },
   NoteDocument: {
     id: F('string'), deal_id: F('string'), account_id: F('string'), title: W('string'), created_by: F('string'),
@@ -95,9 +97,9 @@ const ACTIONS: Record<AccessType, Record<string, ActionSpec>> = {
     export: { direction: 'read', fields: [] },
   },
   Account: {
-    read: { direction: 'read', fields: ['id', 'name', 'industry', 'website', 'phone', 'address', 'description', 'owner_id'] },
-    create: { direction: 'write', fields: ['name', 'industry', 'website', 'phone', 'address', 'description', 'owner_id'] },
-    update: { direction: 'write', fields: ['name', 'industry', 'website', 'phone', 'address', 'description', 'owner_id'] },
+    read: { direction: 'read', fields: ['id', 'name', 'industry', 'website', 'phone', 'address', 'description', 'owner_id', 'account_code', 'corporate_number', 'customer_type', 'account_status', 'billing_address', 'payment_terms'] },
+    create: { direction: 'write', fields: ['name', 'industry', 'website', 'phone', 'address', 'description', 'owner_id', 'account_code', 'corporate_number', 'customer_type', 'account_status', 'billing_address', 'payment_terms'] },
+    update: { direction: 'write', fields: ['name', 'industry', 'website', 'phone', 'address', 'description', 'owner_id', 'account_code', 'corporate_number', 'customer_type', 'account_status', 'billing_address', 'payment_terms'] },
     archive: { direction: 'write', fields: [] },
     export: { direction: 'read', fields: [] },
   },
@@ -131,9 +133,9 @@ const ACTIONS: Record<AccessType, Record<string, ActionSpec>> = {
     complete: { direction: 'write', fields: [] }, archive: { direction: 'write', fields: [] },
   },
   Product: {
-    read: { direction: 'read', fields: ['id', 'code', 'name', 'category', 'unit', 'unit_price', 'description', 'active'] },
-    create: { direction: 'write', fields: ['code', 'name', 'category', 'unit', 'unit_price', 'description', 'active'] },
-    update: { direction: 'write', fields: ['code', 'name', 'category', 'unit', 'unit_price', 'description', 'active'] },
+    read: { direction: 'read', fields: ['id', 'code', 'name', 'category', 'unit', 'unit_price', 'default_tax_rate_bp', 'description', 'active'] },
+    create: { direction: 'write', fields: ['code', 'name', 'category', 'unit', 'unit_price', 'default_tax_rate_bp', 'description', 'active'] },
+    update: { direction: 'write', fields: ['code', 'name', 'category', 'unit', 'unit_price', 'default_tax_rate_bp', 'description', 'active'] },
     archive: { direction: 'write', fields: [] },
   },
   NoteDocument: {
@@ -147,7 +149,7 @@ const ACTIONS: Record<AccessType, Record<string, ActionSpec>> = {
 const DEAL_REP_READ = ['id', 'name', 'stage', 'amount', 'close_date', 'next_step', 'owner_id', 'account_id', 'primary_contact_id', 'lost_reason'] as const;
 const DEAL_REP = ['name', 'stage', 'amount', 'close_date', 'next_step', 'primary_contact_id', 'lost_reason'] as const;
 const DEAL_MANAGER = [...DEAL_REP, 'owner_id', 'management_note'] as const;
-const ACCOUNT_REP = ['name', 'industry', 'website', 'phone', 'address', 'description'] as const;
+const ACCOUNT_REP = ['name', 'industry', 'website', 'phone', 'address', 'description', 'account_code', 'corporate_number', 'customer_type', 'account_status', 'billing_address', 'payment_terms'] as const;
 const ACCOUNT_MANAGER = [...ACCOUNT_REP, 'owner_id'] as const;
 const CONTACT_REP_WRITE = ['name', 'title', 'department', 'email', 'phone', 'mobile', 'is_primary'] as const;
 const CONTACT_MANAGER_WRITE = [...CONTACT_REP_WRITE, 'owner_id'] as const;
@@ -155,7 +157,7 @@ const LEAD_REP_WRITE = ['company_name', 'contact_name', 'title', 'email', 'phone
 const LEAD_MANAGER_WRITE = [...LEAD_REP_WRITE, 'owner_id'] as const;
 const TASK_WRITE = ['title', 'kind', 'status', 'priority', 'due_date', 'notes', 'assignee_id', 'deal_id', 'account_id', 'contact_id', 'lead_id'] as const;
 const TASK_REP_UPDATE = ['title', 'kind', 'status', 'priority', 'due_date', 'notes', 'deal_id', 'account_id', 'contact_id', 'lead_id'] as const;
-const PRODUCT_WRITE = ['code', 'name', 'category', 'unit', 'unit_price', 'description', 'active'] as const;
+const PRODUCT_WRITE = ['code', 'name', 'category', 'unit', 'unit_price', 'default_tax_rate_bp', 'description', 'active'] as const;
 const QUOTE_WRITE = ['title', 'valid_until', 'notes'] as const;
 
 const GRANTS_TABLE: Record<AccessType, Record<Role, Record<string, readonly string[]>>> = {

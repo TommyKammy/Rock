@@ -186,6 +186,14 @@ test('PR #22 P1-3: deliverWebhookDeliveries enforces egress_channel_policy.allow
     assert.equal(badDeliveries.status, 200);
     assert.equal(badDeliveries.body.deliveries[0].status, 'failed');
     assert.match(badDeliveries.body.deliveries[0].last_error, /WEBHOOK_DESTINATION_BLOCKED/);
+
+    // When egressGate.allowed is false (env switch OFF), deliverWebhookDeliveries must leave deliveries untouched.
+    assert.equal((await api(USER.director, 'POST', `/webhooks/${epApprovedId}/test`, {})).status, 202);
+    process.env.ROCK_WEBHOOK_EGRESS_ENABLED = 'false';
+    const blockedRes = await deliverWebhookDeliveries(db);
+    assert.equal(blockedRes.delivered, 0);
+    assert.equal(blockedRes.failed, 0);
+    assert.equal(approvedHits, 1);
   } finally {
     if (prevMode === undefined) delete process.env.ROCK_DATA_MODE; else process.env.ROCK_DATA_MODE = prevMode;
     if (prevSwitch === undefined) delete process.env.ROCK_WEBHOOK_EGRESS_ENABLED; else process.env.ROCK_WEBHOOK_EGRESS_ENABLED = prevSwitch;

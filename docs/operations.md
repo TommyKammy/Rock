@@ -318,6 +318,23 @@ curl -fsS --max-time 10 \
   4. `pnpm -r licenses list --prod --json` の全本番依存（間接含む）が `security/license-policy.json` の許可リスト（`MIT` / `MIT-0` / `Apache-2.0` / `BSD*` / `0BSD` / `ISC`）または理由付き例外（フォント `OFL-1.1`、`pako`、`graceful-fs`、`sax`）に適合することを検証（`C-11c`）。
 - `exceljs@4.4.0` の間接依存 `unzipper`（High `GHSA-2756-j7rr-9464`）は `pnpm-workspace.yaml` の `overrides: { unzipper: '>=0.12.5' }` で解消済み（現時点の `pnpm audit:deps`：Critical 0 / High 0 / Moderate 1 [`uuid`] / Low 0、waiver 0 件）。
 
+## 9. 承認条件および起動時検証する設定（Issue #38）
+
+起動時の `validateRuntimeConfig()` は、以下の設定が明示されている場合に形式と範囲を厳密に検査し、不正値・空文字があれば起動を停止します（`undefined`＝未設定時のみ既定値を使用）。
+
+| 環境変数 | 既定値（未設定時） | 許容形式・範囲 | 空文字の扱い | 起動後の異常値フォールバック |
+|---|---|---|---|---|
+| `ROCK_DISCOUNT_APPROVAL_THRESHOLD_BP` | `1000`（10%） | `0〜10000` の半角整数（桁区切り・単位・符号不可） | 起動エラー | `0`（全値引きを要承認にする安全側） |
+| `ROCK_TWO_STEP_APPROVAL_AMOUNT` | `50000000`（5,000万円） | `1〜1000000000000` の半角整数（桁区切り・単位・符号不可） | 起動エラー | `0`（要承認の全見積を2段階にする安全側） |
+| `ROCK_APPROVAL_ENGINE` | `host` | `host` / `draflow` | 起動エラー | 既定 `host`（ただし2段階が必要な金額を `draflow` で申請した場合は `422 APPROVAL_ENGINE_TWO_STEP_UNSUPPORTED` で拒否し、1段階には落とさない） |
+| `ROCK_JOB_RUNNER` | `pgboss` | `pgboss` / `interval` | 起動エラー | 既定 `pgboss` |
+| `ROCK_PUBLIC_API_RATE_LIMIT_PER_MIN` | `60` | `1〜10000` の半角整数 | 起動エラー | 既定 `60` |
+| `ROCK_OUTBOX_INTERVAL_MS` | `15000` | `1000〜3600000` の半角整数 | 起動エラー | 既定 `15000` |
+| `ROCK_DRAFLOW_APPROVAL_QUERY_MS` | `86400000` | `1000〜604800000` の半角整数 | 起動エラー | 既定 `86400000` |
+| `ROCK_SMTP_PORT` | `587` | `1〜65535` の半角整数 | 起動エラー | 既定 `587` |
+| `PORT` | `8790` | `1〜65535` の半角整数 | 起動エラー | 既定 `8790` |
+
+
 ### 8.4 Composable Core Standard v1.0 自動検査・Profile（フェーズ A）
 
 - `docs/profile.md`：環境宣言・正本・保持期間・全入口・操作・監視指標・導入組織が決めること・全 38 項目自己評価を記録。

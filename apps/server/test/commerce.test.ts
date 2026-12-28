@@ -127,7 +127,7 @@ test('quotes: snapshot pricing, server-side totals, threshold detection, validat
     [l2.line_no, l2.product_id, l2.description, l2.quantity, l2.list_unit_price, l2.unit_price, l2.discount_bp, l2.gross_amount, l2.discount_amount, l2.net_amount],
     [2, ins.id, ins.name, 1, 1200000, 1000000, 0, 1200000, 200000, 1000000],
   );
-  assert.deepEqual(Object.keys(l1).sort(), ['description', 'discount_amount', 'discount_bp', 'gross_amount', 'id', 'line_no', 'list_unit_price', 'net_amount', 'product_id', 'quantity', 'tax_rate_bp', 'unit_price'].sort());
+  assert.deepEqual(Object.keys(l1).sort(), ['base_list_unit_price', 'billing_cycle', 'description', 'discount_amount', 'discount_bp', 'gross_amount', 'id', 'line_no', 'list_unit_price', 'net_amount', 'price_book_unit_price', 'product_id', 'quantity', 'tax_rate_bp', 'unit_price'].sort());
 
   // Explicit discount percent uses bp with two decimals.
   const pctQuote = await ok(USER.aoki, 'POST', '/quotes', {

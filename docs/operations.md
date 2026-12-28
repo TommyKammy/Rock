@@ -9,7 +9,7 @@ Rock を「1顧客1環境」の独立クラウド環境で限定パイロット�
 | DB 移行 | `packages/db/src/schema.sql` を v0.2 の凍結ベースライン（001）とし、以降は `packages/db/migrations/NNN_name.sql` を番号順に一度だけ適用。適用履歴と SHA-256 を `rock.schema_migration` に記録し、改変された移行を検出したら停止 |
 | 既存 DB の更新 | `pnpm db:setup` または `pnpm db:migrate` は既存データを消さずに未適用の移行だけを適用（`--reset` は従来どおり破壊的。開発専用） |
 | 実行時ロール分離 | HTTP アプリは `rock_app`（非所有者・非スーパーユーザー）で接続。`openDb()` の所有者接続は setup・移行・テスト専用で、`apps/server/src/main.ts` は `openAppDb()` のみを使う |
-| テナント RLS | Phase 0 時点の業務22表に加え、以降に追加したテナント単位の表を含め **全61表**（移行 `042` 時点、`rock` 全66表）に `tenant_isolation` ポリシーを強制。認証済みコンテキストの `tenant_id` を `AsyncLocalStorage` で伝播し、各トランザクションの先頭で `set_config('rock.tenant_id', ..., true)` を設定。コンテキストなしでは0行。クロステナント INSERT は WITH CHECK で拒否（全表の分類は [docs/data-ownership.md](data-ownership.md)） |
+| テナント RLS | Phase 0 時点の業務22表に加え、以降に追加したテナント単位の表を含め **全63表**（移行 `043` 時点、`rock` 全68表）に `tenant_isolation` ポリシーを強制。認証済みコンテキストの `tenant_id` を `AsyncLocalStorage` で伝播し、各トランザクションの先頭で `set_config('rock.tenant_id', ..., true)` を設定。コンテキストなしでは0行。クロステナント INSERT は WITH CHECK で拒否（全表の分類は [docs/data-ownership.md](data-ownership.md)） |
 | RLS の対象外 | ログイン解決に必要な `rock.tenant` / `rock.sales_role` / `rock.app_user`、環境全体1行の `rock.ai_environment_control`、移行履歴 `rock.schema_migration`（所有者専用）の5表は RLS 対象外。ディレクトリ表はアプリコード側のテナント条件と最小権限で保護する。残リスクとして明記 |
 | 監査の追記専用 | `rock_app` から `audit_event` の UPDATE/DELETE/TRUNCATE 権限を剥奪。さらに所有者を含む全ロール向けに UPDATE/DELETE/TRUNCATE を拒否するトリガーを追加。INSERT と SELECT はテナント内のみ |
 | 実行時設定ガード | `ROCK_ENV` / `NODE_ENV` が両方未設定またはどちらかが `production` の場合は本番として扱い、不明・不正な環境名は設定エラーとして起動を拒否する。本番では SSO必須・HTTPS公開URL・明示テナントID・`rock_app` 接続・強固な秘密（DB/カーソル/暗号化/OIDC/SAML/SCIM）・開発用/試作用/RLS回避設定の1つ以上の残存拒否・試験用IdPの結合試験環境（`ROCK_ENV=test` 明示）限定を検証。起動時には実行用DBロールが SUPERUSER / BYPASSRLS / CREATEROLE / 表所有者およびその一員でないことと `row_security=on` を確認し、不備があればポートを開く前に終了。仮ログイン（`ROCK_AUTH_MODE=dev`）は `development` / `test` かつ有効な合成データ専用宣言とループバック限定ホスト/URLの両方がある場合のみ許可 |
@@ -346,6 +346,13 @@ curl -fsS --max-time 10 \
 - **製品マスタ UI・既定税率（`rock.product`）**：`設定 → 製品マスタ` から管理者が登録・編集・アーカイブ可能。`default_tax_rate_bp`（0 / 800 / 1000、既存移行データ既定 0・UI 新規登録既定 10%）を備え、見積明細作成時に税率未指定の場合は製品既定税率を引き継ぎます。
 - **CSV 移行・名寄せ**：取引先 CSV 取込で上記 6 項目に対応。管理者専用の `POST /api/imports/products` を追加（`manager` / `rep` は `403`＋拒否監査）。名寄せ（`GET /api/duplicates`）は取引先の `corporate_number` および `account_code` 一致も検出します。
 - **ステージ別チェックリスト（`rock.deal_checklist_item`）**：パイプライン設定でステージごとにチェック項目を定義し、商談ドロワーから更新可能（閲覧は `READABLE_DEAL_PREDICATE`、更新は `dealForUpdate`＋`Deal.update` 権限＋監査 `deal.checklist_update`）。
+
+## 12. Step 2b 機能（価格表・原価・粗利承認・ハッシュ版管理）（移行 `043`）
+
+- **価格表（`rock.price_book` / `rock.price_book_entry`）**：管理者が価格表と製品別適用単価を管理（`GET /api/price-books` は全ロール、`POST` / `PATCH` / `PUT .../entries` は管理者限定＋非管理者拒否監査）。
+- **原価・課金周期（`rock.product.cost_price` / `billing_cycle`）**：`cost_price` は Layer-1 権限（`Product.read` / `Quote` DTO）により一般営業（`rep`）へ非表示とし、`manager` / `admin` のみ閲覧可。
+- **値引き承認回避防止・粗利承認（`ROCK_MIN_GROSS_MARGIN_BP`）**：価格表を適用しても基準定価（`base_list_unit_price`）との差で値引き判定を行い、さらに粗利率が `ROCK_MIN_GROSS_MARGIN_BP`（既定 `0`、0〜10000 の半角整数、起動後破損時は `10000` に fail-closed）未満または赤字の場合に承認必須とします。
+- **ハッシュ v2・受注後の採用見積固定**：価格表・原価・課金周期を含めた `hash_version = 2` を導入し、商談が `won` の状態では採用見積の変更（`POST /api/quotes/:id/adopt`・`confirm` の `adopt: true`）を `409 DEAL_ALREADY_WON` で拒否します。
 
 
 

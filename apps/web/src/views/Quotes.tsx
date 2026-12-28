@@ -1,7 +1,7 @@
 import { Plus } from 'lucide-react';
-import { type FormEvent, useEffect, useState } from 'react';
+import { type FormEvent, useEffect, useRef, useState } from 'react';
 import type { ViewProps } from '@/App';
-import { type Deal, type Me, api, currentUser, useData } from '@/lib/api';
+import { type BillingCycle, type Deal, type Me, type PriceBook, type PriceBookDetail, api, currentUser, useData } from '@/lib/api';
 import { money, when } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { Badge, Button, CloseButton, Empty, Field, FormFooter, Loading, Modal, Segments, Stale, cardClass, formOk, inputClass, selectClass, table } from '@/ui/kit';
@@ -14,29 +14,47 @@ type ApprovalRow = {
   requester_name?: string; requested_at: string; decided_by: string | null; decided_by_name?: string | null;
   decider_name?: string | null; decided_at: string | null; decision_note: string; updated_at: string;
   quote_number?: string; quote_title?: string; quote_status?: string; deal_id?: string; deal_name?: string;
-  deal_owner_name?: string; subtotal?: number; discount_total?: number; total?: number;
+  deal_owner_name?: string; price_book_id?: string | null; price_book_name?: string | null;
+  subtotal?: number; discount_total?: number; total?: number;
+  cost_total?: number; gross_profit?: number; gross_margin_bp?: number | null;
+  approval_reasons?: string[]; min_gross_margin_bp?: number;
   tax_rounding?: 'floor' | 'round' | 'ceil'; tax_total?: number; grand_total?: number;
   effective_discount_bp?: number; threshold_bp?: number; line_count?: number; lines?: LineRow[];
   draflow_delivery?: { delivered: boolean; error?: string; outcome?: unknown } | null;
 };
 type LineRow = {
   id?: string; line_no?: number; product_id: string | null; description: string; quantity: number;
+  base_list_unit_price?: number; price_book_unit_price?: number | null;
   list_unit_price: number; unit_price: number; discount_bp: number; gross_amount: number; discount_amount: number; net_amount: number;
-  tax_rate_bp?: number;
+  tax_rate_bp?: number; cost_unit_price?: number; billing_cycle?: BillingCycle;
 };
 type TaxBreakdownRow = { tax_rate_bp: number; taxable_amount: number; tax_amount: number };
 type QuoteRow = {
   id: string; deal_id: string; quote_number: string; title: string; status: string; valid_until: string | null; notes: string;
+  price_book_id?: string | null; price_book_name?: string | null;
   subtotal: number; discount_total: number; total: number;
+  cost_total?: number; gross_profit?: number; gross_margin_bp?: number | null;
+  hash_version?: number; approval_reasons?: string[];
   tax_rounding?: 'floor' | 'round' | 'ceil'; tax_total?: number; grand_total?: number; is_adopted?: boolean;
   requires_approval: boolean; content_revision: number; version: number;
   confirmed_by: string | null; confirmed_at: string | null; created_by: string; created_at: string; updated_at: string;
-  deal_name: string; owner_name: string; creator_name: string; linesCount: number; latest_approval: ApprovalRow | null;
+  deal_name: string; deal_stage?: string; owner_name: string; creator_name: string; linesCount: number; latest_approval: ApprovalRow | null;
   archived_at?: string | null; parent_deal_archived_at?: string | null;
 };
 type QuoteDetail = QuoteRow & { lines: LineRow[]; approvals: ApprovalRow[]; tax_breakdown?: TaxBreakdownRow[] };
-type Product = { id: string; code: string; name: string; category: string; unit: string; unit_price: number; default_tax_rate_bp?: number; active: boolean };
-type DraftLine = { productId: string; description: string; quantity: string; unitPrice: string; discountPercent: string; taxRatePercent: string };
+type Product = { id: string; code: string; name: string; category: string; unit: string; unit_price: number; cost_price?: number; default_tax_rate_bp?: number; billing_cycle?: BillingCycle; active: boolean };
+type DraftLine = { productId: string; description: string; quantity: string; unitPrice: string; discountPercent: string; taxRatePercent: string; billingCycle: BillingCycle };
+
+const APPROVAL_REASON_LABEL: Record<string, string> = {
+  free_form_line: '自由明細',
+  discount_threshold: '値引き基準超',
+  margin_floor: '粗利率下限未満',
+};
+const BILLING_CYCLE_LABEL: Record<BillingCycle, string> = {
+  one_time: '買い切り',
+  monthly: '月額',
+  annual: '年額',
+};
 
 const QUOTE_STATUS: Record<string, { label: string; tone: 'plain' | 'blue' | 'green' | 'red' | 'yellow' }> = {
   draft: { label: '下書き', tone: 'plain' }, pending_approval: { label: '承認待ち', tone: 'yellow' },
@@ -52,7 +70,7 @@ const QuoteStatusBadge = ({ status }: { status: string }) => { const s = QUOTE_S
 const ApprovalStatusBadge = ({ status }: { status: string }) => { const s = APPROVAL_STATUS[status] ?? { label: status, tone: 'plain' as const }; return <Badge tone={s.tone}>{s.label}</Badge>; };
 const rateText = (bp: number) => `${(bp / 100).toFixed(bp % 100 === 0 ? 0 : 2)}%`;
 const effectiveBp = (subtotal: number, discountTotal: number) => (subtotal > 0 ? Math.round((discountTotal * 10000) / subtotal) : 0);
-const emptyLine = (): DraftLine => ({ productId: '', description: '', quantity: '1', unitPrice: '', discountPercent: '0', taxRatePercent: '10' });
+const emptyLine = (): DraftLine => ({ productId: '', description: '', quantity: '1', unitPrice: '', discountPercent: '0', taxRatePercent: '10', billingCycle: 'one_time' });
 const TAX_ROUNDING_LABEL: Record<'floor' | 'round' | 'ceil', string> = { floor: '切り捨て', round: '四捨五入', ceil: '切り上げ' };
 
 export function Quotes({ me, rev, changed, say }: ViewProps) {
@@ -200,8 +218,17 @@ function QuoteDrawer({ id, me, say, onClose, onChanged, onEdit }: { id: string; 
           <div className="grid grid-cols-2 gap-3 text-[13px]">
             <div><p className="text-xs text-fu-muted">有効期限</p><p>{quote.valid_until ?? 'なし'}</p></div>
             <div><p className="text-xs text-fu-muted">作成者 / 更新</p><p>{quote.creator_name} · {when(quote.updated_at)}</p></div>
+            <div><p className="text-xs text-fu-muted">適用価格表</p><p>{quote.price_book_name ?? '標準（基準定価）'}</p></div>
+            <div><p className="text-xs text-fu-muted">承認理由</p><p className="flex flex-wrap gap-1">{(quote.approval_reasons ?? []).length > 0 ? (quote.approval_reasons ?? []).map((r) => <Badge key={r} tone="yellow">{APPROVAL_REASON_LABEL[r] ?? r}</Badge>) : '承認不要'}</p></div>
+            {quote.cost_total !== undefined && (
+              <div className="col-span-2 grid grid-cols-3 gap-2 rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-2 text-xs">
+                <div><p className="text-fu-muted">原価合計</p><p className="mt-0.5 font-medium tabular-nums">{money(quote.cost_total)}</p></div>
+                <div><p className="text-fu-muted">粗利額</p><p className="mt-0.5 font-medium tabular-nums">{money(quote.gross_profit ?? 0)}</p></div>
+                <div><p className="text-fu-muted">粗利率</p><p className="mt-0.5 font-medium tabular-nums">{quote.gross_margin_bp !== null && quote.gross_margin_bp !== undefined ? rateText(quote.gross_margin_bp) : '—'}</p></div>
+              </div>
+            )}
             <div className="col-span-2"><p className="text-xs text-fu-muted">備考</p><p className="whitespace-pre-wrap">{quote.notes || '—'}</p></div>
-            {quote.confirmed_at && <div className="col-span-2"><p className="text-xs text-fu-muted">確定</p><p>{when(quote.confirmed_at)} · バージョン {quote.version} / 内容版 {quote.content_revision}</p></div>}
+            {quote.confirmed_at && <div className="col-span-2"><p className="text-xs text-fu-muted">確定</p><p>{when(quote.confirmed_at)} · バージョン {quote.version} / 内容版 {quote.content_revision}（ハッシュ v{quote.hash_version ?? 1}）</p></div>}
           </div>
           <section><h3 className="mb-2 text-sm font-medium">明細</h3><LinesTable lines={quote.lines} /><div className="mt-2 flex flex-col items-end gap-1 text-[13px] tabular-nums"><div className="flex flex-wrap justify-end gap-4"><span className="text-fu-muted">定価合計 {money(quote.subtotal)}</span><span className="text-fu-muted">値引き合計 −{money(quote.discount_total)}</span><span>税抜合計 {money(quote.total)}</span></div>{(quote.tax_breakdown ?? []).map((b) => <div key={b.tax_rate_bp} className="text-xs text-fu-muted">税率 {Math.round(b.tax_rate_bp / 100)}%（対象 {money(b.taxable_amount)}）: {money(b.tax_amount)}</div>)}<div className="flex flex-wrap justify-end gap-4"><span className="text-fu-muted">消費税（{TAX_ROUNDING_LABEL[quote.tax_rounding ?? 'floor']}）{money(quote.tax_total ?? 0)}</span><span className="font-medium">税込合計 {money(quote.grand_total ?? quote.total)}</span></div></div></section>
           <section><h3 className="mb-2 text-sm font-medium">操作</h3>
@@ -228,7 +255,8 @@ function QuoteDrawer({ id, me, say, onClose, onChanged, onEdit }: { id: string; 
               {quote.status === 'draft' && quote.requires_approval && <Button variant="primary" disabled={busy} onClick={() => void act('POST', `/quotes/${quote.id}/submit`, { version: quote.version }, '承認を申請しました。')}>承認を申請</Button>}
               {quote.status === 'draft' && !quote.requires_approval && <Button variant="primary" disabled={busy} onClick={() => void act('POST', `/quotes/${quote.id}/confirm`, { version: quote.version }, '見積を確定しました。')}>このまま確定</Button>}
               {quote.status === 'approved' && <Button variant="primary" disabled={busy} onClick={() => void act('POST', `/quotes/${quote.id}/confirm`, { version: quote.version }, '見積を確定しました。')}>確定する</Button>}
-              {quote.status === 'confirmed' && !quote.is_adopted && <Button variant="primary" disabled={busy} onClick={() => void act('POST', `/quotes/${quote.id}/adopt`, { version: quote.version }, '採用見積に設定しました。')}>採用見積にする</Button>}
+              {quote.status === 'confirmed' && !quote.is_adopted && quote.deal_stage !== 'won' && <Button variant="primary" disabled={busy} onClick={() => void act('POST', `/quotes/${quote.id}/adopt`, { version: quote.version }, '採用見積に設定しました。')}>採用見積にする</Button>}
+              {quote.status === 'confirmed' && !quote.is_adopted && quote.deal_stage === 'won' && <span className="text-xs text-fu-muted">受注済みのため採用見積は固定されています。</span>}
               {['pending_approval', 'approved', 'rejected'].includes(quote.status) && <Button disabled={busy} onClick={() => void act('POST', `/quotes/${quote.id}/withdraw`, { version: quote.version }, '承認を取り下げ、下書きに戻しました。')}>取り下げて下書きに戻す</Button>}
               {canManage && a?.engine === 'draflow' && ['pending_dispatch', 'approved', 'rejected'].includes(a.status) && <Button disabled={busy} onClick={() => void act('POST', `/quotes/${quote.id}/retry-approval`, {}, 'Draflowへ再送しました。')}>Draflowへ再試行</Button>}
               {quote.status === 'cancelled' && <Button className="text-fu-negative-text" disabled={busy} onClick={() => setShowArchive(true)}>アーカイブ</Button>}
@@ -260,59 +288,114 @@ function QuoteDrawer({ id, me, say, onClose, onChanged, onEdit }: { id: string; 
 function QuoteForm({ me, quote, onClose, onSaved }: { me: Me; quote: QuoteDetail | null; onClose: () => void; onSaved: (id: string) => void }) {
   const deals = useData<Deal[]>('/deals');
   const products = useData<Product[]>('/products');
+  const priceBooks = useData<PriceBook[]>('/price-books?active=true');
   const [dealId, setDealId] = useState(quote?.deal_id ?? '');
+  const [priceBookId, setPriceBookId] = useState(quote?.price_book_id ?? '');
+  const [pbPrices, setPbPrices] = useState<Map<string, number>>(new Map());
   const [title, setTitle] = useState(quote?.title ?? '');
   const [validUntil, setValidUntil] = useState(quote?.valid_until ?? '');
   const [notes, setNotes] = useState(quote?.notes ?? '');
   const [taxRounding, setTaxRounding] = useState<'floor' | 'round' | 'ceil'>(quote?.tax_rounding ?? 'floor');
-  const [lines, setLines] = useState<DraftLine[]>(() => quote ? quote.lines.map((l) => ({ productId: l.product_id ?? '', description: l.description, quantity: String(l.quantity), unitPrice: String(l.unit_price), discountPercent: String(l.discount_bp / 100), taxRatePercent: String(Math.round((l.tax_rate_bp ?? 0) / 100)) })) : [emptyLine()]);
+  const [lines, setLines] = useState<DraftLine[]>(() => quote ? quote.lines.map((l) => ({ productId: l.product_id ?? '', description: l.description, quantity: String(l.quantity), unitPrice: String(l.unit_price), discountPercent: String(l.discount_bp / 100), taxRatePercent: String(Math.round((l.tax_rate_bp ?? 0) / 100)), billingCycle: l.billing_cycle ?? 'one_time' })) : [emptyLine()]);
   const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
+  const [pbLoading, setPbLoading] = useState(false);
+  const [pbError, setPbError] = useState('');
+  const productList = products.data ?? [];
+  const prevPriceBookIdRef = useRef(priceBookId);
+  const productListRef = useRef(productList);
+  productListRef.current = productList;
+  const repriceLines = (nextPrices: Map<string, number>) => {
+    const byId = new Map(productListRef.current.map((p) => [p.id, p]));
+    setLines((xs) => xs.map((l) => {
+      if (!l.productId) return l;
+      const chosen = byId.get(l.productId);
+      if (!chosen) return l;
+      const pbUnit = nextPrices.get(l.productId);
+      return { ...l, unitPrice: pbUnit !== undefined ? String(pbUnit) : String(chosen.unit_price) };
+    }));
+  };
+  useEffect(() => {
+    const changed = prevPriceBookIdRef.current !== priceBookId;
+    prevPriceBookIdRef.current = priceBookId;
+    if (!priceBookId) {
+      const empty = new Map<string, number>();
+      setPbPrices(empty);
+      setPbLoading(false);
+      setPbError('');
+      if (changed) repriceLines(empty);
+      return;
+    }
+    let live = true;
+    setPbLoading(true);
+    setPbError('');
+    api<PriceBookDetail>('GET', `/price-books/${priceBookId}`).then(
+      (d) => {
+        if (!live) return;
+        const m = new Map<string, number>();
+        for (const e of d.entries) if (e.active) m.set(e.product_id, e.unit_price);
+        setPbPrices(m);
+        if (changed) repriceLines(m);
+        setPbError('');
+        setPbLoading(false);
+      },
+      (err) => {
+        if (!live) return;
+        setPbPrices(new Map<string, number>());
+        setPbError(`${(err as Error).message || '価格表の読み込みに失敗しました。'} 価格表を選び直すか「標準（基準定価）」に戻してください。`);
+        setPbLoading(false);
+      },
+    );
+    return () => { live = false; };
+  }, [priceBookId]);
   const update = (i: number, patch: Partial<DraftLine>) => setLines((xs) => xs.map((x, j) => (j === i ? { ...x, ...patch } : x)));
   const submit = async (e: FormEvent<HTMLFormElement>) => {
-    e.preventDefault(); if (!formOk(e.currentTarget)) return;
+    e.preventDefault(); if (pbLoading || pbError || !formOk(e.currentTarget)) return;
     const bodyLines = lines.map((l) => {
       const quantity = Number(l.quantity); const dp = l.discountPercent.trim() === '' ? undefined : Number(l.discountPercent);
       const taxRatePercent = Number(l.taxRatePercent);
       if (l.productId) {
         return { productId: l.productId, ...(l.description.trim() ? { description: l.description.trim() } : {}), quantity, ...(l.unitPrice.trim() !== '' ? { unitPrice: Number(l.unitPrice) } : {}), ...(dp !== undefined ? { discountPercent: dp } : {}), taxRatePercent };
       }
-      return { productId: null, description: l.description.trim(), quantity, unitPrice: Number(l.unitPrice), ...(dp !== undefined ? { discountPercent: dp } : {}), taxRatePercent };
+      return { productId: null, description: l.description.trim(), quantity, unitPrice: Number(l.unitPrice), ...(dp !== undefined ? { discountPercent: dp } : {}), taxRatePercent, billingCycle: l.billingCycle };
     });
     setBusy(true); setError('');
     try {
-      const payload = { ...(quote ? {} : { dealId }), title, validUntil: validUntil || null, notes, taxRounding, lines: bodyLines };
+      const payload = { ...(quote ? {} : { dealId }), priceBookId: priceBookId || null, title, validUntil: validUntil || null, notes, taxRounding, lines: bodyLines };
       const saved = await (quote ? api<QuoteRow>('PATCH', `/quotes/${quote.id}`, { ...payload, version: quote.version }) : api<QuoteRow>('POST', '/quotes', payload));
       onSaved(saved.id);
     } catch (x) { setError((x as Error).message); } finally { setBusy(false); }
   };
   const openDeals = (deals.data ?? []).filter((d) => ['contact', 'discovery', 'proposal', 'negotiation'].includes(d.stage));
-  const productList = products.data ?? [];
   return (
     <Modal wide label={quote ? '見積を編集' : '見積を作成'} onClose={onClose}>
       <form noValidate onSubmit={submit} className="flex max-h-[calc(100dvh-24px)] flex-col">
-        <div className="flex items-center justify-between border-b border-fu-line px-5 py-4"><div><h2 className="text-base font-medium">{quote ? `見積を編集 ${quote.quote_number}` : '見積を作成'}</h2><p className="mt-1 text-xs text-fu-muted">定価はカタログ価格のスナップショットです。値引き率が基準を超えると、または自由明細を含むと承認が必要になります。</p></div><CloseButton onClick={onClose} /></div>
+        <div className="flex items-center justify-between border-b border-fu-line px-5 py-4"><div><h2 className="text-base font-medium">{quote ? `見積を編集 ${quote.quote_number}` : '見積を作成'}</h2><p className="mt-1 text-xs text-fu-muted">価格表を適用しても、値引き・粗利承認は常に基準定価との差および粗利率下限で判定されます。</p></div><CloseButton onClick={onClose} /></div>
         <div className="grid gap-3 overflow-y-auto px-5 py-4 sm:grid-cols-2">
           {!quote && <Field label="商談" error="商談を選んでください。">{(p) => <select {...p} value={dealId} onChange={(e) => setDealId(e.target.value)} required className={inputClass}><option value="">選択してください</option>{openDeals.map((d) => <option key={d.id} value={d.id}>{d.name}（{d.account_name}）</option>)}</select>}</Field>}
+          <Field label="価格表（任意）">{(p) => <select {...p} value={priceBookId} onChange={(e) => setPriceBookId(e.target.value)} className={inputClass}><option value="">標準（基準定価）</option>{quote?.price_book_id && !(priceBooks.data ?? []).some((pb) => pb.id === quote.price_book_id) && <option value={quote.price_book_id}>{quote.price_book_name ?? '現在の価格表'}（無効）</option>}{(priceBooks.data ?? []).map((pb) => <option key={pb.id} value={pb.id}>{pb.name}（{pb.code}）</option>)}</select>}</Field>
           <Field label="件名（任意）">{(p) => <input {...p} value={title} onChange={(e) => setTitle(e.target.value)} maxLength={200} className={inputClass} />}</Field>
           <Field label="有効期限（任意）">{(p) => <input {...p} type="date" value={validUntil} onChange={(e) => setValidUntil(e.target.value)} className={inputClass} />}</Field>
           <Field label="消費税端数処理">{(p) => <select {...p} value={taxRounding} onChange={(e) => setTaxRounding(e.target.value as 'floor' | 'round' | 'ceil')} className={inputClass}><option value="floor">切り捨て</option><option value="round">四捨五入</option><option value="ceil">切り上げ</option></select>}</Field>
           <div className="sm:col-span-2"><Field label="備考（任意）">{(p) => <NobitaTextInput {...p} name="notes" value={notes} onChange={setNotes} maxLength={4000} placeholder="見積の備考" minHeight="76px" />}</Field></div>
           <div className="sm:col-span-2">
-            <div className="mb-2 flex items-center justify-between"><h3 className="text-sm font-medium">明細</h3><Button size="sm" onClick={() => setLines((xs) => [...xs, emptyLine()])}><Plus />行を追加</Button></div>
+            <div className="mb-2 flex items-center justify-between"><h3 className="text-sm font-medium">明細</h3><Button size="sm" disabled={pbLoading} onClick={() => setLines((xs) => [...xs, emptyLine()])}><Plus />行を追加</Button></div>
             <div className="space-y-2">{lines.map((l, i) => (
               <div key={i} className="grid grid-cols-12 items-end gap-2 rounded-fu-md border border-fu-line p-2">
-                <div className="col-span-12 sm:col-span-4"><label className="text-xs text-fu-muted">商品（空欄は自由明細）<select value={l.productId} onChange={(e) => {
+                <div className="col-span-12 sm:col-span-4"><label className="text-xs text-fu-muted">商品（空欄は自由明細）<select disabled={pbLoading} value={l.productId} onChange={(e) => {
                   const nextId = e.target.value;
                   const chosen = productList.find((pr) => pr.id === nextId);
                   if (chosen) {
+                    const pbUnit = pbPrices.get(nextId);
                     update(i, {
                       productId: nextId,
                       taxRatePercent: String(Math.round((chosen.default_tax_rate_bp ?? 0) / 100)),
+                      unitPrice: pbUnit !== undefined ? String(pbUnit) : String(chosen.unit_price),
+                      billingCycle: chosen.billing_cycle ?? 'one_time',
                     });
                   } else {
                     update(i, { productId: nextId });
                   }
-                }} className={cn(inputClass, 'mt-1')}><option value="">自由明細</option>{productList.map((pr) => <option key={pr.id} value={pr.id}>{pr.code} {pr.name}（{money(pr.unit_price)}）</option>)}</select></label></div>
+                }} className={cn(inputClass, 'mt-1')}><option value="">自由明細</option>{productList.map((pr) => <option key={pr.id} value={pr.id}>{pr.code} {pr.name}（{money(pr.unit_price)}{pr.billing_cycle && pr.billing_cycle !== 'one_time' ? `・${BILLING_CYCLE_LABEL[pr.billing_cycle]}` : ''}）</option>)}</select></label></div>
                 <div className="col-span-6 sm:col-span-3"><label className="text-xs text-fu-muted">説明{l.productId === '' ? '（必須）' : '（任意）'}<input value={l.description} onChange={(e) => update(i, { description: e.target.value })} maxLength={200} className={cn(inputClass, 'mt-1')} placeholder={l.productId ? '商品名を使用' : '例：特別対応費'} /></label></div>
                 <div className="col-span-3 sm:col-span-1"><label className="text-xs text-fu-muted">数量<input type="number" min={1} max={1_000_000} step={1} value={l.quantity} onChange={(e) => update(i, { quantity: e.target.value })} className={cn(inputClass, 'mt-1')} /></label></div>
                 <div className="col-span-4 sm:col-span-2"><label className="text-xs text-fu-muted">販売単価（円）<input type="number" min={0} max={1_000_000_000_000} step={1} value={l.unitPrice} onChange={(e) => update(i, { unitPrice: e.target.value })} className={cn(inputClass, 'mt-1')} placeholder={l.productId ? '定価を使用' : '必須'} /></label></div>
@@ -323,7 +406,7 @@ function QuoteForm({ me, quote, onClose, onSaved }: { me: Me; quote: QuoteDetail
             ))}</div>
           </div>
         </div>
-        <FormFooter error={error} busy={busy} submit={quote ? '変更を保存' : '下書きを作成'} onCancel={onClose} />
+        <FormFooter error={error || pbError} busy={busy || pbLoading || Boolean(pbError)} submit={quote ? '変更を保存' : '下書きを作成'} onCancel={onClose} />
       </form>
     </Modal>
   );
@@ -355,8 +438,15 @@ function ApprovalDrawer({ id, me, say, onClose, onChanged }: { id: string; me: M
           <div className="grid grid-cols-2 gap-3">
             <div><p className="text-xs text-fu-muted">申請者</p><p>{approval.requested_by_name ?? approval.requester_name ?? '—'} · {when(approval.requested_at)}</p></div>
             <div><p className="text-xs text-fu-muted">値引き</p><p>{money(approval.discount_total ?? 0)}（定価 {money(approval.subtotal ?? 0)} → 実売 {money(approval.total ?? 0)}）</p></div>
-            <div><p className="text-xs text-fu-muted">基準</p><p>{rateText(approval.threshold_bp ?? 1000)} 超 / 自由明細を含む場合は常に必要</p></div>
+            <div><p className="text-xs text-fu-muted">基準</p><p>{rateText(approval.threshold_bp ?? 1000)} 超 / 粗利率 {rateText(approval.min_gross_margin_bp ?? 0)} 未満 / 自由明細</p></div>
             <div><p className="text-xs text-fu-muted">判断</p><p>{approval.decided_at ? `${approval.decided_by_name ?? approval.decider_name ?? '—'} · ${when(approval.decided_at)}${approval.decision_note ? ` — ${approval.decision_note}` : ''}` : '未判断'}</p></div>
+            {approval.cost_total !== undefined && (
+              <div className="col-span-2 grid grid-cols-3 gap-2 rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-2 text-xs">
+                <div><p className="text-fu-muted">原価合計</p><p className="mt-0.5 font-medium tabular-nums">{money(approval.cost_total)}</p></div>
+                <div><p className="text-fu-muted">粗利額</p><p className="mt-0.5 font-medium tabular-nums">{money(approval.gross_profit ?? 0)}</p></div>
+                <div><p className="text-fu-muted">粗利率</p><p className="mt-0.5 font-medium tabular-nums">{approval.gross_margin_bp !== null && approval.gross_margin_bp !== undefined ? rateText(approval.gross_margin_bp) : '—'}</p></div>
+              </div>
+            )}
           </div>
           <section><h3 className="mb-2 text-sm font-medium">見積内容（内容版 {approval.content_revision}）</h3><LinesTable lines={approval.lines ?? []} /><div className="mt-2 text-right text-[13px] tabular-nums"><span className="text-fu-muted">定価合計 {money(approval.subtotal ?? 0)} · 値引き合計 −{money(approval.discount_total ?? 0)} · 税抜 {money(approval.total ?? 0)} · 税（{TAX_ROUNDING_LABEL[approval.tax_rounding ?? 'floor']}）{money(approval.tax_total ?? 0)} · </span><span className="font-medium">税込合計 {money(approval.grand_total ?? approval.total ?? 0)}</span></div></section>
           <details className="text-xs text-fu-muted"><summary className="cursor-pointer">内容ハッシュ・ポリシー・実行ID</summary><p className="mt-1 break-all">hash {approval.content_hash}</p><p className="break-all">policy {approval.policy_version}</p><p className="break-all">run {approval.run_id ?? '未登録'}</p></details>

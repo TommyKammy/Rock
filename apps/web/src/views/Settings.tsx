@@ -1,4 +1,4 @@
-import { Archive, ArrowRightLeft, Bot, Copy, Download, FileSpreadsheet, FileUp, KeyRound, Layers, Link2, LockKeyhole, Package, Pencil, RefreshCw, Share2, ShieldCheck, SlidersHorizontal, UserPlus, Users, Webhook, Workflow, type LucideIcon } from 'lucide-react';
+import { Archive, ArrowRightLeft, Bot, Copy, Download, FileSpreadsheet, FileUp, KeyRound, Layers, Link2, LockKeyhole, Package, Pencil, RefreshCw, Share2, ShieldCheck, SlidersHorizontal, Tags, UserPlus, Users, Webhook, Workflow, type LucideIcon } from 'lucide-react';
 import { type FormEvent, useEffect, useRef, useState } from 'react';
 import type { ViewProps } from '@/App';
 import { api, currentUser, useData } from '@/lib/api';
@@ -10,6 +10,7 @@ import type { CustomDef } from '@/ui/CustomFields';
 import { SettingsBody, SettingsHeader } from '@/ui/SettingsChrome';
 import { AiGatewayPanel } from './AiGatewayPanel';
 import { PipelineSettingsPanel } from './PipelineSettingsPanel';
+import { PriceBooksPanel } from './PriceBooksPanel';
 import { ProductsPanel } from './ProductsPanel';
 import { ProposalControlPanel } from './ProposalControlPanel';
 import { SharingRulesPanel } from './SharingRulesPanel';
@@ -34,6 +35,7 @@ const SETTINGS_GROUPS: SettingsGroup[] = [
     { id: 'sales-process', label: '営業プロセス', icon: Workflow },
     { id: 'pipelines', label: 'パイプライン設定', icon: Layers },
     { id: 'products', label: '製品マスタ', icon: Package },
+    { id: 'price-books', label: '価格表', icon: Tags },
     { id: 'sharing-rules', label: '共有ルール', icon: Share2 },
     { id: 'custom-fields', label: 'カスタム項目', icon: SlidersHorizontal },
     { id: 'retention', label: 'データ保持・匿名化', icon: Archive },
@@ -62,7 +64,7 @@ export function Settings({ me, rev, changed, say }: ViewProps) {
   const canExport = Boolean(me.capabilities.Deal?.export);
   const canImport = Boolean(me.capabilities.Lead?.import) || Boolean(me.isManager);
   const allowed = new Set<string>(['my-tokens']);
-  if (me.isManager || me.isAdmin) { allowed.add('sales-process'); allowed.add('pipelines'); allowed.add('products'); allowed.add('sharing-rules'); }
+  if (me.isManager || me.isAdmin) { allowed.add('sales-process'); allowed.add('pipelines'); allowed.add('products'); allowed.add('price-books'); allowed.add('sharing-rules'); }
   if (me.isAdmin) { allowed.add('ai-gateway'); allowed.add('proposal-control'); allowed.add('custom-fields'); allowed.add('retention'); allowed.add('webhooks'); allowed.add('tokens'); allowed.add('scim'); allowed.add('users'); allowed.add('handover'); allowed.add('audit'); }
   if (canExport || canImport) allowed.add('data');
   if (canImport) allowed.add('duplicates');
@@ -94,6 +96,7 @@ export function Settings({ me, rev, changed, say }: ViewProps) {
       case 'sales-process': return <SalesProcessPanel changed={changed} say={say} />;
       case 'pipelines': return <PipelineSettingsPanel changed={changed} say={say} />;
       case 'products': return <ProductsPanel isAdmin={me.isAdmin} changed={changed} say={say} />;
+      case 'price-books': return <PriceBooksPanel isAdmin={me.isAdmin} changed={changed} say={say} />;
       case 'sharing-rules': return <SharingRulesPanel say={say} />;
       case 'custom-fields': return <CustomFieldsPanel rev={rev} changed={changed} say={say} />;
       case 'ai-gateway': return <AiGatewayPanel />;

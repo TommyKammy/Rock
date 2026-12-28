@@ -132,11 +132,13 @@ test('approved Draflow quote remains confirmable after switching active engine t
 
   const line = created.lines[0];
   const hash = quoteContentHash(
-    { quote_number: created.quote_number, title: created.title, valid_until: created.valid_until, notes: created.notes, content_revision: created.content_revision },
+    { quote_number: created.quote_number, title: created.title, valid_until: created.valid_until, notes: created.notes, content_revision: created.content_revision, hash_version: created.hash_version ?? 2, price_book_id: created.price_book_id ?? null },
     [{
       line_no: line.line_no, product_id: line.product_id, description: line.description, quantity: line.quantity,
+      base_list_unit_price: line.base_list_unit_price, price_book_unit_price: line.price_book_unit_price,
       list_unit_price: line.list_unit_price, unit_price: line.unit_price, discount_bp: line.discount_bp,
       gross_amount: line.gross_amount, discount_amount: line.discount_amount, net_amount: line.net_amount,
+      tax_rate_bp: line.tax_rate_bp ?? 0, billing_cycle: line.billing_cycle ?? 'one_time',
     }],
   );
   const approvalId = randomUUID();

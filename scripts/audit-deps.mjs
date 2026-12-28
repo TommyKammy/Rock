@@ -81,6 +81,10 @@ export function validateWaivers(waiverConfig, todayIso = todayIsoUtc()) {
     if (foundMs === null) errors.push(`${label}: foundOn must be a valid YYYY-MM-DD date`);
     if (expiresMs === null) errors.push(`${label}: expiresOn must be a valid YYYY-MM-DD date`);
     if (foundMs !== null && expiresMs !== null) {
+      const futureSpan = diffDaysUtc(todayIso, foundOn);
+      if (futureSpan !== null && futureSpan > 1) {
+        errors.push(`${label}: foundOn (${foundOn}) is in the future relative to ${todayIso}`);
+      }
       if (expiresMs < foundMs) {
         errors.push(`${label}: expiresOn (${expiresOn}) must not precede foundOn (${foundOn})`);
       }
@@ -343,14 +347,82 @@ export function evaluateAudit({ auditReport, waiverConfig, todayIso = todayIsoUt
   };
 }
 
+export function isLicenseAllowed(expr, allowedList) {
+  if (typeof expr !== 'string') return false;
+  const trimmed = expr.trim();
+  if (!trimmed || !Array.isArray(allowedList) || allowedList.length === 0) return false;
+  // Reject ambiguous mixed parenthesized expressions such as `(MIT OR X) AND Y`.
+  if (/\(.*\bOR\b.*\)\s*AND|AND\s*\(.*\bOR\b/i.test(trimmed)) return false;
+  const normalized = trimmed.replace(/[()]/g, '');
+  return normalized.split(/\s+OR\s+/).some((branch) =>
+    branch.split(/\s+AND\s+/).every((part) => allowedList.includes(part.trim())),
+  );
+}
+
+export function evaluateLicenses(licenseMap, policyConfig) {
+  const errors = [];
+  if (!policyConfig || typeof policyConfig !== 'object' || !Array.isArray(policyConfig.allowed) || policyConfig.allowed.length === 0) {
+    return { ok: false, totalPackages: 0, exceptionsUsed: 0, errors: ['license-policy.json must define a non-empty allowed array'] };
+  }
+  const exceptions = Array.isArray(policyConfig.exceptions) ? policyConfig.exceptions : [];
+  for (let i = 0; i < exceptions.length; i += 1) {
+    const ex = exceptions[i];
+    if (!ex || typeof ex.name !== 'string' || !ex.name.trim() || typeof ex.license !== 'string' || !ex.license.trim() || typeof ex.reason !== 'string' || !ex.reason.trim()) {
+      errors.push(`license-policy.json exceptions[${i}]: name, license, and reason are all required`);
+    }
+  }
+  if (!licenseMap || typeof licenseMap !== 'object' || Array.isArray(licenseMap)) {
+    return { ok: false, totalPackages: 0, exceptionsUsed: 0, errors: [...errors, 'Invalid pnpm licenses list JSON output'] };
+  }
+
+  let totalPackages = 0;
+  let exceptionsUsed = 0;
+  for (const [licenseExpr, pkgs] of Object.entries(licenseMap)) {
+    if (!Array.isArray(pkgs)) continue;
+    const okExpr = isLicenseAllowed(licenseExpr, policyConfig.allowed);
+    for (const pkg of pkgs) {
+      totalPackages += 1;
+      if (okExpr) continue;
+      const pkgName = String(pkg?.name ?? '').trim();
+      const matched = exceptions.find((ex) => ex && ex.name === pkgName && ex.license === licenseExpr && ex.reason?.trim());
+      if (matched) {
+        exceptionsUsed += 1;
+      } else {
+        errors.push(`Disallowed prod license "${licenseExpr}" for package "${pkgName || 'unknown'}"`);
+      }
+    }
+  }
+  return { ok: errors.length === 0, totalPackages, exceptionsUsed, errors };
+}
+
+function runSelfTest() {
+  const futureBad = validateWaivers({
+    policy: DEFAULT_POLICY,
+    waivers: [{ advisoryId: 'GHSA-future', package: 'p', severity: 'high', foundOn: '2099-01-01', expiresOn: '2099-01-10', reason: 'sample' }],
+  }, '2026-12-28');
+  if (futureBad.ok) throw new Error('audit-deps self-test failed: future foundOn must be rejected');
+  if (isLicenseAllowed('GPL-3.0-only', ['MIT'])) throw new Error('audit-deps self-test failed: GPL must be rejected');
+  if (isLicenseAllowed('(MIT OR GPL-3.0-only) AND Zlib', ['MIT', 'Zlib'])) throw new Error('audit-deps self-test failed: ambiguous mixed license must be rejected');
+  if (!isLicenseAllowed('(MIT OR GPL-3.0-only)', ['MIT'])) throw new Error('audit-deps self-test failed: dual MIT OR GPL must be allowed');
+}
+
 function runCli() {
+  runSelfTest();
   const repoRoot = path.resolve(import.meta.dirname, '..');
   const waiverPath = path.join(repoRoot, 'security', 'audit-waivers.json');
+  const licensePolicyPath = path.join(repoRoot, 'security', 'license-policy.json');
   let waiverConfig;
+  let licensePolicy;
   try {
     waiverConfig = JSON.parse(fs.readFileSync(waiverPath, 'utf8'));
   } catch (err) {
     console.error(`[audit:deps] Failed to read ${path.relative(repoRoot, waiverPath)}:`, err instanceof Error ? err.message : err);
+    process.exit(1);
+  }
+  try {
+    licensePolicy = JSON.parse(fs.readFileSync(licensePolicyPath, 'utf8'));
+  } catch (err) {
+    console.error(`[audit:deps] Failed to read ${path.relative(repoRoot, licensePolicyPath)}:`, err instanceof Error ? err.message : err);
     process.exit(1);
   }
 
@@ -369,14 +441,31 @@ function runCli() {
     process.exit(1);
   }
 
+  const licRes = spawnSync('pnpm', ['-r', 'licenses', 'list', '--prod', '--json'], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    maxBuffer: 20 * 1024 * 1024,
+  });
+  let licenseMap;
+  try {
+    licenseMap = JSON.parse((licRes.stdout ?? '').trim());
+  } catch {
+    console.error('[audit:deps] Failed to parse pnpm -r licenses list --prod --json output.');
+    if (licRes.stderr) console.error(licRes.stderr.trim());
+    if (licRes.error) console.error(licRes.error.message);
+    process.exit(1);
+  }
+
   const vendorCheck = inspectVendorArtifacts(repoRoot);
   const result = evaluateAudit({ auditReport, waiverConfig, todayIso: todayIsoUtc(), vendorCheck });
+  const licCheck = evaluateLicenses(licenseMap, licensePolicy);
+  const allErrors = [...result.errors, ...licCheck.errors];
 
   console.log(
-    `[audit:deps] advisories: critical=${result.counts.critical} high=${result.counts.high} moderate=${result.counts.moderate} low=${result.counts.low} | waived=${result.waived.length} expiredWaivers=${result.expiredWaivers.length} | vendor(tarballs=${vendorCheck.checkedTarballs}, checksums=${vendorCheck.checkedChecksums})`,
+    `[audit:deps] advisories: critical=${result.counts.critical} high=${result.counts.high} moderate=${result.counts.moderate} low=${result.counts.low} | waived=${result.waived.length} expiredWaivers=${result.expiredWaivers.length} | vendor(tarballs=${vendorCheck.checkedTarballs}, checksums=${vendorCheck.checkedChecksums}) | licenses(prod=${licCheck.totalPackages}, exceptions=${licCheck.exceptionsUsed})`,
   );
-  if (!result.ok) {
-    for (const e of result.errors) console.error(`[audit:deps] FAIL: ${e}`);
+  if (allErrors.length > 0) {
+    for (const e of allErrors) console.error(`[audit:deps] FAIL: ${e}`);
     process.exit(1);
   }
   console.log('[audit:deps] PASS');

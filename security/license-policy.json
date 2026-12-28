@@ -1,0 +1,34 @@
+{
+  "allowed": [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "BSD",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "ISC"
+  ],
+  "exceptions": [
+    {
+      "name": "@fontsource-variable/geist",
+      "license": "OFL-1.1",
+      "reason": "書体（フォント）のみのパッケージ。Composable Core 共通の前提 4章でフォント限定で OFL-1.1 を許可"
+    },
+    {
+      "name": "pako",
+      "license": "(MIT AND Zlib)",
+      "reason": "exceljs / pdfme 経由の圧縮ライブラリ（MIT + permissive Zlib ライセンス）"
+    },
+    {
+      "name": "graceful-fs",
+      "license": "BlueOak-1.0.0",
+      "reason": "exceljs / archiver 経由の間接依存（permissive BlueOak-1.0.0 ライセンス）"
+    },
+    {
+      "name": "sax",
+      "license": "BlueOak-1.0.0",
+      "reason": "exceljs 経由の XML パーサー（permissive BlueOak-1.0.0 ライセンス）"
+    }
+  ]
+}

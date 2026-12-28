@@ -235,8 +235,8 @@ importers:
         specifier: file:../../vendor/draflow/tarballs/draflow-nodes-0.1.0.tgz
         version: file:vendor/draflow/tarballs/draflow-nodes-0.1.0.tgz
       '@hono/node-server':
-        specifier: ^2.1.13
-        version: 2.1.13(hono@5.0.5)
+        specifier: ^2.2.0
+        version: 2.2.0(hono@5.0.5)
       '@marcbachmann/cel-js':
         specifier: ^8.0.1
         version: 8.0.1
@@ -634,9 +634,9 @@ packages:
   '@fontsource-variable/geist@5.3.1':
     resolution: {integrity: sha512-s87HOQJ5W0CjbcUleorSPFCZHs/P8i/a3Pl/OWU6U0LAKJAY01HuwVe2JRshu0agZCQnuf8SYDZDp0RuBWN38w==}
 
-  '@hono/node-server@2.1.13':
-    resolution: {integrity: sha512-/GunSCimhJKMmv3jREzs5qk1DlWxjETtyxlqsQBSEsG7LUUeVpD2VEwrDsCqU4jdedRodnhJpOHW/64iugnQiw==}
-    engines: {node: '>=20'}
+  '@hono/node-server@2.2.0':
+    resolution: {integrity: sha512-eRiJ2DMgLE5RPSUmU/MApJpXf5TqK3RnGdqXldPExzX/90FdXN4o92r4TDSXowMSEJ6HSNJB6XfBiuiGsqdP4g==}
+    engines: {node: '>=22.12.0'}
     peerDependencies:
       hono: ^4 || ^5.0.0-0
 
@@ -3028,7 +3028,7 @@ snapshots:
 
   '@fontsource-variable/geist@5.3.1': {}
 
-  '@hono/node-server@2.1.13(hono@5.0.5)':
+  '@hono/node-server@2.2.0(hono@5.0.5)':
     dependencies:
       hono: 5.0.5
 

@@ -236,7 +236,7 @@ importers:
         version: file:vendor/draflow/tarballs/draflow-nodes-0.1.0.tgz
       '@hono/node-server':
         specifier: ^2.1.13
-        version: 2.1.13(hono@5.0.4)
+        version: 2.1.13(hono@5.0.5)
       '@marcbachmann/cel-js':
         specifier: ^8.0.1
         version: 8.0.1
@@ -266,7 +266,7 @@ importers:
         version: link:../../packages/db
       '@scalar/hono-api-reference':
         specifier: ^0.12.34
-        version: 0.12.34(hono@5.0.4)
+        version: 0.12.34(hono@5.0.5)
       '@sinclair/typebox':
         specifier: 0.34.52
         version: 0.34.52
@@ -286,14 +286,14 @@ importers:
         specifier: 191.0.0
         version: 191.0.0
       hono:
-        specifier: ^5.0.4
-        version: 5.0.4
+        specifier: ^5.0.5
+        version: 5.0.5
       hono-openapi:
         specifier: ^1.7.0
-        version: 1.7.0(hono@5.0.4)(zod@4.6.7)
+        version: 1.7.0(hono@5.0.5)(zod@4.6.7)
       hono-rate-limiter:
         specifier: ^0.5.5
-        version: 0.5.5(hono@5.0.4)
+        version: 0.5.5(hono@5.0.5)
       i18next:
         specifier: 27.2.17
         version: 27.2.17(typescript@7.1.2)
@@ -1783,8 +1783,8 @@ packages:
       unstorage:
         optional: true
 
-  hono@5.0.4:
-    resolution: {integrity: sha512-W/f29eDpgufXaNC7fciTRv5kWzK8clsJ5a6iK2qqqFA/z+t+Px7XkzV57TTwwOPLZEi2eCzYBEePyJ/vHQQ4nQ==}
+  hono@5.0.5:
+    resolution: {integrity: sha512-mvf36xYOsOlniL5LK7y1wyFKoF3YjoMDn82/IXNgTsYy9XXkpgr3/sfasrgo+ezNMwFjdS9uTOIjiHvtSztumw==}
     engines: {node: '>=22.12.0'}
 
   html-encoding-sniffer@6.0.0:
@@ -3028,14 +3028,14 @@ snapshots:
 
   '@fontsource-variable/geist@5.3.1': {}
 
-  '@hono/node-server@2.1.13(hono@5.0.4)':
+  '@hono/node-server@2.1.13(hono@5.0.5)':
     dependencies:
-      hono: 5.0.4
+      hono: 5.0.5
 
-  '@hono/standard-validator@0.4.3(@standard-schema/spec@1.1.0)(hono@5.0.4)':
+  '@hono/standard-validator@0.4.3(@standard-schema/spec@1.1.0)(hono@5.0.5)':
     dependencies:
       '@standard-schema/spec': 1.1.0
-      hono: 5.0.4
+      hono: 5.0.5
 
   '@jridgewell/gen-mapping@0.3.13':
     dependencies:
@@ -3242,10 +3242,10 @@ snapshots:
 
   '@scalar/helpers@0.21.5': {}
 
-  '@scalar/hono-api-reference@0.12.34(hono@5.0.4)':
+  '@scalar/hono-api-reference@0.12.34(hono@5.0.5)':
     dependencies:
       '@scalar/client-side-rendering': 0.4.33
-      hono: 5.0.4
+      hono: 5.0.5
 
   '@scalar/schemas@0.25.0':
     dependencies:
@@ -4029,14 +4029,14 @@ snapshots:
     dependencies:
       function-bind: 1.1.2
 
-  hono-openapi@1.7.0(hono@5.0.4)(zod@4.6.7):
+  hono-openapi@1.7.0(hono@5.0.5)(zod@4.6.7):
     dependencies:
-      '@hono/standard-validator': 0.4.3(@standard-schema/spec@1.1.0)(hono@5.0.4)
+      '@hono/standard-validator': 0.4.3(@standard-schema/spec@1.1.0)(hono@5.0.5)
       '@standard-community/standard-json': 0.4.1(@standard-schema/spec@1.1.0)(@types/json-schema@7.0.15)(zod@4.6.7)
       '@standard-community/standard-openapi': 0.2.13(@standard-community/standard-json@0.4.1(@standard-schema/spec@1.1.0)(@types/json-schema@7.0.15)(zod@4.6.7))(@standard-schema/spec@1.1.0)(openapi-types@12.1.3)(zod@4.6.7)
       '@standard-schema/spec': 1.1.0
       '@types/json-schema': 7.0.15
-      hono: 5.0.4
+      hono: 5.0.5
       openapi-types: 12.1.3
     transitivePeerDependencies:
       - '@valibot/to-json-schema'
@@ -4049,11 +4049,11 @@ snapshots:
       - zod-openapi
       - zod-to-json-schema
 
-  hono-rate-limiter@0.5.5(hono@5.0.4):
+  hono-rate-limiter@0.5.5(hono@5.0.5):
     dependencies:
-      hono: 5.0.4
+      hono: 5.0.5
 
-  hono@5.0.4: {}
+  hono@5.0.5: {}
 
   html-encoding-sniffer@6.0.0:
     dependencies:

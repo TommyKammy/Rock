@@ -223,8 +223,8 @@ importers:
         specifier: ^3.1197.0
         version: 3.1197.0
       '@cubejs-client/core':
-        specifier: 1.8.40
-        version: 1.8.40
+        specifier: 1.8.47
+        version: 1.8.47
       '@draflow/core':
         specifier: file:../../vendor/draflow/tarballs/draflow-core-0.1.0.tgz
         version: file:vendor/draflow/tarballs/draflow-core-0.1.0.tgz
@@ -588,8 +588,8 @@ packages:
     resolution: {integrity: sha512-gdkFe/Z4KU1q8Y5S3GYScXGcOnO56dgWwIs5+97Ij1VIKISItOIUlCXUq4VLbdnRclF+SSQ49sLsn3KeV111AA==}
     engines: {node: '>=20.19.0'}
 
-  '@cubejs-client/core@1.8.40':
-    resolution: {integrity: sha512-2mCjhiAkfs+37+ctAFebPU7elvJ51Ww6wLLHVe6x5gXwJgn4Nkt2oBHtCS8N/L5IfPWojgNos7poGmCJNVzb4g==}
+  '@cubejs-client/core@1.8.47':
+    resolution: {integrity: sha512-pk7v18PxvusNUOBTfdQC1Gpyiub/DRRI/XhID4CjR5pUarjApDEtOrE3307nhNip0DVSDjixdfBOSu14WQMtQQ==}
     engines: {node: '>=20.0.0'}
 
   '@draflow/core@file:vendor/draflow/tarballs/draflow-core-0.1.0.tgz':
@@ -2973,7 +2973,7 @@ snapshots:
 
   '@csstools/css-tokenizer@4.0.3': {}
 
-  '@cubejs-client/core@1.8.40':
+  '@cubejs-client/core@1.8.47':
     dependencies:
       core-js: 3.52.0
       d3-format: 3.1.3

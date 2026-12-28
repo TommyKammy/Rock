@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { after, before, test } from 'node:test';
-import { openDb, runWithTenant } from '@rock/db';
+import { appDbUrl, openDb, runWithTenant } from '@rock/db';
 import { TENANT, USER } from '@rock/db/seed';
 import { setup } from '@rock/db/setup';
 import { createApp } from '../src/app.ts';
+import { startJobRunner } from '../src/jobs.ts';
 import { linkOidcIdentity, resolveOidcSubject } from '../src/modules/auth.ts';
 import { recordWorkerSuccess, resetOpsMetricsForTest } from '../src/ops-metrics.ts';
 import { createSession } from '../src/request-auth.ts';
@@ -42,7 +44,16 @@ test('C-02e: CSP and security headers are applied and script-src forbids unsafe-
   assert.equal(health.headers.get('Referrer-Policy'), 'no-referrer');
 
   const docs = await app.request('/api/v1/docs');
+  assert.equal(docs.status, 200);
   assert.equal(docs.headers.get('Content-Security-Policy'), ROCK_WEB_CSP);
+  const docsHtml = await docs.text();
+  assert.equal(docsHtml.includes('cdn.jsdelivr.net'), false);
+  const scripts = [...docsHtml.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+  assert.equal(scripts.length, 1);
+  assert.match(scripts[0][1], /\bsrc="\/[^"]+"/);
+  assert.equal(scripts[0][2].trim(), '');
+  const docsJs = await app.request('/api/v1/docs/app.js');
+  assert.equal(docsJs.status, 200);
 });
 
 test('C-02e: cookie-authenticated mutations require exact Origin and reject missing, null, and X-Rock-CSRF-only requests', async () => {
@@ -145,22 +156,78 @@ test('C-12c: /api/ops/monitor exposes worker last-success timestamps without PII
     });
 
     // Multi-instance check: another healthy instance with empty in-memory timestamps
-    // reads shared pg-boss completion timestamps from pgboss.job.
+    // reads shared pg-boss completion timestamps only when output.ok === 'true'.
     resetOpsMetricsForTest();
     const sharedTs = '2026-12-28T02:30:00.000Z';
-    await db.write((q) => q(
-      `insert into pgboss.job (name, state, completed_on, keep_until)
-       values ('rock.outbox.dispatch', 'completed', $1::timestamptz, now() + interval '1 day')`,
-      [sharedTs],
-    ));
+    const failedTs = '2026-12-28T02:45:00.000Z';
+    const nullOutTs = '2026-12-28T02:50:00.000Z';
+    await db.write(async (q) => {
+      await q(
+        `insert into pgboss.job (name, state, completed_on, output, keep_until)
+         values ('rock.outbox.dispatch', 'completed', $1::timestamptz, '{"ok":true}'::jsonb, now() + interval '1 day')`,
+        [sharedTs],
+      );
+      await q(
+        `insert into pgboss.job (name, state, completed_on, output, keep_until)
+         values ('rock.outbox.dispatch', 'completed', $1::timestamptz, '{"ok":false,"failed":1}'::jsonb, now() + interval '1 day')`,
+        [failedTs],
+      );
+      await q(
+        `insert into pgboss.job (name, state, completed_on, output, keep_until)
+         values ('rock.outbox.dispatch', 'completed', $1::timestamptz, null, now() + interval '1 day')`,
+        [nullOutTs],
+      );
+    });
     const sharedRes = await app.request('/api/ops/monitor', {
       headers: { authorization: 'Bearer test_monitor_token_1234567890' },
     });
     assert.equal(sharedRes.status, 200);
     const sharedBody = await sharedRes.json() as any;
     assert.equal(sharedBody.workers.outboxLastSuccessAt, sharedTs);
+
+    // End-to-end pg-boss check: a completed rock.outbox.dispatch job whose dispatchOutbox returned failed > 0
+    // persists output.ok === false and must NOT advance outboxLastSuccessAt.
+    const badAggregateId = randomUUID();
+    await db.write((q) => q(
+      `insert into rock.outbox_event (tenant_id, event_type, aggregate_type, aggregate_id, payload)
+       values ($1, 'quote.approval_requested', 'quote', $2, '{"approvalId":"not-a-uuid"}'::jsonb)`,
+      [TENANT, badAggregateId],
+    ));
+    const runner = await startJobRunner(db.app!, {
+      connectionString: appDbUrl(DB),
+      scheduleTicks: false,
+      supervise: false,
+    });
+    try {
+      const jobId = await runner.enqueue('rock.outbox.dispatch', { limit: 10 });
+      assert.ok(jobId);
+      const deadline = Date.now() + 8000;
+      let jobRow: any = null;
+      while (Date.now() < deadline) {
+        jobRow = (await db.read((q) => q(
+          `select state, output, completed_on from pgboss.job where id = $1::uuid`,
+          [jobId],
+        ))).rows[0];
+        if (jobRow?.state === 'completed') break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.equal(jobRow?.state, 'completed');
+      assert.equal(jobRow?.output?.ok, false);
+      assert.ok(Number(jobRow?.output?.failed ?? 0) >= 1);
+
+      resetOpsMetricsForTest();
+      const afterFailRes = await app.request('/api/ops/monitor', {
+        headers: { authorization: 'Bearer test_monitor_token_1234567890' },
+      });
+      assert.equal(afterFailRes.status, 200);
+      const afterFailBody = await afterFailRes.json() as any;
+      assert.equal(afterFailBody.workers.outboxLastSuccessAt, sharedTs);
+    } finally {
+      await runner.stop();
+      await db.write((q) => q('delete from rock.outbox_event where tenant_id = $1 and aggregate_id = $2', [TENANT, badAggregateId])).catch(() => undefined);
+    }
   } finally {
-    await db.write((q) => q("delete from pgboss.job where name = 'rock.outbox.dispatch' and state = 'completed'")).catch(() => undefined);
+    await db.write((q) => q("delete from pgboss.job where name in ('rock.outbox.dispatch', 'rock.webhook.deliver', 'rock.notification.send')")).catch(() => undefined);
     resetOpsMetricsForTest();
     if (prevToken === undefined) delete process.env.ROCK_MONITOR_TOKEN; else process.env.ROCK_MONITOR_TOKEN = prevToken;
   }

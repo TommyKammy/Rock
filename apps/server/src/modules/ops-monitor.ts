@@ -129,6 +129,7 @@ export function mountOpsMonitor(app: Hono<AppEnv>, db: Db): void {
            from pgboss.job
           where state = 'completed'
             and name = any($1::text[])
+            and output->>'ok' = 'true'
           group by name`,
         [['rock.outbox.dispatch', 'rock.webhook.deliver', 'rock.notification.send']],
       ))).rows;

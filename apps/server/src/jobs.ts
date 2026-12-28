@@ -66,10 +66,16 @@ export async function startJobRunner(db: Db, options: StartJobRunnerOptions = {}
     boss.send(queue, data, sendOpts);
 
   await boss.work('rock.outbox.dispatch', { batchSize: 1 }, async (jobs) => {
+    let totalProcessed = 0;
+    let totalFailed = 0;
+    let allSucceeded = true;
     for (const job of jobs) {
       const payload = (job.data ?? {}) as { limit?: number };
       const limit = Number.isInteger(payload.limit) && payload.limit! >= 1 ? Math.min(payload.limit!, 500) : outboxLimit;
-      await dispatchOutbox(db, { limit });
+      const res = await dispatchOutbox(db, { limit });
+      totalProcessed += res.processed;
+      totalFailed += res.failed;
+      if (res.failed > 0) allSucceeded = false;
       // Chain webhook delivery and external notification delivery immediately after outbox claims new rows.
       await boss.send('rock.webhook.deliver', { limit: webhookLimit }, { singletonKey: 'rock.webhook.deliver' }).catch((e) => {
         logServerError(newErrorId(), 'pgboss.enqueue_webhook', e);
@@ -78,15 +84,23 @@ export async function startJobRunner(db: Db, options: StartJobRunnerOptions = {}
         logServerError(newErrorId(), 'pgboss.enqueue_notification', e);
       });
     }
+    return { ok: allSucceeded, processed: totalProcessed, failed: totalFailed };
   });
 
   await boss.work('rock.webhook.deliver', { batchSize: 1 }, async (jobs) => {
+    let delivered = 0;
+    let failed = 0;
+    let pending = 0;
     for (const job of jobs) {
       const payload = (job.data ?? {}) as { limit?: number };
       const limit = Number.isInteger(payload.limit) && payload.limit! >= 1 ? Math.min(payload.limit!, 200) : webhookLimit;
-      await deliverWebhookDeliveries(db, { limit });
+      const res = await deliverWebhookDeliveries(db, { limit });
+      delivered += res.delivered;
+      failed += res.failed;
+      pending += res.pending;
       recordWorkerSuccess('webhook');
     }
+    return { ok: true, delivered, failed, pending };
   });
 
   await boss.work('rock.notification.send', { batchSize: 1 }, async (jobs) => {
@@ -96,6 +110,7 @@ export async function startJobRunner(db: Db, options: StartJobRunnerOptions = {}
       await notificationJobHandler(db, limit);
       recordWorkerSuccess('notification');
     }
+    return { ok: true };
   });
 
   let timer: NodeJS.Timeout | null = null;

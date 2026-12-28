@@ -2,8 +2,8 @@
 
 Rock が扱う業務データ・ID連携データ・派生データおよび全 DB テーブルの「正本（System of Record）」「受け取り元」「再生成可否」を一覧にした公開文書です。
 
-- **検証ベースライン**：DB 移行 `044_step2c_contracts_assets_renewals.sql`（2026-12-28 時点）
-- **スキーマ規模**：`rock` スキーマ全 **72 テーブル**（テナント RLS 有効 **67** / 対象外 **5**）。これとは別に非同期ジョブキュー用に `pg-boss`（MIT）管理スキーマ `pgboss` を所有者移行で作成し、実行時ロール `rock_app` には最小権限 DML/EXECUTE のみを付与します（業務正本は引き続き `rock` スキーマ）。
+- **検証ベースライン**：DB 移行 `045_step3a_case_management.sql`（2026-12-28 時点）
+- **スキーマ規模**：`rock` スキーマ全 **74 テーブル**（テナント RLS 有効 **69** / 対象外 **5**）。これとは別に非同期ジョブキュー用に `pg-boss`（MIT）管理スキーマ `pgboss` を所有者移行で作成し、実行時ロール `rock_app` には最小権限 DML/EXECUTE のみを付与します（業務正本は引き続き `rock` スキーマ）。
 - **前提**：Rock は合成データ限定の実験開発アプリです。この文書はデータ所有権と設計境界の整理であり、実顧客データの投入承認や本番適合を意味しません。
 
 ---
@@ -25,6 +25,7 @@ Rock が扱う業務データ・ID連携データ・派生データおよび全 
 | 見積・明細（Quote） | `rock.quote`, `rock.quote_line` | Rock（PostgreSQL） | サーバー側再計算・定価スナップショット・版 CAS＋業務Tx commit | HTTP API、CSV 出力 |
 | 契約・契約明細（Contract） | `rock.contract`, `rock.contract_line` | Rock（PostgreSQL） | 確定済み見積の版・ハッシュ・明細写し固定・版 CAS＋業務Tx commit | HTTP API、契約・資産画面、更新アラート通知 |
 | 導入資産（Installed Asset） | `rock.installed_asset` | Rock（PostgreSQL） | 所有者/契約可視性＋版 CAS＋業務Tx commit | HTTP API、契約・資産画面 |
+| ケース・クレーム（Case） | `rock."case"`, `rock.case_event` | Rock（PostgreSQL） | 所有者/契約可視性＋版 CAS＋業務Tx commit（Rock 単体完結、SURF 連携は任意 Step 3b） | HTTP API、ケース・クレーム画面、`case_assigned` 通知 |
 | 値引き承認（Quote Approval） | `rock.quote_approval` | Rock（PostgreSQL） | 承認申請・判断・内容ハッシュ・版・ポリシー版検証＋業務Tx commit（詳細は第2章） | HTTP API、Draflow への進行通知 |
 | メモ・議事録文書（Note Document） | `rock.note_document` | Rock（PostgreSQL）。本文 JSON 形式は Nobita 仕様 | 文書 ID・版・権限は Rock が管理し、商談/取引先可視性＋版 CAS で更新 | HTTP API、Nobita エディタ表示、F2 本文取得（試作） |
 | 予測スナップショット | `rock.forecast_snapshot`, `rock.forecast_snapshot_row` | Rock（PostgreSQL） | 撮影者の可視範囲を時点値として保存（再生成不可） | 予測比較・ブリッジ（閲覧時に現在の可視性・金額権限を再適用） |
@@ -83,7 +84,7 @@ Rock は **Better Auth を使用していません**。認証セッションは 
 
 **作り直せるもの**に該当する独立テーブルは現時点で **0 表**です（都度計算および `models_cache` 列は第4章を参照）。
 
-### 5.1 正本（21 テーブル）
+### 5.1 正本（23 テーブル）
 
 | テーブル | RLS | 用途 |
 |---|---|---|
@@ -99,6 +100,8 @@ Rock は **Better Auth を使用していません**。認証セッションは 
 | `rock.contract` | 有効 | 契約ヘッダー（確定済み見積スナップショット参照・Step 2c） |
 | `rock.contract_line` | 有効 | 契約明細スナップショット（Step 2c） |
 | `rock.installed_asset` | 有効 | 導入資産（契約・製品・取引先紐付け・Step 2c） |
+| `rock."case"` | 有効 | 問い合わせ・製品クレーム・CAPA/RMA 情報（Step 3a） |
+| `rock.case_event` | 有効 | ケース対応履歴・状態変更・メモ（Step 3a） |
 | `rock.quote_approval` | 有効 | 値引き承認（承認の正本） |
 | `rock.note_document` | 有効 | 議事録・メモ文書（Nobita JSON） |
 | `rock.quota` | 有効 | 営業目標（月別・担当者別） |

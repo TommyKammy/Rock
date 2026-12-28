@@ -19,7 +19,8 @@ export type StandardObjectKey =
   | 'product'
   | 'note_document'
   | 'contract'
-  | 'installed_asset';
+  | 'installed_asset'
+  | 'case';
 
 export type StandardObjectSpec = {
   key: StandardObjectKey;
@@ -77,6 +78,10 @@ export const STANDARD_OBJECTS: Record<StandardObjectKey, StandardObjectSpec> = {
   installed_asset: {
     key: 'installed_asset', table: 'rock.installed_asset', label: '導入資産', accessType: 'InstalledAsset', visibilityModel: 'owner_or_contract_shared',
     capabilities: { activities: false, attachments: false, search: false, retention: false, export: true, handover: false },
+  },
+  case: {
+    key: 'case', table: 'rock.case', label: 'ケース・クレーム', accessType: 'Case', visibilityModel: 'owner_or_contract_shared',
+    capabilities: { activities: true, attachments: false, search: false, retention: false, export: true, handover: false },
   },
 };
 

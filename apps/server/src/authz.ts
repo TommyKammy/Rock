@@ -13,7 +13,7 @@ import { createCaslProvider } from '@accesskit/provider-casl';
 import { projectRead, validateWrite, type WriteTarget } from '@accesskit/protector-json';
 import { HttpError, type Ctx } from './access.ts';
 
-export type AccessType = 'Deal' | 'Account' | 'Contact' | 'Quote' | 'Lead' | 'Task' | 'Product' | 'NoteDocument' | 'Contract' | 'InstalledAsset';
+export type AccessType = 'Deal' | 'Account' | 'Contact' | 'Quote' | 'Lead' | 'Task' | 'Product' | 'NoteDocument' | 'Contract' | 'InstalledAsset' | 'Case';
 type Role = 'rep' | 'manager' | 'admin';
 const ROLES: Role[] = ['rep', 'manager', 'admin'];
 const SEMANTICS = 'strict/1' as const;
@@ -95,6 +95,16 @@ const SPECS: Record<AccessType, Record<string, FieldSpec>> = {
     status: W('enum', { values: ['planned', 'active', 'maintenance', 'retired'] }),
     installed_at: W('string'), warranty_end_date: W('string'), owner_id: W('string'), notes: W('string'),
   },
+  Case: {
+    id: F('string'), case_number: F('string'), account_id: F('string'), contact_id: W('string'),
+    contract_id: W('string'), asset_id: W('string'), product_id: W('string'),
+    subject: W('string'), description: W('string'),
+    category: W('enum', { values: ['inquiry', 'complaint', 'defect', 'rma', 'billing', 'other'] }),
+    priority: W('enum', { values: ['low', 'normal', 'high', 'urgent'] }),
+    status: W('enum', { values: ['new', 'triaging', 'in_progress', 'waiting_customer', 'resolved', 'closed'] }),
+    due_at: W('string'), root_cause: W('string'), corrective_action: W('string'),
+    action_due_date: W('string'), rma_number: W('string'), owner_id: W('string'),
+  },
 };
 
 const contracts = Object.fromEntries(ROLES && (Object.keys(SPECS) as AccessType[]).map((t) => [t, makeContract(t, SPECS[t])])) as Record<AccessType, ReturnType<typeof makeContract>>;
@@ -173,6 +183,13 @@ const ACTIONS: Record<AccessType, Record<string, ActionSpec>> = {
     archive: { direction: 'write', fields: [] },
     export: { direction: 'read', fields: [] },
   },
+  Case: {
+    read: { direction: 'read', fields: ['id', 'case_number', 'account_id', 'contact_id', 'contract_id', 'asset_id', 'product_id', 'subject', 'description', 'category', 'priority', 'status', 'due_at', 'root_cause', 'corrective_action', 'action_due_date', 'rma_number', 'owner_id'] },
+    create: { direction: 'write', fields: ['account_id', 'contact_id', 'contract_id', 'asset_id', 'product_id', 'subject', 'description', 'category', 'priority', 'status', 'due_at', 'root_cause', 'corrective_action', 'action_due_date', 'rma_number', 'owner_id'] },
+    update: { direction: 'write', fields: ['contact_id', 'contract_id', 'asset_id', 'product_id', 'subject', 'description', 'category', 'priority', 'status', 'due_at', 'root_cause', 'corrective_action', 'action_due_date', 'rma_number', 'owner_id'] },
+    archive: { direction: 'write', fields: [] },
+    export: { direction: 'read', fields: [] },
+  },
 };
 
 const DEAL_REP_READ = ['id', 'name', 'stage', 'amount', 'close_date', 'next_step', 'owner_id', 'account_id', 'primary_contact_id', 'lost_reason'] as const;
@@ -194,6 +211,8 @@ const CONTRACT_REP_WRITE = ['title', 'status', 'start_date', 'end_date', 'auto_r
 const CONTRACT_MANAGER_WRITE = [...CONTRACT_REP_WRITE, 'owner_id'] as const;
 const ASSET_REP_WRITE = ['contract_id', 'name', 'serial_number', 'quantity', 'status', 'installed_at', 'warranty_end_date', 'notes'] as const;
 const ASSET_MANAGER_WRITE = [...ASSET_REP_WRITE, 'owner_id'] as const;
+const CASE_REP_WRITE = ['contact_id', 'contract_id', 'asset_id', 'product_id', 'subject', 'description', 'category', 'priority', 'status', 'due_at', 'root_cause', 'corrective_action', 'action_due_date', 'rma_number'] as const;
+const CASE_MANAGER_WRITE = [...CASE_REP_WRITE, 'owner_id'] as const;
 
 const GRANTS_TABLE: Record<AccessType, Record<Role, Record<string, readonly string[]>>> = {
   Deal: {
@@ -245,6 +264,11 @@ const GRANTS_TABLE: Record<AccessType, Record<Role, Record<string, readonly stri
     rep: { read: ACTIONS.InstalledAsset.read.fields, create: ['account_id', 'product_id', ...ASSET_REP_WRITE], update: ASSET_REP_WRITE, archive: [] },
     manager: { read: ACTIONS.InstalledAsset.read.fields, create: ['account_id', 'product_id', ...ASSET_MANAGER_WRITE], update: ASSET_MANAGER_WRITE, archive: [], export: [] },
     admin: { read: ACTIONS.InstalledAsset.read.fields, create: ['account_id', 'product_id', ...ASSET_MANAGER_WRITE], update: ASSET_MANAGER_WRITE, archive: [], export: [] },
+  },
+  Case: {
+    rep: { read: ACTIONS.Case.read.fields, create: ['account_id', ...CASE_REP_WRITE], update: CASE_REP_WRITE, archive: [] },
+    manager: { read: ACTIONS.Case.read.fields, create: ['account_id', ...CASE_MANAGER_WRITE], update: CASE_MANAGER_WRITE, archive: [], export: [] },
+    admin: { read: ACTIONS.Case.read.fields, create: ['account_id', ...CASE_MANAGER_WRITE], update: CASE_MANAGER_WRITE, archive: [], export: [] },
   },
 };
 

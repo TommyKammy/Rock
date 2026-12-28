@@ -113,6 +113,30 @@ export function assetWritablePredicate(alias = 'ia', tenantParam = '$1', userPar
 )`;
 }
 
+/** Parameterized predicate for case read access (owner hierarchy OR readable linked contract). */
+export function caseReadablePredicate(alias = 'cs', tenantParam = '$1', userParam = '$2'): string {
+  return `(
+  ${ownerVisiblePredicate(`${alias}.owner_id`, tenantParam, userParam)}
+  or (${alias}.contract_id is not null and exists (
+    select 1 from rock.contract csc
+    where csc.id = ${alias}.contract_id and csc.tenant_id = ${tenantParam} and csc.archived_at is null
+      and ${contractReadablePredicate('csc', tenantParam, userParam)}
+  ))
+)`;
+}
+
+/** Parameterized predicate for case write access (owner hierarchy OR writable linked contract). */
+export function caseWritablePredicate(alias = 'cs', tenantParam = '$1', userParam = '$2'): string {
+  return `(
+  ${ownerVisiblePredicate(`${alias}.owner_id`, tenantParam, userParam)}
+  or (${alias}.contract_id is not null and exists (
+    select 1 from rock.contract csc
+    where csc.id = ${alias}.contract_id and csc.tenant_id = ${tenantParam} and csc.archived_at is null
+      and ${contractWritablePredicate('csc', tenantParam, userParam)}
+  ))
+)`;
+}
+
 export const READABLE_DEAL_PREDICATE = dealReadablePredicate('d', '$1', '$2');
 export const WRITABLE_DEAL_PREDICATE = dealWritablePredicate('d', '$1', '$2');
 

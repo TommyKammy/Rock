@@ -64,6 +64,27 @@ export type InstalledAsset = {
   created_by: string; created_at: string; updated_at: string; archived_at: string | null;
 };
 export type ContractDetail = Contract & { lines: ContractLine[]; assets: InstalledAsset[] };
+export type CaseCategory = 'inquiry' | 'complaint' | 'defect' | 'rma' | 'billing' | 'other';
+export type CasePriority = 'low' | 'normal' | 'high' | 'urgent';
+export type CaseStatus = 'new' | 'triaging' | 'in_progress' | 'waiting_customer' | 'resolved' | 'closed';
+export type CaseEventKind = 'created' | 'comment' | 'customer_reply' | 'internal_note' | 'status_change' | 'owner_change';
+export type CaseEvent = {
+  id: number; case_id: string; actor_id: string; actor_name: string | null;
+  kind: CaseEventKind; body: string; old_value: string | null; new_value: string | null; created_at: string;
+};
+export type CaseRow = {
+  id: string; case_number: string; account_id: string; account_name: string | null;
+  contact_id: string | null; contact_name: string | null;
+  contract_id: string | null; contract_number: string | null;
+  asset_id: string | null; asset_code: string | null;
+  product_id: string | null; product_code: string | null;
+  subject: string; description: string; category: CaseCategory; priority: CasePriority; status: CaseStatus;
+  due_at: string | null; is_overdue: boolean; resolved_at: string | null; closed_at: string | null;
+  root_cause: string; corrective_action: string; action_due_date: string | null; rma_number: string;
+  owner_id: string; owner_name: string | null; version: number;
+  created_by: string; created_at: string; updated_at: string; archived_at: string | null;
+};
+export type CaseDetail = CaseRow & { events: CaseEvent[] };
 export type Overview = {
   kpi: Record<'open' | 'stalled' | 'overdue' | 'closing' | 'won' extends infer K ? `${K & string}_count` | `${K & string}_amount` : never, number>;
   stages: { stage: Stage; count: number; amount: number; stalled_count: number; stalled_amount: number }[];

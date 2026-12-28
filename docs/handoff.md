@@ -10,7 +10,7 @@
 | CI（直近 `main`） | `main` `5929ccd` push CI run **`52118334663`** 成功（PR #21 最終ヘッド `ad63516` run `52117450263` 成功） |
 | テスト | **全436件合格**（`packages/db` 12・`apps/web` 37［jsdom実DOMテスト15件含む］・`apps/server` 387、fail 0、skip 0。Step 0 ローカル実測） |
 | 静的検証 | `pnpm typecheck`・`pnpm build`・`git diff --check` |
-| DB移行 | 最新は **`packages/db/migrations/044_step2c_contracts_assets_renewals.sql`**（次は `045`）、`rock` スキーマ **全72テーブル（RLS有効 67 / 対象外 5）**＋`pgboss` |
+| DB移行 | 最新は **`packages/db/migrations/045_step3a_case_management.sql`**（次は `046`）、`rock` スキーマ **全74テーブル（RLS有効 69 / 対象外 5）**＋`pgboss` |
 | Open Issue | **0件**（標準試行指摘 Issues #3〜#13 すべて完了・クローズ済み） |
 | 位置づけ | 合成データ専用の実験開発。**G2-localは正式G2・2a Exit・実データ利用の承認ではない** |
 

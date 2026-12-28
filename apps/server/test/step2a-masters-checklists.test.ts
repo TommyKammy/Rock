@@ -295,3 +295,43 @@ test('stage checklist config, deal checklist RBAC (owner/write-shared vs read-sh
   assert.equal(auditRes.status, 200);
   assert.ok(auditRes.body.length >= 2, 'expected deal.checklist_update audit logs');
 });
+
+test('bulk UNNEST CSV import handles 1,200 products, rejects 2,501 rows, and suppresses per-row account events above 100 rows', async () => {
+  const prodLines = ['商品コード,商品名,定価,既定税率'];
+  for (let i = 1; i <= 1200; i += 1) {
+    prodLines.push(`BULK-P-${String(i).padStart(4, '0')},一括製品${i},${i * 100},10`);
+  }
+  const bulkProd = await api(USER.director, 'POST', '/imports/products', { csv: prodLines.join('\n'), dryRun: false });
+  assert.equal(bulkProd.status, 200);
+  assert.equal(bulkProd.body.total, 1200);
+  assert.equal(bulkProd.body.imported, 1200);
+  assert.equal(bulkProd.body.skipped, 0);
+
+  const prodCount = await db.read(async (q) => Number((await q("select count(*)::int as n from rock.product where code like 'BULK-P-%'")).rows[0].n));
+  assert.equal(prodCount, 1200);
+
+  const tooManyLines = ['商品コード,商品名,定価'];
+  for (let i = 1; i <= 2501; i += 1) {
+    tooManyLines.push(`OVER-${i},超過${i},100`);
+  }
+  const overRes = await api(USER.director, 'POST', '/imports/products', { csv: tooManyLines.join('\n'), dryRun: true });
+  assert.equal(overRes.status, 422);
+
+  // Bulk import 120 accounts (> 100 PER_ROW_EVENT_LIMIT): summary accounts.imported emitted, no per-row account.created flood.
+  const beforeSummary = await db.read(async (q) => Number((await q("select count(*)::int as n from rock.outbox_event where event_type = 'accounts.imported'")).rows[0].n));
+  const beforePerRow = await db.read(async (q) => Number((await q("select count(*)::int as n from rock.outbox_event where event_type = 'account.created' and payload->>'source' = 'import'")).rows[0].n));
+
+  const accLines = ['取引先名,業種,顧客コード'];
+  for (let i = 1; i <= 120; i += 1) {
+    accLines.push(`一括取引先テスト${String(i).padStart(3, '0')},IT,BULK-A-${String(i).padStart(3, '0')}`);
+  }
+  const bulkAcc = await api(USER.east, 'POST', '/imports/accounts', { csv: accLines.join('\n'), dryRun: false });
+  assert.equal(bulkAcc.status, 200);
+  assert.equal(bulkAcc.body.total, 120);
+  assert.equal(bulkAcc.body.imported, 120);
+
+  const afterSummary = await db.read(async (q) => Number((await q("select count(*)::int as n from rock.outbox_event where event_type = 'accounts.imported'")).rows[0].n));
+  const afterPerRow = await db.read(async (q) => Number((await q("select count(*)::int as n from rock.outbox_event where event_type = 'account.created' and payload->>'source' = 'import'")).rows[0].n));
+  assert.equal(afterSummary, beforeSummary + 1);
+  assert.equal(afterPerRow, beforePerRow);
+});

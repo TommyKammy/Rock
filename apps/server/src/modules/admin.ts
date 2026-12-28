@@ -423,8 +423,11 @@ type ImportHeader = (typeof IMPORT_HEADERS)[number];
 const HEADER_LOOKUP = new Map<string, ImportHeader>(IMPORT_HEADERS.map((h) => [h.toLowerCase(), h]));
 const LEAD_SOURCES = ['web', 'referral', 'event', 'outbound', 'phone', 'other'] as const;
 const IMPORT_STATUSES = ['new', 'working', 'qualified', 'unqualified'] as const;
-const MAX_IMPORT_ROWS = 500;
-const MAX_IMPORT_BYTES = 512 * 1024;
+const MAX_IMPORT_ROWS = 2500;
+const MAX_IMPORT_BYTES = 2 * 1024 * 1024;
+const LEAD_INSERT_BATCH_SIZE = 500;
+const LEAD_PER_ROW_EVENT_LIMIT = 100;
+const LEAD_MAX_RETURNED_ERRORS = 200;
 
 export class CsvFormatError extends Error {
   line: number;
@@ -920,21 +923,49 @@ export function mountAdmin(app: Hono<AppEnv>, db: Db): void {
     const dryRun = b.dryRun === true;
     let csv = b.csv;
     if (csv.charCodeAt(0) === 0xFEFF) csv = csv.slice(1);
-    if (Buffer.byteLength(csv, 'utf8') > MAX_IMPORT_BYTES) throw new HttpError(413, 'CSVが大きすぎます。512KB以内にしてください。');
+    if (Buffer.byteLength(csv, 'utf8') > MAX_IMPORT_BYTES) throw new HttpError(413, 'CSVが大きすぎます。2MB以内にしてください。');
     if (!csv.trim()) throw bad('CSVデータを入力してください。');
     const parsed = parseLeadCsv(csv);
-    if (parsed.rows.length > MAX_IMPORT_ROWS) throw bad('CSVのデータ行は500行までです。');
+    if (parsed.rows.length > MAX_IMPORT_ROWS) throw bad('CSVのデータ行は2,500行までです。');
     const run = async (q: Q) => {
+      if (!dryRun) {
+        await q('select pg_advisory_xact_lock(hashtext($1))', [`rock:import:${ctx.tenantId}:leads`]);
+        await q("set local statement_timeout = '30000'");
+      }
       // Duplicate detection covers every non-archived lead in the tenant, plus rows accepted earlier in this file.
       const existing = (await q(`select lower(email) as email, lower(company_name) as company, lower(contact_name) as contact from rock.lead where tenant_id = $1 and archived_at is null`, [ctx.tenantId])).rows as ExistingLead[];
       const sets = makeDupSets(existing);
       const { errors, accepted } = planImport(parsed.rows, parsed.columns, sets);
       if (!dryRun) {
-        for (const lead of accepted) {
-          const ins = (await q(
-            `insert into rock.lead (tenant_id, company_name, contact_name, title, email, phone, source, status, estimated_amount, notes, owner_id) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) returning id`,
-            [ctx.tenantId, lead.companyName, lead.contactName, lead.title, lead.email, lead.phone, lead.source, lead.status, lead.estimatedAmount, lead.notes, ctx.userId])).rows[0];
-          await emitEvent(q, ctx, { type: 'lead.created', aggregateType: 'lead', aggregateId: ins.id, payload: { source: 'import', ownerId: ctx.userId } });
+        const emitPerRow = accepted.length <= LEAD_PER_ROW_EVENT_LIMIT;
+        for (let i = 0; i < accepted.length; i += LEAD_INSERT_BATCH_SIZE) {
+          const slice = accepted.slice(i, i + LEAD_INSERT_BATCH_SIZE);
+          const ins = await q(
+            `insert into rock.lead (tenant_id, company_name, contact_name, title, email, phone, source, status, estimated_amount, notes, owner_id)
+             select $1::uuid, u.company_name, u.contact_name, u.title, u.email, u.phone, u.source, u.status, u.estimated_amount, u.notes, $2::uuid
+             from unnest(
+               $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::text[], $10::bigint[], $11::text[]
+             ) as u(company_name, contact_name, title, email, phone, source, status, estimated_amount, notes)
+             returning id`,
+            [
+              ctx.tenantId,
+              ctx.userId,
+              slice.map((l) => l.companyName),
+              slice.map((l) => l.contactName),
+              slice.map((l) => l.title),
+              slice.map((l) => l.email),
+              slice.map((l) => l.phone),
+              slice.map((l) => l.source),
+              slice.map((l) => l.status),
+              slice.map((l) => String(l.estimatedAmount)),
+              slice.map((l) => l.notes),
+            ],
+          );
+          if (emitPerRow) {
+            for (const row of ins.rows) {
+              await emitEvent(q, ctx, { type: 'lead.created', aggregateType: 'lead', aggregateId: row.id, payload: { source: 'import', ownerId: ctx.userId } });
+            }
+          }
         }
       }
       const total = parsed.rows.length;
@@ -944,9 +975,25 @@ export function mountAdmin(app: Hono<AppEnv>, db: Db): void {
         await recordAudit(q, ctx, { action: 'lead.import', objectType: 'lead', objectId: '', outcome: 'success', detail: { total, imported, skipped } });
         await emitEvent(q, ctx, { type: 'leads.imported', aggregateType: 'lead', aggregateId: ctx.userId, payload: { total, imported, skipped } });
       }
-      return { dryRun, total, imported, skipped, errors };
+      const truncated = errors.length > LEAD_MAX_RETURNED_ERRORS ? errors.length - LEAD_MAX_RETURNED_ERRORS : 0;
+      const returnedErrors = truncated ? errors.slice(0, LEAD_MAX_RETURNED_ERRORS) : errors;
+      return {
+        dryRun,
+        total,
+        imported,
+        skipped,
+        errors: returnedErrors,
+        ...(truncated ? { errorsTruncated: truncated } : {}),
+      };
     };
     const result = dryRun ? await db.read(run) : await db.write(run);
-    return c.json(result);
+    return c.json({
+      dryRun: result.dryRun,
+      total: result.total,
+      imported: result.imported,
+      skipped: result.skipped,
+      errors: result.errors,
+      ...(result.errorsTruncated ? { errorsTruncated: result.errorsTruncated } : {}),
+    });
   });
 }

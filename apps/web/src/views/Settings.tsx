@@ -1,7 +1,8 @@
 import { Archive, ArrowRightLeft, Bot, Copy, Download, FileSpreadsheet, FileUp, KeyRound, Layers, Link2, LockKeyhole, Package, Pencil, RefreshCw, Share2, ShieldCheck, SlidersHorizontal, UserPlus, Users, Webhook, Workflow, type LucideIcon } from 'lucide-react';
-import { type FormEvent, useEffect, useState } from 'react';
+import { type FormEvent, useEffect, useRef, useState } from 'react';
 import type { ViewProps } from '@/App';
 import { api, currentUser, useData } from '@/lib/api';
+import { CLIENT_MAX_BYTES, type CsvChunk, buildErrorCsv, remapChunkErrors, splitCsvIntoChunks } from '@/lib/csvChunk';
 import { stageLabel, when } from '@/lib/format';
 import { Badge, Button, CloseButton, Empty, Field, FormFooter, Loading, Modal, Stale, formOk, inputClass, selectClass, table } from '@/ui/kit';
 import { cn } from '@/lib/utils';
@@ -24,7 +25,7 @@ type AuditRow = {
   auth_method?: string | null; token_id?: string | null; token_name?: string | null;
 };
 type AdminUser = { id: string; name: string; role: string; email: string | null; active: boolean; is_admin: boolean };
-type ImportResult = { total: number; imported: number; skipped: number; errors: { row: number; message: string }[] };
+type ImportResult = { total: number; imported: number; skipped: number; errors: { row: number; message: string }[]; errorsTruncated?: number };
 
 /** Grouped settings navigation, modelled after Prood's settings stack: grouped rail, one category at a time. */
 type SettingsGroup = { label: string; items: { id: string; label: string; icon: LucideIcon }[] };
@@ -167,10 +168,17 @@ export function Settings({ me, rev, changed, say }: ViewProps) {
 function DataPanel({ isAdmin, canExport, canImport, changed, say }: { isAdmin: boolean; canExport: boolean; canImport: boolean; changed: () => void; say: (m: string, bad?: boolean) => void }) {
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
-  const [csv, setCsv] = useState(''); const [fileName, setFileName] = useState('');
+  const [fileName, setFileName] = useState('');
+  const [fileSize, setFileSize] = useState(0);
+  const [chunks, setChunks] = useState<CsvChunk[]>([]);
+  const [totalRows, setTotalRows] = useState(0);
+  const [progress, setProgress] = useState<{ doneChunks: number; totalChunks: number; doneRows: number; totalRows: number } | null>(null);
+  const [cancelledNote, setCancelledNote] = useState('');
   const [target, setTarget] = useState<'leads' | 'accounts' | 'contacts' | 'deals' | 'products'>('leads');
   const [preview, setPreview] = useState<ImportResult | null>(null);
   const [result, setResult] = useState<ImportResult | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const cancelRef = useRef(false);
   const TARGETS = [
     ['leads', 'リード'], ['accounts', '取引先'], ['contacts', '担当者'], ['deals', '商談'],
     ...(isAdmin ? [['products', '製品マスタ'] as const] : []),
@@ -200,26 +208,126 @@ function DataPanel({ isAdmin, canExport, canImport, changed, say }: { isAdmin: b
       say(label + 'のExcel（.xlsx・日本語見出し・カスタム項目含む）を出力しました。');
     } catch (e) { setError((e as Error).message); say((e as Error).message, true); } finally { setBusy(''); }
   };
+  const downloadErrors = (errors: { row: number; message: string }[]) => {
+    const csvText = buildErrorCsv(errors);
+    const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${target}-import-errors.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
   const pick = async (file: File | undefined) => {
-    setPreview(null); setResult(null); setError('');
-    if (!file) { setCsv(''); setFileName(''); return; }
-    if (file.size > 512 * 1024) { setError('CSVは512KB以内にしてください。'); setCsv(''); setFileName(file.name); return; }
-    setFileName(file.name); setCsv(await file.text());
+    setPreview(null); setResult(null); setError(''); setCancelledNote(''); setProgress(null);
+    if (!file) { setFileName(''); setFileSize(0); setChunks([]); setTotalRows(0); return; }
+    setFileName(file.name); setFileSize(file.size);
+    if (file.size > CLIENT_MAX_BYTES) {
+      setError('CSVは20MB以内にしてください。');
+      setChunks([]); setTotalRows(0);
+      return;
+    }
+    try {
+      const text = await file.text();
+      const split = splitCsvIntoChunks(text);
+      setChunks(split.chunks);
+      setTotalRows(split.totalRows);
+    } catch (e) {
+      setError((e as Error).message);
+      setChunks([]); setTotalRows(0);
+    }
+  };
+  const cancelImport = () => {
+    cancelRef.current = true;
+    abortRef.current?.abort();
   };
   const runImport = async (dryRun: boolean) => {
-    if (!csv.trim()) { setError('取り込むCSVファイルを選んでください。'); return; }
-    setBusy(dryRun ? 'dry' : 'import'); setError('');
+    if (chunks.length === 0) { setError('取り込むCSVファイルを選んでください。'); return; }
+    cancelRef.current = false;
+    const ac = new AbortController();
+    abortRef.current = ac;
+    setBusy(dryRun ? 'dry' : 'import'); setError(''); setCancelledNote('');
+    setProgress({ doneChunks: 0, totalChunks: chunks.length, doneRows: 0, totalRows });
+    const agg: ImportResult = { total: 0, imported: 0, skipped: 0, errors: [], errorsTruncated: 0 };
+    let doneRows = 0;
+    let doneChunks = 0;
     try {
-      const r = await api<ImportResult>('POST', '/imports/' + target, { csv, dryRun });
-      if (dryRun) { setPreview(r); } else { setResult(r); setPreview(null); changed(); const label = TARGETS.find((t) => t[0] === target)?.[1] ?? target; say(r.imported + '件の' + label + 'を取り込みました。'); }
-    } catch (e) { setError((e as Error).message); } finally { setBusy(''); }
+      for (const chunk of chunks) {
+        if (cancelRef.current) break;
+        const r = await api<ImportResult>('POST', '/imports/' + target, { csv: chunk.csv, dryRun }, ac.signal);
+        agg.total += r.total;
+        agg.imported += r.imported;
+        agg.skipped += r.skipped;
+        agg.errors.push(...remapChunkErrors(r.errors, chunk.startRow));
+        agg.errorsTruncated = (agg.errorsTruncated ?? 0) + (r.errorsTruncated ?? 0);
+        doneChunks += 1;
+        doneRows += chunk.rowCount;
+        setProgress({ doneChunks, totalChunks: chunks.length, doneRows, totalRows });
+      }
+      const finalResult: ImportResult = {
+        total: agg.total,
+        imported: agg.imported,
+        skipped: agg.skipped,
+        errors: agg.errors,
+        ...(agg.errorsTruncated ? { errorsTruncated: agg.errorsTruncated } : {}),
+      };
+      if (cancelRef.current) {
+        if (dryRun) {
+          setPreview(finalResult);
+          setCancelledNote(`確認を中断しました（${doneChunks}/${chunks.length}チャンク完了）。`);
+        } else {
+          setResult(finalResult); setPreview(null);
+          if (finalResult.imported > 0) changed();
+          setCancelledNote(`取込を中断しました（${doneChunks}/${chunks.length}チャンク確定済み・${finalResult.imported}件）。同じファイルで再実行すると既存行は自動スキップされ安全に再開できます。`);
+        }
+      } else if (dryRun) {
+        setPreview(finalResult);
+      } else {
+        setResult(finalResult); setPreview(null); changed();
+        const label = TARGETS.find((t) => t[0] === target)?.[1] ?? target;
+        say(`${finalResult.imported.toLocaleString('ja-JP')}件の${label}を取り込みました。`);
+      }
+    } catch (e) {
+      if ((e as Error).name === 'AbortError' || cancelRef.current) {
+        const finalResult: ImportResult = {
+          total: agg.total,
+          imported: agg.imported,
+          skipped: agg.skipped,
+          errors: agg.errors,
+          ...(agg.errorsTruncated ? { errorsTruncated: agg.errorsTruncated } : {}),
+        };
+        if (dryRun) {
+          setPreview(finalResult);
+          setCancelledNote(`確認を中断しました（${doneChunks}/${chunks.length}チャンク完了）。`);
+        } else {
+          setResult(finalResult); setPreview(null);
+          if (finalResult.imported > 0) changed();
+          setCancelledNote(`取込を中断しました（${doneChunks}/${chunks.length}チャンク確定済み・${finalResult.imported}件）。同じファイルで再実行すると既存行は自動スキップされ安全に再開できます。`);
+        }
+      } else {
+        if (!dryRun && agg.imported > 0) {
+          setResult({ total: agg.total, imported: agg.imported, skipped: agg.skipped, errors: agg.errors, ...(agg.errorsTruncated ? { errorsTruncated: agg.errorsTruncated } : {}) });
+          changed();
+          setCancelledNote(`通信・サーバーエラー前に ${agg.imported.toLocaleString('ja-JP')} 件が確定済みです。同じファイルで再実行すると既存行は自動スキップされます。`);
+        }
+        setError((e as Error).message);
+      }
+    } finally {
+      abortRef.current = null;
+      setBusy('');
+    }
   };
   const show = result ?? preview;
+  const isImporting = busy === 'dry' || busy === 'import';
+  const progressPct = progress && progress.totalRows > 0 ? Math.min(100, Math.round((progress.doneRows / progress.totalRows) * 100)) : 0;
   return (
     <section className="min-w-0">
       <SettingsHeader icon={FileSpreadsheet} title="データの入出力" description="CSVのエクスポートと取込。出力には、あなたが今見られる範囲のデータだけが入ります。出力・取込は監査ログに記録されます。" />
       <SettingsBody>
         {error && <p role="alert" className="mb-4 rounded-fu-md bg-fu-negative-soft px-3 py-2 text-[13px] text-fu-negative-text">{error}</p>}
+        {cancelledNote && <p role="status" className="mb-4 rounded-fu-md bg-fu-warning-soft px-3 py-2 text-[13px] text-fu-warning-text">{cancelledNote}</p>}
         {canExport && (
           <section aria-label="エクスポート" className="grid gap-4 md:grid-cols-[minmax(0,220px)_minmax(0,1fr)] md:gap-8">
             <div>
@@ -245,26 +353,51 @@ function DataPanel({ isAdmin, canExport, canImport, changed, say }: { isAdmin: b
           <section aria-label="CSV取込" className="grid gap-4 md:grid-cols-[minmax(0,220px)_minmax(0,1fr)] md:gap-8">
             <div>
               <h3 className="flex items-center gap-2 text-sm font-medium"><FileUp className="size-4" />CSV取込</h3>
-              <p className="mt-1 text-xs leading-5 text-fu-muted">リード・取引先・担当者・商談をCSVから取り込みます。1回500行・512KBまで。プレビュー（確認）では保存しません。</p>
+              <p className="mt-1 text-xs leading-5 text-fu-muted">リード・取引先・担当者・商談・製品マスタをCSVから取り込みます。最大20,000行・20MBまで対応（UI側で2,000行ずつ自動分割送信、1リクエスト上限は2,500行・2MB）。プレビュー（確認）では保存しません。</p>
               <p className="mt-2 text-xs leading-5 text-fu-muted">{HINTS[target]}</p>
             </div>
             <div className="min-w-0">
               <div className="flex flex-wrap gap-2" role="tablist" aria-label="取り込むデータ">
-                {TARGETS.map(([id, label]) => <Button key={id} size="sm" variant={target === id ? 'primary' : 'outline'} onClick={() => { setTarget(id); setPreview(null); setResult(null); setError(''); }}>{label}</Button>)}
+                {TARGETS.map(([id, label]) => <Button key={id} size="sm" disabled={isImporting} variant={target === id ? 'primary' : 'outline'} onClick={() => { setTarget(id); setPreview(null); setResult(null); setError(''); setCancelledNote(''); setProgress(null); }}>{label}</Button>)}
               </div>
               <div className="mt-4 flex flex-wrap items-center gap-2">
-                <label className="inline-flex cursor-pointer items-center gap-2 rounded-full border border-fu-line-strong bg-fu-surface px-3 py-1.5 text-xs font-medium hover:bg-fu-hover">
-                  <FileUp className="size-3.5" />CSVファイルを選ぶ<input type="file" accept=".csv,text/csv,text/plain" className="sr-only" onChange={(e) => void pick(e.target.files?.[0])} />
+                <label className={cn('inline-flex cursor-pointer items-center gap-2 rounded-full border border-fu-line-strong bg-fu-surface px-3 py-1.5 text-xs font-medium hover:bg-fu-hover', isImporting && 'pointer-events-none opacity-50')}>
+                  <FileUp className="size-3.5" />CSVファイルを選ぶ<input type="file" accept=".csv,text/csv,text/plain" disabled={isImporting} className="sr-only" onChange={(e) => void pick(e.target.files?.[0])} />
                 </label>
-                {fileName && <span className="text-xs text-fu-muted">{fileName}{csv ? '（' + new Blob([csv]).size.toLocaleString('ja-JP') + ' バイト）' : ''}</span>}
-                <Button size="sm" disabled={Boolean(busy) || !csv} onClick={() => void runImport(true)}>{busy === 'dry' ? '確認中…' : '取込内容を確認'}</Button>
-                {preview && <Button size="sm" variant="primary" disabled={Boolean(busy) || preview.imported === 0} onClick={() => void runImport(false)}>{busy === 'import' ? '取込中…' : 'この内容で取り込む（' + preview.imported + '件）'}</Button>}
+                {fileName && <span className="text-xs text-fu-muted">{fileName}（{fileSize.toLocaleString('ja-JP')} バイト{chunks.length > 0 ? `・${totalRows.toLocaleString('ja-JP')}行・${chunks.length}チャンクに自動分割` : ''}）</span>}
+                <Button size="sm" disabled={Boolean(busy) || chunks.length === 0} onClick={() => void runImport(true)}>{busy === 'dry' ? '確認中…' : '取込内容を確認'}</Button>
+                {preview && !isImporting && <Button size="sm" variant="primary" disabled={Boolean(busy) || preview.imported === 0} onClick={() => void runImport(false)}>この内容で取り込む（{preview.imported.toLocaleString('ja-JP')}件）</Button>}
+                {isImporting && <Button size="sm" variant="outline" onClick={cancelImport}>中断</Button>}
               </div>
+              {isImporting && progress && (
+                <div role="status" className="mt-3 space-y-1.5 text-xs text-fu-muted">
+                  <p>処理中: チャンク {progress.doneChunks}/{progress.totalChunks}（{progress.doneRows.toLocaleString('ja-JP')} / {progress.totalRows.toLocaleString('ja-JP')} 行）</p>
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-fu-sunken">
+                    <div className="h-full bg-fu-accent transition-all" style={{ width: `${progressPct}%` }} />
+                  </div>
+                </div>
+              )}
               {show && (
                 <div role="status" className="mt-4 rounded-fu-md border border-fu-line bg-fu-sunken p-3 text-[13px]">
-                  <p>{result ? '取り込み結果' : '確認結果（まだ取り込んでいません）'}：全{show.total}行・取り込{result ? show.imported : '可能 ' + show.imported}件・スキップ{show.skipped}件</p>
-                  {show.errors.length > 0 && <ul className="mt-2 list-disc space-y-1 pl-5 text-xs text-fu-negative-text">{show.errors.map((e) => <li key={e.row}>{e.row}行目：{e.message}</li>)}</ul>}
-                  {result && result.errors.length > 0 && <p className="mt-1 text-xs text-fu-muted">不正な行は取り込まず、残りの有効な行だけを取り込みました。</p>}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p>{result ? '取り込み結果' : '確認結果（まだ取り込んでいません）'}：全{show.total.toLocaleString('ja-JP')}行・取り込{result ? show.imported.toLocaleString('ja-JP') : '可能 ' + show.imported.toLocaleString('ja-JP')}件・スキップ{show.skipped.toLocaleString('ja-JP')}件</p>
+                    {show.errors.length > 0 && (
+                      <Button size="sm" variant="outline" onClick={() => downloadErrors(show.errors)}>
+                        <Download className="size-3.5" />エラー一覧をCSVダウンロード
+                      </Button>
+                    )}
+                  </div>
+                  {show.errors.length > 0 && (
+                    <ul className="mt-2 list-disc space-y-1 pl-5 text-xs text-fu-negative-text">
+                      {show.errors.slice(0, 100).map((e, idx) => <li key={`${e.row}:${idx}`}>{e.row}行目：{e.message}</li>)}
+                    </ul>
+                  )}
+                  {(show.errors.length > 100 || (show.errorsTruncated ?? 0) > 0) && (
+                    <p className="mt-1 text-xs text-fu-muted">
+                      先頭100件を表示しています{show.errorsTruncated ? `（サーバー側で省略されたエラー: ${show.errorsTruncated.toLocaleString('ja-JP')}件）` : ''}。全取得分はCSVダウンロードで確認できます。
+                    </p>
+                  )}
+                  {result && show.errors.length > 0 && <p className="mt-1 text-xs text-fu-muted">不正な行は取り込まず、残りの有効な行だけを取り込みました。</p>}
                 </div>
               )}
             </div>

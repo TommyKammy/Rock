@@ -811,10 +811,10 @@ test('lead import: reps get 403 (denied audited), bad requests are rejected, 500
     const r = await call(USER.east, 'POST', '/imports/leads', { csv, dryRun: true });
     assert.equal(r.status, 422, JSON.stringify(csv) + ': ' + JSON.stringify(r.body));
   }
-  // Size limit: 512 KiB after BOM removal -> 413.
-  const huge = 'companyName,notes\r\n巨大商会,' + 'x'.repeat(512 * 1024) + '\r\n';
+  // Size limit: 2 MiB after BOM removal -> 413.
+  const huge = 'companyName,notes\r\n巨大商会,' + 'x'.repeat(2 * 1024 * 1024) + '\r\n';
   assert.equal((await call(USER.east, 'POST', '/imports/leads', { csv: huge, dryRun: true })).status, 413);
-  const justOver = 'companyName\n' + 'あ'.repeat(180 * 1024); // 540 KiB in UTF-8
+  const justOver = 'companyName\n' + 'あ'.repeat(700 * 1024); // ~2.1 MiB in UTF-8
   assert.equal((await call(USER.east, 'POST', '/imports/leads', { csv: justOver, dryRun: true })).status, 413);
 
   // Header-only and trimmed/case-insensitive headers are accepted.
@@ -823,14 +823,14 @@ test('lead import: reps get 403 (denied audited), bad requests are rejected, 500
     assert.equal(r.status, 200, JSON.stringify(csv));
     assert.deepEqual(r.body, { dryRun: true, total: 0, imported: 0, skipped: 0, errors: [] });
   }
-  // 500 data rows: allowed on dryRun without writing anything.
+  // 2,500 data rows: allowed on dryRun without writing anything; 2,501 rejected.
   const success0 = await scalar("select count(*)::int as n from rock.audit_event where action = 'lead.import' and outcome = 'success'");
   const outbox0 = await scalar("select count(*)::int as n from rock.outbox_event where event_type = 'leads.imported'");
   const makeRows = (n: number) => 'companyName\n' + Array.from({ length: n }, (_, i) => '一括テスト商会' + (i + 1)).join('\n') + '\n';
-  const ok500 = await call(USER.east, 'POST', '/imports/leads', { csv: makeRows(500), dryRun: true });
-  assert.equal(ok500.status, 200, JSON.stringify(ok500.body));
-  assert.deepEqual(ok500.body, { dryRun: true, total: 500, imported: 500, skipped: 0, errors: [] });
-  assert.equal((await call(USER.east, 'POST', '/imports/leads', { csv: makeRows(501), dryRun: true })).status, 422);
+  const ok2500 = await call(USER.east, 'POST', '/imports/leads', { csv: makeRows(2500), dryRun: true });
+  assert.equal(ok2500.status, 200, JSON.stringify(ok2500.body));
+  assert.deepEqual(ok2500.body, { dryRun: true, total: 2500, imported: 2500, skipped: 0, errors: [] });
+  assert.equal((await call(USER.east, 'POST', '/imports/leads', { csv: makeRows(2501), dryRun: true })).status, 422);
   // Nothing above wrote to the database or wrote an audit/outbox event.
   assert.equal(await leadsCount(), count0);
   assert.equal(await scalar("select count(*)::int as n from rock.audit_event where action = 'lead.import' and outcome = 'success'"), success0);

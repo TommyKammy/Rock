@@ -2,7 +2,7 @@ import { Plus } from 'lucide-react';
 import { type FormEvent, useEffect, useState } from 'react';
 import type { ViewProps } from '@/App';
 import {
-  type Account, type CaseCategory, type CaseDetail, type CasePriority, type CaseRow,
+  type Account, ApiError, type CaseCategory, type CaseDetail, type CasePriority, type CaseRow,
   type CaseStatus, type Contract, type InstalledAsset, type Product, api, useData,
 } from '@/lib/api';
 import { when } from '@/lib/format';
@@ -319,6 +319,7 @@ function CaseDrawer({ id, say, onClose, onChanged }: { id: string; say: (m: stri
   const [actionDueDate, setActionDueDate] = useState('');
   const [rmaNumber, setRmaNumber] = useState('');
   const [capaVersion, setCapaVersion] = useState(1);
+  const [conflict, setConflict] = useState(false);
   const [noteKind, setNoteKind] = useState<'comment' | 'customer_reply' | 'internal_note'>('comment');
   const [noteBody, setNoteBody] = useState('');
 
@@ -332,11 +333,18 @@ function CaseDrawer({ id, say, onClose, onChanged }: { id: string; say: (m: stri
 
   const load = (syncCapa = false) =>
     api<CaseDetail>('GET', `/cases/${id}`).then(
-      (d) => { setDetail(d); if (syncCapa) syncFields(d); },
+      (d) => {
+        setDetail(d);
+        setError('');
+        if (syncCapa) {
+          syncFields(d);
+          setConflict(false);
+        }
+      },
       (e) => setError((e as Error).message),
     );
   useEffect(() => {
-    setDetail(null); setError('');
+    setDetail(null); setError(''); setConflict(false);
     void load(true);
   }, [id]);
 
@@ -355,9 +363,13 @@ function CaseDrawer({ id, say, onClose, onChanged }: { id: string; say: (m: stri
       const updated = await api<CaseDetail>('PATCH', `/cases/${detail.id}`, { version: submittedVersion, status });
       setDetail(updated);
       setCapaVersion((cur) => (cur === submittedVersion ? updated.version : cur));
+      setConflict(false);
       onChanged();
       say(`ステータスを「${STATUS_META[status].label}」に更新しました。`);
-    } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409) setConflict(true);
+      setError((e as Error).message);
+    } finally { setBusy(false); }
   };
 
   const saveCapa = async (e: FormEvent) => {
@@ -371,9 +383,12 @@ function CaseDrawer({ id, say, onClose, onChanged }: { id: string; say: (m: stri
         actionDueDate: actionDueDate || null,
         rmaNumber: rmaNumber.trim(),
       });
-      setDetail(updated); syncFields(updated); onChanged();
+      setDetail(updated); syncFields(updated); setConflict(false); onChanged();
       say('原因・対策・RMA情報を保存しました。');
-    } catch (err) { setError((err as Error).message); } finally { setBusy(false); }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) setConflict(true);
+      setError((err as Error).message);
+    } finally { setBusy(false); }
   };
 
   const postEvent = async (e: FormEvent) => {
@@ -393,10 +408,14 @@ function CaseDrawer({ id, say, onClose, onChanged }: { id: string; say: (m: stri
     setBusy(true); setError('');
     try {
       await api('POST', `/cases/${detail.id}/archive`, { version: detail.version });
+      setConflict(false);
       say(`ケース ${detail.case_number} をアーカイブしました。`);
       onChanged();
       onClose();
-    } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409) setConflict(true);
+      setError((e as Error).message);
+    } finally { setBusy(false); }
   };
 
   return (
@@ -415,7 +434,14 @@ function CaseDrawer({ id, say, onClose, onChanged }: { id: string; say: (m: stri
           </div>
           <CloseButton onClick={onClose} />
         </header>
-        {error && <p role="alert" className="bg-fu-negative-soft px-5 py-2 text-xs text-fu-negative-text">{error}</p>}
+        {error && (
+          <div role="alert" className="flex items-center justify-between gap-2 bg-fu-negative-soft px-5 py-2 text-xs text-fu-negative-text">
+            <span>{error}</span>
+            {conflict && (
+              <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void load(true)}>最新を読み直す</Button>
+            )}
+          </div>
+        )}
         <div className="flex-1 space-y-5 overflow-y-auto px-5 py-4 text-[13px]">
           <div className="grid grid-cols-2 gap-3">
             <div><p className="text-xs text-fu-muted">担当 / 更新</p><p>{detail.owner_name ?? '—'} · {when(detail.updated_at)}</p></div>
@@ -446,7 +472,7 @@ function CaseDrawer({ id, say, onClose, onChanged }: { id: string; say: (m: stri
               <Field label="返品・RMA番号">{(p) => <input {...p} maxLength={80} value={rmaNumber} onChange={(e) => setRmaNumber(e.target.value)} className={inputClass} />}</Field>
             </div>
             <div className="flex justify-end gap-2">
-              {detail.version !== capaVersion && (
+              {(conflict || detail.version !== capaVersion) && (
                 <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void load(true)}>最新を読み直す</Button>
               )}
               <Button type="submit" size="sm" variant="primary" disabled={busy}>原因・対策を保存</Button>

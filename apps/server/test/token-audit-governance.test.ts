@@ -236,3 +236,56 @@ test('Issue #37: audit sanitizer strips accidental token/hash/prefix fields', as
     }
   }
 });
+
+test('Issue #37: /tokens/mine prioritizes active tokens and supports activeOnly, limit, and offset pagination', async () => {
+  // Create one older active token and two newer revoked tokens for USER.fujino.
+  const older = await ui(USER.director, 'POST', '/tokens', {
+    name: 'Fujino Older Active',
+    userId: USER.fujino,
+    expiresInDays: 30,
+    scopes: ['api:read'],
+  });
+  assert.equal(older.status, 201);
+  const olderId = String(older.body.id);
+
+  const newer1 = await ui(USER.director, 'POST', '/tokens', {
+    name: 'Fujino Newer Revoked 1',
+    userId: USER.fujino,
+    expiresInDays: 30,
+    scopes: ['api:read'],
+  });
+  assert.equal(newer1.status, 201);
+  assert.equal((await ui(USER.director, 'DELETE', `/tokens/${newer1.body.id}`)).status, 200);
+
+  const newer2 = await ui(USER.director, 'POST', '/tokens', {
+    name: 'Fujino Newer Revoked 2',
+    userId: USER.fujino,
+    expiresInDays: 30,
+    scopes: ['api:read'],
+  });
+  assert.equal(newer2.status, 201);
+  assert.equal((await ui(USER.director, 'DELETE', `/tokens/${newer2.body.id}`)).status, 200);
+
+  // Older active token must come first even when newer revoked tokens exist.
+  const firstPage = await ui(USER.fujino, 'GET', '/tokens/mine?limit=1&offset=0');
+  assert.equal(firstPage.status, 200);
+  assert.equal(firstPage.body.items.length, 1);
+  assert.equal(firstPage.body.items[0].id, olderId);
+  assert.equal(firstPage.body.total, 3);
+  assert.equal(firstPage.body.hasMore, true);
+
+  // Offset pagination walks through revoked tokens cleanly.
+  const secondPage = await ui(USER.fujino, 'GET', '/tokens/mine?limit=1&offset=2');
+  assert.equal(secondPage.status, 200);
+  assert.equal(secondPage.body.items.length, 1);
+  assert.equal(secondPage.body.items[0].active, false);
+  assert.equal(secondPage.body.hasMore, false);
+
+  // activeOnly=1 returns only the active token.
+  const activeOnly = await ui(USER.fujino, 'GET', '/tokens/mine?activeOnly=1');
+  assert.equal(activeOnly.status, 200);
+  assert.equal(activeOnly.body.total, 1);
+  assert.equal(activeOnly.body.items.length, 1);
+  assert.equal(activeOnly.body.items[0].id, olderId);
+  assert.equal(activeOnly.body.hasMore, false);
+});

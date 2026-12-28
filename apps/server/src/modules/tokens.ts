@@ -230,27 +230,54 @@ export function mountTokens(app: Hono<AppEnv>, db: Db): void {
   });
   app.get('/tokens/mine', async (c) => {
     const ctx = c.var.ctx;
-    const items = await db.read(async (q) => (await q(
-      `select t.id, t.name, t.user_id, t.scopes, t.expires_at, t.revoked_at, t.last_used_at, t.created_at, cu.name as created_by_name
-         from rock.api_token t
-         left join rock.app_user cu on cu.id = t.created_by and cu.tenant_id = t.tenant_id
-        where t.tenant_id = $1 and t.user_id = $2
-        order by t.created_at desc, t.id desc limit 200`,
-      [ctx.tenantId, ctx.userId],
-    )).rows.map((r) => ({
-      id: r.id,
-      name: r.name,
-      user_id: r.user_id,
-      scopes: r.scopes,
-      expires_at: r.expires_at,
-      revoked_at: r.revoked_at,
-      last_used_at: r.last_used_at,
-      created_at: r.created_at,
-      created_by_name: r.created_by_name,
-      expired: new Date(r.expires_at).getTime() <= Date.now(),
-      active: !r.revoked_at && new Date(r.expires_at).getTime() > Date.now(),
-    })));
-    return c.json({ items });
+    const activeOnlyRaw = c.req.query('activeOnly');
+    const activeOnly = activeOnlyRaw === '1' || activeOnlyRaw === 'true';
+    const rawLimit = c.req.query('limit');
+    const rawOffset = c.req.query('offset');
+    let limit = 200;
+    if (rawLimit !== undefined && rawLimit !== '') {
+      if (!/^\d+$/.test(rawLimit)) throw new HttpError(422, 'limitは1〜200の整数で指定してください。', 'VALIDATION_ERROR');
+      const parsed = Number(rawLimit);
+      if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 200) throw new HttpError(422, 'limitは1〜200の整数で指定してください。', 'VALIDATION_ERROR');
+      limit = parsed;
+    }
+    let offset = 0;
+    if (rawOffset !== undefined && rawOffset !== '') {
+      if (!/^\d+$/.test(rawOffset)) throw new HttpError(422, 'offsetは0以上の整数で指定してください。', 'VALIDATION_ERROR');
+      const parsed = Number(rawOffset);
+      if (!Number.isSafeInteger(parsed) || parsed < 0) throw new HttpError(422, 'offsetは0以上の整数で指定してください。', 'VALIDATION_ERROR');
+      offset = parsed;
+    }
+    const whereSql = activeOnly
+      ? 't.tenant_id = $1 and t.user_id = $2 and t.revoked_at is null and t.expires_at > now()'
+      : 't.tenant_id = $1 and t.user_id = $2';
+    const result = await db.read(async (q) => {
+      const total = Number((await q(`select count(*)::int as n from rock.api_token t where ${whereSql}`, [ctx.tenantId, ctx.userId])).rows[0]?.n ?? 0);
+      const rows = (await q(
+        `select t.id, t.name, t.user_id, t.scopes, t.expires_at, t.revoked_at, t.last_used_at, t.created_at, cu.name as created_by_name
+           from rock.api_token t
+           left join rock.app_user cu on cu.id = t.created_by and cu.tenant_id = t.tenant_id
+          where ${whereSql}
+          order by (t.revoked_at is null and t.expires_at > now()) desc, t.created_at desc, t.id desc
+          limit $3 offset $4`,
+        [ctx.tenantId, ctx.userId, limit, offset],
+      )).rows;
+      const items = rows.map((r) => ({
+        id: r.id,
+        name: r.name,
+        user_id: r.user_id,
+        scopes: r.scopes,
+        expires_at: r.expires_at,
+        revoked_at: r.revoked_at,
+        last_used_at: r.last_used_at,
+        created_at: r.created_at,
+        created_by_name: r.created_by_name,
+        expired: new Date(r.expires_at).getTime() <= Date.now(),
+        active: !r.revoked_at && new Date(r.expires_at).getTime() > Date.now(),
+      }));
+      return { items, total, limit, offset, hasMore: offset + items.length < total };
+    });
+    return c.json(result);
   });
   app.delete('/tokens/mine/:id', async (c) => {
     const ctx = c.var.ctx;

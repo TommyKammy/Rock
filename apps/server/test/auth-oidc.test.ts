@@ -205,16 +205,17 @@ test('OIDC Okta: re-login matches issuer+subject only, even when the email is ch
   assert.equal(await countRows(db, 'user_identity', "provider = 'oidc' and issuer = $1 and subject = $2", [issuer, alice.id]), 1);
 });
 
-test('OIDC Entra: first login succeeds with pairwise sub and no email_verified claim; missing email is rejected', async () => {
+test('OIDC Entra: first login succeeds with stable tid+oid subject and no email_verified claim; missing email is rejected', async () => {
   const { tenant, app, alice, aliceId, dave } = entraSuccess;
   const issuer = MOCK_IDP_URL + '/t/' + tenant.id;
   const flow = await loginOidc(tenant, app, alice.userName, { once: true });
   assert.equal(flow.res.status, 302, JSON.stringify(flow.body));
   assert.ok(flow.cookie);
-  const expectedSub = createHash('sha256').update(app.clientId + '|' + alice.id).digest('base64url').slice(0, 43);
-  const identity = (await db.read((q) => q("select * from rock.user_identity where provider = 'oidc' and issuer = $1 and subject = $2", [issuer, expectedSub]))).rows[0];
+  const pairwiseSub = createHash('sha256').update(app.clientId + '|' + alice.id).digest('base64url').slice(0, 43);
+  const identity = (await db.read((q) => q("select * from rock.user_identity where provider = 'oidc' and issuer = $1 and user_id = $2", [issuer, aliceId]))).rows[0];
   assert.ok(identity);
-  assert.equal(identity.user_id, aliceId);
+  assert.match(String(identity.subject), /^entra:[^:]+:[^:]+$/);
+  assert.notEqual(identity.subject, pairwiseSub);
   assert.notEqual(identity.subject, alice.email);
   assert.equal((await fetch(rock.url + '/api/me', { headers: { cookie: cookieHeader(flow.cookie) } })).status, 200);
 
@@ -222,7 +223,7 @@ test('OIDC Entra: first login succeeds with pairwise sub and no email_verified c
   const daveFlow = await loginOidc(tenant, app, dave.userName, { once: true });
   assert.equal(daveFlow.res.status, 403, JSON.stringify(daveFlow.body));
   assert.equal(daveFlow.cookie, undefined);
-  assert.equal(await countRows(db, 'user_identity', "provider = 'oidc' and issuer = $1 and subject = $2", [issuer, createHash('sha256').update(app.clientId + '|' + dave.id).digest('base64url').slice(0, 43)]), 0);
+  assert.equal(await countRows(db, 'user_identity', "provider = 'oidc' and issuer = $1 and user_id = $2", [issuer, entraSuccess.daveId]), 0);
   assert.equal(await countRows(db, 'user_session', 'user_id = $1', [entraSuccess.daveId]), 0);
 });
 

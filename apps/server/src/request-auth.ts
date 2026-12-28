@@ -212,7 +212,9 @@ export function authMiddleware(db: Db, opts: { enforceDevRuntimeGate?: boolean }
       throw new HttpError(401, 'ログインしてください。');
     }
     await runWithTenant(ctx.tenantId, async () => {
-      if (isUnsafeMethod(c.req.method)) {
+      // Proposal apply enforces exact Origin itself in enterProposalApply so it can record ORIGIN_REQUIRED/ORIGIN_MISMATCH denial audits.
+      const isProposalApplyRoute = c.req.method.toUpperCase() === 'POST' && /^\/api\/proposals\/[^/]+\/apply$/.test(c.req.path);
+      if (isUnsafeMethod(c.req.method) && !isProposalApplyRoute) {
         try { assertSameOriginOrCsrf(c); } catch (err) {
           try {
             await db.write((q) => recordAudit(q, { tenantId: ctx.tenantId, userId: ctx.userId }, {

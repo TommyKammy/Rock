@@ -21,11 +21,22 @@ export type Account = {
   open_count: number; open_amount: number; stalled_count: number; stalled_amount?: number; last_touched: string | null;
   archived_at?: string | null;
 };
+export type BillingCycle = 'one_time' | 'monthly' | 'annual';
 export type Product = {
   id: string; code: string; name: string; category: string; unit: string;
-  unit_price: number; default_tax_rate_bp: number; description: string; active: boolean;
+  unit_price: number; cost_price?: number; default_tax_rate_bp: number; billing_cycle?: BillingCycle;
+  description: string; active: boolean;
   version: number; created_at: string; updated_at: string;
 };
+export type PriceBook = {
+  id: string; code: string; name: string; description: string; is_default: boolean; active: boolean;
+  version: number; entry_count: number; created_at: string; updated_at: string;
+};
+export type PriceBookEntry = {
+  id: string; price_book_id: string; product_id: string; product_code: string; product_name: string;
+  base_list_unit_price: number; cost_price?: number; unit_price: number; active: boolean; updated_at: string;
+};
+export type PriceBookDetail = PriceBook & { entries: PriceBookEntry[] };
 export type Overview = {
   kpi: Record<'open' | 'stalled' | 'overdue' | 'closing' | 'won' extends infer K ? `${K & string}_count` | `${K & string}_amount` : never, number>;
   stages: { stage: Stage; count: number; amount: number; stalled_count: number; stalled_amount: number }[];

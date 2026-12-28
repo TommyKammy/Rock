@@ -79,13 +79,14 @@ function assertCleanPayload(label: string, rawText: string, json?: unknown): voi
   }
 }
 
-const PRODUCT_KEYS = ['id', 'code', 'name', 'category', 'unit', 'unit_price', 'default_tax_rate_bp', 'description', 'active', 'version', 'created_at', 'updated_at'] as const;
-const QUOTE_LINE_KEYS = ['id', 'line_no', 'product_id', 'description', 'quantity', 'list_unit_price', 'unit_price', 'discount_bp', 'discount_amount', 'gross_amount', 'net_amount', 'tax_rate_bp'] as const;
+const PRODUCT_KEYS = ['id', 'code', 'name', 'category', 'unit', 'unit_price', 'default_tax_rate_bp', 'billing_cycle', 'description', 'active', 'version', 'created_at', 'updated_at'] as const;
+const QUOTE_LINE_KEYS = ['id', 'line_no', 'product_id', 'description', 'quantity', 'base_list_unit_price', 'price_book_unit_price', 'list_unit_price', 'unit_price', 'discount_bp', 'discount_amount', 'gross_amount', 'net_amount', 'tax_rate_bp', 'billing_cycle'] as const;
+const QUOTE_LINE_MANAGER_KEYS = [...QUOTE_LINE_KEYS, 'cost_unit_price'] as const;
 const QUOTE_APPROVAL_SUMMARY_KEYS = ['id', 'quote_id', 'content_revision', 'content_hash', 'policy_version', 'engine', 'run_id', 'status', 'step_no', 'total_steps', 'requested_by', 'requested_by_name', 'requested_at', 'decided_by', 'decided_by_name', 'decided_at', 'decision_note', 'updated_at'] as const;
-const QUOTE_BASE_KEYS = ['id', 'deal_id', 'quote_number', 'title', 'status', 'valid_until', 'notes', 'subtotal', 'discount_total', 'total', 'tax_rounding', 'tax_total', 'grand_total', 'is_adopted', 'requires_approval', 'content_revision', 'version', 'confirmed_by', 'confirmed_at', 'created_by', 'created_at', 'updated_at', 'archived_at', 'deal_name', 'deal_owner_id', 'owner_name', 'creator_name'] as const;
+const QUOTE_BASE_KEYS = ['id', 'deal_id', 'quote_number', 'title', 'status', 'valid_until', 'notes', 'price_book_id', 'price_book_name', 'subtotal', 'discount_total', 'total', 'tax_rounding', 'tax_total', 'grand_total', 'is_adopted', 'hash_version', 'approval_reasons', 'requires_approval', 'content_revision', 'version', 'confirmed_by', 'confirmed_at', 'created_by', 'created_at', 'updated_at', 'archived_at', 'deal_name', 'deal_owner_id', 'owner_name', 'creator_name'] as const;
 const QUOTE_LIST_KEYS = [...QUOTE_BASE_KEYS, 'linesCount', 'lines_count', 'latest_approval'] as const;
 const QUOTE_DETAIL_KEYS = [...QUOTE_BASE_KEYS, 'deal_stage', 'tax_breakdown', 'lines', 'approvals', 'approval_history', 'latest_approval', 'linesCount', 'lines_count'] as const;
-const APPROVAL_KEYS = ['id', 'quote_id', 'content_revision', 'content_hash', 'policy_version', 'engine', 'run_id', 'status', 'step_no', 'total_steps', 'requested_by', 'requester_name', 'requested_at', 'decided_by', 'decider_name', 'decided_at', 'decision_note', 'updated_at', 'quote_number', 'quote_title', 'quote_status', 'subtotal', 'discount_total', 'total', 'tax_rounding', 'tax_total', 'grand_total', 'requires_approval', 'valid_until', 'deal_id', 'quote_content_revision', 'quote_version', 'deal_name', 'deal_owner_id', 'deal_stage', 'deal_owner_name', 'line_count', 'effective_discount_bp', 'threshold_bp'] as const;
+const APPROVAL_KEYS = ['id', 'quote_id', 'content_revision', 'content_hash', 'policy_version', 'engine', 'run_id', 'status', 'step_no', 'total_steps', 'requested_by', 'requester_name', 'requested_at', 'decided_by', 'decider_name', 'decided_at', 'decision_note', 'updated_at', 'quote_number', 'quote_title', 'quote_status', 'price_book_id', 'price_book_name', 'subtotal', 'discount_total', 'total', 'cost_total', 'gross_profit', 'gross_margin_bp', 'tax_rounding', 'tax_total', 'grand_total', 'hash_version', 'approval_reasons', 'requires_approval', 'valid_until', 'deal_id', 'quote_content_revision', 'quote_version', 'deal_name', 'deal_owner_id', 'deal_stage', 'deal_owner_name', 'line_count', 'effective_discount_bp', 'threshold_bp', 'min_gross_margin_bp'] as const;
 const APPROVAL_DETAIL_KEYS = [...APPROVAL_KEYS, 'lines'] as const;
 const APPROVAL_DECIDE_KEYS = [...APPROVAL_DETAIL_KEYS, 'draflow_delivery'] as const;
 const APPROVAL_DELIVERY_KEYS = ['id', 'approval_id', 'quote_id', 'quote_number', 'quote_title', 'deal_id', 'deal_name', 'kind', 'decision', 'run_id', 'event_id', 'status', 'attempt_seq', 'attempts', 'last_attempt_at', 'delivered_at', 'last_error_code', 'last_error_id', 'created_at', 'updated_at'] as const;
@@ -313,7 +314,7 @@ test('live API, export, MCP, webhook, and proposal replay responses match exact 
   assert.equal(approvalDetail.status, 200);
   assertCleanPayload('GET /api/approvals/:id', approvalDetail.text, approvalDetail.json);
   assertExactKeys('GET /api/approvals/:id', approvalDetail.json, APPROVAL_DETAIL_KEYS);
-  assertExactKeys('GET /api/approvals/:id.lines[0]', approvalDetail.json.lines[0], QUOTE_LINE_KEYS);
+  assertExactKeys('GET /api/approvals/:id.lines[0]', approvalDetail.json.lines[0], QUOTE_LINE_MANAGER_KEYS);
 
   const decided = await req(USER.director, 'POST', `/api/approvals/${approvalItem.id}/decide`, {
     body: { decision: 'approved', note: '合成承認' },
@@ -321,7 +322,7 @@ test('live API, export, MCP, webhook, and proposal replay responses match exact 
   assert.equal(decided.status, 200, decided.text);
   assertCleanPayload('POST /api/approvals/:id/decide', decided.text, decided.json);
   assertExactKeys('POST /api/approvals/:id/decide', decided.json, APPROVAL_DECIDE_KEYS);
-  assertExactKeys('POST /api/approvals/:id/decide.lines[0]', decided.json.lines[0], QUOTE_LINE_KEYS);
+  assertExactKeys('POST /api/approvals/:id/decide.lines[0]', decided.json.lines[0], QUOTE_LINE_MANAGER_KEYS);
 
   // Delivery list DTO check (seed one delivery row so projection executes even under host engine)
   await db.write((q) => q(

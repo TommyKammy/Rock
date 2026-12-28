@@ -5,6 +5,8 @@ export type ApprovalConfigEnv = Record<string, string | undefined>;
 
 export const DEFAULT_DISCOUNT_THRESHOLD_BP = 1000;
 export const MAX_DISCOUNT_THRESHOLD_BP = 10_000;
+export const DEFAULT_MIN_GROSS_MARGIN_BP = 0;
+export const MAX_MIN_GROSS_MARGIN_BP = 10_000;
 export const DEFAULT_TWO_STEP_APPROVAL_AMOUNT = 50_000_000;
 export const MIN_TWO_STEP_APPROVAL_AMOUNT = 1;
 export const MAX_TWO_STEP_APPROVAL_AMOUNT = 1_000_000_000_000;
@@ -33,6 +35,11 @@ export function validateApprovalConfig(env: ApprovalConfigEnv = process.env): st
     errors.push(`ROCK_DISCOUNT_APPROVAL_THRESHOLD_BP は 0〜${MAX_DISCOUNT_THRESHOLD_BP} の半角整数（数字のみ、桁区切り・単位・空文字不可）で指定してください（未設定時は既定値 ${DEFAULT_DISCOUNT_THRESHOLD_BP}）。`);
   }
 
+  const margin = parseStrictInt(env.ROCK_MIN_GROSS_MARGIN_BP, DEFAULT_MIN_GROSS_MARGIN_BP, 0, MAX_MIN_GROSS_MARGIN_BP);
+  if (!margin.ok) {
+    errors.push(`ROCK_MIN_GROSS_MARGIN_BP は 0〜${MAX_MIN_GROSS_MARGIN_BP} の半角整数（数字のみ、桁区切り・単位・空文字不可）で指定してください（未設定時は既定値 ${DEFAULT_MIN_GROSS_MARGIN_BP}）。`);
+  }
+
   const twoStep = parseStrictInt(env.ROCK_TWO_STEP_APPROVAL_AMOUNT, DEFAULT_TWO_STEP_APPROVAL_AMOUNT, MIN_TWO_STEP_APPROVAL_AMOUNT, MAX_TWO_STEP_APPROVAL_AMOUNT);
   if (!twoStep.ok) {
     errors.push(`ROCK_TWO_STEP_APPROVAL_AMOUNT は ${MIN_TWO_STEP_APPROVAL_AMOUNT}〜${MAX_TWO_STEP_APPROVAL_AMOUNT} の半角整数（数字のみ、桁区切り・単位・空文字不可）で指定してください（未設定時は既定値 ${DEFAULT_TWO_STEP_APPROVAL_AMOUNT}）。`);
@@ -55,6 +62,15 @@ export function validateApprovalConfig(env: ApprovalConfigEnv = process.env): st
 export function discountThresholdBp(env: ApprovalConfigEnv = process.env): number {
   const parsed = parseStrictInt(env.ROCK_DISCOUNT_APPROVAL_THRESHOLD_BP, DEFAULT_DISCOUNT_THRESHOLD_BP, 0, MAX_DISCOUNT_THRESHOLD_BP);
   return parsed.ok ? parsed.value : 0;
+}
+
+/**
+ * Minimum gross margin floor in basis points (2000 = 20%, default 0 = only negative gross profit triggers margin floor).
+ * If corrupted after startup validation, fails closed to 10000 (strictest: requires approval).
+ */
+export function minGrossMarginBp(env: ApprovalConfigEnv = process.env): number {
+  const parsed = parseStrictInt(env.ROCK_MIN_GROSS_MARGIN_BP, DEFAULT_MIN_GROSS_MARGIN_BP, 0, MAX_MIN_GROSS_MARGIN_BP);
+  return parsed.ok ? parsed.value : MAX_MIN_GROSS_MARGIN_BP;
 }
 
 /**

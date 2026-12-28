@@ -1,6 +1,6 @@
 import { Package } from 'lucide-react';
 import { type FormEvent, useId, useState } from 'react';
-import { type Product, api, useData } from '@/lib/api';
+import { type BillingCycle, type Product, api, useData } from '@/lib/api';
 import { money } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { Badge, Button, Empty, Loading, Stale, inputClass, selectClass, table } from '@/ui/kit';
@@ -12,7 +12,9 @@ type DraftProduct = {
   category: string;
   unit: string;
   unitPrice: string;
+  costPrice: string;
   defaultTaxRate: '0' | '8' | '10';
+  billingCycle: BillingCycle;
   description: string;
   active: boolean;
 };
@@ -23,9 +25,17 @@ const EMPTY_DRAFT: DraftProduct = {
   category: '',
   unit: '式',
   unitPrice: '0',
+  costPrice: '0',
   defaultTaxRate: '10',
+  billingCycle: 'one_time',
   description: '',
   active: true,
+};
+
+const BILLING_CYCLE_LABEL: Record<BillingCycle, string> = {
+  one_time: '買い切り',
+  monthly: '月額',
+  annual: '年額',
 };
 
 function taxRatePercentLabel(bp: number | undefined): string {
@@ -64,7 +74,9 @@ export function ProductsPanel({ isAdmin, changed, say }: { isAdmin: boolean; cha
       category: p.category,
       unit: p.unit,
       unitPrice: String(p.unit_price),
+      costPrice: String(p.cost_price ?? 0),
       defaultTaxRate: bpToTaxRate(p.default_tax_rate_bp),
+      billingCycle: p.billing_cycle ?? 'one_time',
       description: p.description,
       active: p.active,
     });
@@ -76,12 +88,17 @@ export function ProductsPanel({ isAdmin, changed, say }: { isAdmin: boolean; cha
     const code = draft.code.trim();
     const name = draft.name.trim();
     const unitPrice = Number(draft.unitPrice);
+    const costPrice = Number(draft.costPrice);
     if (!code || !name) {
       setFormError('商品コードと商品名を入力してください。');
       return;
     }
     if (!Number.isInteger(unitPrice) || unitPrice < 0 || unitPrice > 1_000_000_000_000) {
       setFormError('定価は0〜1兆円の整数で入力してください。');
+      return;
+    }
+    if (!Number.isInteger(costPrice) || costPrice < 0 || costPrice > 1_000_000_000_000) {
+      setFormError('原価は0〜1兆円の整数で入力してください。');
       return;
     }
     setBusy(true);
@@ -93,7 +110,9 @@ export function ProductsPanel({ isAdmin, changed, say }: { isAdmin: boolean; cha
         category: draft.category.trim(),
         unit: draft.unit.trim() || '式',
         unitPrice,
+        costPrice,
         defaultTaxRate: Number(draft.defaultTaxRate),
+        billingCycle: draft.billingCycle,
         description: draft.description.trim(),
         active: draft.active,
       };
@@ -199,11 +218,23 @@ export function ProductsPanel({ isAdmin, changed, say }: { isAdmin: boolean; cha
                 <input type="number" required min={0} max={1_000_000_000_000} step={1} value={draft.unitPrice} onChange={(e) => setDraft((d) => ({ ...d, unitPrice: e.target.value }))} className={cn(inputClass, 'mt-1 w-full tabular-nums')} />
               </label>
               <label className="text-xs text-fu-muted">
+                原価（円・営業非表示）
+                <input type="number" required min={0} max={1_000_000_000_000} step={1} value={draft.costPrice} onChange={(e) => setDraft((d) => ({ ...d, costPrice: e.target.value }))} className={cn(inputClass, 'mt-1 w-full tabular-nums')} />
+              </label>
+              <label className="text-xs text-fu-muted">
                 既定税率
                 <select value={draft.defaultTaxRate} onChange={(e) => setDraft((d) => ({ ...d, defaultTaxRate: e.target.value as '0' | '8' | '10' }))} className={cn(inputClass, 'mt-1 w-full')}>
                   <option value="10">10%（標準税率）</option>
                   <option value="8">8%（軽減税率）</option>
                   <option value="0">0%（非課税・免税）</option>
+                </select>
+              </label>
+              <label className="text-xs text-fu-muted">
+                課金周期
+                <select value={draft.billingCycle} onChange={(e) => setDraft((d) => ({ ...d, billingCycle: e.target.value as BillingCycle }))} className={cn(inputClass, 'mt-1 w-full')}>
+                  <option value="one_time">買い切り</option>
+                  <option value="monthly">月額</option>
+                  <option value="annual">年額</option>
                 </select>
               </label>
               <label className="text-xs text-fu-muted">
@@ -266,6 +297,8 @@ export function ProductsPanel({ isAdmin, changed, say }: { isAdmin: boolean; cha
                   <th scope="col" className={table.th}>商品名・説明</th>
                   <th scope="col" className={table.th}>カテゴリ</th>
                   <th scope="col" className={cn(table.th, 'text-right')}>定価（税抜）</th>
+                  <th scope="col" className={cn(table.th, 'text-right')}>原価</th>
+                  <th scope="col" className={table.th}>課金周期</th>
                   <th scope="col" className={cn(table.th, 'text-right')}>既定税率</th>
                   <th scope="col" className={table.th}>状態</th>
                   {isAdmin && <th scope="col" className={cn(table.th, 'text-right')}>操作</th>}
@@ -282,6 +315,12 @@ export function ProductsPanel({ isAdmin, changed, say }: { isAdmin: boolean; cha
                     <td className={cn(table.td, 'whitespace-nowrap text-xs text-fu-body')}>{p.category || '—'}</td>
                     <td className={cn(table.td, 'text-right tabular-nums whitespace-nowrap')}>
                       {money(p.unit_price)}<span className="ml-1 text-xs text-fu-muted">/ {p.unit}</span>
+                    </td>
+                    <td className={cn(table.td, 'text-right tabular-nums whitespace-nowrap text-xs text-fu-body')}>
+                      {p.cost_price !== undefined ? money(p.cost_price) : '—'}
+                    </td>
+                    <td className={cn(table.td, 'whitespace-nowrap text-xs')}>
+                      <Badge tone="plain">{BILLING_CYCLE_LABEL[p.billing_cycle ?? 'one_time']}</Badge>
                     </td>
                     <td className={cn(table.td, 'text-right tabular-nums whitespace-nowrap')}>{taxRatePercentLabel(p.default_tax_rate_bp)}</td>
                     <td className={table.td}><Badge tone={p.active ? 'green' : 'plain'}>{p.active ? '有効' : 'アーカイブ'}</Badge></td>

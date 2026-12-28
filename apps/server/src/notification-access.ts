@@ -1,7 +1,7 @@
 // Fail-closed live target visibility checks for notifications (Issue #39, CCS C-03d / C-05b).
 // Reuses the exact same SQL predicates as the interactive UI (dealReadablePredicate / VISIBLE_TASK).
 import { type Db, runWithTenant } from '@rock/db';
-import { contractReadablePredicate, dealReadablePredicate } from './access.ts';
+import { caseReadablePredicate, contractReadablePredicate, dealReadablePredicate } from './access.ts';
 import { logServerError, newErrorId } from './error-response.ts';
 import type { NotificationKind } from './modules/notifications.ts';
 import { VISIBLE_TASK } from './modules/tasks.ts';
@@ -19,6 +19,7 @@ export const NOTIFICATION_KIND_TARGET_POLICY = {
   handover: 'none',
   system: 'none',
   contract_renewal: 'target',
+  case_assigned: 'target',
 } as const satisfies Record<NotificationKind, 'target' | 'none'>;
 
 export type NotificationVisibilityResult = 'visible' | 'denied' | 'error';
@@ -56,6 +57,11 @@ export const NOTIFICATION_TARGET_VISIBLE_SQL = `(
     select 1 from rock.contract nc
     where nc.id = n.link_id and nc.tenant_id = $1 and nc.archived_at is null
       and ${contractReadablePredicate('nc', '$1', '$2')}
+  ))
+  or (n.link_type = 'case' and n.link_id is not null and exists (
+    select 1 from rock."case" ncs
+    where ncs.id = n.link_id and ncs.tenant_id = $1 and ncs.archived_at is null
+      and ${caseReadablePredicate('ncs', '$1', '$2')}
   ))
 )`;
 
@@ -111,6 +117,11 @@ export async function checkNotificationTargetVisibility(
     sql = `select 1 from rock.contract nc
       where nc.id = $3::uuid and nc.tenant_id = $1 and nc.archived_at is null
         and ${contractReadablePredicate('nc', '$1', '$2')}
+      limit 1`;
+  } else if (normalizedType === 'case') {
+    sql = `select 1 from rock."case" ncs
+      where ncs.id = $3::uuid and ncs.tenant_id = $1 and ncs.archived_at is null
+        and ${caseReadablePredicate('ncs', '$1', '$2')}
       limit 1`;
   } else {
     return 'denied';

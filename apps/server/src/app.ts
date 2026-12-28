@@ -8,6 +8,7 @@ import { isUuid } from './validation.ts';
 import { mountContacts } from './modules/contacts.ts';
 import { mountLeads } from './modules/leads.ts';
 import { mountTasks } from './modules/tasks.ts';
+import { mountCases } from './modules/cases.ts';
 import { mountCommerce } from './modules/commerce.ts';
 import { mountContracts } from './modules/contracts.ts';
 import { mountDocuments } from './modules/documents.ts';
@@ -171,6 +172,7 @@ export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean }
   mountLeads(app, db);
   mountTasks(app, db);
   mountCommerce(app, db);
+  mountCases(app, db);
   mountContracts(app, db);
   mountDocuments(app, db);
   mountTimeline(app, db);

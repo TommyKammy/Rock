@@ -39,7 +39,7 @@ async function call(user: string | null, method: string, path: string, body?: un
 // ---------------------------------------------------------------------------
 // Direct authz.ts checks (no HTTP, no database dependency beyond hooks)
 // ---------------------------------------------------------------------------
-type Resource = 'Deal' | 'Account' | 'Contact' | 'Quote' | 'Lead' | 'Task' | 'Product' | 'NoteDocument' | 'Contract' | 'InstalledAsset';
+type Resource = 'Deal' | 'Account' | 'Contact' | 'Quote' | 'Lead' | 'Task' | 'Product' | 'NoteDocument' | 'Contract' | 'InstalledAsset' | 'Case';
 type Role = 'rep' | 'manager' | 'admin';
 const ALL_ROLES: Role[] = ['rep', 'manager', 'admin'];
 const MANAGERS: Role[] = ['manager', 'admin'];
@@ -59,6 +59,7 @@ const MATRIX: Record<Resource, Record<string, Role[]>> = {
   NoteDocument: { read: ALL_ROLES, create: ALL_ROLES, update: ALL_ROLES, archive: ALL_ROLES },
   Contract: { read: ALL_ROLES, create: ALL_ROLES, update: ALL_ROLES, renew: ALL_ROLES, archive: ALL_ROLES, export: MANAGERS },
   InstalledAsset: { read: ALL_ROLES, create: ALL_ROLES, update: ALL_ROLES, archive: ALL_ROLES, export: MANAGERS },
+  Case: { read: ALL_ROLES, create: ALL_ROLES, update: ALL_ROLES, archive: ALL_ROLES, export: MANAGERS },
 };
 
 const T1 = TENANT; // seeded demo tenant (valid opaque UUID token)
@@ -208,7 +209,7 @@ test('authz: policy metadata, per-tenant compilation and fail-closed on compile 
   assert.deepEqual(summary.roles, ['rep', 'manager', 'admin']);
   assert.deepEqual(summary.resourceTypes, Object.keys(MATRIX));
   assert.match(summary.catalogDigest, /^sha256:[0-9a-f]{64}$/);
-  assert.equal(summary.grantCount, 155);
+  assert.equal(summary.grantCount, 169);
 
   const compiledA = policyFor(T1);
   const compiledB = policyFor(T2);

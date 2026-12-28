@@ -187,13 +187,16 @@ export async function dispatchOutbox(db: Db, options: { limit?: number } = {}): 
 
 import { deliverExternalNotifications } from './external-notifications.ts';
 import { evaluateAutomationRules } from './modules/automation.ts';
+import { processContractRenewalAlerts } from './modules/contracts.ts';
 
 /** Starts a background polling worker for the lifetime of the server. Returns an async stop function that waits for the in-flight tick. */
-export function startOutboxWorker(db: Db, options: { intervalMs?: number; limit?: number; stopTimeoutMs?: number } = {}): () => Promise<void> {
+export function startOutboxWorker(db: Db, options: { intervalMs?: number; renewalIntervalMs?: number; limit?: number; stopTimeoutMs?: number } = {}): () => Promise<void> {
   const intervalMs = Math.max(1000, options.intervalMs ?? 15000);
+  const renewalIntervalMs = Math.max(60_000, options.renewalIntervalMs ?? 3_600_000);
   const stopTimeoutMs = Math.max(1000, options.stopTimeoutMs ?? 10_000);
   let stopped = false;
   let running: Promise<void> | null = null;
+  let lastRenewalMs = 0;
   const tick = async () => {
     if (running || stopped) return;
     running = (async () => {
@@ -203,6 +206,11 @@ export function startOutboxWorker(db: Db, options: { intervalMs?: number; limit?
         if (webhookRes.workerErrors === 0) recordWorkerSuccess('webhook');
         const notifRes = await deliverExternalNotifications(db, { limit: 50 });
         if (notifRes.unknown === 0) recordWorkerSuccess('notification');
+        const now = Date.now();
+        if (now - lastRenewalMs >= renewalIntervalMs) {
+          lastRenewalMs = now;
+          await processContractRenewalAlerts(db);
+        }
       }
       catch (e) { logServerError(newErrorId(), 'outbox.worker', e); }
       finally { running = null; }

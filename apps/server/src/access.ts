@@ -65,6 +65,54 @@ export function dealWritablePredicate(alias = 'd', tenantParam = '$1', userParam
 )`;
 }
 
+/** Parameterized predicate for contract read access (owner hierarchy OR readable linked deal). */
+export function contractReadablePredicate(alias = 'c', tenantParam = '$1', userParam = '$2'): string {
+  return `(
+  ${ownerVisiblePredicate(`${alias}.owner_id`, tenantParam, userParam)}
+  or (${alias}.deal_id is not null and exists (
+    select 1 from rock.deal cd
+    where cd.id = ${alias}.deal_id and cd.tenant_id = ${tenantParam} and cd.archived_at is null
+      and ${dealReadablePredicate('cd', tenantParam, userParam)}
+  ))
+)`;
+}
+
+/** Parameterized predicate for contract write access (owner hierarchy OR writable linked deal). */
+export function contractWritablePredicate(alias = 'c', tenantParam = '$1', userParam = '$2'): string {
+  return `(
+  ${ownerVisiblePredicate(`${alias}.owner_id`, tenantParam, userParam)}
+  or (${alias}.deal_id is not null and exists (
+    select 1 from rock.deal cd
+    where cd.id = ${alias}.deal_id and cd.tenant_id = ${tenantParam} and cd.archived_at is null
+      and ${dealWritablePredicate('cd', tenantParam, userParam)}
+  ))
+)`;
+}
+
+/** Parameterized predicate for installed asset read access (owner hierarchy OR readable linked contract). */
+export function assetReadablePredicate(alias = 'ia', tenantParam = '$1', userParam = '$2'): string {
+  return `(
+  ${ownerVisiblePredicate(`${alias}.owner_id`, tenantParam, userParam)}
+  or (${alias}.contract_id is not null and exists (
+    select 1 from rock.contract ac
+    where ac.id = ${alias}.contract_id and ac.tenant_id = ${tenantParam} and ac.archived_at is null
+      and ${contractReadablePredicate('ac', tenantParam, userParam)}
+  ))
+)`;
+}
+
+/** Parameterized predicate for installed asset write access (owner hierarchy OR writable linked contract). */
+export function assetWritablePredicate(alias = 'ia', tenantParam = '$1', userParam = '$2'): string {
+  return `(
+  ${ownerVisiblePredicate(`${alias}.owner_id`, tenantParam, userParam)}
+  or (${alias}.contract_id is not null and exists (
+    select 1 from rock.contract ac
+    where ac.id = ${alias}.contract_id and ac.tenant_id = ${tenantParam} and ac.archived_at is null
+      and ${contractWritablePredicate('ac', tenantParam, userParam)}
+  ))
+)`;
+}
+
 export const READABLE_DEAL_PREDICATE = dealReadablePredicate('d', '$1', '$2');
 export const WRITABLE_DEAL_PREDICATE = dealWritablePredicate('d', '$1', '$2');
 

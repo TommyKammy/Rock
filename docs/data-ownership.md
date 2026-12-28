@@ -2,8 +2,8 @@
 
 Rock が扱う業務データ・ID連携データ・派生データおよび全 DB テーブルの「正本（System of Record）」「受け取り元」「再生成可否」を一覧にした公開文書です。
 
-- **検証ベースライン**：DB 移行 `043_step2b_pricebooks_cost_margin.sql`（2026-12-28 時点）
-- **スキーマ規模**：`rock` スキーマ全 **68 テーブル**（テナント RLS 有効 **63** / 対象外 **5**）。これとは別に非同期ジョブキュー用に `pg-boss`（MIT）管理スキーマ `pgboss` を所有者移行で作成し、実行時ロール `rock_app` には最小権限 DML/EXECUTE のみを付与します（業務正本は引き続き `rock` スキーマ）。
+- **検証ベースライン**：DB 移行 `044_step2c_contracts_assets_renewals.sql`（2026-12-28 時点）
+- **スキーマ規模**：`rock` スキーマ全 **72 テーブル**（テナント RLS 有効 **67** / 対象外 **5**）。これとは別に非同期ジョブキュー用に `pg-boss`（MIT）管理スキーマ `pgboss` を所有者移行で作成し、実行時ロール `rock_app` には最小権限 DML/EXECUTE のみを付与します（業務正本は引き続き `rock` スキーマ）。
 - **前提**：Rock は合成データ限定の実験開発アプリです。この文書はデータ所有権と設計境界の整理であり、実顧客データの投入承認や本番適合を意味しません。
 
 ---
@@ -23,6 +23,8 @@ Rock が扱う業務データ・ID連携データ・派生データおよび全 
 | 営業目標（Quota） | `rock.quota` | Rock（PostgreSQL） | 上長・管理者権限（可視チーム内・金額閲覧権限）＋業務Tx commit | 月別目標・着地見込み（`GET /api/quotas`） |
 | ToDo／タスク（Task） | `rock.task` | Rock（PostgreSQL） | 可視性・担当者割当検証＋業務Tx commit（完了時は `deal_event` 追加） | HTTP API、AI ツール `list_tasks`、期限通知（outbox） |
 | 見積・明細（Quote） | `rock.quote`, `rock.quote_line` | Rock（PostgreSQL） | サーバー側再計算・定価スナップショット・版 CAS＋業務Tx commit | HTTP API、CSV 出力 |
+| 契約・契約明細（Contract） | `rock.contract`, `rock.contract_line` | Rock（PostgreSQL） | 確定済み見積の版・ハッシュ・明細写し固定・版 CAS＋業務Tx commit | HTTP API、契約・資産画面、更新アラート通知 |
+| 導入資産（Installed Asset） | `rock.installed_asset` | Rock（PostgreSQL） | 所有者/契約可視性＋版 CAS＋業務Tx commit | HTTP API、契約・資産画面 |
 | 値引き承認（Quote Approval） | `rock.quote_approval` | Rock（PostgreSQL） | 承認申請・判断・内容ハッシュ・版・ポリシー版検証＋業務Tx commit（詳細は第2章） | HTTP API、Draflow への進行通知 |
 | メモ・議事録文書（Note Document） | `rock.note_document` | Rock（PostgreSQL）。本文 JSON 形式は Nobita 仕様 | 文書 ID・版・権限は Rock が管理し、商談/取引先可視性＋版 CAS で更新 | HTTP API、Nobita エディタ表示、F2 本文取得（試作） |
 | 予測スナップショット | `rock.forecast_snapshot`, `rock.forecast_snapshot_row` | Rock（PostgreSQL） | 撮影者の可視範囲を時点値として保存（再生成不可） | 予測比較・ブリッジ（閲覧時に現在の可視性・金額権限を再適用） |
@@ -81,7 +83,7 @@ Rock は **Better Auth を使用していません**。認証セッションは 
 
 **作り直せるもの**に該当する独立テーブルは現時点で **0 表**です（都度計算および `models_cache` 列は第4章を参照）。
 
-### 5.1 正本（18 テーブル）
+### 5.1 正本（21 テーブル）
 
 | テーブル | RLS | 用途 |
 |---|---|---|
@@ -94,6 +96,9 @@ Rock は **Better Auth を使用していません**。認証セッションは 
 | `rock.product` | 有効 | 商品カタログ |
 | `rock.quote` | 有効 | 見積ヘッダー |
 | `rock.quote_line` | 有効 | 見積明細（定価スナップショット含む） |
+| `rock.contract` | 有効 | 契約ヘッダー（確定済み見積スナップショット参照・Step 2c） |
+| `rock.contract_line` | 有効 | 契約明細スナップショット（Step 2c） |
+| `rock.installed_asset` | 有効 | 導入資産（契約・製品・取引先紐付け・Step 2c） |
 | `rock.quote_approval` | 有効 | 値引き承認（承認の正本） |
 | `rock.note_document` | 有効 | 議事録・メモ文書（Nobita JSON） |
 | `rock.quota` | 有効 | 営業目標（月別・担当者別） |
@@ -117,7 +122,7 @@ Rock は **Better Auth を使用していません**。認証セッションは 
 
 独立したマテリアライズドビュー・集計キャッシュ表・専用検索索引表は存在しません（第4章参照）。
 
-### 5.4 それ以外（送信予定・設定・セッション・制御・移行履歴など：46 テーブル）
+### 5.4 それ以外（送信予定・設定・セッション・制御・移行履歴など：47 テーブル）
 
 | テーブル | RLS | 区分・用途 |
 |---|---|---|
@@ -147,6 +152,7 @@ Rock は **Better Auth を使用していません**。認証セッションは 
 | `rock.deal_checklist_item` | 有効 | 商談ごとのステージ別チェックリスト完了状態（Step 2a） |
 | `rock.price_book` | 有効 | テナント別価格表マスタ（既定価格表は有効行で1件一意、Step 2b） |
 | `rock.price_book_entry` | 有効 | 価格表×製品ごとの適用単価オーバーライド（複合外部キーでテナント境界強制、Step 2b） |
+| `rock.renewal_alert_log` | 有効 | 契約更新アラートの重複送信防止ログ（Step 2c） |
 | `rock.api_idempotency_key` | 有効 | Public API v1 書込時の Idempotency-Key 結果キャッシュ（24時間再送有効期限、期限切れ行は再利用時に遅延削除） |
 | `rock.automation_rule` | 有効 | ノーコード業務自動化ルール定義（`scope`: `'tenant'` / `'team'`、`@marcbachmann/cel-js` 条件式・許可済みアクション） |
 | `rock.egress_channel_policy` | 有効 | テナント別外部送信チャネルポリシー（`public_api` / `webhook` / `external_sync` / `surf` の承認・許可ホスト・項目・責任者・有効期限） |

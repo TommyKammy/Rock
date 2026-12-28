@@ -37,6 +37,33 @@ export type PriceBookEntry = {
   base_list_unit_price: number; cost_price?: number; unit_price: number; active: boolean; updated_at: string;
 };
 export type PriceBookDetail = PriceBook & { entries: PriceBookEntry[] };
+export type ContractStatus = 'draft' | 'active' | 'pending_renewal' | 'renewed' | 'expired' | 'cancelled';
+export type AssetStatus = 'planned' | 'active' | 'maintenance' | 'retired';
+export type ContractLine = {
+  id: string; contract_id: string; line_no: number; product_id: string | null; description: string;
+  quantity: number; unit_price: number; net_amount: number; tax_rate_bp: number; billing_cycle: BillingCycle;
+};
+export type Contract = {
+  id: string; contract_number: string; account_id: string; account_name: string | null;
+  deal_id: string | null; deal_name: string | null;
+  source_quote_id: string | null; source_quote_number: string | null;
+  source_quote_revision: number | null; source_quote_hash: string | null;
+  title: string; status: ContractStatus; start_date: string | null; end_date: string | null;
+  auto_renew: boolean; renewal_notice_days: number; billing_cycle: BillingCycle; total_amount: number;
+  owner_id: string; owner_name: string | null; notes: string; version: number;
+  created_by: string; created_at: string; updated_at: string; archived_at: string | null;
+};
+export type InstalledAsset = {
+  id: string; asset_code: string; account_id: string; account_name: string | null;
+  contract_id: string | null; contract_number: string | null;
+  product_id: string | null; product_code: string | null;
+  source_quote_id: string | null; source_quote_revision: number | null;
+  name: string; serial_number: string; quantity: number; status: AssetStatus;
+  installed_at: string | null; warranty_end_date: string | null;
+  owner_id: string; owner_name: string | null; notes: string; version: number;
+  created_by: string; created_at: string; updated_at: string; archived_at: string | null;
+};
+export type ContractDetail = Contract & { lines: ContractLine[]; assets: InstalledAsset[] };
 export type Overview = {
   kpi: Record<'open' | 'stalled' | 'overdue' | 'closing' | 'won' extends infer K ? `${K & string}_count` | `${K & string}_amount` : never, number>;
   stages: { stage: Stage; count: number; amount: number; stalled_count: number; stalled_amount: number }[];

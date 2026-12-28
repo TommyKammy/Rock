@@ -63,7 +63,7 @@ SOFTWARE.
 |---|---|---|
 | AccessKit 0.1.0 Developer Preview (`@accesskit/core`, `contract`, `provider-casl`, `protector-json`) | https://github.com/TommyKammy/AccessKit | `vendor/accesskit/` tarballs; runtime dependency of `apps/server` |
 | TimelineKit 0.5.1 (`@timelinekit/core`, `@timelinekit/element`) | https://github.com/TommyKammy/TimelineKit | `vendor/timelinekit/` tarballs; runtime dependency of `apps/server` and `apps/web` |
-| Nobita 0.1.0 (built core / element / react runtime) | https://github.com/TommyKammy/Nobita | `apps/web/vendor/nobita/` |
+| Nobita 0.1.1 (built core / element / react runtime) | https://github.com/TommyKammy/Nobita | `apps/web/vendor/nobita/` |
 | Draflow 0.1.0 Developer Preview (`@draflow/core`, `nodes`, `human-task`, `runtime`, `storage`, `host-command` and the NodeHost build) | https://github.com/TommyKammy/Draflow | `vendor/draflow/` tarballs and `vendor/draflow/server/` |
 
 ### Dependencies/distributed notices of AccessKit
@@ -91,6 +91,9 @@ These end up in the built server or web page. Their full licence texts are in th
 | `@timelinekit/core`, `@timelinekit/element` 0.5.1 | MIT | Activity feed server contracts and web component |
 | `@draflow/*` 0.1.0, `@js-temporal/polyfill` 0.5.1 | MIT / ISC | Draflow approval workflow runtime and NodeHost |
 | `pg` 8.23.1 | MIT | PostgreSQL driver (also used by Draflow's optional PostgreSQL ledger) |
+| `nodemailer` 11.4.1 | MIT-0 | SMTP email notification delivery (ships official TypeScript types; `@types/nodemailer` removed) |
+| `@marcbachmann/cel-js` 8.0.1 | MIT | Safe CEL condition evaluation for automation rules (zero runtime dependencies, no `eval`/`Function`; replaced archived `cel-js`) |
+| `exceljs` 4.4.0 (`unzipper` override `>=0.12.5`) | MIT | XLSX workbook export (write-only; formula-injection neutralized) |
 
 ## Installed as packages (not copied here)
 

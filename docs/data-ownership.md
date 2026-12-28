@@ -145,7 +145,7 @@ Rock は **Better Auth を使用していません**。認証セッションは 
 | `rock.pipeline` | 有効 | テナント別マルチパイプライン定義 |
 | `rock.pipeline_stage` | 有効 | パイプライン別ステージ設定・確率・停滞日数・Exit Criteria |
 | `rock.api_idempotency_key` | 有効 | Public API v1 書込時の Idempotency-Key 結果キャッシュ（24時間再送有効期限、期限切れ行は再利用時に遅延削除） |
-| `rock.automation_rule` | 有効 | ノーコード業務自動化ルール定義（`scope`: `'tenant'` / `'team'`、`cel-js` 条件式・許可済みアクション） |
+| `rock.automation_rule` | 有効 | ノーコード業務自動化ルール定義（`scope`: `'tenant'` / `'team'`、`@marcbachmann/cel-js` 条件式・許可済みアクション） |
 | `rock.egress_channel_policy` | 有効 | テナント別外部送信チャネルポリシー（`public_api` / `webhook` / `external_sync` / `surf` の承認・許可ホスト・項目・責任者・有効期限） |
 | `rock.automation_run` | 有効 | 自動化ルール実行履歴・重複防止・再帰深さガード |
 | `rock.external_sync_connection` | 有効 | ユーザー別メール・カレンダー同期接続（AES-256-GCM 暗号化トークン・既定 OFF） |

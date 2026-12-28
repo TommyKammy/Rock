@@ -245,3 +245,46 @@ pnpm monitor -- --once --state-file .local/monitor/state.json
 3. **定型レポートの可視性・金額権限・定期配信**:
    - 取引先別・業種別・製品別（`quote_lines`）・製品カテゴリ別を含むすべての定型レポートは、`VISIBLE_DEALS`・RLS・AccessKit の金額読取権限を強制します。金額項目（`sum_amount` / `sum_total` / `sum_net_amount` 等）は権限のないロールに対して `403 NO_GRANT` で拒否されます。
    - 定期配信（`scheduleCron`）は未実装のため画面には表示しません。必要な場合は手動再実行または保存済みレポートの「実行」を使用してください。
+
+## 8. 依存 OSS の保守・脆弱性監査（Issue #26）
+
+### 8.1 `nodemailer` `7.0.13` → `11.4.1`
+
+- **更新理由**：7.x 系に残っていた複数の High/Moderate 脆弱性（`addressparser` の DoS・誤解釈系、OAuth2 TLS 検証不備、`raw` オプションによる任意ファイル読取・SSRF 等）を解消。
+- **主なメジャー変更点（v8〜v11 公式変更履歴の確認事項）**：
+  - Node.js 20 以上必須（Rock 実行環境は Node 20+）。
+  - 公式 TypeScript 型定義が本体同梱（v10+）されたため、`@types/nodemailer` を削除。
+  - エラーコードの標準化（`NoAuth` → `ENOAUTH`、不正アドレス時の `EENVELOPE`）。
+  - v11 の厳密アドレスパースに合わせ、Rock 側（`apps/server/src/external-notifications.ts`）でも `isValidEmailAddress` と `sanitizeEmailSubject` により単一メールアドレス・制御文字除去済みの宛先／差出人／件名のみを渡す。不正な宛先は SMTP 送信前に `skipped`（`EMAIL_RECIPIENT_INVALID`）、不正な `ROCK_SMTP_FROM` は fail-closed（`SMTP_NOT_CONFIGURED`）。
+  - 試験用ループバック SMTP サーバー（`apps/server/test/external-notifications.test.ts`）で、正常送信・接続失敗再試行・送信後 DB 障害時の `unknown`（重複送信防止）・不正宛先/差出人拒否を検証済み。
+
+### 8.2 `cel-js` `0.8.2` → `@marcbachmann/cel-js` `8.0.1`
+
+- **選定比較**：
+  | 候補 | 保守状況 | ライセンス / 依存 | Rock との適合性 |
+  |---|---|---|---|
+  | 旧 `cel-js` `0.8.2` | 更新終了（アーカイブ済み） | MIT / `chevrotain -> lodash-es`（High/Moderate 脆弱性あり） | 不適（プロトタイプ参照・入れ子深さ無制限） |
+  | `@marcbachmann/cel-js` `8.0.1` | 活発に更新 | MIT / **ランタイム依存ゼロ** / `eval`・`Function` 不使用 | **採用**（既存保存済み CEL 構文との互換性が高く、純 JS でネイティブバイナリ不要、`limits.maxDepth` 等を標準装備） |
+  | GoRules ZEN（`@gorules/zen-engine`） | 活発に更新 | MIT / Rust ネイティブバイナリ（N-API）＋別 DSL（JDM/ZEN） | 不採用（既存保存済み CEL 条件式の再設計・移行コストとネイティブ配布負荷が大きい） |
+- **安全ガード**：`MAX_CEL_LEN = 500`、`MAX_CEL_DEPTH = 32`、`MAX_CEL_AST_NODES = 200`、リスト/マップ要素数 50、関数引数 16。評価例外は `CEL_EVAL_ERROR`、非 Boolean 結果は `CEL_NON_BOOLEAN` として fail-closed（アクション不実行・後続ルール継続）。保存済みルール互換確認用の `checkAutomationRulesCompatibility()` を実装。
+- **旧 `cel-js` `0.8.2` との差異一覧（切替前コーパス実測）**：
+  | 項目・式 | 旧 `cel-js` `0.8.2` | 新 `@marcbachmann/cel-js` `8.0.1` | 扱い |
+  |---|---|---|---|
+  | 数値変数と整数／小数リテラルの演算・比較（`deal.amount + 1`、`deal.amount * 0.9 >= 500000` 等） | JS `number` で成功 | 既定では `int` / `double` の暗黙混在不可 | `deal.amount` / `quote.total` は有限 JS `number`（`double`）のまま保持し、`celEnv.registerOperator()` で `int ⇄ double`（`+`/`-`/`*`/`/`/`%`）と `double % double` を登録して互換維持 |
+  | 除算・剰余の小数保持（`deal.amount / 2 > 400000`、`deal.amount % 2 == 1` 等） | JS `number` 除算（`800001 / 2 = 400000.5`） | `bigint` 化すると `int / int` で小数切捨て | 上記の `double` 保持と演算子登録により小数結果を維持（`/ 0`・`% 0` は例外 → `CEL_EVAL_ERROR` で fail-closed） |
+  | `startsWith` / `contains` / `endsWith` | `Unknown method` で失敗 | 標準 CEL どおり評価成功 | 互換改善として許容 |
+  | `deal.__proto__` / `deal.constructor` | `{}` / `undefined` を返す | `EvaluationError: No such key` で拒否 | セキュリティ改善として fail-closed |
+  | 40 段の括弧入れ子 `((((...true...))))` | 評価成功 | `ParseError: Exceeded maxDepth (32)` で拒否 | DoS 対策として 422 拒否 |
+  | 未定義キー（`deal.nonexistent == "x"`） | 評価エラー | `EvaluationError: No such key` | 従来どおり fail-closed |
+
+### 8.3 依存脆弱性・`vendor/` 監査ゲート（`pnpm audit:deps`）
+
+- `scripts/audit-deps.mjs` が以下を検査し、1 件でも違反があれば終了コード `1` で失敗します。
+  1. `pnpm audit --json` の結果から **Critical / High** を直接依存・間接依存・`vendor/` 由来を含め全件抽出。
+  2. `security/audit-waivers.json` に記載のない重大脆弱性、**期限切れの項目（該当脆弱性が消えていても不合格）**、SLA 超過（発見日から **Critical 7 日以内 / High 30 日以内**）、理由空欄を拒否。
+  3. `vendor/` 配下の全 `SHA256SUMS` 整合性、`.tgz` 内 `node_modules` / `bundledDependencies` 不在、全外部依存・`vendor/**/package.json` の `pnpm-lock.yaml` 登録有無、`apps/web/vendor/nobita/LICENSE` 存在を検証。
+- `exceljs@4.4.0` の間接依存 `unzipper`（High `GHSA-2756-j7rr-9464`）は `pnpm-workspace.yaml` の `overrides: { unzipper: '>=0.12.5' }` で解消済み（現時点の `pnpm audit:deps`：Critical 0 / High 0 / Moderate 1 [`uuid`] / Low 0、waiver 0 件）。
+- **CI・定期実行**：
+  - `.github/workflows/ci.yml`：PR / `main` push ごとに `mise exec -- pnpm audit:deps` を必須実行。
+  - `.github/workflows/dependency-audit.yml`：毎日 `00:00 UTC`（`09:00 JST`）および手動実行で再監査。
+  - `.github/dependabot.yml`：`npm` と `github-actions` の週次更新 PR を設定。

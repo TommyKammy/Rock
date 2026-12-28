@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import net from 'node:net';
 import { after, before, test } from 'node:test';
 import { appDbUrl, openDb, runWithTenant } from '@rock/db';
 import { TENANT, USER } from '@rock/db/seed';
@@ -8,6 +9,7 @@ import { createApp } from '../src/app.ts';
 import {
   deliverExternalNotifications,
   escapeSlackMrkdwn,
+  isValidEmailAddress,
   MAX_DELIVERY_ATTEMPTS,
   postSlackWebhook,
   reconcileStaleSendingDeliveries,
@@ -489,5 +491,235 @@ test('stale sending deliveries converge to unknown without resending', async () 
     assert.equal(rows[0].lastErrorCode, 'STALE_SENDING_RECOVERED');
   } finally {
     setEmailTransportForTest(undefined);
+  }
+});
+
+type CapturedSmtpMessage = { mailFrom: string; rcptTo: string[]; data: string };
+
+async function startTestSmtpServer(): Promise<{ port: number; messages: CapturedSmtpMessage[]; close: () => Promise<void> }> {
+  const messages: CapturedSmtpMessage[] = [];
+  const server = net.createServer((socket) => {
+    socket.setEncoding('utf8');
+    let buffer = '';
+    let inData = false;
+    let current: CapturedSmtpMessage = { mailFrom: '', rcptTo: [], data: '' };
+    socket.write('220 rock-test.local ESMTP ready\r\n');
+
+    socket.on('data', (chunk: string) => {
+      buffer += chunk;
+      for (;;) {
+        if (inData) {
+          const endIdx = buffer.indexOf('\r\n.\r\n');
+          if (endIdx === -1) return;
+          current.data = buffer.slice(0, endIdx).replace(/\r\n\.\./g, '\r\n.');
+          buffer = buffer.slice(endIdx + 5);
+          inData = false;
+          messages.push(current);
+          current = { mailFrom: '', rcptTo: [], data: '' };
+          socket.write('250 2.0.0 OK queued\r\n');
+          continue;
+        }
+        const nl = buffer.indexOf('\r\n');
+        if (nl === -1) return;
+        const line = buffer.slice(0, nl);
+        buffer = buffer.slice(nl + 2);
+        const upper = line.toUpperCase();
+        if (upper.startsWith('EHLO')) {
+          socket.write('250-rock-test.local\r\n250 SIZE 10485760\r\n');
+        } else if (upper.startsWith('HELO')) {
+          socket.write('250 rock-test.local\r\n');
+        } else if (upper.startsWith('MAIL FROM:')) {
+          current.mailFrom = line.slice(10).trim();
+          socket.write('250 2.1.0 OK\r\n');
+        } else if (upper.startsWith('RCPT TO:')) {
+          current.rcptTo.push(line.slice(8).trim());
+          socket.write('250 2.1.5 OK\r\n');
+        } else if (upper === 'DATA') {
+          inData = true;
+          socket.write('354 End data with <CR><LF>.<CR><LF>\r\n');
+        } else if (upper === 'QUIT') {
+          socket.write('221 2.0.0 Bye\r\n');
+          socket.end();
+        } else if (upper === 'RSET') {
+          current = { mailFrom: '', rcptTo: [], data: '' };
+          socket.write('250 2.0.0 OK\r\n');
+        } else if (upper === 'NOOP') {
+          socket.write('250 2.0.0 OK\r\n');
+        } else {
+          socket.write('500 Command not recognized\r\n');
+        }
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as net.AddressInfo;
+  return {
+    port: addr.port,
+    messages,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+test('isValidEmailAddress and real nodemailer 11 SMTP delivery enforce validation, retry on connect fail, and prevent resend on unknown', async () => {
+  // Unit validation: single clean address allowed, header injection / lists / display names / comments / spaces rejected.
+  assert.equal(isValidEmailAddress('aoki@rock.local'), true);
+  assert.equal(isValidEmailAddress('user.name+tag@sub.example.co.jp'), true);
+  assert.equal(isValidEmailAddress("o'brien@example.com"), true);
+  assert.equal(isValidEmailAddress("user@o'brien.example.com"), false);
+  assert.equal(isValidEmailAddress('"quoted"@example.com'), false);
+  assert.equal(isValidEmailAddress(''), false);
+  assert.equal(isValidEmailAddress('aoki@localhost'), false);
+  assert.equal(isValidEmailAddress('aoki@rock.local\r\nBcc: evil@example.com'), false);
+  assert.equal(isValidEmailAddress('a@example.com, b@example.com'), false);
+  assert.equal(isValidEmailAddress('a@example.com; b@example.com'), false);
+  assert.equal(isValidEmailAddress('Aoki <aoki@rock.local>'), false);
+  assert.equal(isValidEmailAddress('aoki(comment)@rock.local'), false);
+  assert.equal(isValidEmailAddress('aoki@rock.local @evil.com'), false);
+  assert.equal(isValidEmailAddress('.leading@rock.local'), false);
+  assert.equal(isValidEmailAddress('trailing.@rock.local'), false);
+  assert.equal(isValidEmailAddress('double..dot@rock.local'), false);
+  assert.equal(isValidEmailAddress(`${'a'.repeat(65)}@example.com`), false);
+  assert.equal(isValidEmailAddress(`user@${'a'.repeat(250)}.com`), false);
+
+  const renderedCtrl = renderNotificationEmail('Hello\r\nBcc: evil@example.com\x00World', '<b>body</b>', 'task_assigned');
+  assert.equal(/[\x00-\x1f\x7f]/.test(renderedCtrl.subject), false);
+  assert.equal(renderedCtrl.subject.includes('Hello Bcc:'), true);
+
+  const smtp = await startTestSmtpServer();
+  const prevEnv = {
+    ROCK_SMTP_HOST: process.env.ROCK_SMTP_HOST,
+    ROCK_SMTP_PORT: process.env.ROCK_SMTP_PORT,
+    ROCK_SMTP_SECURE: process.env.ROCK_SMTP_SECURE,
+    ROCK_SMTP_FROM: process.env.ROCK_SMTP_FROM,
+    ROCK_SMTP_USER: process.env.ROCK_SMTP_USER,
+    ROCK_SMTP_PASS: process.env.ROCK_SMTP_PASS,
+  };
+  const restoreEnv = () => {
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  };
+  const origEmail = (await db.read((q) => q('select email from rock.app_user where id = $1', [USER.aoki]))).rows[0].email as string;
+
+  setEmailTransportForTest(undefined);
+  setAfterSendBeforeCommitForTest(undefined);
+  process.env.ROCK_SMTP_HOST = '127.0.0.1';
+  process.env.ROCK_SMTP_PORT = String(smtp.port);
+  process.env.ROCK_SMTP_SECURE = 'false';
+  process.env.ROCK_SMTP_FROM = 'noreply@rock.local';
+  delete process.env.ROCK_SMTP_USER;
+  delete process.env.ROCK_SMTP_PASS;
+
+  try {
+    // 1. Successful real SMTP delivery.
+    await clearDeliveries();
+    await api(USER.aoki, 'PUT', '/notifications/preferences', {
+      emailEnabled: true, slackEnabled: false, slackChannel: '', digestEnabled: false, kinds: ['task_assigned'],
+    });
+    await runWithTenant(TENANT, () => db.write((q) => createNotification(q, TENANT, {
+      userId: USER.aoki,
+      kind: 'task_assigned',
+      title: 'SMTP OK\r\nInjected: nope',
+      body: '<script>alert(1)</script>',
+      dedupeKey: 'smtp-real-ok',
+    })));
+    const okRes = await deliverExternalNotifications(db.app!);
+    assert.equal(okRes.sent, 1);
+    assert.equal(okRes.failed, 0);
+    assert.equal(smtp.messages.length, 1);
+    assert.equal(smtp.messages[0].mailFrom, '<noreply@rock.local>');
+    assert.deepEqual(smtp.messages[0].rcptTo, [`<${origEmail}>`]);
+    assert.match(smtp.messages[0].data, /^Subject: \[Rock\] SMTP OK Injected: nope\r?$/m);
+    const htmlPart = smtp.messages[0].data.split(/Content-Type:\s*text\/html/i)[1] ?? '';
+    assert.ok(htmlPart.length > 0, 'expected text/html part in SMTP payload');
+    assert.equal(htmlPart.includes('<script>'), false);
+    assert.equal(htmlPart.includes('&lt;script&gt;'), true);
+
+    // 2. Post-send DB failure after real SMTP delivery marks 'unknown' and never resends.
+    await clearDeliveries();
+    await api(USER.aoki, 'PUT', '/notifications/preferences', {
+      emailEnabled: true, slackEnabled: false, slackChannel: '', digestEnabled: false, kinds: ['task_assigned'],
+    });
+    await runWithTenant(TENANT, () => db.write((q) => createNotification(q, TENANT, {
+      userId: USER.aoki, kind: 'task_assigned', title: 'SMTP Unknown', body: 'Once', dedupeKey: 'smtp-real-unknown',
+    })));
+    setAfterSendBeforeCommitForTest(async () => { throw new Error('simulated post-send db failure'); });
+    const unkRes = await deliverExternalNotifications(db.app!);
+    setAfterSendBeforeCommitForTest(undefined);
+    assert.equal(unkRes.unknown, 1);
+    assert.equal(smtp.messages.length, 2);
+    const unkRetry = await deliverExternalNotifications(db.app!);
+    assert.equal(unkRetry.sent, 0);
+    assert.equal(smtp.messages.length, 2);
+    const unkRows = (await api(USER.aoki, 'GET', '/notifications/deliveries')).body.items as any[];
+    assert.equal(unkRows[0].status, 'unknown');
+    assert.equal(unkRows[0].lastErrorCode, 'POST_SEND_DB_FAILED');
+
+    // 3. Invalid recipient email in DB skips without touching SMTP.
+    await clearDeliveries();
+    await api(USER.aoki, 'PUT', '/notifications/preferences', {
+      emailEnabled: true, slackEnabled: false, slackChannel: '', digestEnabled: false, kinds: ['task_assigned'],
+    });
+    await db.write((q) => q('update rock.app_user set email = $1 where id = $2', ['bad@rock.local, evil@example.com', USER.aoki]));
+    try {
+      await runWithTenant(TENANT, () => db.write((q) => createNotification(q, TENANT, {
+        userId: USER.aoki, kind: 'task_assigned', title: 'Bad Rcpt', body: 'Skip', dedupeKey: 'smtp-bad-rcpt',
+      })));
+      const badRcptRes = await deliverExternalNotifications(db.app!);
+      assert.equal(badRcptRes.skipped, 1);
+      assert.equal(badRcptRes.sent, 0);
+      assert.equal(smtp.messages.length, 2);
+      const badRcptRows = (await api(USER.aoki, 'GET', '/notifications/deliveries')).body.items as any[];
+      assert.equal(badRcptRows[0].status, 'skipped');
+      assert.equal(badRcptRows[0].lastErrorCode, 'EMAIL_RECIPIENT_INVALID');
+    } finally {
+      await db.write((q) => q('update rock.app_user set email = $1 where id = $2', [origEmail, USER.aoki]));
+    }
+
+    // 4. Invalid ROCK_SMTP_FROM fails closed without touching SMTP.
+    await clearDeliveries();
+    await api(USER.aoki, 'PUT', '/notifications/preferences', {
+      emailEnabled: true, slackEnabled: false, slackChannel: '', digestEnabled: false, kinds: ['task_assigned'],
+    });
+    await runWithTenant(TENANT, () => db.write((q) => createNotification(q, TENANT, {
+      userId: USER.aoki, kind: 'task_assigned', title: 'Bad From', body: 'Skip', dedupeKey: 'smtp-bad-from',
+    })));
+    process.env.ROCK_SMTP_FROM = 'bad sender <noreply@rock.local>';
+    const badFromRes = await deliverExternalNotifications(db.app!);
+    assert.equal(badFromRes.skipped, 1);
+    assert.equal(smtp.messages.length, 2);
+    const badFromRows = (await api(USER.aoki, 'GET', '/notifications/deliveries')).body.items as any[];
+    assert.equal(badFromRows[0].status, 'skipped');
+    assert.equal(badFromRows[0].lastErrorCode, 'SMTP_NOT_CONFIGURED');
+
+    // 5. Connection failure against closed loopback port marks pending retry with safe error code.
+    process.env.ROCK_SMTP_FROM = 'noreply@rock.local';
+    const closedPort = await new Promise<number>((resolve) => {
+      const s = net.createServer();
+      s.listen(0, '127.0.0.1', () => {
+        const p = (s.address() as net.AddressInfo).port;
+        s.close(() => resolve(p));
+      });
+    });
+    process.env.ROCK_SMTP_PORT = String(closedPort);
+    await clearDeliveries();
+    await api(USER.aoki, 'PUT', '/notifications/preferences', {
+      emailEnabled: true, slackEnabled: false, slackChannel: '', digestEnabled: false, kinds: ['task_assigned'],
+    });
+    await runWithTenant(TENANT, () => db.write((q) => createNotification(q, TENANT, {
+      userId: USER.aoki, kind: 'task_assigned', title: 'SMTP Down', body: 'Retry', dedupeKey: 'smtp-conn-fail',
+    })));
+    const failRes = await deliverExternalNotifications(db.app!);
+    assert.equal(failRes.failed, 1);
+    const failRows = (await api(USER.aoki, 'GET', '/notifications/deliveries')).body.items as any[];
+    assert.equal(failRows[0].status, 'pending');
+    assert.equal(failRows[0].attempts, 1);
+    assert.ok(['EMAIL_CONNECTION_FAILED', 'EMAIL_SEND_FAILED'].includes(failRows[0].lastErrorCode), `unexpected code: ${failRows[0].lastErrorCode}`);
+  } finally {
+    setAfterSendBeforeCommitForTest(undefined);
+    setEmailTransportForTest(undefined);
+    restoreEnv();
+    await smtp.close();
   }
 });

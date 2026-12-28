@@ -81,10 +81,10 @@ export async function enqueueWebhookDeliveries(q: Q, tenantId: string, ev: { eve
 }
 
 /** Sends due webhook deliveries across tenants. Claiming, network I/O and outcome recording use separate short transactions. */
-export async function deliverWebhookDeliveries(db: Db, options: { limit?: number; lookupImpl?: typeof dns.lookup } = {}): Promise<{ delivered: number; failed: number; pending: number }> {
+export async function deliverWebhookDeliveries(db: Db, options: { limit?: number; lookupImpl?: typeof dns.lookup } = {}): Promise<{ delivered: number; failed: number; pending: number; workerErrors: number }> {
   const limit = Math.min(Math.max(Math.trunc(options.limit ?? 50), 1), 200);
   const tenants = (await db.read((q) => q('select id from rock.tenant order by id'))).rows.map((r) => r.id as string);
-  let delivered = 0, failed = 0, pending = 0;
+  let delivered = 0, failed = 0, pending = 0, workerErrors = 0;
   for (const tenantId of tenants) {
     const egressGate = await evaluateWebhookEgressGate(db, tenantId);
     if (!egressGate.allowed) continue;
@@ -100,7 +100,7 @@ export async function deliverWebhookDeliveries(db: Db, options: { limit?: number
         if (due.length) await q("update rock.webhook_delivery set status = 'processing', claimed_at = now() where tenant_id = $1 and id = any($2::bigint[])", [tenantId, due.map((r) => r.id)]);
         return due;
       }));
-    } catch (e) { logServerError(newErrorId(), 'webhook.worker.claim', e, { tenantId }); failed += 1; continue; }
+    } catch (e) { logServerError(newErrorId(), 'webhook.worker.claim', e, { tenantId }); failed += 1; workerErrors += 1; continue; }
     for (const row of claimed) {
       const attempt = row.attempts + 1;
       const body = JSON.stringify({ id: Number(row.id), type: row.event_type, createdAt: row.created_at, attempt, data: row.payload });
@@ -159,10 +159,10 @@ export async function deliverWebhookDeliveries(db: Db, options: { limit?: number
             if (permanent) failed += 1; else pending += 1;
           }
         }));
-      } catch (e) { logServerError(newErrorId(), 'webhook.worker.record_result', e, { deliveryId: row.id }); failed += 1; }
+      } catch (e) { logServerError(newErrorId(), 'webhook.worker.record_result', e, { deliveryId: row.id }); failed += 1; workerErrors += 1; }
     }
   }
-  return { delivered, failed, pending };
+  return { delivered, failed, pending, workerErrors };
 }
 
 const FIXED_WEBHOOK_LAST_ERROR_RE = /^配信(?:に失敗しました|がタイムアウトしました|先がエラー応答を返しました|先が許可されていません|先のリダイレクトは拒否されました|先の応答が大きすぎます)（[A-Z0-9_]+(?: HTTP \d{3})? \/ err_[0-9a-f]{16}）$/;

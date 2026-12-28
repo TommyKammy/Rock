@@ -5,9 +5,13 @@ import { appDbUrl, openDb, runWithTenant } from '@rock/db';
 import { TENANT, USER } from '@rock/db/seed';
 import { setup } from '@rock/db/setup';
 import { createApp } from '../src/app.ts';
-import { startJobRunner } from '../src/jobs.ts';
+import { deliverExternalNotifications } from '../src/external-notifications.ts';
+import { registerNotificationJobHandler, startJobRunner } from '../src/jobs.ts';
+import { deliverWebhookDeliveries } from '../src/modules/webhooks.ts';
 import { linkOidcIdentity, resolveOidcSubject } from '../src/modules/auth.ts';
-import { recordWorkerSuccess, resetOpsMetricsForTest } from '../src/ops-metrics.ts';
+import { getWorkerHealthSnapshot, recordWorkerSuccess, resetOpsMetricsForTest } from '../src/ops-metrics.ts';
+import { startOutboxWorker } from '../src/outbox.ts';
+import { enableSyntheticTestPolicy } from './helpers/data-policy-env.ts';
 import { createSession } from '../src/request-auth.ts';
 import { ROCK_API_CSP, ROCK_WEB_CSP } from '../src/security-headers.ts';
 import { verifyRuntimeDbRole } from '../src/runtime-config.ts';
@@ -230,5 +234,114 @@ test('C-12c: /api/ops/monitor exposes worker last-success timestamps without PII
     await db.write((q) => q("delete from pgboss.job where name in ('rock.outbox.dispatch', 'rock.webhook.deliver', 'rock.notification.send')")).catch(() => undefined);
     resetOpsMetricsForTest();
     if (prevToken === undefined) delete process.env.ROCK_MONITOR_TOKEN; else process.env.ROCK_MONITOR_TOKEN = prevToken;
+  }
+});
+
+test('C-12c: failed webhook and notification passes do not advance worker success timestamps', async () => {
+  const prevToken = process.env.ROCK_MONITOR_TOKEN;
+  const prevWebhookEgress = process.env.ROCK_WEBHOOK_EGRESS_ENABLED;
+  const savedPolicyEnv = {
+    ROCK_DATA_MODE: process.env.ROCK_DATA_MODE,
+    ROCK_SYNTHETIC_ONLY_APPROVER: process.env.ROCK_SYNTHETIC_ONLY_APPROVER,
+    ROCK_SYNTHETIC_ONLY_PURPOSE: process.env.ROCK_SYNTHETIC_ONLY_PURPOSE,
+    ROCK_SYNTHETIC_ONLY_EXPIRES_AT: process.env.ROCK_SYNTHETIC_ONLY_EXPIRES_AT,
+    ROCK_EXTERNAL_AI_ENABLED: process.env.ROCK_EXTERNAL_AI_ENABLED,
+    ROCK_MCP_ENABLED: process.env.ROCK_MCP_ENABLED,
+  };
+  process.env.ROCK_MONITOR_TOKEN = 'test_monitor_token_1234567890';
+  process.env.ROCK_WEBHOOK_EGRESS_ENABLED = 'true';
+  enableSyntheticTestPolicy();
+  resetOpsMetricsForTest();
+
+  const failingDb: typeof db = {
+    ...db.app!,
+    write: async () => {
+      throw new Error('simulated claim failure');
+    },
+  };
+
+  const webhookOkTs = '2026-12-28T03:00:00.000Z';
+  const notifOkTs = '2026-12-28T03:05:00.000Z';
+
+  let runner: Awaited<ReturnType<typeof startJobRunner>> | null = null;
+  try {
+    await db.write(async (q) => {
+      await q("delete from pgboss.job where name in ('rock.webhook.deliver', 'rock.notification.send')");
+      await q(
+        `insert into pgboss.job (name, state, completed_on, output, keep_until)
+         values ('rock.webhook.deliver', 'completed', $1::timestamptz, '{"ok":true}'::jsonb, now() + interval '1 day')`,
+        [webhookOkTs],
+      );
+      await q(
+        `insert into pgboss.job (name, state, completed_on, output, keep_until)
+         values ('rock.notification.send', 'completed', $1::timestamptz, '{"ok":true}'::jsonb, now() + interval '1 day')`,
+        [notifOkTs],
+      );
+    });
+
+    const directRes = await deliverWebhookDeliveries(failingDb, { limit: 10 });
+    assert.ok(directRes.workerErrors >= 1, `expected workerErrors >= 1, got ${JSON.stringify(directRes)}`);
+
+    registerNotificationJobHandler(async () => ({ sent: 0, failed: 0, skipped: 0, unknown: 1, staleRecovered: 0 }));
+    runner = await startJobRunner(failingDb, {
+      connectionString: appDbUrl(DB),
+      scheduleTicks: false,
+      supervise: false,
+    });
+
+    const waitCompleted = async (jobId: string) => {
+      const deadline = Date.now() + 8000;
+      let row: any = null;
+      while (Date.now() < deadline) {
+        row = (await db.read((q) => q('select state, output from pgboss.job where id = $1::uuid', [jobId]))).rows[0];
+        if (row?.state === 'completed') return row;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return row;
+    };
+
+    const whJobId = await runner.enqueue('rock.webhook.deliver', { limit: 10 });
+    assert.ok(whJobId);
+    const whRow = await waitCompleted(whJobId);
+    assert.equal(whRow?.state, 'completed');
+    assert.equal(whRow?.output?.ok, false);
+    assert.ok(Number(whRow?.output?.workerErrors ?? 0) >= 1);
+    assert.equal(getWorkerHealthSnapshot().webhookLastSuccessAt, null);
+
+    const notifJobId = await runner.enqueue('rock.notification.send', { limit: 10 });
+    assert.ok(notifJobId);
+    const notifRow = await waitCompleted(notifJobId);
+    assert.equal(notifRow?.state, 'completed');
+    assert.equal(notifRow?.output?.ok, false);
+    assert.equal(Number(notifRow?.output?.unknown ?? 0), 1);
+    assert.equal(getWorkerHealthSnapshot().notificationLastSuccessAt, null);
+
+    const monRes = await app.request('/api/ops/monitor', {
+      headers: { authorization: 'Bearer test_monitor_token_1234567890' },
+    });
+    assert.equal(monRes.status, 200);
+    const monBody = await monRes.json() as any;
+    assert.equal(monBody.workers.webhookLastSuccessAt, webhookOkTs);
+    assert.equal(monBody.workers.notificationLastSuccessAt, notifOkTs);
+
+    // Interval runner must also skip updating webhookLastSuccessAt when claim fails.
+    resetOpsMetricsForTest();
+    const stopInterval = startOutboxWorker(failingDb, { intervalMs: 60_000, limit: 10 });
+    try {
+      await new Promise((r) => setTimeout(r, 200));
+      assert.equal(getWorkerHealthSnapshot().webhookLastSuccessAt, null);
+    } finally {
+      await stopInterval();
+    }
+  } finally {
+    if (runner) await runner.stop();
+    registerNotificationJobHandler((targetDb, limit) => deliverExternalNotifications(targetDb, { limit }));
+    await db.write((q) => q("delete from pgboss.job where name in ('rock.webhook.deliver', 'rock.notification.send')")).catch(() => undefined);
+    resetOpsMetricsForTest();
+    if (prevToken === undefined) delete process.env.ROCK_MONITOR_TOKEN; else process.env.ROCK_MONITOR_TOKEN = prevToken;
+    if (prevWebhookEgress === undefined) delete process.env.ROCK_WEBHOOK_EGRESS_ENABLED; else process.env.ROCK_WEBHOOK_EGRESS_ENABLED = prevWebhookEgress;
+    for (const [k, v] of Object.entries(savedPolicyEnv)) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
   }
 });

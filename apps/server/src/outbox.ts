@@ -199,10 +199,10 @@ export function startOutboxWorker(db: Db, options: { intervalMs?: number; limit?
     running = (async () => {
       try {
         await dispatchOutbox(db, { limit: options.limit ?? 100 });
-        await deliverWebhookDeliveries(db, { limit: 50 });
-        recordWorkerSuccess('webhook');
-        await deliverExternalNotifications(db, { limit: 50 });
-        recordWorkerSuccess('notification');
+        const webhookRes = await deliverWebhookDeliveries(db, { limit: 50 });
+        if (webhookRes.workerErrors === 0) recordWorkerSuccess('webhook');
+        const notifRes = await deliverExternalNotifications(db, { limit: 50 });
+        if (notifRes.unknown === 0) recordWorkerSuccess('notification');
       }
       catch (e) { logServerError(newErrorId(), 'outbox.worker', e); }
       finally { running = null; }

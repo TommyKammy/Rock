@@ -91,6 +91,7 @@ export async function startJobRunner(db: Db, options: StartJobRunnerOptions = {}
     let delivered = 0;
     let failed = 0;
     let pending = 0;
+    let workerErrors = 0;
     for (const job of jobs) {
       const payload = (job.data ?? {}) as { limit?: number };
       const limit = Number.isInteger(payload.limit) && payload.limit! >= 1 ? Math.min(payload.limit!, 200) : webhookLimit;
@@ -98,19 +99,27 @@ export async function startJobRunner(db: Db, options: StartJobRunnerOptions = {}
       delivered += res.delivered;
       failed += res.failed;
       pending += res.pending;
-      recordWorkerSuccess('webhook');
+      workerErrors += res.workerErrors;
     }
-    return { ok: true, delivered, failed, pending };
+    const ok = workerErrors === 0;
+    if (ok) recordWorkerSuccess('webhook');
+    return { ok, delivered, failed, pending, workerErrors };
   });
 
   await boss.work('rock.notification.send', { batchSize: 1 }, async (jobs) => {
+    let unknownErrors = 0;
     for (const job of jobs) {
       const payload = (job.data ?? {}) as { limit?: number };
       const limit = Number.isInteger(payload.limit) && payload.limit! >= 1 ? Math.min(payload.limit!, 200) : notificationLimit;
-      await notificationJobHandler(db, limit);
-      recordWorkerSuccess('notification');
+      const res = await notificationJobHandler(db, limit);
+      if (res && typeof res === 'object' && 'unknown' in res) {
+        const val = Number((res as { unknown?: unknown }).unknown);
+        if (Number.isFinite(val) && val > 0) unknownErrors += val;
+      }
     }
-    return { ok: true };
+    const ok = unknownErrors === 0;
+    if (ok) recordWorkerSuccess('notification');
+    return { ok, unknown: unknownErrors };
   });
 
   let timer: NodeJS.Timeout | null = null;

@@ -945,12 +945,22 @@ type ConnectionTokenRow = {
   sync_cursor: string | null;
 };
 
+type RefreshOutcome = { accessToken: string; refreshTokenEncrypted: string | null };
+const inFlightRefreshes = new Map<string, Promise<RefreshOutcome>>();
+
+function isTokenStillFresh(tokenEncrypted: string | null, tokenExpiresAt: string | Date | null): boolean {
+  if (!tokenEncrypted || !tokenExpiresAt) return false;
+  const expiresMs = Date.parse(String(tokenExpiresAt));
+  return Number.isFinite(expiresMs) && expiresMs > Date.now() + TOKEN_REFRESH_LEEWAY_MS;
+}
+
 async function markNeedsReauth(
   db: Db,
   auditCtx: { tenantId: string; userId: string; name?: string; isAdmin?: boolean },
   connId: string,
   provider: SyncProviderKind,
   expectedEpoch: number,
+  expectedRefreshEncrypted: string | null,
 ): Promise<void> {
   await db.write(async (q) => {
     const r = await q(
@@ -960,8 +970,10 @@ async function markNeedsReauth(
               last_error_code = 'TOKEN_EXPIRED_REAUTH_REQUIRED',
               last_error_at = now(),
               updated_at = now()
-        where id = $1 and tenant_id = $2 and user_id = $3 and connection_epoch = $4`,
-      [connId, auditCtx.tenantId, auditCtx.userId, expectedEpoch],
+        where id = $1 and tenant_id = $2 and user_id = $3
+          and connection_epoch = $4
+          and refresh_token_encrypted is not distinct from $5`,
+      [connId, auditCtx.tenantId, auditCtx.userId, expectedEpoch, expectedRefreshEncrypted],
     );
     if (!r.rowCount) return;
     await recordAudit(q, auditCtx as any, {
@@ -974,22 +986,53 @@ async function markNeedsReauth(
   });
 }
 
-async function performTokenRefresh(
+async function readLatestConnectionCreds(
+  db: Db,
+  auditCtx: { tenantId: string; userId: string },
+  connId: string,
+): Promise<{
+  enabled: boolean;
+  token_encrypted: string | null;
+  refresh_token_encrypted: string | null;
+  token_expires_at: string | Date | null;
+  connection_epoch: number;
+} | null> {
+  return db.read(async (q) => (await q(
+    `select enabled, token_encrypted, refresh_token_encrypted, token_expires_at, connection_epoch
+       from rock.external_sync_connection
+      where id = $1 and tenant_id = $2 and user_id = $3`,
+    [connId, auditCtx.tenantId, auditCtx.userId],
+  )).rows[0] ?? null);
+}
+
+async function performTokenRefreshInner(
   db: Db,
   auditCtx: { tenantId: string; userId: string; name?: string; isAdmin?: boolean },
   conn: ConnectionTokenRow,
-): Promise<string> {
+  options: { forceOn401?: boolean } = {},
+): Promise<RefreshOutcome> {
   const expectedEpoch = Number(conn.connection_epoch ?? 1);
+  // Re-read credentials before calling the provider so concurrent refreshes reuse freshly rotated tokens.
+  const latest = await readLatestConnectionCreds(db, auditCtx, conn.id);
+  if (!latest || !latest.enabled || Number(latest.connection_epoch ?? 1) !== expectedEpoch) {
+    throw new HttpError(409, '同期接続の状態が変更されたため処理を中断しました。再読み込みしてください。', 'SYNC_STATE_CHANGED');
+  }
+  const currentRefreshEnc = latest.refresh_token_encrypted ? String(latest.refresh_token_encrypted) : null;
+  const tokenAlreadyReplaced = Boolean(latest.token_encrypted && latest.token_encrypted !== conn.token_encrypted);
+  if (latest.token_encrypted && (tokenAlreadyReplaced || (!options.forceOn401 && isTokenStillFresh(latest.token_encrypted, latest.token_expires_at)))) {
+    return { accessToken: decryptToken(String(latest.token_encrypted)), refreshTokenEncrypted: currentRefreshEnc };
+  }
+
   const adapter = getAdapter(conn.provider);
-  if (!conn.refresh_token_encrypted || !adapter.refreshAccessToken) {
-    await markNeedsReauth(db, auditCtx, conn.id, conn.provider, expectedEpoch);
+  if (!currentRefreshEnc || !adapter.refreshAccessToken) {
+    await markNeedsReauth(db, auditCtx, conn.id, conn.provider, expectedEpoch, currentRefreshEnc);
     throw new HttpError(401, '同期トークンの有効期限が切れました。再認証してください。', 'TOKEN_EXPIRED_REAUTH_REQUIRED');
   }
   let refreshPlain: string;
   try {
-    refreshPlain = decryptToken(String(conn.refresh_token_encrypted));
+    refreshPlain = decryptToken(currentRefreshEnc);
   } catch {
-    await markNeedsReauth(db, auditCtx, conn.id, conn.provider, expectedEpoch);
+    await markNeedsReauth(db, auditCtx, conn.id, conn.provider, expectedEpoch, currentRefreshEnc);
     throw new HttpError(401, '保存された更新トークンを復号できませんでした。再認証してください。', 'TOKEN_EXPIRED_REAUTH_REQUIRED');
   }
   let refreshed: SyncOAuthRefreshResult;
@@ -997,7 +1040,21 @@ async function performTokenRefresh(
     refreshed = await adapter.refreshAccessToken({ refreshToken: refreshPlain });
   } catch (err) {
     if (err instanceof PermanentRefreshError || (err instanceof Error && /invalid_grant|unauthorized/i.test(err.message))) {
-      await markNeedsReauth(db, auditCtx, conn.id, conn.provider, expectedEpoch);
+      // Re-check DB in case another process rotated the refresh token while we were in flight.
+      const after = await readLatestConnectionCreds(db, auditCtx, conn.id);
+      if (
+        after
+        && after.enabled
+        && Number(after.connection_epoch ?? 1) === expectedEpoch
+        && after.token_encrypted
+        && (after.refresh_token_encrypted !== currentRefreshEnc || isTokenStillFresh(after.token_encrypted, after.token_expires_at))
+      ) {
+        return {
+          accessToken: decryptToken(String(after.token_encrypted)),
+          refreshTokenEncrypted: after.refresh_token_encrypted ? String(after.refresh_token_encrypted) : null,
+        };
+      }
+      await markNeedsReauth(db, auditCtx, conn.id, conn.provider, expectedEpoch, currentRefreshEnc);
       throw new HttpError(401, 'トークンの自動更新に失敗しました。再認証してください。', 'TOKEN_EXPIRED_REAUTH_REQUIRED');
     }
     throw new HttpError(502, 'トークンの一時的な更新エラーが発生しました。時間をおいて再試行してください。', 'SYNC_REFRESH_TRANSIENT');
@@ -1006,7 +1063,7 @@ async function performTokenRefresh(
     ? new Date(Date.now() + refreshed.expiresInSec * 1000).toISOString()
     : null;
   const nextTokenEnc = encryptToken(refreshed.accessToken);
-  const nextRefreshEnc = refreshed.refreshToken ? encryptToken(refreshed.refreshToken) : conn.refresh_token_encrypted;
+  const nextRefreshEnc = refreshed.refreshToken ? encryptToken(refreshed.refreshToken) : currentRefreshEnc;
   const persisted = await db.write(async (q) => {
     const r = await q(
       `update rock.external_sync_connection
@@ -1018,8 +1075,11 @@ async function performTokenRefresh(
               last_error_at = null,
               next_retry_at = null,
               updated_at = now()
-        where id = $1 and tenant_id = $5 and user_id = $6 and connection_epoch = $7 and enabled = true`,
-      [conn.id, nextTokenEnc, nextRefreshEnc, nextExpiresAt, auditCtx.tenantId, auditCtx.userId, expectedEpoch],
+        where id = $1 and tenant_id = $5 and user_id = $6
+          and connection_epoch = $7
+          and enabled = true
+          and refresh_token_encrypted is not distinct from $8`,
+      [conn.id, nextTokenEnc, nextRefreshEnc, nextExpiresAt, auditCtx.tenantId, auditCtx.userId, expectedEpoch, currentRefreshEnc],
     );
     if (!r.rowCount) return false;
     await recordAudit(q, auditCtx as any, {
@@ -1031,26 +1091,61 @@ async function performTokenRefresh(
     return true;
   });
   if (!persisted) {
+    const after = await readLatestConnectionCreds(db, auditCtx, conn.id);
+    if (
+      after
+      && after.enabled
+      && Number(after.connection_epoch ?? 1) === expectedEpoch
+      && after.token_encrypted
+      && (after.refresh_token_encrypted !== currentRefreshEnc || isTokenStillFresh(after.token_encrypted, after.token_expires_at))
+    ) {
+      return {
+        accessToken: decryptToken(String(after.token_encrypted)),
+        refreshTokenEncrypted: after.refresh_token_encrypted ? String(after.refresh_token_encrypted) : null,
+      };
+    }
     throw new HttpError(409, '同期接続の状態が変更されたため処理を中断しました。再読み込みしてください。', 'SYNC_STATE_CHANGED');
   }
-  return refreshed.accessToken;
+  return { accessToken: refreshed.accessToken, refreshTokenEncrypted: nextRefreshEnc };
+}
+
+async function performTokenRefresh(
+  db: Db,
+  auditCtx: { tenantId: string; userId: string; name?: string; isAdmin?: boolean },
+  conn: ConnectionTokenRow,
+  options: { forceOn401?: boolean } = {},
+): Promise<RefreshOutcome> {
+  const key = `${auditCtx.tenantId}:${conn.id}`;
+  const existing = inFlightRefreshes.get(key);
+  if (existing) return existing;
+  const promise = performTokenRefreshInner(db, auditCtx, conn, options).finally(() => {
+    if (inFlightRefreshes.get(key) === promise) {
+      inFlightRefreshes.delete(key);
+    }
+  });
+  inFlightRefreshes.set(key, promise);
+  return promise;
 }
 
 async function ensureValidAccessToken(
   db: Db,
   auditCtx: { tenantId: string; userId: string; name?: string; isAdmin?: boolean },
   conn: ConnectionTokenRow,
-): Promise<{ accessToken: string; refreshed: boolean }> {
+): Promise<{ accessToken: string; refreshTokenEncrypted: string | null; refreshed: boolean }> {
   const expiresMs = conn.token_expires_at ? Date.parse(String(conn.token_expires_at)) : null;
   const expiringSoon = expiresMs !== null && Number.isFinite(expiresMs) && expiresMs <= Date.now() + TOKEN_REFRESH_LEEWAY_MS;
   if (expiringSoon) {
-    const accessToken = await performTokenRefresh(db, auditCtx, conn);
-    return { accessToken, refreshed: true };
+    const out = await performTokenRefresh(db, auditCtx, conn);
+    return { ...out, refreshed: true };
   }
   if (!conn.token_encrypted) {
     throw new HttpError(409, '同期接続が有効になっていないか、トークンが未登録です。', 'SYNC_NOT_ENABLED');
   }
-  return { accessToken: decryptToken(String(conn.token_encrypted)), refreshed: false };
+  return {
+    accessToken: decryptToken(String(conn.token_encrypted)),
+    refreshTokenEncrypted: conn.refresh_token_encrypted ? String(conn.refresh_token_encrypted) : null,
+    refreshed: false,
+  };
 }
 
 async function withTokenRefresh<T>(
@@ -1064,16 +1159,17 @@ async function withTokenRefresh<T>(
     return await fn(initial.accessToken);
   } catch (err) {
     if (!isUnauthorizedProviderError(err)) throw err;
+    const expectedEpoch = Number(conn.connection_epoch ?? 1);
     if (initial.refreshed) {
-      await markNeedsReauth(db, auditCtx, conn.id, conn.provider, Number(conn.connection_epoch ?? 1));
+      await markNeedsReauth(db, auditCtx, conn.id, conn.provider, expectedEpoch, initial.refreshTokenEncrypted);
       throw new HttpError(401, '同期トークンの有効期限が切れました。再認証してください。', 'TOKEN_EXPIRED_REAUTH_REQUIRED');
     }
-    const nextToken = await performTokenRefresh(db, auditCtx, conn);
+    const next = await performTokenRefresh(db, auditCtx, conn, { forceOn401: true });
     try {
-      return await fn(nextToken);
+      return await fn(next.accessToken);
     } catch (retryErr) {
       if (isUnauthorizedProviderError(retryErr)) {
-        await markNeedsReauth(db, auditCtx, conn.id, conn.provider, Number(conn.connection_epoch ?? 1));
+        await markNeedsReauth(db, auditCtx, conn.id, conn.provider, expectedEpoch, next.refreshTokenEncrypted);
         throw new HttpError(401, '同期トークンの有効期限が切れました。再認証してください。', 'TOKEN_EXPIRED_REAUTH_REQUIRED');
       }
       throw retryErr;

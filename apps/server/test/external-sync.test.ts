@@ -452,3 +452,51 @@ test('external sync supports OAuth PKCE start/callback, state replay protection,
   assert.equal(rev.body.upstreamRevoked, true);
   assert.equal(revokedToken, 'oauth-refresh-v1');
 });
+
+test('concurrent token refreshes coalesce into a single refresh call and preserve rotated tokens', async () => {
+  let refreshCount = 0;
+  let activeRefresh = 'rot-refresh-1';
+  setSyncProviderForTest({
+    google: {
+      async refreshAccessToken({ refreshToken }) {
+        refreshCount += 1;
+        await new Promise((r) => setTimeout(r, 40));
+        if (refreshToken !== activeRefresh) {
+          throw new Error('invalid_grant');
+        }
+        activeRefresh = 'rot-refresh-2';
+        return { accessToken: 'rot-access-2', refreshToken: activeRefresh, expiresInSec: 3600 };
+      },
+      async fetchDelta({ accessToken }) {
+        assert.equal(accessToken, 'rot-access-2');
+        return { items: [], nextCursor: 'rot-cursor-1' };
+      },
+      async sendEmail() {
+        return { messageId: 'rot-msg-1' };
+      },
+    },
+  });
+
+  const created = await api(USER.aoki, 'POST', '/sync/connections', {
+    provider: 'google',
+    accountEmail: 'aoki@rot.example',
+    enabled: true,
+    accessToken: 'rot-access-1',
+    refreshToken: 'rot-refresh-1',
+    tokenExpiresAt: new Date(Date.now() - 60_000).toISOString(),
+  });
+  assert.equal(created.status, 201);
+
+  const [r1, r2] = await Promise.all([
+    api(USER.aoki, 'POST', `/sync/connections/${created.body.id}/run`),
+    api(USER.aoki, 'POST', `/sync/connections/${created.body.id}/run`),
+  ]);
+  assert.equal(r1.status, 200);
+  assert.equal(r2.status, 200);
+  assert.equal(refreshCount, 1);
+
+  const list = (await api(USER.aoki, 'GET', '/sync/connections')).body.items as any[];
+  const conn = list.find((c) => c.id === created.body.id);
+  assert.equal(conn.status, 'connected');
+  assert.equal(conn.enabled, true);
+});

@@ -309,6 +309,9 @@ test('AiGovernancePanel switches tabs, resets ZDR attestation per endpoint, relo
   await act(async () => { buttonByText(container, '用途別ポリシー')!.click(); });
   await flush(35);
   assert.ok(container.textContent?.includes('AI質問応答'));
+  // Initially selected qa_assistant policy should be loaded automatically without clicking Edit.
+  const fieldsInput = container.querySelector('input[aria-label="許可項目"]') as HTMLInputElement;
+  assert.equal(fieldsInput.value, 'name, stage');
   // Load qa_assistant (enabled=true, allowFreeText=true), then switch selector to email_draft (enabled=false, allowFreeText=false).
   const editBtns = [...container.querySelectorAll('button')].filter((b) => b.textContent?.trim() === '編集');
   await act(async () => { editBtns[0]!.click(); });

@@ -1,5 +1,5 @@
 import { ShieldAlert } from 'lucide-react';
-import { type FormEvent, useState } from 'react';
+import { type FormEvent, useEffect, useRef, useState } from 'react';
 import { api, useData } from '@/lib/api';
 import { when } from '@/lib/format';
 import { Badge, Button, Empty, Loading, Stale, inputClass, selectClass, table } from '@/ui/kit';
@@ -98,8 +98,10 @@ export function AiGovernancePanel({ say }: { say: (m: string, bad?: boolean) => 
   const [policyEnabled, setPolicyEnabled] = useState(false);
 
   const [busy, setBusy] = useState('');
+  const policyInitializedRef = useRef(false);
 
   const loadPolicyIntoForm = (p: AiPolicy) => {
+    policyInitializedRef.current = true;
     setPurpose(p.purpose);
     setAllowedFieldsText(p.allowedFields.join(', '));
     setAllowFreeText(p.allowFreeText);
@@ -109,7 +111,17 @@ export function AiGovernancePanel({ say }: { say: (m: string, bad?: boolean) => 
     setPolicyEnabled(p.enabled);
   };
 
+  useEffect(() => {
+    if (!policiesData || policyInitializedRef.current) return;
+    policyInitializedRef.current = true;
+    const existing = policiesData.items.find((p) => p.purpose === purpose);
+    if (existing) {
+      loadPolicyIntoForm(existing);
+    }
+  }, [policiesData, purpose]);
+
   const changePurpose = (nextPurpose: (typeof PURPOSES)[number]) => {
+    policyInitializedRef.current = true;
     const existing = policies.find((p) => p.purpose === nextPurpose);
     if (existing) {
       loadPolicyIntoForm(existing);

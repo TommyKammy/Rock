@@ -603,12 +603,16 @@ const googleAdapter: SyncProviderAdapter = {
           }
           const when = ev.start?.dateTime ?? ev.start?.date;
           const parsedWhen = when && !Number.isNaN(Date.parse(when)) ? new Date(when).toISOString() : new Date().toISOString();
+          const rawParticipants = [
+            ev.organizer?.email,
+            ...(ev.attendees ?? []).map((a) => a.email),
+          ].filter(Boolean).map((v) => String(v).trim()).filter(Boolean);
           calItems.push({
             externalId: `gcal:${ev.id}`,
             kind: 'calendar',
             subject: String(ev.summary ?? '').slice(0, MAX_SUBJECT_LEN),
             snippet: String(ev.description ?? '').slice(0, 1000),
-            participants: (ev.attendees ?? []).map((a) => String(a.email ?? '')).filter(Boolean).slice(0, 20),
+            participants: [...new Set(rawParticipants)].slice(0, 20),
             occurredAt: parsedWhen,
           });
         }
@@ -804,12 +808,16 @@ const microsoftAdapter: SyncProviderAdapter = {
           continue;
         }
         const start = ev.start?.dateTime;
+        const rawParticipants = [
+          ev.organizer?.emailAddress?.address,
+          ...(Array.isArray(ev.attendees) ? ev.attendees.map((a: any) => a?.emailAddress?.address) : []),
+        ].filter(Boolean).map((v) => String(v).trim()).filter(Boolean);
         items.push({
           externalId: `m365cal:${ev.id}`,
           kind: 'calendar',
           subject: String(ev.subject ?? '').slice(0, MAX_SUBJECT_LEN),
           snippet: String(ev.bodyPreview ?? '').slice(0, 1000),
-          participants: (ev.attendees ?? []).map((a: any) => String(a?.emailAddress?.address ?? '')).filter(Boolean).slice(0, 20),
+          participants: [...new Set(rawParticipants)].slice(0, 20),
           occurredAt: start && !Number.isNaN(Date.parse(String(start))) ? new Date(String(start)).toISOString() : new Date().toISOString(),
         });
       }

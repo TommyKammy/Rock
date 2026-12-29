@@ -869,9 +869,9 @@ export async function applyProposal(db: Db, ctx: Ctx, id: string, rawBody: unkno
       const existingApply = (await q(`select ${APPLY_SELECT_COLS} from rock.ai_proposal_apply where tenant_id = $1 and idempotency_key = $2`, [ctx.tenantId, idempotencyKey])).rows[0];
       if (existingApply) {
         if (String(existingApply.proposal_id).toLowerCase() !== idLower) throw new HttpError(409, 'この冪等キーは別の提案の適用に使用されています。', 'IDEMPOTENCY_KEY_CONFLICT');
-        // Re-read DB clock AFTER existingApply lookup (ADR-0008 R2-01) so expiry during replay lookup is caught.
-        const replayNowMs = await dbNowMs(q);
-        assertTrialGateWindow(new Date(replayNowMs));
+        // Re-read DB clock AFTER existingApply lookup on trial DBs (ADR-0008 R2-01 / P2-03).
+        const replayNowMs = trialGate.has_control === true ? await dbNowMs(q) : nowMs;
+        if (trialGate.has_control === true) assertTrialGateWindow(new Date(replayNowMs));
         assertApplyPermissions(ctx, row);
         const resultPayload = existingApply.result && typeof existingApply.result === 'object' && !Array.isArray(existingApply.result) ? existingApply.result as Record<string, unknown> : {};
         return { ok: true as const, body: applyResponse(row, existingApply, resultPayload, true, replayNowMs) };
@@ -927,10 +927,12 @@ export async function applyProposal(db: Db, ctx: Ctx, id: string, rawBody: unkno
       if (typeof due === 'string' && due < today) return await markApplyConflict(q, ctx, row);
       // 6. Lock the target deal FOR UPDATE (after control/proposal), then check stage and CAS (permission was checked above).
       const deal = await dealForUpdate(q, ctx, String(row.target_id));
-      // ADR-0008 §2.9 / §2.10 (P1-03): re-check trial expiry and synthetic declaration using DB clock_timestamp()
-      // AFTER acquiring every lock (env -> proposal_control -> trial_control -> proposal -> deal).
-      const postDealNowMs = await dbNowMs(q);
-      assertTrialGateWindow(new Date(postDealNowMs));
+      // ADR-0008 §2.9 / §2.10 (P1-03 / P2-03): re-check trial expiry and synthetic declaration using DB clock_timestamp()
+      // AFTER acquiring every lock on trial DBs (non-trial DBs skip extra clock round-trip).
+      if (trialGate.has_control === true) {
+        const postDealNowMs = await dbNowMs(q);
+        assertTrialGateWindow(new Date(postDealNowMs));
+      }
       if (!OPEN_STAGES.includes(String(deal.stage))) return await markApplyConflict(q, ctx, row);
       if (row.effect_kind === 'deal.update') {
         if (Number(deal.version) !== Number(row.base_version)) return await markApplyConflict(q, ctx, row);

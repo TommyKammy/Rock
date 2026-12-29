@@ -343,6 +343,9 @@ export async function authenticateAndGuardAiWorkerRequest(
             worker.fallback_sponsor_user_id ? String(worker.fallback_sponsor_user_id) : null,
           )
         : null;
+      // Lock order 6: acquire FK-compatible tenant lock BEFORE reading clock_timestamp() so subsequent
+      // ai_worker_usage / audit_event INSERT FK checks never wait after clock read (ADR-0008 Round 2 P1-01).
+      await q('select id from rock.tenant where id = $1 for key share', [tenantId]);
 
       // Single wall-clock timestamp AFTER ALL locks have been acquired (exact ms + JST minute bucket).
       const clock = await readDbClock(q);
@@ -905,7 +908,11 @@ export function mountAiWorkers(app: Hono<AppEnv>, db: Db): void {
       });
       return { denied: null as null, control: controlDto(nextRow) };
     });
-    if (result.denied) throw new HttpError(403, 'AI担当者を停止する権限がありません。', result.denied);
+    if (result.denied) {
+      const err = new HttpError(403, 'AI担当者を停止する権限がありません。', result.denied);
+      err.denialAudited = true;
+      throw err;
+    }
     return c.json(result.control);
   });
 

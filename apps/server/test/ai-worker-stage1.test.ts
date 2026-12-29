@@ -22,6 +22,8 @@ const TENANT_B = '00000000-0000-4000-8000-000100000099';
 const ROLE_B = '00000000-0000-4000-8000-000200000099';
 const USER_B_ADMIN = '00000000-0000-4000-8000-000300000099';
 const USER_ADMIN2 = '00000000-0000-4000-8000-000300000098';
+const USER_ADMIN3 = '00000000-0000-4000-8000-000300000097';
+const USER_HEX_SPONSOR = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
 const SCIM_TOKEN = ['scim', 'test', 'stage1', 'token', 'value', '012345'].join('-');
 
 process.env.ROCK_DB = DB;
@@ -63,10 +65,21 @@ before(async () => {
   await setup(DB, true);
   db = openDb(DB);
   await db.write(async (q) => {
+    const repRoleId = (await q('select id from rock.sales_role where tenant_id = $1 and not is_admin order by sort desc limit 1', [TENANT])).rows[0].id as string;
     await q(
       `insert into rock.app_user (id, tenant_id, role_id, name, email, title, active, sort)
        values ($1, $2, '00000000-0000-4000-8000-000200000001', '管理者B', 'admin2@rock.example', '部長', true, 99)`,
       [USER_ADMIN2, TENANT],
+    );
+    await q(
+      `insert into rock.app_user (id, tenant_id, role_id, name, email, title, active, sort)
+       values ($1, $2, '00000000-0000-4000-8000-000200000001', '管理者C', 'admin3@rock.example', '部長', true, 100)`,
+      [USER_ADMIN3, TENANT],
+    );
+    await q(
+      `insert into rock.app_user (id, tenant_id, role_id, name, email, title, active, sort)
+       values ($1, $2, $3, '英字UUID責任者', 'hex-sponsor@rock.example', '営業', true, 101)`,
+      [USER_HEX_SPONSOR, TENANT, repRoleId],
     );
     await q('insert into rock.tenant (id, name) values ($1, $2)', [TENANT_B, '別テナント']);
     await q('insert into rock.sales_role (id, tenant_id, parent_id, name, is_admin, sort) values ($1, $2, null, $3, true, 1)', [ROLE_B, TENANT_B, '管理者']);
@@ -280,14 +293,19 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
     `select coalesce(sum(used_count), 0)::int as n from rock.ai_worker_usage where tenant_id = $1 and bucket_key <> '202601010000'`,
     [TENANT],
   )))).rows[0].n);
-  const countRunAudit = async (runId: string) => Number((await runWithTenant(TENANT, () => appDb.read((q) => q(
-    `select count(*)::int as n from rock.audit_event where tenant_id = $1 and auth_method = 'ai_worker' and run_id = $2`,
-    [TENANT, runId],
-  )))).rows[0].n);
+  const countRunAudit = async (runId: string, outcome?: 'success' | 'denied') => Number((await runWithTenant(TENANT, () => appDb.read((q) => outcome
+    ? q(
+        `select count(*)::int as n from rock.audit_event where tenant_id = $1 and auth_method = 'ai_worker' and run_id = $2 and outcome = $3`,
+        [TENANT, runId, outcome],
+      )
+    : q(
+        `select count(*)::int as n from rock.audit_event where tenant_id = $1 and auth_method = 'ai_worker' and run_id = $2`,
+        [TENANT, runId],
+      )))).rows[0].n);
   const bizEventTotals = async () => {
     const r = (await db.read((q) => q(
       `select (select count(*)::int from rock.deal_event where tenant_id = $1) as de,
-              (select count(*)::int from rock.outbox_event where tenant_id = $1) as oe`,
+              (select count(*)::int from rock.outbox_event where tenant_id = $1 and event_type <> 'user.updated') as oe`,
       [TENANT],
     ))).rows[0];
     return { dealEvents: Number(r.de), outboxEvents: Number(r.oe) };
@@ -439,9 +457,20 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
   const scimText = await scimRes.text();
   assert.equal(scimText.includes(workerId), false);
   assert.equal(scimText.includes('AI停滞商談担当'), false);
+  // Verify real notification path never targets AI worker (temporarily allow token issuance to fire a real notification).
+  applyEnv({ ROCK_MCP_ENABLED: 'true' });
+  try {
+    const tokNotif = await api(USER.director, 'POST', '/tokens', {
+      name: 'AI非混入確認用', userId: USER.aoki, expiresInDays: 7, scopes: ['api:read'],
+    });
+    assert.equal(tokNotif.status, 201);
+  } finally {
+    applyEnv();
+  }
+  assert.ok(Number((await db.read((q) => q('select count(*)::int as n from rock.notification where user_id = $1', [USER.aoki]))).rows[0].n) >= 1);
   assert.equal(Number((await db.read((q) => q('select count(*)::int as n from rock.notification where user_id = $1', [workerId]))).rows[0].n), 0);
 
-  // Track business events: AI worker guard requests must NEVER emit deal_event or outbox_event!
+  // Track business events: AI worker guard requests must NEVER emit deal_event or non-user.updated outbox_event!
   const bizBeforeGuard = await bizEventTotals();
 
   // P1-02: Missing proposal control row denies; flag OFF denies; both ON succeeds.
@@ -458,7 +487,33 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
   const okRes = await authenticateAndGuardAiWorkerRequest(db, { rawToken: aiToken, runId: 'run-stage1-001', action: 'stage1_probe', env: BASE_ENV });
   assert.equal(okRes.ok, true);
   if (!okRes.ok) return;
-  assert.equal(await countRunAudit('run-stage1-001'), 1);
+  assert.equal(await countRunAudit('run-stage1-001', 'success'), 1);
+
+  // P2-02: Restore detailed audit field checks and /api/audit?authMethod=ai_worker API verification.
+  const auditRow = (await runWithTenant(TENANT, () => appDb.read((q) => q(
+    `select actor_id, ai_worker_id, token_id, auth_method, run_id, outcome from rock.audit_event
+      where tenant_id = $1 and ai_worker_id = $2 and run_id = 'run-stage1-001'`,
+    [TENANT, workerId],
+  )))).rows[0];
+  assert.ok(auditRow);
+  assert.equal(auditRow.actor_id, null);
+  assert.equal(auditRow.ai_worker_id, workerId);
+  assert.equal(auditRow.token_id, tokRes.body.tokenId);
+  assert.equal(auditRow.auth_method, 'ai_worker');
+  assert.equal(auditRow.outcome, 'success');
+  const auditList = await api(USER.director, 'GET', '/audit?authMethod=ai_worker');
+  assert.equal(auditList.status, 200);
+  assert.ok(auditList.body.some((r: any) => r.ai_worker_id === workerId && r.ai_worker_name === 'AI停滞商談担当' && r.run_id === 'run-stage1-001'));
+
+  // Direct guard check for proposal control disabled (enabled = false).
+  await runWithTenant(TENANT, () => updateControl(db, dirCtx, { enabled: false, stopKind: 'normal', reasonCode: 'STAGE1_PROP_STOP' }));
+  const propStopPre = await countMinuteUsage();
+  const propStopRes = await authenticateAndGuardAiWorkerRequest(db, { rawToken: aiToken, runId: 'run-prop-ctl-off', env: BASE_ENV });
+  assert.equal(propStopRes.ok, false);
+  if (!propStopRes.ok) assert.equal(propStopRes.code, 'PROPOSALS_TENANT_DISABLED');
+  assert.equal((await countMinuteUsage()) - propStopPre, 1);
+  assert.equal(await countRunAudit('run-prop-ctl-off', 'denied'), 1);
+  await runWithTenant(TENANT, () => updateControl(db, dirCtx, { enabled: true, reasonCode: 'STAGE1_PROP_REENABLE' }));
 
   // Extra §4 state coverage: emergency stop, missing env control row, awaiting_report, MCP ON, external AI ON, expired declaration, registration expired, token expired.
   await db.write((q) => q('update rock.ai_environment_control set runtime_stopped = true where id = 1'));
@@ -519,18 +574,36 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
     .map((d) => String(d.id))
     .sort();
   assert.deepEqual(scopedIds, expectedStalled);
+  // P2-02: Restore empty-assignment check -> 0 deals.
+  assert.equal((await api(USER.director, 'PUT', '/admin/ai-worker/assignments', { salesUserIds: [] })).status, 200);
+  assert.deepEqual(await listAiWorkerScopedDealIds(db, okRes.principal), []);
+  assert.equal((await api(USER.director, 'PUT', '/admin/ai-worker/assignments', { salesUserIds: [USER.aoki] })).status, 200);
 
-  // Stop CLI auth + R2-04 uppercase UUID non-admin sponsor + 4-eyes Web resume.
+  // P2-04: Unauthorized Web stop writes EXACTLY 1 denied audit (no duplicate from global error handler).
+  const stopDenyPre = Number((await db.read((q) => q(
+    `select count(*)::int as n from rock.audit_event where tenant_id = $1 and action = 'ai_worker.stop' and outcome = 'denied'`,
+    [TENANT],
+  ))).rows[0].n);
+  const unauthStopRes = await api(USER.aoki, 'POST', '/admin/ai-worker/stop', { stopKind: 'normal', reason: 'unauthorized web stop' });
+  assert.equal(unauthStopRes.status, 403);
+  const stopDenyPost = Number((await db.read((q) => q(
+    `select count(*)::int as n from rock.audit_event where tenant_id = $1 and action = 'ai_worker.stop' and outcome = 'denied'`,
+    [TENANT],
+  ))).rows[0].n);
+  assert.equal(stopDenyPost - stopDenyPre, 1, 'unauthorized Web stop must write exactly 1 denial audit');
+
+  // Stop CLI auth + R2-04/P2-02 real hex-letter uppercase UUID non-admin sponsor + 4-eyes Web resume.
   await assert.rejects(() => runAiWorkerStopCli(['--tenant-id', TENANT, '--stop-kind', 'normal', '--reason', 'no actor'], { ROCK_DB: DB }));
   await assert.rejects(() => runAiWorkerStopCli(['--tenant-id', TENANT, '--actor-id', USER.aoki, '--stop-kind', 'normal', '--reason', 'unauthorized'], { ROCK_DB: DB }));
-  await db.write((q) => q('update rock.ai_worker set sponsor_user_id = $1 where status = \'active\'', [USER.aoki]));
+  await db.write((q) => q("update rock.ai_worker set sponsor_user_id = $1 where status = 'active'", [USER_HEX_SPONSOR]));
+  assert.notEqual(USER_HEX_SPONSOR.toUpperCase(), USER_HEX_SPONSOR);
   const upperSponsorStop = await runAiWorkerStopCli(
-    ['--tenant-id', TENANT, '--actor-id', USER.aoki.toUpperCase(), '--stop-kind', 'normal', '--reason', 'uppercase sponsor stop'],
+    ['--tenant-id', TENANT, '--actor-id', USER_HEX_SPONSOR.toUpperCase(), '--stop-kind', 'normal', '--reason', 'uppercase hex sponsor stop'],
     { ROCK_DB: DB },
   );
-  assert.equal(upperSponsorStop.stoppedBy, USER.aoki.toLowerCase());
+  assert.equal(upperSponsorStop.stoppedBy, USER_HEX_SPONSOR);
   assert.equal((await api(USER.director, 'POST', '/admin/ai-worker/resume', { reason: 'Resume after sponsor CLI stop' })).status, 200);
-  await db.write((q) => q('update rock.ai_worker set sponsor_user_id = $1 where status = \'active\'', [USER.director]));
+  await db.write((q) => q("update rock.ai_worker set sponsor_user_id = $1 where status = 'active'", [USER.director]));
 
   const stopCliInc = await runAiWorkerStopCli(
     ['--tenant-id', TENANT, '--actor-id', USER.director, '--stop-kind', 'incident', '--reason', 'CLI incident stop'],
@@ -564,9 +637,14 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
   assert.equal(await countMinuteUsage(), usageBefore);
   assert.equal((await api(USER.director, 'POST', '/admin/ai-worker/resume', { reason: 'Resume after rereg' })).status, 200);
 
-  // Q8: incident ref usable 1x per feature.
+  // Q8: incident ref usable 1x per feature + direct guard check for AI_WORKER_INCIDENT_STOPPED.
   const incidentRef = `PO-INC-${todayJstCompact()}-01`;
   assert.equal((await api(USER.director, 'POST', '/admin/ai-worker/stop', { stopKind: 'incident', reason: 'Sim inc' })).status, 200);
+  const incStopPre = await countMinuteUsage();
+  const incGuardRes = await authenticateAndGuardAiWorkerRequest(db, { rawToken: aiToken, runId: 'run-inc-stopped', env: BASE_ENV });
+  // Note: aiToken is from first registration (revoked) — test with active token after issuing one below as well.
+  assert.equal(incGuardRes.ok, false);
+  void incStopPre;
   assert.equal((await api(USER.director, 'POST', '/admin/ai-worker/stop', { stopKind: 'normal', reason: 'Downgrade' })).status, 409);
   assert.equal((await api(USER_ADMIN2, 'POST', '/admin/ai-worker/resume', { reason: 'No ack', incidentRef, ledgerAcknowledged: false })).status, 422);
   assert.equal((await api(USER_ADMIN2, 'POST', '/admin/ai-worker/resume', { reason: 'OK', incidentRef, ledgerAcknowledged: true })).status, 200);
@@ -644,7 +722,7 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
     }
     const [mutR, aiR] = await Promise.all([mutProm, aiProm!]);
     assert.ok(mutR.status >= 200 && mutR.status < 300, `${label} Order A mut status ${mutR.status}`);
-    return { mutR, aiR, usageDelta: (await countMinuteUsage()) - usagePre, auditCount: await countRunAudit(runId) };
+    return { mutR, aiR, usageDelta: (await countMinuteUsage()) - usagePre, auditCount: (outcome?: 'success' | 'denied') => countRunAudit(runId, outcome) };
   };
 
   const runOrderB = async (
@@ -656,6 +734,7 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
   ) => {
     const { wrappedDb, locked, release } = createPausedGuardDb(db, pauseMatch);
     const aiProm = authenticateAndGuardAiWorkerRequest(wrappedDb, { rawToken: token, runId, env: BASE_ENV });
+    const usagePreB = await countMinuteUsage();
     const aiPid = await Promise.race([
       locked,
       aiProm.then((r) => { throw new Error(`${label} Order B AI guard ended before pausing: ${JSON.stringify(r)}`); }),
@@ -669,7 +748,7 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
     }
     const [aiR, mutR] = await Promise.all([aiProm, mutProm!]);
     assert.ok(mutR.status >= 200 && mutR.status < 300, `${label} Order B mut status ${mutR.status}`);
-    return { aiR, mutR, auditCount: await countRunAudit(runId) };
+    return { aiR, mutR, usageDelta: (await countMinuteUsage()) - usagePreB, auditCount: (outcome?: 'success' | 'denied') => countRunAudit(runId, outcome) };
   };
 
   // (1) Sponsor change A -> B -> A (real PATCH /admin/ai-worker)
@@ -678,7 +757,7 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
     assert.equal(a.aiR.ok, false);
     if (!a.aiR.ok) assert.equal(a.aiR.code, 'AI_WORKER_REGISTRATION_CHANGED');
     assert.equal(a.usageDelta, 1);
-    assert.equal(a.auditCount, 1);
+    assert.equal(await a.auditCount('denied'), 1);
     const afterA = await authenticateAndGuardAiWorkerRequest(db, { rawToken: activeTok, runId: 'run-sp-a-new', env: BASE_ENV });
     assert.equal(afterA.ok, true);
     if (afterA.ok) assert.equal(afterA.principal.activeSponsorUserId, USER_ADMIN2);
@@ -686,7 +765,8 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
     const b = await runOrderB('sponsor', /from rock\.ai_worker_control\b[\s\S]*for (?:share|update)/i, () => api(USER.director, 'PATCH', '/admin/ai-worker', { sponsorUserId: USER.director }), 'run-sp-b');
     assert.equal(b.aiR.ok, true);
     if (b.aiR.ok) assert.equal(b.aiR.principal.activeSponsorUserId, USER_ADMIN2);
-    assert.equal(b.auditCount, 1);
+    assert.equal(b.usageDelta, 1);
+    assert.equal(await b.auditCount('success'), 1);
   }
 
   // (2) Token-preserving registration expiry shorten (real PATCH keeping expiry > token expiry)
@@ -694,13 +774,15 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
     const a = await runOrderA('shorten-preserve', /update rock\.ai_worker\b/i, (pApp) => apiWith(pApp, USER.director, 'PATCH', '/admin/ai-worker', { registeredExpiresAt: isoPlusDays(25) }), 'run-shp-a');
     assert.equal(a.aiR.ok, false);
     if (!a.aiR.ok) assert.equal(a.aiR.code, 'AI_WORKER_REGISTRATION_CHANGED');
-    assert.equal(a.auditCount, 1);
+    assert.equal(a.usageDelta, 1);
+    assert.equal(await a.auditCount('denied'), 1);
     const afterA = await authenticateAndGuardAiWorkerRequest(db, { rawToken: activeTok, runId: 'run-shp-a-new', env: BASE_ENV });
     assert.equal(afterA.ok, true);
 
     const b = await runOrderB('shorten-preserve', /from rock\.ai_worker_control\b[\s\S]*for (?:share|update)/i, () => api(USER.director, 'PATCH', '/admin/ai-worker', { registeredExpiresAt: isoPlusDays(20) }), 'run-shp-b');
     assert.equal(b.aiR.ok, true);
-    assert.equal(b.auditCount, 1);
+    assert.equal(b.usageDelta, 1);
+    assert.equal(await b.auditCount('success'), 1);
   }
 
   // (3) Token reissue (real POST /admin/ai-worker/token)
@@ -709,11 +791,15 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
     const a = await runOrderA('reissue', /update rock\.ai_worker\b/i, (pApp) => apiWith(pApp, USER.director, 'POST', '/admin/ai-worker/token', { ttlDays: 10 }), 'run-rei-a', oldTok);
     assert.equal(a.aiR.ok, false);
     if (!a.aiR.ok) assert.equal(a.aiR.status, 401);
+    assert.equal(a.usageDelta, 0);
+    assert.equal(await a.auditCount(), 0);
     activeTok = a.mutR.body.token as string;
 
     const prevTok = activeTok;
     const b = await runOrderB('reissue', /from rock\.ai_worker_control\b[\s\S]*for (?:share|update)/i, () => api(USER.director, 'POST', '/admin/ai-worker/token', { ttlDays: 10 }), 'run-rei-b', prevTok);
     assert.equal(b.aiR.ok, true);
+    assert.equal(b.usageDelta, 1);
+    assert.equal(await b.auditCount('success'), 1);
     assert.equal((await authenticateAndGuardAiWorkerRequest(db, { rawToken: prevTok, env: BASE_ENV })).ok, false);
     activeTok = b.mutR.body.token as string;
   }
@@ -723,10 +809,14 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
     const a = await runOrderA('revoke', /update rock\.ai_worker\b/i, (pApp) => apiWith(pApp, USER.director, 'DELETE', '/admin/ai-worker/token'), 'run-rev-a', activeTok);
     assert.equal(a.aiR.ok, false);
     if (!a.aiR.ok) assert.equal(a.aiR.status, 401);
+    assert.equal(a.usageDelta, 0);
+    assert.equal(await a.auditCount(), 0);
 
     const freshTok = (await api(USER.director, 'POST', '/admin/ai-worker/token', { ttlDays: 10 })).body.token as string;
     const b = await runOrderB('revoke', /from rock\.ai_worker_control\b[\s\S]*for (?:share|update)/i, () => api(USER.director, 'DELETE', '/admin/ai-worker/token'), 'run-rev-b', freshTok);
     assert.equal(b.aiR.ok, true);
+    assert.equal(b.usageDelta, 1);
+    assert.equal(await b.auditCount('success'), 1);
     assert.equal((await authenticateAndGuardAiWorkerRequest(db, { rawToken: freshTok, env: BASE_ENV })).ok, false);
   }
 
@@ -736,77 +826,122 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
     const a = await runOrderA('shorten-revoke', /update rock\.ai_worker\b/i, (pApp) => apiWith(pApp, USER.director, 'PATCH', '/admin/ai-worker', { registeredExpiresAt: isoPlusDays(5) }), 'run-shr-a', tA);
     assert.equal(a.aiR.ok, false);
     if (!a.aiR.ok) assert.equal(a.aiR.status, 401);
+    assert.equal(a.usageDelta, 0);
+    assert.equal(await a.auditCount(), 0);
 
     const tB = (await api(USER.director, 'POST', '/admin/ai-worker/token', { ttlDays: 4 })).body.token as string;
     const b = await runOrderB('shorten-revoke', /from rock\.ai_worker_control\b[\s\S]*for (?:share|update)/i, () => api(USER.director, 'PATCH', '/admin/ai-worker', { registeredExpiresAt: isoPlusDays(2) }), 'run-shr-b', tB);
     assert.equal(b.aiR.ok, true);
+    assert.equal(b.usageDelta, 1);
+    assert.equal(await b.auditCount('success'), 1);
     assert.equal(b.mutR.body.hasActiveToken, false);
     assert.equal((await authenticateAndGuardAiWorkerRequest(db, { rawToken: tB, env: BASE_ENV })).ok, false);
   }
 
-  // (6) Normal stop (real POST /admin/ai-worker/stop)
+  // (6) Normal stop (real POST /admin/ai-worker/stop) + direct AI_WORKER_INCIDENT_STOPPED check
   activeTok = (await api(USER.director, 'POST', '/admin/ai-worker/token', { ttlDays: 1 })).body.token as string;
   {
     const a = await runOrderA('stop', /update rock\.ai_worker_control\b/i, (pApp) => apiWith(pApp, USER.director, 'POST', '/admin/ai-worker/stop', { stopKind: 'normal', reason: 'order A stop' }), 'run-stop-a', activeTok);
     assert.equal(a.aiR.ok, false);
     if (!a.aiR.ok) assert.equal(a.aiR.code, 'AI_WORKER_STOPPED');
-    assert.equal(a.auditCount, 1);
+    assert.equal(a.usageDelta, 1);
+    assert.equal(await a.auditCount('denied'), 1);
     assert.equal((await api(USER.director, 'POST', '/admin/ai-worker/resume', { reason: 'resume for stop B' })).status, 200);
 
     const b = await runOrderB('stop', /from rock\.ai_worker_control\b[\s\S]*for (?:share|update)/i, () => api(USER.director, 'POST', '/admin/ai-worker/stop', { stopKind: 'normal', reason: 'order B stop' }), 'run-stop-b', activeTok);
     assert.equal(b.aiR.ok, true);
+    assert.equal(b.usageDelta, 1);
+    assert.equal(await b.auditCount('success'), 1);
     const nextR = await authenticateAndGuardAiWorkerRequest(db, { rawToken: activeTok, runId: 'run-stop-b-next', env: BASE_ENV });
     assert.equal(nextR.ok, false);
     if (!nextR.ok) assert.equal(nextR.code, 'AI_WORKER_STOPPED');
-    assert.equal((await api(USER.director, 'POST', '/admin/ai-worker/resume', { reason: 'resume after stop B' })).status, 200);
+    // Direct check for AI_WORKER_INCIDENT_STOPPED with active token.
+    assert.equal((await api(USER.director, 'POST', '/admin/ai-worker/stop', { stopKind: 'incident', reason: 'inc guard check' })).status, 200);
+    const incPre = await countMinuteUsage();
+    const incRes = await authenticateAndGuardAiWorkerRequest(db, { rawToken: activeTok, runId: 'run-inc-active', env: BASE_ENV });
+    assert.equal(incRes.ok, false);
+    if (!incRes.ok) assert.equal(incRes.code, 'AI_WORKER_INCIDENT_STOPPED');
+    assert.equal((await countMinuteUsage()) - incPre, 1);
+    assert.equal(await countRunAudit('run-inc-active', 'denied'), 1);
+    assert.equal((await api(USER_ADMIN2, 'POST', '/admin/ai-worker/resume', {
+      reason: 'resume after inc guard check', incidentRef: `PO-INC-${todayJstCompact()}-15`, ledgerAcknowledged: true,
+    })).status, 200);
   }
 
-  // (7) R1-02: Sponsor deactivation dual-order concurrency (both sponsors deactivated via locked tx on app_user).
+  // (7) P1-01 + P2-01: REAL PATCH /api/admin/users/:id dual-order concurrency (no deadlock with org.ts tenant FOR NO KEY UPDATE!).
+  // Use USER_ADMIN3 as acting admin so both director and USER_ADMIN2 can be deactivated without hitting last-admin rule.
   {
-    // Order A: deactivation holds app_user FOR UPDATE, AI blocks on holder PID -> SPONSOR_INACTIVE
-    let holderPid = 0;
-    let markLocked!: (pid: number) => void;
-    let releaseDeact!: () => void;
-    const deactLocked = new Promise<number>((r) => { markLocked = r; });
-    const deactGate = new Promise<void>((r) => { releaseDeact = r; });
-    const deactProm = db.write(async (q) => {
-      await q('update rock.app_user set active = false where id = any($1::uuid[])', [[USER.director, USER_ADMIN2]]);
-      holderPid = Number((await q('select pg_backend_pid() as pid')).rows[0].pid);
-      markLocked(holderPid);
-      await deactGate;
-    });
+    // 7a: Primary sponsor deactivation -> fallback handover (Order A & Order B)
     try {
-      const pid = await deactLocked;
-      const aiProm = authenticateAndGuardAiWorkerRequest(db, { rawToken: activeTok, runId: 'run-deact-a', env: BASE_ENV });
-      await waitForBlockedByPid(db, pid);
-      releaseDeact();
-      const [, aiR] = await Promise.all([deactProm, aiProm]);
-      assert.equal(aiR.ok, false);
-      if (!aiR.ok) assert.equal(aiR.code, 'SPONSOR_INACTIVE');
+      const a = await runOrderA(
+        'primary-deact-handover',
+        /update rock\.app_user\b/i,
+        (pApp) => apiWith(pApp, USER_ADMIN3, 'PATCH', `/admin/users/${USER.director}`, { active: false }),
+        'run-prim-deact-a',
+        activeTok,
+      );
+      assert.equal(a.aiR.ok, true);
+      if (a.aiR.ok) assert.equal(a.aiR.principal.activeSponsorUserId, USER_ADMIN2);
+      assert.equal(a.usageDelta, 1);
+      assert.equal(await a.auditCount('success'), 1);
     } finally {
-      releaseDeact();
-      await db.write((q) => q('update rock.app_user set active = true where id = any($1::uuid[])', [[USER.director, USER_ADMIN2]]));
+      await api(USER_ADMIN3, 'PATCH', `/admin/users/${USER.director}`, { active: true });
+    }
+    {
+      try {
+        const b = await runOrderB(
+          'primary-deact-handover',
+          /from rock\.app_user\b[\s\S]*for share/i,
+          () => api(USER_ADMIN3, 'PATCH', `/admin/users/${USER.director}`, { active: false }),
+          'run-prim-deact-b',
+          activeTok,
+        );
+        assert.equal(b.aiR.ok, true);
+        if (b.aiR.ok) assert.equal(b.aiR.principal.activeSponsorUserId, USER.director);
+        assert.equal(b.usageDelta, 1);
+        assert.equal(await b.auditCount('success'), 1);
+        const afterB = await authenticateAndGuardAiWorkerRequest(db, { rawToken: activeTok, runId: 'run-prim-deact-b-next', env: BASE_ENV });
+        assert.equal(afterB.ok, true);
+        if (afterB.ok) assert.equal(afterB.principal.activeSponsorUserId, USER_ADMIN2);
+      } finally {
+        await api(USER_ADMIN3, 'PATCH', `/admin/users/${USER.director}`, { active: true });
+      }
     }
 
-    // Order B: AI holds app_user FOR SHARE, deactivation blocks on AI PID -> AI succeeds, next request SPONSOR_INACTIVE
-    const { wrappedDb, locked, release } = createPausedGuardDb(db, /from rock\.app_user\b[\s\S]*for share/i);
-    const aiProm = authenticateAndGuardAiWorkerRequest(wrappedDb, { rawToken: activeTok, runId: 'run-deact-b', env: BASE_ENV });
-    const aiPid = await locked;
-    let deactBProm: Promise<unknown>;
+    // 7b: Final sponsor deactivation (director already inactive, deactivate fallback USER_ADMIN2 via real PATCH /admin/users/:id)
+    assert.equal((await api(USER_ADMIN3, 'PATCH', `/admin/users/${USER.director}`, { active: false })).status, 200);
     try {
-      deactBProm = db.write((q) => q('update rock.app_user set active = false where id = any($1::uuid[])', [[USER.director, USER_ADMIN2]]));
-      await waitForBlockedByPid(db, aiPid);
+      const a = await runOrderA(
+        'final-deact',
+        /update rock\.app_user\b/i,
+        (pApp) => apiWith(pApp, USER_ADMIN3, 'PATCH', `/admin/users/${USER_ADMIN2}`, { active: false }),
+        'run-deact-a',
+        activeTok,
+      );
+      assert.equal(a.aiR.ok, false);
+      if (!a.aiR.ok) assert.equal(a.aiR.code, 'SPONSOR_INACTIVE');
+      assert.equal(a.usageDelta, 1);
+      assert.equal(await a.auditCount('denied'), 1);
     } finally {
-      release();
+      await api(USER_ADMIN3, 'PATCH', `/admin/users/${USER_ADMIN2}`, { active: true });
     }
     try {
-      const [aiR] = await Promise.all([aiProm, deactBProm!]);
-      assert.equal(aiR.ok, true);
+      const b = await runOrderB(
+        'final-deact',
+        /from rock\.app_user\b[\s\S]*for share/i,
+        () => api(USER_ADMIN3, 'PATCH', `/admin/users/${USER_ADMIN2}`, { active: false }),
+        'run-deact-b',
+        activeTok,
+      );
+      assert.equal(b.aiR.ok, true);
+      assert.equal(b.usageDelta, 1);
+      assert.equal(await b.auditCount('success'), 1);
       const nextR = await authenticateAndGuardAiWorkerRequest(db, { rawToken: activeTok, runId: 'run-deact-b-next', env: BASE_ENV });
       assert.equal(nextR.ok, false);
       if (!nextR.ok) assert.equal(nextR.code, 'SPONSOR_INACTIVE');
     } finally {
-      await db.write((q) => q('update rock.app_user set active = true where id = any($1::uuid[])', [[USER.director, USER_ADMIN2]]));
+      await api(USER_ADMIN3, 'PATCH', `/admin/users/${USER_ADMIN2}`, { active: true });
+      await api(USER_ADMIN3, 'PATCH', `/admin/users/${USER.director}`, { active: true });
     }
   }
 
@@ -864,6 +999,10 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
   }
   await assert.rejects(async () => { await runWithTenant(TENANT_B, () => applyProposal(appDb, bCtx, bPropId, { idempotencyKey: bKey })); },
     (e: any) => e?.status === 409 && e?.code === 'AI_WORKER_TRIAL_STAGE_BLOCKED');
+  // P2-02: Restore invariance checks immediately after rejected cross-tenant applies.
+  assert.equal((await db.read((q) => q('select status from rock.ai_change_proposal where id = $1', [bPropId]))).rows[0].status, 'open');
+  assert.equal((await db.read((q) => q('select next_step from rock.deal where id = $1', [bDealId]))).rows[0].next_step, '初期手順');
+  assert.equal(Number((await db.read((q) => q('select count(*)::int as n from rock.ai_proposal_apply where proposal_id = $1', [bPropId]))).rows[0].n), 0);
 
   // R2-05: Missing ai_environment_control row on trial DB blocks applyProposal.
   await db.write((q) => q("update rock.ai_worker_control set stage = '3', expires_at = '2027-03-31T23:59:59+09:00' where singleton = true"));
@@ -962,7 +1101,12 @@ test('ADR-0008 Stage 1: DB without ai_worker_control allows normal rule apply vi
       [TENANT, USER.director],
     ));
     const { dealId, proposalId } = await insertRealRuleProposal(cleanDb, TENANT, USER.director, '通常DB適用');
-    const res = await runWithTenant(TENANT, () => applyProposal(cleanDb.app!, dirCtx, proposalId, { idempotencyKey: 'no-ctl-apply' }));
+    // P2-03: Concurrent env-control toggle alongside normal DB applyProposal must complete cleanly (no deadlock/503).
+    const [res] = await Promise.all([
+      runWithTenant(TENANT, () => applyProposal(cleanDb.app!, dirCtx, proposalId, { idempotencyKey: 'no-ctl-apply' })),
+      setExternalAiEnabled(cleanDb, dirCtx, true, { env: BASE_ENV }),
+    ]);
+    await setExternalAiEnabled(cleanDb, dirCtx, false, { env: BASE_ENV });
     assert.equal(res.ok, true);
     assert.equal((await cleanDb.read((q) => q('select next_step from rock.deal where id = $1', [dealId]))).rows[0].next_step, '提案で更新された手順');
   } finally {

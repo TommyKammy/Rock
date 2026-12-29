@@ -1527,10 +1527,11 @@ export function mountExternalSync(app: Hono<AppEnv>, db: Db): void {
     const ctx = c.var.ctx;
     const id = requireId(c.req.param('id'), CONN_NOT_FOUND);
     const conn = await db.read(async (q) => (await q(
-      'select id, provider, token_encrypted, refresh_token_encrypted from rock.external_sync_connection where id = $1 and tenant_id = $2 and user_id = $3',
+      'select id, provider, token_encrypted, refresh_token_encrypted, connection_epoch from rock.external_sync_connection where id = $1 and tenant_id = $2 and user_id = $3',
       [id, ctx.tenantId, ctx.userId],
     )).rows[0]);
     if (!conn) throw new HttpError(404, CONN_NOT_FOUND);
+    const expectedEpoch = Number(conn.connection_epoch ?? 1);
 
     const provider = conn.provider as SyncProviderKind;
     const adapter = getAdapter(provider);
@@ -1567,11 +1568,20 @@ export function mountExternalSync(app: Hono<AppEnv>, db: Db): void {
                 last_error_code = null,
                 last_error_at = null,
                 updated_at = now()
-          where id = $1 and tenant_id = $2 and user_id = $3
+          where id = $1 and tenant_id = $2 and user_id = $3 and connection_epoch = $4
           returning ${CONN_COLS}`,
-        [id, ctx.tenantId, ctx.userId],
+        [id, ctx.tenantId, ctx.userId, expectedEpoch],
       )).rows[0];
-      if (!r) throw new HttpError(404, CONN_NOT_FOUND);
+      if (!r) {
+        const exists = (await q(
+          'select 1 from rock.external_sync_connection where id = $1 and tenant_id = $2 and user_id = $3',
+          [id, ctx.tenantId, ctx.userId],
+        )).rowCount;
+        if (exists) {
+          throw new HttpError(409, '同期接続の状態が変更されたため解除を中断しました。再読み込みしてください。', 'SYNC_STATE_CHANGED');
+        }
+        throw new HttpError(404, CONN_NOT_FOUND);
+      }
       await recordAudit(q, ctx, { action: 'sync.connection.revoke', objectType: 'external_sync_connection', objectId: id, detail: { provider, upstreamRevoked } });
       return r;
     });

@@ -198,9 +198,20 @@ export function startOutboxWorker(db: Db, options: { intervalMs?: number; renewa
   const stopTimeoutMs = Math.max(1000, options.stopTimeoutMs ?? 10_000);
   let stopped = false;
   let running: Promise<void> | null = null;
+  let syncRunning: Promise<void> | null = null;
   let lastRenewalMs = 0;
   let lastSyncMs = 0;
+  const startSyncIfDue = () => {
+    const now = Date.now();
+    if (stopped || syncRunning || now - lastSyncMs < syncIntervalMs) return;
+    lastSyncMs = now;
+    syncRunning = processScheduledExternalSyncs(db)
+      .then(() => undefined)
+      .catch((e) => { logServerError(newErrorId(), 'outbox.worker.sync', e); })
+      .finally(() => { syncRunning = null; });
+  };
   const tick = async () => {
+    startSyncIfDue();
     if (running || stopped) return;
     running = (async () => {
       try {
@@ -214,10 +225,6 @@ export function startOutboxWorker(db: Db, options: { intervalMs?: number; renewa
           lastRenewalMs = now;
           await processContractRenewalAlerts(db);
         }
-        if (now - lastSyncMs >= syncIntervalMs) {
-          lastSyncMs = now;
-          await processScheduledExternalSyncs(db);
-        }
       }
       catch (e) { logServerError(newErrorId(), 'outbox.worker', e); }
       finally { running = null; }
@@ -230,9 +237,10 @@ export function startOutboxWorker(db: Db, options: { intervalMs?: number; renewa
   return async () => {
     stopped = true;
     clearInterval(timer);
-    if (!running) return;
+    const pending = [running, syncRunning].filter((p): p is Promise<void> => p !== null);
+    if (pending.length === 0) return;
     await Promise.race([
-      running,
+      Promise.allSettled(pending),
       new Promise<void>((resolve) => {
         const t = setTimeout(resolve, stopTimeoutMs);
         t.unref?.();

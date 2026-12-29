@@ -239,10 +239,30 @@ test('dynamic access policy prevents admin lockout/escalation, rotates epoch, en
   assert.equal(mgrMergeDenied.status, 403);
   assert.equal(mgrMergeDenied.body.code, 'FIELD_NOT_ALLOWED');
 
-  // Audit entries recorded (initial update, reset, fieldDeny).
+  // Insights (/review & /reports) strip denied Deal.next_step / Deal.lost_reason; /me exposes dealCreateFields.
+  const denyDealFields = await api(USER.director, 'PUT', '/admin/access-policy', {
+    expectedRevision: 4,
+    overrides: {
+      rep: { denyFields: { Deal: ['next_step', 'lost_reason'] } },
+      manager: { denyFields: { Deal: ['next_step', 'lost_reason'] } },
+    },
+  });
+  assert.equal(denyDealFields.status, 200);
+  const reviewMasked = await api(USER.east, 'GET', '/review');
+  assert.equal(reviewMasked.status, 200);
+  assert.ok(reviewMasked.body.items.length > 0);
+  assert.equal(reviewMasked.body.items.every((it: any) => !('next_step' in it)), true, 'denied Deal.next_step must be omitted from /review');
+  const reportsMasked = await api(USER.east, 'GET', '/reports');
+  assert.equal(reportsMasked.status, 200);
+  assert.deepEqual(reportsMasked.body.lossReasons, [], 'denied Deal.lost_reason must not leak via /reports lossReasons');
+  const repMeFields = await api(USER.aoki, 'GET', '/me');
+  assert.equal(repMeFields.status, 200);
+  assert.equal(repMeFields.body.dealCreateFields.includes('next_step'), false);
+
+  // Audit entries recorded (initial update, reset, fieldDeny, denyDealFields).
   const auditCnt = (await runWithTenant(TENANT, () => db.read((q) => q(
     "select count(*)::int as n from rock.audit_event where tenant_id = $1 and action in ('access_policy.update', 'access_policy.reset') and outcome = 'success'",
     [TENANT],
   )))).rows[0]?.n ?? 0;
-  assert.equal(auditCnt, 3);
+  assert.equal(auditCnt, 4);
 });

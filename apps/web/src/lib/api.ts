@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 export type Stage = 'contact' | 'discovery' | 'proposal' | 'negotiation' | 'won' | 'lost';
 export type Person = { id: string; name: string; role: string };
 export type Capabilities = Record<string, Record<string, boolean>>;
-export type Me = { user: Person; team: Person[]; isManager: boolean; isAdmin: boolean; stallDays: number; capabilities: Capabilities };
+export type Me = { user: Person; team: Person[]; isManager: boolean; isAdmin: boolean; stallDays: number; capabilities: Capabilities; dealCreateFields?: string[] };
 export type Deal = {
   id: string; name: string; account_id: string; account_name: string; owner_id: string; owner_name: string; stage: Stage; amount: number;
   close_date: string; next_step: string; next_step_due_date: string | null; is_next_step_overdue?: boolean; stage_since: string; touched_at: string; last_contact_at: string | null; version: number;

@@ -66,10 +66,10 @@
 | `/api/mcp` (`mountTokens`) | API トークン（合成専用ゲート＋緊急停止＋事前開示監査） | 読み取り専用 MCP ツール |
 | `pg-boss` | 内部ワーカー（最小権限 `rock_app`、`migrate: false`） | outbox / webhook / 外部通知配送 / 契約更新アラート（`rock.renewal.check`） |
 | CLI (`proposals:purge`, `proposals:investigate`, `proposals:reconcile`, `monitor`) | ホスト実行（`ROCK_DB` 必須・有効管理者検証） | 提案保守・突合・監視 |
-| `mountAdmin`, `mountOrg`, `mountScimSettings`, `mountEgressPolicies` | Session Cookie（SSO 時 `Origin` 必須）/ 管理者・上長認可 | 管理・組織・SCIM設定・外部送信ポリシー |
+| `mountAdmin`, `mountOrg`, `mountScimSettings`, `mountEgressPolicies`, `mountAccessPolicy` | Session Cookie（SSO 時 `Origin` 必須）/ 管理者・上長認可 | 管理・組織・SCIM設定・外部送信ポリシー・動的権限ポリシー |
 | `mountContacts`, `mountLeads`, `mountTasks`, `mountCommerce`, `mountContracts`, `mountCases`, `mountDocuments`, `mountTimeline` | Session Cookie + AccessKit + RLS | 顧客・リード・タスク・見積/承認・契約/資産・ケース・議事録・タイムライン |
 | `mountForecast`, `mountQuotas`, `mountInsights`, `mountSemanticReports`, `mountDashboards`, `mountViews` | Session Cookie + AccessKit + RLS | 予測・予算・分析・定型レポート・保存ビュー |
-| `mountData`, `mountProcess`, `mountRelations`, `mountAttachments`, `mountXlsxExport`, `mountPipelines` | Session Cookie + AccessKit + RLS | CSV・プロセス・関係者・添付・Excel・パイプライン |
+| `mountData`, `mountProcess`, `mountRelations`, `mountAttachments`, `mountXlsxExport`, `mountPipelines`, `mountCustomObjects`, `mountPageLayouts` | Session Cookie + AccessKit + RLS | CSV・プロセス・関係者・添付・Excel・パイプライン・カスタムオブジェクト/数式・レイアウト |
 | `mountNotifications`, `mountWebhooks`, `mountRetention`, `mountAutomation`, `mountExternalSync`, `mountEmailTemplates`, `mountSharing` | Session Cookie + AccessKit + RLS | 通知・Webhook・保持・自動化・同期・メールテンプレート・共有 |
 | `mountAiGateway`, `mountAiAssistant`, `mountAssistant`, `mountRetrieval`, `mountProposals`, `mountAiGovernance` | Session Cookie + ADR-0006 ゲート + 事前開示監査 | AI 設定・質問応答・提案・ガバナンス |
 

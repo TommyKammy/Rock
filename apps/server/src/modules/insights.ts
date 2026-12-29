@@ -14,7 +14,8 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const PROB = 'v.probability';
 type Row = Record<string, any>;
 const num = (v: unknown) => Number(v ?? 0);
-function canAmount(ctx: { [k: string]: any }): boolean { const d = check(ctx as any, 'Deal', 'read'); return d.allow && d.fields.includes('amount'); }
+function dealReadableFields(ctx: { [k: string]: any }): Set<string> { const d = check(ctx as any, 'Deal', 'read'); return new Set(d.allow ? d.fields : []); }
+function canAmount(ctx: { [k: string]: any }): boolean { return dealReadableFields(ctx).has('amount'); }
 function dayParam(raw: string | undefined, label: string): string | null {
   if (raw === undefined || raw === '') return null;
   if (!DAY_RE.test(raw)) throw new HttpError(422, label + 'は YYYY-MM-DD 形式で指定してください。');
@@ -53,6 +54,9 @@ export function mountInsights(app: Hono<AppEnv>, db: Db): void {
     const ctx = c.var.ctx;
     const fromRaw = dayParam(c.req.query('from'), '開始日'); const toRaw = dayParam(c.req.query('to'), '終了日');
     const allowedKinds = readableDealEventKinds(ctx);
+    const readFields = dealReadableFields(ctx);
+    const amountOk = readFields.has('amount');
+    const lostReasonOk = readFields.has('lost_reason');
     const data = await db.read(async (q) => {
       const bounds = (await q("select coalesce($1::date, current_date - 29)::text as from_date, coalesce($2::date, current_date)::text as to_date, (coalesce($2::date, current_date) - coalesce($1::date, current_date - 29))::int as days", [fromRaw, toRaw])).rows[0];
       if (bounds.days < 0) throw new HttpError(422, '開始日は終了日以前にしてください。');
@@ -66,9 +70,11 @@ export function mountInsights(app: Hono<AppEnv>, db: Db): void {
            coalesce(sum(amount) filter (where stage = 'lost' and stage_since::date between $3::date and $4::date), 0)::bigint as lost_amount,
            avg(extract(epoch from (stage_since - created_at)) / 86400) filter (where stage = 'won' and stage_since::date between $3::date and $4::date) as avg_cycle_days
          from v`, params)).rows[0] as Row;
-      const lossReasons = (await q(
-        `with ${VISIBLE_DEALS} select coalesce(nullif(trim(lost_reason), ''), '未入力') as reason, count(*)::int as count, coalesce(sum(amount), 0)::bigint as amount
-           from v where stage = 'lost' and stage_since::date between $3::date and $4::date group by 1 order by count desc, amount desc, reason`, params)).rows as Row[];
+      const lossReasons = lostReasonOk
+        ? (await q(
+          `with ${VISIBLE_DEALS} select coalesce(nullif(trim(lost_reason), ''), '未入力') as reason, count(*)::int as count, coalesce(sum(amount), 0)::bigint as amount
+             from v where stage = 'lost' and stage_since::date between $3::date and $4::date group by 1 order by count desc, amount desc, reason`, params)).rows as Row[]
+        : [];
       const stageAging = (await q(
         `with ${VISIBLE_DEALS} select stage, count(*)::int as count, coalesce(sum(amount),0)::bigint as amount,
            coalesce(avg(quiet_days), 0)::numeric(10,1) as avg_quiet_days, coalesce(max(quiet_days), 0)::int as max_quiet_days,
@@ -85,7 +91,6 @@ export function mountInsights(app: Hono<AppEnv>, db: Db): void {
            from v where is_open group by owner_id, owner_name order by owner_name, owner_id`, params.slice(0, 2))).rows as Row[];
       return { bounds, closed, lossReasons, stageAging, activity, byOwner };
     });
-    const amountOk = canAmount(ctx);
     const won = num(data.closed.won_count); const lost = num(data.closed.lost_count);
     const closedTotal = won + lost;
     return c.json({
@@ -123,9 +128,11 @@ export function mountInsights(app: Hono<AppEnv>, db: Db): void {
     });
     const map = new Map<string, Row[]>();
     for (const ch of data.changes) { const list = map.get(ch.deal_id) ?? []; if (list.length < 8) list.push(ch); map.set(ch.deal_id, list); }
-    const amountOk = canAmount(ctx);
+    const readFields = dealReadableFields(ctx);
+    const amountOk = readFields.has('amount');
+    const nextStepOk = readFields.has('next_step');
     const items = data.deals.map((d) => {
-      const row: Row = { id: d.id, name: d.name, account_name: d.account_name, owner_id: d.owner_id, owner_name: d.owner_name, stage: d.stage, close_date: d.close_date, next_step: d.next_step, next_step_due_date: d.next_step_due_date, last_contact_at: d.last_contact_at, touched_at: d.touched_at, quiet_days: d.quiet_days, is_stalled: d.is_stalled, is_overdue: d.is_overdue, is_next_step_overdue: d.is_next_step_overdue, changes: map.get(d.id) ?? [] };
+      const row: Row = { id: d.id, name: d.name, account_name: d.account_name, owner_id: d.owner_id, owner_name: d.owner_name, stage: d.stage, close_date: d.close_date, ...(nextStepOk ? { next_step: d.next_step } : {}), next_step_due_date: d.next_step_due_date, last_contact_at: d.last_contact_at, touched_at: d.touched_at, quiet_days: d.quiet_days, is_stalled: d.is_stalled, is_overdue: d.is_overdue, is_next_step_overdue: d.is_next_step_overdue, changes: map.get(d.id) ?? [] };
       if (amountOk) row.amount = num(d.amount);
       return row;
     });
@@ -142,11 +149,13 @@ export function mountInsights(app: Hono<AppEnv>, db: Db): void {
          next_step, next_step_due_date::text as next_step_due_date, last_contact_at, quiet_days, is_stalled, is_overdue, is_next_step_overdue
        from v where is_open order by id`, [ctx.tenantId, ctx.userId],
     )).rows as Row[]);
-    const amountOk = canAmount(ctx);
+    const readFields = dealReadableFields(ctx);
+    const amountOk = readFields.has('amount');
+    const nextStepOk = readFields.has('next_step');
     const deals: PriorityRuleDeal[] = rows.map((r) => ({
       id: String(r.id), name: String(r.name), account_name: String(r.account_name ?? ''), owner_id: String(r.owner_id), owner_name: String(r.owner_name ?? ''), stage: String(r.stage),
       ...(amountOk ? { amount: num(r.amount) } : {}),
-      close_date: String(r.close_date), next_step: r.next_step === null || r.next_step === undefined ? null : String(r.next_step),
+      close_date: String(r.close_date), next_step: !nextStepOk || r.next_step === null || r.next_step === undefined ? null : String(r.next_step),
       next_step_due_date: r.next_step_due_date === null || r.next_step_due_date === undefined ? null : String(r.next_step_due_date),
       last_contact_at: r.last_contact_at ? new Date(r.last_contact_at).toISOString() : null,
       quiet_days: num(r.quiet_days), is_stalled: r.is_stalled === true, is_overdue: r.is_overdue === true, is_next_step_overdue: r.is_next_step_overdue === true,

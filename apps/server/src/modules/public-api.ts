@@ -13,6 +13,7 @@ import { sha256Hex } from '../request-auth.ts';
 import { createAccount, createDeal, dealId, getDeal, listAccounts, listDeals, updateDeal } from '../usecases.ts';
 import { createContact, listContacts } from './contacts.ts';
 import { createTask, listTasks } from './tasks.ts';
+import { ensureTenantPolicyLoaded } from './access-policy.ts';
 
 const TOKEN_RE = /^rock_pat_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.([A-Za-z0-9_-]{32,})$/i;
 type ApiTokenCtx = Ctx & { tokenId: string; scopes: string[] };
@@ -445,6 +446,7 @@ export function mountPublicApi(app: Hono<AppEnv>, db: Db): void {
     }
     c.set('ctx', tokenCtx);
     return runWithTenant(tokenCtx.tenantId, async () => {
+      await ensureTenantPolicyLoaded(db, tokenCtx.tenantId);
       const tenantGate = await evaluatePublicApiGate(db, tokenCtx.tenantId);
       if (!tenantGate.allowed) {
         const errCode = tenantGate.reason === 'emergency_stopped' ? 'EMERGENCY_STOPPED' : 'EXTERNAL_API_DISABLED';

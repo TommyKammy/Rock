@@ -3,7 +3,7 @@ import type { Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
 import { HttpError, ownerVisiblePredicate, visibleUserIds, type Ctx } from '../access.ts';
 import { emitEvent, emitEventsBatch, extractRequestTargetIds, recordAudit, recordDenied } from '../audit.ts';
-import { check } from '../authz.ts';
+import { assertAllowed, check, type AccessType } from '../authz.ts';
 import type { AppEnv } from '../env.ts';
 import { readJson } from '../http.ts';
 import { EMAIL_RE, only, uuid, validateCorporateNumber } from '../validation.ts';
@@ -440,14 +440,60 @@ const IMPORTERS: Record<string, Importer> = {
   },
 };
 
+const OBJECT_TYPE_TO_ACCESS: Record<Importer['objectType'], AccessType> = {
+  account: 'Account',
+  contact: 'Contact',
+  deal: 'Deal',
+  product: 'Product',
+};
+
+function findDeniedImportField(objectType: Importer['objectType'], allowedFields: Set<string>, value: Record<string, any>): string | null {
+  const has = (v: unknown) => v !== null && v !== undefined && v !== '';
+  const checks: [string, unknown][] = objectType === 'account'
+    ? [
+      ['name', value.name],
+      ['industry', value.industry],
+      ['website', value.website],
+      ['phone', value.phone],
+      ['address', value.address],
+      ['description', value.description],
+      ['account_code', value.accountCode],
+      ['corporate_number', value.corporateNumber],
+      ['billing_address', value.billingAddress],
+      ['payment_terms', value.paymentTerms],
+    ]
+    : objectType === 'contact'
+      ? [
+        ['name', value.name],
+        ['title', value.title],
+        ['department', value.department],
+        ['email', value.email],
+        ['phone', value.phone],
+        ['mobile', value.mobile],
+      ]
+      : objectType === 'deal'
+        ? [
+          ['name', value.name],
+          ['next_step', value.nextStep],
+          ['lost_reason', value.lostReason],
+        ]
+        : [];
+  for (const [field, val] of checks) {
+    if (has(val) && !allowedFields.has(field)) return field;
+  }
+  return null;
+}
+
 function makeImportRoute(db: Db, importer: Importer) {
   return async function handler(c: any) {
     const ctx = c.var.ctx as Ctx;
+    let allowedFields: Set<string>;
     try {
       if (importer.adminOnly && !ctx.isAdmin) {
         throw new HttpError(403, 'この操作には管理者の権限が必要です。', 'NOT_ADMIN');
       }
       requireDataRole(ctx);
+      allowedFields = new Set(assertAllowed(ctx, OBJECT_TYPE_TO_ACCESS[importer.objectType], 'create'));
     } catch (e) {
       if (e instanceof HttpError) {
         await recordDenied(db, ctx, importer.auditAction, importer.objectType, '', { reason: e.code ?? 'NO_GRANT' });
@@ -496,6 +542,12 @@ function makeImportRoute(db: Db, importer: Importer) {
         }
         accepted.push(planned);
       }
+      for (const item of accepted) {
+        const deniedField = findDeniedImportField(importer.objectType, allowedFields, item.value);
+        if (deniedField) {
+          throw new HttpError(403, `この項目（${deniedField}）を変更する権限がありません。`, 'FIELD_NOT_ALLOWED');
+        }
+      }
       if (!dryRun) {
         for (let i = 0; i < accepted.length; i += INSERT_BATCH_SIZE) {
           const slice = accepted.slice(i, i + INSERT_BATCH_SIZE).map((item) => item.value);
@@ -516,7 +568,17 @@ function makeImportRoute(db: Db, importer: Importer) {
         ...(dryRun && trackDuplicates ? { acceptedKeys } : {}),
       };
     };
-    return c.json(dryRun ? await db.read(run) : await db.write(run));
+    let res: ImportResult;
+    try {
+      res = dryRun ? await db.read(run) : await db.write(run);
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 403 && !e.denialAudited) {
+        await recordDenied(db, ctx, importer.auditAction, importer.objectType, '', { reason: e.code ?? 'FIELD_NOT_ALLOWED' });
+        e.denialAudited = true;
+      }
+      throw e;
+    }
+    return c.json(res);
   };
 }
 
@@ -564,9 +626,36 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
       ] as const) {
         for (const [key, list] of groupBy(accounts, fn as any)) if (list.length > 1) out.push({ entity: 'account', match, key, records: list.slice(0, 20).map((a: any) => ({ id: a.id, name: a.name, website: a.website, phone: a.phone, industry: a.industry, account_code: a.account_code ?? '', corporate_number: a.corporate_number ?? '', owner_id: a.owner_id, owner_name: a.owner_name })) });
       }
-      const contacts = (await q(`select c.id, c.name, c.email, c.phone, c.account_id, a.name as account_name, c.owner_id, u.name as owner_name from rock.contact c join rock.account a on a.id = c.account_id join rock.app_user u on u.id = c.owner_id where c.tenant_id = $1 and c.archived_at is null and ${ownerVisiblePredicate('c.owner_id', '$1', '$2')} order by c.name, c.id`, [ctx.tenantId, ctx.userId])).rows;
-      for (const [match, fn] of [['email', (r: any) => String(r.email ?? '').trim().toLowerCase() || null], ['phone', (r: any) => phoneKey(String(r.phone ?? ''))]] as const) {
-        for (const [key, list] of groupBy(contacts, fn as any)) if (list.length > 1) out.push({ entity: 'contact', match, key, records: list.slice(0, 20).map((r: any) => ({ id: r.id, name: r.name, email: r.email, phone: r.phone, account_id: r.account_id, account_name: r.account_name, owner_id: r.owner_id, owner_name: r.owner_name })) });
+      const contactRead = check(ctx, 'Contact', 'read');
+      if (contactRead.allow) {
+        const contactFields = new Set(contactRead.fields);
+        const matchers: [string, (r: any) => string | null][] = [];
+        if (contactFields.has('email')) matchers.push(['email', (r: any) => String(r.email ?? '').trim().toLowerCase() || null]);
+        if (contactFields.has('phone')) matchers.push(['phone', (r: any) => phoneKey(String(r.phone ?? ''))]);
+        if (matchers.length > 0) {
+          const contacts = (await q(`select c.id, c.name, c.email, c.phone, c.account_id, a.name as account_name, c.owner_id, u.name as owner_name from rock.contact c join rock.account a on a.id = c.account_id join rock.app_user u on u.id = c.owner_id where c.tenant_id = $1 and c.archived_at is null and ${ownerVisiblePredicate('c.owner_id', '$1', '$2')} order by c.name, c.id`, [ctx.tenantId, ctx.userId])).rows;
+          for (const [match, fn] of matchers) {
+            for (const [key, list] of groupBy(contacts, fn)) {
+              if (list.length > 1) {
+                out.push({
+                  entity: 'contact',
+                  match,
+                  key,
+                  records: list.slice(0, 20).map((r: any) => ({
+                    id: r.id,
+                    name: r.name,
+                    ...(contactFields.has('email') ? { email: r.email } : {}),
+                    ...(contactFields.has('phone') ? { phone: r.phone } : {}),
+                    account_id: r.account_id,
+                    account_name: r.account_name,
+                    owner_id: r.owner_id,
+                    owner_name: r.owner_name,
+                  })),
+                });
+              }
+            }
+          }
+        }
       }
       const leads = (await q(`select l.id, l.company_name, l.contact_name, l.email, l.phone, l.status, l.owner_id, u.name as owner_name from rock.lead l join rock.app_user u on u.id = l.owner_id where l.tenant_id = $1 and l.archived_at is null and ${ownerVisiblePredicate('l.owner_id', '$1', '$2')} order by l.company_name, l.id`, [ctx.tenantId, ctx.userId])).rows;
       for (const [match, fn] of [
@@ -618,7 +707,32 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
       return out;
     };
 
-    const result = await db.write(async (q) => {
+    const mergeAccessType: AccessType = b.entity === 'account' ? 'Account' : b.entity === 'contact' ? 'Contact' : 'Lead';
+    let updateFields: Set<string>;
+    try {
+      updateFields = new Set(assertAllowed(ctx, mergeAccessType, 'update'));
+      assertAllowed(ctx, mergeAccessType, 'archive');
+    } catch (e) {
+      if (e instanceof HttpError) {
+        await recordDenied(db, ctx, `${b.entity}.merge`, b.entity, primaryId, { reason: e.code ?? 'NO_GRANT', operation: 'update', targetIds: [primaryId, ...duplicateIds] });
+        e.denialAudited = true;
+      }
+      throw e;
+    }
+
+    const assertMergeFieldsAllowed = (primary: Record<string, any>, filled: Record<string, unknown>, keys: string[]) => {
+      for (const k of keys) {
+        const before = primary[k] ?? null;
+        const after = filled[k] ?? null;
+        if (before !== after && !updateFields.has(k)) {
+          throw new HttpError(403, `この項目（${k}）を変更する権限がありません。`, 'FIELD_NOT_ALLOWED');
+        }
+      }
+    };
+
+    let result: Record<string, unknown>;
+    try {
+      result = await db.write(async (q) => {
       let counts: Record<string, number> = {}; let merged: Record<string, unknown> = {};
       if (b.entity === 'account') {
         // Accounts are tenant-shared; any manager/admin may merge them.
@@ -648,6 +762,7 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
     if (rows.some((r) => r.account_id !== rows[0].account_id)) throw new HttpError(422, '同じ取引先に紐づく担当者のみ統合できます。');
         const primary = rows.find((r) => r.id === primaryId); const dups = rows.filter((r) => r.id !== primaryId);
         const filled = fillText(primary, dups, ['title', 'department', 'email', 'phone', 'mobile']);
+        assertMergeFieldsAllowed(primary, filled, ['title', 'department', 'email', 'phone', 'mobile']);
         const count = async (sql: string) => (await q(sql, [ctx.tenantId, primaryId, duplicateIds])).rowCount ?? 0;
         counts = {
           deals: await count('update rock.deal set primary_contact_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and primary_contact_id = any($3::uuid[])'),
@@ -666,6 +781,7 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
         if (rows.length !== ids.length) throw new HttpError(404, '統合対象のリードが見つかりません。');
         const primary = rows.find((r) => r.id === primaryId); const dups = rows.filter((r) => r.id !== primaryId);
         const filled = fillText(primary, dups, ['company_name', 'contact_name', 'title', 'email', 'phone', 'notes']);
+        assertMergeFieldsAllowed(primary, filled, ['company_name', 'contact_name', 'title', 'email', 'phone', 'notes']);
         counts = { tasks: (await q('update rock.task set lead_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and lead_id = any($3::uuid[])', [ctx.tenantId, primaryId, duplicateIds])).rowCount ?? 0 };
         await q('update rock.lead set version = version + 1, updated_at = now(), company_name = $3, contact_name = $4, title = $5, email = $6, phone = $7, notes = $8, custom = $9::jsonb where tenant_id = $1 and id = $2', [ctx.tenantId, primaryId, filled.company_name, filled.contact_name, filled.title, filled.email, filled.phone, filled.notes, fillCustom(primary.custom, dups.map((d) => d.custom))]);
         await q('update rock.lead set archived_at = now(), version = version + 1, updated_at = now() where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null', [ctx.tenantId, duplicateIds]);
@@ -675,6 +791,13 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
       }
       return { entity: b.entity, ...merged };
     });
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 403 && !e.denialAudited) {
+        await recordDenied(db, ctx, `${b.entity}.merge`, b.entity, primaryId, { reason: e.code ?? 'FIELD_NOT_ALLOWED', operation: 'update', targetIds: [primaryId, ...duplicateIds] });
+        e.denialAudited = true;
+      }
+      throw e;
+    }
     return c.json(result);
   });
 }

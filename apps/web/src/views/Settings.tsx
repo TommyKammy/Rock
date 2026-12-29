@@ -1,4 +1,4 @@
-import { Archive, ArrowRightLeft, Bot, Copy, Download, FileSpreadsheet, FileText, FileUp, Globe, KeyRound, Layers, Link2, LockKeyhole, Mail, Package, Pencil, RefreshCw, Share2, ShieldAlert, ShieldCheck, SlidersHorizontal, Tags, UserPlus, Users, Webhook, Workflow, Zap, type LucideIcon } from 'lucide-react';
+import { Archive, ArrowRightLeft, Bot, Boxes, Copy, Download, FileSpreadsheet, FileText, FileUp, Globe, KeyRound, Layers, LayoutGrid, Link2, LockKeyhole, Mail, Package, Pencil, RefreshCw, Share2, ShieldAlert, ShieldCheck, SlidersHorizontal, Tags, UserPlus, Users, Webhook, Workflow, Zap, type LucideIcon } from 'lucide-react';
 import { type FormEvent, useEffect, useRef, useState } from 'react';
 import type { ViewProps } from '@/App';
 import { api, currentUser, useData } from '@/lib/api';
@@ -8,8 +8,11 @@ import { Badge, Button, CloseButton, Empty, Field, FormFooter, Loading, Modal, S
 import { cn } from '@/lib/utils';
 import type { CustomDef } from '@/ui/CustomFields';
 import { SettingsBody, SettingsHeader } from '@/ui/SettingsChrome';
+import { AccessPolicyPanel } from './AccessPolicyPanel';
 import { AiGatewayPanel } from './AiGatewayPanel';
 import { AiGovernancePanel } from './AiGovernancePanel';
+import { CustomObjectsAdminPanel } from './CustomObjectsAdminPanel';
+import { PageLayoutsPanel } from './PageLayoutsPanel';
 import { AutomationPanel } from './AutomationPanel';
 import { ExternalSyncPanel } from './ExternalSyncPanel';
 import { EmailTemplatesPanel } from './EmailTemplatesPanel';
@@ -45,6 +48,8 @@ const SETTINGS_GROUPS: SettingsGroup[] = [
     { id: 'automation', label: '自動化ルール', icon: Zap },
     { id: 'email-templates', label: 'メールテンプレート', icon: FileText },
     { id: 'custom-fields', label: 'カスタム項目', icon: SlidersHorizontal },
+    { id: 'custom-objects', label: 'カスタムオブジェクト・数式', icon: Boxes },
+    { id: 'page-layouts', label: 'ページレイアウト', icon: LayoutGrid },
     { id: 'retention', label: 'データ保持・匿名化', icon: Archive },
   ] },
   { label: 'AI・モデル', items: [
@@ -64,6 +69,7 @@ const SETTINGS_GROUPS: SettingsGroup[] = [
   { label: '組織・監査', items: [
     { id: 'my-tokens', label: '自分名義のAPIトークン', icon: KeyRound },
     { id: 'users', label: '利用者とロール', icon: Users },
+    { id: 'access-policy', label: '権限ポリシー管理', icon: ShieldCheck },
     { id: 'handover', label: '担当の一括移管', icon: ArrowRightLeft },
     { id: 'audit', label: '監査ログ', icon: ShieldCheck },
   ] },
@@ -75,7 +81,7 @@ export function Settings({ me, rev, changed, say }: ViewProps) {
   const canImport = Boolean(me.capabilities.Lead?.import) || Boolean(me.isManager);
   const allowed = new Set<string>(['my-tokens', 'external-sync', 'email-templates']);
   if (me.isManager || me.isAdmin) { allowed.add('sales-process'); allowed.add('pipelines'); allowed.add('products'); allowed.add('price-books'); allowed.add('sharing-rules'); allowed.add('automation'); }
-  if (me.isAdmin) { allowed.add('ai-gateway'); allowed.add('ai-governance'); allowed.add('proposal-control'); allowed.add('custom-fields'); allowed.add('retention'); allowed.add('web-to-lead'); allowed.add('webhooks'); allowed.add('tokens'); allowed.add('scim'); allowed.add('users'); allowed.add('handover'); allowed.add('audit'); }
+  if (me.isAdmin) { allowed.add('ai-gateway'); allowed.add('ai-governance'); allowed.add('proposal-control'); allowed.add('custom-fields'); allowed.add('custom-objects'); allowed.add('page-layouts'); allowed.add('retention'); allowed.add('web-to-lead'); allowed.add('webhooks'); allowed.add('tokens'); allowed.add('scim'); allowed.add('users'); allowed.add('access-policy'); allowed.add('handover'); allowed.add('audit'); }
   if (canExport || canImport) allowed.add('data');
   if (canImport) allowed.add('duplicates');
   const groups = SETTINGS_GROUPS.map((g) => ({ ...g, items: g.items.filter((i) => allowed.has(i.id)) })).filter((g) => g.items.length > 0);
@@ -111,6 +117,8 @@ export function Settings({ me, rev, changed, say }: ViewProps) {
       case 'automation': return <AutomationPanel isAdmin={me.isAdmin} say={say} />;
       case 'email-templates': return <EmailTemplatesPanel me={me} say={say} />;
       case 'custom-fields': return <CustomFieldsPanel rev={rev} changed={changed} say={say} />;
+      case 'custom-objects': return <CustomObjectsAdminPanel say={say} />;
+      case 'page-layouts': return <PageLayoutsPanel say={say} />;
       case 'ai-gateway': return <AiGatewayPanel />;
       case 'ai-governance': return <AiGovernancePanel say={say} />;
       case 'proposal-control': return <ProposalControlPanel />;
@@ -124,6 +132,7 @@ export function Settings({ me, rev, changed, say }: ViewProps) {
       case 'my-tokens': return <MyTokensPanel say={say} />;
       case 'scim': return <ScimSettingsPanel changed={changed} say={say} />;
       case 'users': return <UsersPanel rev={rev} changed={changed} say={say} />;
+      case 'access-policy': return <AccessPolicyPanel changed={changed} say={say} />;
       case 'handover': return <HandoverPage rev={rev} changed={changed} say={say} />;
       case 'audit': return <AuditPanel rev={rev} say={say} />;
       default: return null;

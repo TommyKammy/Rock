@@ -40,6 +40,8 @@ export function NewDeal({ me, onClose, onCreated, say }: { me: Me; onClose: () =
     );
     return () => { alive = false; };
   }, []);
+  const canPrimaryContact = !me.dealCreateFields || me.dealCreateFields.includes('primary_contact_id');
+  const canNextStep = !me.dealCreateFields || me.dealCreateFields.includes('next_step');
   const selectedPipeline = pipelines.find((p) => p.id === pipelineId) ?? null;
   const openStages = selectedPipeline
     ? [...selectedPipeline.stages].filter((s) => s.category === 'open').sort((a, b) => a.sort - b.sort).map((s) => ({ id: s.key, label: s.label }))
@@ -51,8 +53,9 @@ export function NewDeal({ me, onClose, onCreated, say }: { me: Me; onClose: () =
       return;
     }
     const v = new FormData(f); setBusy(true); setError('');
+    const nextStepVal = String(v.get('nextStep') ?? '').trim();
     try {
-      const d = await api<DealDetail>('POST', '/deals', { name: v.get('name'), accountId: account, ...(pipelineId ? { pipelineId } : {}), ...(primaryContactId ? { primaryContactId } : {}), amount: Math.round(Number(v.get('amount')) * 10_000), closeDate: v.get('closeDate'), stage: v.get('stage'), nextStep: v.get('nextStep'), nextStepDueDate: v.get('nextStepDueDate') || null, ...(me.isManager ? { ownerId: v.get('ownerId') } : {}) });
+      const d = await api<DealDetail>('POST', '/deals', { name: v.get('name'), accountId: account, ...(pipelineId ? { pipelineId } : {}), ...(canPrimaryContact && primaryContactId ? { primaryContactId } : {}), amount: Math.round(Number(v.get('amount')) * 10_000), closeDate: v.get('closeDate'), stage: v.get('stage'), ...(canNextStep && nextStepVal ? { nextStep: nextStepVal } : {}), nextStepDueDate: v.get('nextStepDueDate') || null, ...(me.isManager ? { ownerId: v.get('ownerId') } : {}) });
       say(`「${d.name}」を追加しました。`); onCreated(d.id);
     } catch (x) { setError((x as Error).message); setBusy(false); }
   };
@@ -77,7 +80,7 @@ export function NewDeal({ me, onClose, onCreated, say }: { me: Me; onClose: () =
             </div>
           )}
           <Field label="ステージ">{(p) => <select {...p} name="stage" className={inputClass}>{openStages.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}</select>}</Field>
-          {contacts.length > 0 && (
+          {canPrimaryContact && contacts.length > 0 && (
             <div className="sm:col-span-2">
               <Field label="主な担当者（任意・移行条件で必須の場合に指定）">
                 {(p) => (
@@ -90,7 +93,7 @@ export function NewDeal({ me, onClose, onCreated, say }: { me: Me; onClose: () =
             </div>
           )}
           {me.isManager && <Field label="担当者">{(p) => <select {...p} name="ownerId" defaultValue={me.user.id} className={inputClass}>{me.team.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}</select>}</Field>}
-          <div className="sm:col-span-2"><Field label="次の一手（任意）">{(p) => <input {...p} name="nextStep" maxLength={200} className={inputClass} />}</Field></div>
+          {canNextStep && <div className="sm:col-span-2"><Field label="次の一手（任意）">{(p) => <input {...p} name="nextStep" maxLength={200} className={inputClass} />}</Field></div>}
           <div className="sm:col-span-2"><Field label="次の一手の期限（任意）">{(p) => <input {...p} name="nextStepDueDate" type="date" className={inputClass} />}</Field></div>
         </div>
         <FormFooter error={error} busy={busy} submit="追加" onCancel={onClose} />

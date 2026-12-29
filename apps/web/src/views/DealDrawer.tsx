@@ -115,16 +115,18 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
     ? [...pipeline.stages].sort((a, b) => a.sort - b.sort).map((s) => ({ id: s.key, label: s.label }))
     : STAGES;
 
+  const canUpdateField = (f: string) => !me.dealUpdateFields || me.dealUpdateFields.includes(f);
   const edits = () => {
     const f = form.current; if (!f || !deal || !base) return {};
     const v = new FormData(f); const out: Record<string, unknown> = {};
     const put = (k: string, now: unknown, was: unknown) => { if (now !== was) out[k] = now; };
     put('name', String(v.get('name')).trim(), base.name); put('amount', Math.round(Number(v.get('amount')) * 10_000), base.amount);
-    put('closeDate', v.get('closeDate'), base.close_date); put('nextStep', String(v.get('nextStep')).trim(), base.next_step);
+    put('closeDate', v.get('closeDate'), base.close_date);
+    if (canUpdateField('next_step') && v.has('nextStep')) put('nextStep', String(v.get('nextStep')).trim(), base.next_step);
     put('nextStepDueDate', (v.get('nextStepDueDate') || null), base.next_step_due_date);
-    put('lostReason', String(v.get('lostReason') ?? '').trim(), base.lost_reason);
-    put('primaryContactId', (v.get('primaryContactId') || null), base.primary_contact_id ?? null);
-    if (base.management_note !== undefined && v.has('managementNote')) put('managementNote', String(v.get('managementNote') ?? '').trim(), base.management_note);
+    if (canUpdateField('lost_reason') && v.has('lostReason')) put('lostReason', String(v.get('lostReason') ?? '').trim(), base.lost_reason);
+    if (canUpdateField('primary_contact_id') && v.has('primaryContactId')) put('primaryContactId', (v.get('primaryContactId') || null), base.primary_contact_id ?? null);
+    if (canUpdateField('management_note') && base.management_note !== undefined && v.has('managementNote')) put('managementNote', String(v.get('managementNote') ?? '').trim(), base.management_note);
     if (v.get('ownerId')) put('ownerId', v.get('ownerId'), base.owner_id);
     const custom = customFromForm(defs, v);
     if (custom !== undefined) {
@@ -276,15 +278,15 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
 
             <form key={fresh} ref={form} noValidate onSubmit={save} onInput={() => bumpFormDirty((x) => x + 1)} className="mt-3 grid grid-cols-2 gap-x-3 gap-y-4 border-t border-fu-line pt-4">
               <fieldset disabled={proposalApplying} className="contents">
-              <div className="col-span-2"><Field label="次の一手">{(p) => <input {...p} name="nextStep" maxLength={500} defaultValue={deal.next_step} placeholder="例：木曜に見積の前提を電話で確認" className={inputClass} />}</Field></div>
+              {canUpdateField('next_step') && <div className="col-span-2"><Field label="次の一手">{(p) => <input {...p} name="nextStep" maxLength={500} defaultValue={deal.next_step} placeholder="例：木曜に見積の前提を電話で確認" className={inputClass} />}</Field></div>}
               <div className="col-span-2"><Field label="次の一手の期限（任意・期限切れは要注意）">{(p) => <input {...p} name="nextStepDueDate" type="date" defaultValue={deal.next_step_due_date ?? ''} className={inputClass} />}</Field></div>
               <Field label="金額（万円）" error="0 以上の数字を入力してください。">{(p) => <input {...p} name="amount" type="number" required min={0} max={100_000_000} step="any" inputMode="decimal" defaultValue={deal.amount / 10_000} className={inputClass} />}</Field>
               <Field label="完了予定日" error="日付を入力してください。">{(p) => <input {...p} name="closeDate" type="date" required defaultValue={deal.close_date} className={inputClass} />}</Field>
               <div className={me.isManager ? '' : 'col-span-2'}><Field label="商談名" error="商談名を入力してください。">{(p) => <input {...p} name="name" required maxLength={100} pattern=".*\S.*" defaultValue={deal.name} className={inputClass} />}</Field></div>
               {me.isManager && <Field label="担当者">{(p) => <select {...p} name="ownerId" defaultValue={deal.owner_id} className={inputClass}>{me.team.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}</select>}</Field>}
-              <div className={me.isManager ? '' : 'col-span-2'}><Field label="主な担当者（任意）">{(p) => <select {...p} name="primaryContactId" defaultValue={deal.primary_contact_id ?? ''} className={inputClass}><option value="">未設定</option>{deal.primary_contact_id && !contacts.some((c) => c.id === deal.primary_contact_id) && <option value={deal.primary_contact_id}>現在の主担当者（候補一覧に表示されない連絡先）</option>}{contacts.map((c) => <option key={c.id} value={c.id}>{c.name}{c.title ? `（${c.title}）` : ''}</option>)}</select>}</Field></div>
-              <div className={me.isManager ? '' : 'col-span-2'}><Field label="失注理由（失注のときは必須）">{(p) => <input {...p} name="lostReason" maxLength={500} defaultValue={deal.lost_reason} placeholder="例：競合が価格面で優位だった" className={inputClass} />}</Field></div>
-              {deal.management_note !== undefined && <div className="col-span-2"><Field label="上長メモ（上長だけが読み書きできます）">{(p) => <NobitaTextInput {...p} name="managementNote" maxLength={1000} defaultValue={deal.management_note} disabled={proposalApplying} placeholder="上長向けの内部メモ" minHeight="64px" />}</Field></div>}
+              {canUpdateField('primary_contact_id') && <div className={me.isManager ? '' : 'col-span-2'}><Field label="主な担当者（任意）">{(p) => <select {...p} name="primaryContactId" defaultValue={deal.primary_contact_id ?? ''} className={inputClass}><option value="">未設定</option>{deal.primary_contact_id && !contacts.some((c) => c.id === deal.primary_contact_id) && <option value={deal.primary_contact_id}>現在の主担当者（候補一覧に表示されない連絡先）</option>}{contacts.map((c) => <option key={c.id} value={c.id}>{c.name}{c.title ? `（${c.title}）` : ''}</option>)}</select>}</Field></div>}
+              {canUpdateField('lost_reason') && <div className={me.isManager ? '' : 'col-span-2'}><Field label="失注理由（失注のときは必須）">{(p) => <input {...p} name="lostReason" maxLength={500} defaultValue={deal.lost_reason} placeholder="例：競合が価格面で優位だった" className={inputClass} />}</Field></div>}
+              {canUpdateField('management_note') && deal.management_note !== undefined && <div className="col-span-2"><Field label="上長メモ（上長だけが読み書きできます）">{(p) => <NobitaTextInput {...p} name="managementNote" maxLength={1000} defaultValue={deal.management_note} disabled={proposalApplying} placeholder="上長向けの内部メモ" minHeight="64px" />}</Field></div>}
               <CustomFields defs={defs} current={deal.custom} disabled={proposalApplying} />
               <div className="col-span-2 flex justify-end"><Button type="submit" variant="primary" disabled={busy}>変更を保存</Button></div>
               </fieldset>

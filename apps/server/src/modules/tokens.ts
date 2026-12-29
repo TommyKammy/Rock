@@ -23,6 +23,7 @@ import { sha256Hex } from '../request-auth.ts';
 import { getDeal, listAccounts, listDeals, me, overview } from '../usecases.ts';
 import { only, text, uuid } from '../validation.ts';
 import { evaluateMcpGate } from '../data-policy.ts';
+import { ensureTenantPolicyLoaded } from './access-policy.ts';
 import { ERROR_ID_HEADER, defaultErrorCode, logServerError, newErrorId } from '../error-response.ts';
 
 class McpToolInputError extends Error {
@@ -440,7 +441,10 @@ export function mountTokens(app: Hono<AppEnv>, db: Db): void {
       let toolResult: { data: unknown; target: DisclosureTarget } | undefined;
       let isError = false; let textOut = ''; let responseErrorId: string | undefined;
       try {
-        toolResult = await runWithTenant(token.tenantId, () => callTool(db, token, p.name, p.arguments));
+        toolResult = await runWithTenant(token.tenantId, async () => {
+          await ensureTenantPolicyLoaded(db, token.tenantId);
+          return callTool(db, token, p.name, p.arguments);
+        });
       } catch (e) {
         isError = true;
         if (e instanceof McpToolInputError) {

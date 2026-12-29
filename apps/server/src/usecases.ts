@@ -67,7 +67,12 @@ export const me = (db: Db, ctx: Ctx) => db.read(async (q) => {
       where ${ownerVisiblePredicate('u.id', '$1', '$2')} order by u.sort`, P(ctx))).rows;
   return {
     user: team.find((u) => u.id === ctx.userId), team, isManager: team.length > 1, isAdmin: ctx.isAdmin ?? false,
-    stallDays: Number((await q('select coalesce((select stall_days from rock.sales_process where tenant_id = $1), 14) as n', [ctx.tenantId])).rows[0].n), capabilities: capabilitiesFor(ctx),
+    stallDays: Number((await q('select coalesce((select stall_days from rock.sales_process where tenant_id = $1), 14) as n', [ctx.tenantId])).rows[0].n),
+    capabilities: capabilitiesFor(ctx),
+    dealCreateFields: check(ctx, 'Deal', 'create').fields,
+    dealUpdateFields: check(ctx, 'Deal', 'update').fields,
+    contactCreateFields: check(ctx, 'Contact', 'create').fields,
+    contactUpdateFields: check(ctx, 'Contact', 'update').fields,
   };
 });
 

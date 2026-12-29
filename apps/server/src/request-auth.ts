@@ -8,6 +8,7 @@ import { recordAudit, recordUnknownAuthAttempt } from './audit.ts';
 import { logServerError, newErrorId } from './error-response.ts';
 import type { AppEnv } from './env.ts';
 import { resolveUser } from './usecases.ts';
+import { ensureTenantPolicyLoaded } from './modules/access-policy.ts';
 import { validateDevAuthConfig } from './runtime-config.ts';
 import { isUuid } from './validation.ts';
 
@@ -200,7 +201,10 @@ export function authMiddleware(db: Db, opts: { enforceDevRuntimeGate?: boolean }
         throw new HttpError(401, '利用者を選んでください。');
       }
       c.set('ctx', ctx);
-      await runWithTenant(ctx.tenantId, next);
+      await runWithTenant(ctx.tenantId, async () => {
+        await ensureTenantPolicyLoaded(db, ctx.tenantId);
+        await next();
+      });
       return;
     }
 
@@ -226,6 +230,7 @@ export function authMiddleware(db: Db, opts: { enforceDevRuntimeGate?: boolean }
         }
       }
       c.set('ctx', ctx);
+      await ensureTenantPolicyLoaded(db, ctx.tenantId);
       await next();
     });
   };

@@ -217,8 +217,8 @@ test('MCP errors use fixed JSON-RPC 2.0 text, code, errorId, and never leak unex
   const semiBroken: Db = {
     read: async (fn) => {
       callCount += 1;
-      // Call 1: resolveToken; Call 2: evaluateMcpGate; Call 3+: callTool -> throw DB error
-      if (callCount >= 3) throw new Error('pg_internal: secret_column_leak password=mcp_pw');
+      // Call 1: resolveToken; Call 2: evaluateMcpGate; Call 3: ensureTenantPolicyLoaded; Call 4+: callTool -> throw DB error
+      if (callCount >= 4) throw new Error('pg_internal: secret_column_leak password=mcp_pw');
       return db.read(fn);
     },
     write: (fn) => db.write(fn),
@@ -226,7 +226,7 @@ test('MCP errors use fixed JSON-RPC 2.0 text, code, errorId, and never leak unex
     app: db.app ? {
       read: async (fn) => {
         callCount += 1;
-        if (callCount >= 3) throw new Error('pg_internal: secret_column_leak password=mcp_pw');
+        if (callCount >= 4) throw new Error('pg_internal: secret_column_leak password=mcp_pw');
         return db.app!.read(fn);
       },
       write: (fn) => db.app!.write(fn),

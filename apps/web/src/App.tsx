@@ -1,4 +1,4 @@
-import { BarChart3, Building2, Contact as ContactIcon, FileCheck2, LifeBuoy, LineChart, ListTodo, type LucideIcon, Mountain, Plus, Receipt, Search as SearchIcon, Settings as SettingsIcon, Sparkles, SquareKanban, Table2, Target, TrendingUp } from 'lucide-react';
+import { BarChart3, Boxes, Building2, Contact as ContactIcon, FileCheck2, LifeBuoy, LineChart, ListTodo, type LucideIcon, Mountain, Plus, Receipt, Search as SearchIcon, Settings as SettingsIcon, Sparkles, SquareKanban, Table2, Target, TrendingUp } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { type Me, type Person, api, currentUser, switchUser, useData } from '@/lib/api';
 import { cn } from '@/lib/utils';
@@ -8,6 +8,7 @@ import { NotificationBell } from '@/ui/NotificationBell';
 import { Accounts } from '@/views/Accounts';
 import { Board } from '@/views/Board';
 import { Cases } from '@/views/Cases';
+import { CustomObjects } from '@/views/CustomObjects';
 import { DealDrawer } from '@/views/DealDrawer';
 import { DealsTable } from '@/views/DealsTable';
 import { Contacts } from '@/views/Contacts';
@@ -33,6 +34,7 @@ const PAGES = {
   quotes: { label: '見積', icon: Receipt, note: '明細から見積を作成。値引きが基準を超えると上長の承認が必要です' },
   contracts: { label: '契約・資産', icon: FileCheck2, note: '確定済み見積から作成した契約・導入資産と更新アラートを管理します' },
   cases: { label: 'ケース・クレーム', icon: LifeBuoy, note: '問い合わせ・製品クレーム・返品（RMA）の受付から解決までを管理します' },
+  'custom-objects': { label: 'カスタムデータ', icon: Boxes, note: '管理者が定義したカスタムオブジェクトと数式項目を管理します' },
   forecast: { label: '予測', icon: LineChart, note: '確率で加重した見込みと、過去の予測スナップショット' },
   insights: { label: '分析・レビュー', icon: BarChart3, note: '週次の案件レビュー、転換・失注・滞留レポート、予測差分' },
   assistant: { label: 'AIアシスタント', icon: Sparkles, note: '閲覧権限のあるRockのデータをもとに、商談やタスクを調べます' },
@@ -118,7 +120,7 @@ function Shell({ pick, sso, onLogout }: { pick: (id: string | null) => void; sso
   const at: PageId = page ?? (me.isManager ? 'overview' : 'board');
   const go = (p: PageId) => { location.hash = `/${p}`; };
   const view: ViewProps = { me, owner, setOwner, open: setDeal, go, rev, changed, say };
-  const View = { overview: Overview, board: Board, deals: DealsTable, accounts: Accounts, contacts: Contacts, leads: Leads, tasks: Tasks, quotes: Quotes, contracts: Contracts, cases: Cases, forecast: Forecast, insights: Insights, assistant: AiAssistant, settings: Settings }[at];
+  const View = { overview: Overview, board: Board, deals: DealsTable, accounts: Accounts, contacts: Contacts, leads: Leads, tasks: Tasks, quotes: Quotes, contracts: Contracts, cases: Cases, 'custom-objects': CustomObjects, forecast: Forecast, insights: Insights, assistant: AiAssistant, settings: Settings }[at];
   return (
     <div className="min-h-dvh lg:pl-60">
       <aside className="flex flex-wrap items-center gap-3 border-b border-fu-line bg-fu-surface p-3 lg:fixed lg:inset-y-0 lg:left-0 lg:w-60 lg:flex-col lg:items-stretch lg:gap-5 lg:border-r lg:border-b-0">

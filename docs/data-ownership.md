@@ -2,8 +2,8 @@
 
 Rock が扱う業務データ・ID連携データ・派生データおよび全 DB テーブルの「正本（System of Record）」「受け取り元」「再生成可否」を一覧にした公開文書です。
 
-- **検証ベースライン**：DB 移行 `047_step4a_web_to_lead_email_templates.sql`（2026-12-29 時点）
-- **スキーマ規模**：`rock` スキーマ全 **77 テーブル**（テナント RLS 有効 **72** / 対象外 **5**）。これとは別に非同期ジョブキュー用に `pg-boss`（MIT）管理スキーマ `pgboss`（キュー 5 系統：`rock.outbox.dispatch` / `rock.webhook.deliver` / `rock.notification.send` / `rock.renewal.check` / `rock.sync.poll`）を所有者移行で作成し、実行時ロール `rock_app` には最小権限 DML/EXECUTE のみを付与します（業務正本は引き続き `rock` スキーマ）。
+- **検証ベースライン**：DB 移行 `048_step4b_platform_extensions.sql`（2026-12-29 時点）
+- **スキーマ規模**：`rock` スキーマ全 **82 テーブル**（テナント RLS 有効 **77** / 対象外 **5**）。これとは別に非同期ジョブキュー用に `pg-boss`（MIT）管理スキーマ `pgboss`（キュー 5 系統：`rock.outbox.dispatch` / `rock.webhook.deliver` / `rock.notification.send` / `rock.renewal.check` / `rock.sync.poll`）を所有者移行で作成し、実行時ロール `rock_app` には最小権限 DML/EXECUTE のみを付与します（業務正本は引き続き `rock` スキーマ）。
 - **前提**：Rock は合成データ限定の実験開発アプリです。この文書はデータ所有権と設計境界の整理であり、実顧客データの投入承認や本番適合を意味しません。
 
 ---
@@ -30,6 +30,7 @@ Rock が扱う業務データ・ID連携データ・派生データおよび全 
 | メモ・議事録文書（Note Document） | `rock.note_document` | Rock（PostgreSQL）。本文 JSON 形式は Nobita 仕様 | 文書 ID・版・権限は Rock が管理し、商談/取引先可視性＋版 CAS で更新 | HTTP API、Nobita エディタ表示、F2 本文取得（試作） |
 | 予測スナップショット | `rock.forecast_snapshot`, `rock.forecast_snapshot_row` | Rock（PostgreSQL） | 撮影者の可視範囲を時点値として保存（再生成不可） | 予測比較・ブリッジ（閲覧時に現在の可視性・金額権限を再適用） |
 | 保存済み変更提案・適用記録 | `rock.ai_change_proposal`, `rock.ai_proposal_apply`, `rock.ai_proposal_incident_ref` | Rock（PostgreSQL） | 決定的ルールv3生成／人間修正版／原子的適用（冪等キー・CAS・監査同一Tx）。事故台帳は追記専用 | HTTP API、提案カード UI、調査・突合・パージ CLI |
+| カスタムオブジェクト（Custom Object） | `rock.custom_object_def`, `rock.custom_object_field`, `rock.custom_object_record` | Rock（PostgreSQL） | 定義/項目は管理者権限、レコードは `visibility_mode`（`owner_hierarchy` / `tenant_wide`）＋Lookup商談可視性＋版 CAS＋業務Tx commit | HTTP API、カスタムオブジェクト画面、設定管理画面、CEL数式評価 |
 | 監査ログ（Audit Event） | `rock.audit_event` | Rock（PostgreSQL） | 追記専用（`rock_app` の UPDATE/DELETE/TRUNCATE 権限剥奪＋トリガーで全ロール拒否） | 管理者向け監査ログ API・調査/突合 CLI |
 
 ---
@@ -78,13 +79,13 @@ Rock は **Better Auth を使用していません**。認証セッションは 
 
 ---
 
-## 5. 全 DB テーブル分類（全 77 テーブル）
+## 5. 全 DB テーブル分類（全 82 テーブル）
 
 分類は Issue #13 の 4 区分（**正本** / **ほかから受け取った写し** / **作り直せるもの** / **それ以外**）に従います。
 
 **作り直せるもの**に該当する独立テーブルは現時点で **0 表**です（都度計算および `models_cache` 列は第4章を参照）。
 
-### 5.1 正本（23 テーブル）
+### 5.1 正本（24 テーブル）
 
 | テーブル | RLS | 用途 |
 |---|---|---|
@@ -102,6 +103,7 @@ Rock は **Better Auth を使用していません**。認証セッションは 
 | `rock.installed_asset` | 有効 | 導入資産（契約・製品・取引先紐付け・Step 2c） |
 | `rock."case"` | 有効 | 問い合わせ・製品クレーム・CAPA/RMA 情報（Step 3a） |
 | `rock.case_event` | 有効 | ケース対応履歴・状態変更・メモ（Step 3a） |
+| `rock.custom_object_record` | 有効 | カスタムオブジェクトのレコード（可視性・数式計算・Step 4b） |
 | `rock.quote_approval` | 有効 | 値引き承認（承認の正本） |
 | `rock.note_document` | 有効 | 議事録・メモ文書（Nobita JSON） |
 | `rock.quota` | 有効 | 営業目標（月別・担当者別） |
@@ -125,7 +127,7 @@ Rock は **Better Auth を使用していません**。認証セッションは 
 
 独立したマテリアライズドビュー・集計キャッシュ表・専用検索索引表は存在しません（第4章参照）。
 
-### 5.4 それ以外（送信予定・設定・セッション・制御・移行履歴など：50 テーブル）
+### 5.4 それ以外（送信予定・設定・セッション・制御・移行履歴など：54 テーブル）
 
 | テーブル | RLS | 区分・用途 |
 |---|---|---|
@@ -178,6 +180,10 @@ Rock は **Better Auth を使用していません**。認証セッションは 
 | `rock.ai_proposal_control` | 有効 | テナント別の提案機能有効/停止制御（ADR-0007） |
 | `rock.web_to_lead_form` | 有効 | Web-to-Lead 公開フォーム定義（ハッシュ化トークン・許可オリジン・ハニーポット・既定 OFF、Step 4a） |
 | `rock.email_template` | 有効 | 再利用メールテンプレート（共有/個人スコープ別一意名、Step 4a） |
+| `rock.access_policy_override` | 有効 | テナント別動的権限ポリシー上書き（制限専用・版/epoch 管理・admin 不可変、Step 4b） |
+| `rock.custom_object_def` | 有効 | カスタムオブジェクト定義（最大 20 件/テナント、Step 4b） |
+| `rock.custom_object_field` | 有効 | カスタムオブジェクト項目定義（参照・CEL 数式含む、最大 40 件/定義、Step 4b） |
+| `rock.page_layout` | 有効 | 標準/カスタムオブジェクトのページレイアウト設定（Step 4b） |
 | `rock.schema_migration` | **対象外**（移行管理・所有者専用） | DB 移行の適用履歴・SHA-256 チェックサム |
 
 ---

@@ -6,6 +6,7 @@ import { cn } from '@/lib/utils';
 import { Avatar, Badge, Button, CloseButton, Field, Modal, Segments, formOk, inputClass } from '@/ui/kit';
 import { TimelineFeed } from '@/ui/TimelineFeed';
 import { DocumentsDialog } from '@/ui/DocumentsDialog';
+import { SendEmailModal } from '@/ui/SendEmailModal';
 import { CustomFields, type CustomDef, customFromForm } from '@/ui/CustomFields';
 import { NobitaTextInput } from '@/ui/NobitaField';
 import { ProposalPanel } from '@/ui/ProposalPanel';
@@ -29,6 +30,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
   const [contacts, setContacts] = useState<ContactRow[]>([]);
   const [feedRev, setFeedRev] = useState(0);
   const [showDocs, setShowDocs] = useState(false);
+  const [showSendEmail, setShowSendEmail] = useState(false);
   const [proposalDirty, setProposalDirty] = useState(false); // N12: unsaved paste text / human-revision editor / apply confirmation
   const [, bumpFormDirty] = useState(0); // H4: re-render so the apply button reflects unsaved form values on every input
   const [defs, setDefs] = useState<CustomDef[] | null>(null);
@@ -198,6 +200,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
             <p className="text-xs text-fu-muted">{deal?.account_name ?? ' '}</p><h2 className="text-lg leading-6 font-medium tracking-[-0.02em]">{deal?.name ?? '読み込んでいます…'}</h2>
             {deal && <p className="mt-2 flex flex-wrap items-center gap-2 text-[13px] text-fu-body"><Avatar id={deal.owner_id} name={deal.owner_name} />{deal.owner_name}<span className="font-medium text-fu-ink">{money(deal.amount)}</span>{pipeline && <Badge tone="plain">{pipeline.name}</Badge>}{deal.is_stalled && <Badge tone="red">{deal.quiet_days}日顧客接点なし</Badge>}{deal.is_overdue && <Badge tone="yellow">完了予定日を超過</Badge>}{deal.is_next_step_overdue && <Badge tone="yellow">次の一手の期限超過</Badge>}<span className="text-xs text-fu-muted">最終顧客接点: {deal.last_contact_at ? when(deal.last_contact_at) : '記録なし'}</span></p>}
           </div>
+          <Button size="sm" onClick={() => setShowSendEmail(true)} disabled={!deal}><Mail className="size-3.5" />メール送信</Button>
           <Button size="sm" onClick={() => setShowDocs(true)}><FileText className="size-3.5" />議事録</Button>
           <CloseButton onClick={() => { if (canClose()) onClose(); }} />
         </header>
@@ -320,6 +323,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
       </div>
     </Modal>
     {showDocs && deal && <DocumentsDialog parentType="deal" parentId={id} me={me} onClose={() => setShowDocs(false)} onChanged={() => { changed(); setFeedRev((x) => x + 1); }} />}
+    {showSendEmail && deal && <SendEmailModal dealId={deal.id} dealName={deal.name} contacts={contacts} onClose={() => setShowSendEmail(false)} onSent={() => { changed(); setFeedRev((x) => x + 1); }} say={say} />}
     </>
   );
 }

@@ -1,4 +1,4 @@
-import { Archive, ArrowRightLeft, Bot, Copy, Download, FileSpreadsheet, FileUp, Globe, KeyRound, Layers, Link2, LockKeyhole, Mail, Package, Pencil, RefreshCw, Share2, ShieldAlert, ShieldCheck, SlidersHorizontal, Tags, UserPlus, Users, Webhook, Workflow, Zap, type LucideIcon } from 'lucide-react';
+import { Archive, ArrowRightLeft, Bot, Copy, Download, FileSpreadsheet, FileText, FileUp, Globe, KeyRound, Layers, Link2, LockKeyhole, Mail, Package, Pencil, RefreshCw, Share2, ShieldAlert, ShieldCheck, SlidersHorizontal, Tags, UserPlus, Users, Webhook, Workflow, Zap, type LucideIcon } from 'lucide-react';
 import { type FormEvent, useEffect, useRef, useState } from 'react';
 import type { ViewProps } from '@/App';
 import { api, currentUser, useData } from '@/lib/api';
@@ -12,6 +12,7 @@ import { AiGatewayPanel } from './AiGatewayPanel';
 import { AiGovernancePanel } from './AiGovernancePanel';
 import { AutomationPanel } from './AutomationPanel';
 import { ExternalSyncPanel } from './ExternalSyncPanel';
+import { EmailTemplatesPanel } from './EmailTemplatesPanel';
 import { PipelineSettingsPanel } from './PipelineSettingsPanel';
 import { PriceBooksPanel } from './PriceBooksPanel';
 import { ProductsPanel } from './ProductsPanel';
@@ -42,6 +43,7 @@ const SETTINGS_GROUPS: SettingsGroup[] = [
     { id: 'price-books', label: '価格表', icon: Tags },
     { id: 'sharing-rules', label: '共有ルール', icon: Share2 },
     { id: 'automation', label: '自動化ルール', icon: Zap },
+    { id: 'email-templates', label: 'メールテンプレート', icon: FileText },
     { id: 'custom-fields', label: 'カスタム項目', icon: SlidersHorizontal },
     { id: 'retention', label: 'データ保持・匿名化', icon: Archive },
   ] },
@@ -71,7 +73,7 @@ const ADMIN_ONLY_NOTICE = 'カスタム項目の定義、監査ログ、利用�
 export function Settings({ me, rev, changed, say }: ViewProps) {
   const canExport = Boolean(me.capabilities.Deal?.export);
   const canImport = Boolean(me.capabilities.Lead?.import) || Boolean(me.isManager);
-  const allowed = new Set<string>(['my-tokens', 'external-sync']);
+  const allowed = new Set<string>(['my-tokens', 'external-sync', 'email-templates']);
   if (me.isManager || me.isAdmin) { allowed.add('sales-process'); allowed.add('pipelines'); allowed.add('products'); allowed.add('price-books'); allowed.add('sharing-rules'); allowed.add('automation'); }
   if (me.isAdmin) { allowed.add('ai-gateway'); allowed.add('ai-governance'); allowed.add('proposal-control'); allowed.add('custom-fields'); allowed.add('retention'); allowed.add('web-to-lead'); allowed.add('webhooks'); allowed.add('tokens'); allowed.add('scim'); allowed.add('users'); allowed.add('handover'); allowed.add('audit'); }
   if (canExport || canImport) allowed.add('data');
@@ -107,6 +109,7 @@ export function Settings({ me, rev, changed, say }: ViewProps) {
       case 'price-books': return <PriceBooksPanel isAdmin={me.isAdmin} changed={changed} say={say} />;
       case 'sharing-rules': return <SharingRulesPanel say={say} />;
       case 'automation': return <AutomationPanel isAdmin={me.isAdmin} say={say} />;
+      case 'email-templates': return <EmailTemplatesPanel me={me} say={say} />;
       case 'custom-fields': return <CustomFieldsPanel rev={rev} changed={changed} say={say} />;
       case 'ai-gateway': return <AiGatewayPanel />;
       case 'ai-governance': return <AiGovernancePanel say={say} />;

@@ -102,8 +102,8 @@ export function mountXlsxExport(app: Hono<AppEnv>, db: Db): void {
             stage: dto.stage,
             amount: dto.amount !== undefined ? Number(dto.amount) : undefined,
             close_date: dto.close_date,
-            next_step: dto.next_step,
-            lost_reason: dto.lost_reason,
+            ...(dto.next_step !== undefined ? { next_step: dto.next_step } : {}),
+            ...(dto.lost_reason !== undefined ? { lost_reason: dto.lost_reason } : {}),
             ...(dto.management_note !== undefined ? { management_note: dto.management_note } : {}),
           };
           for (const d of customDefs) out[`custom.${d.key}`] = (r.custom ?? {})[d.key] ?? '';
@@ -116,8 +116,8 @@ export function mountXlsxExport(app: Hono<AppEnv>, db: Db): void {
           { key: 'stage', header: 'ステージ', width: 14 },
           ...(readFields.has('amount') ? [{ key: 'amount', header: '金額（円）', width: 16 }] : []),
           { key: 'close_date', header: '完了予定日', width: 14 },
-          { key: 'next_step', header: '次の一手', width: 28 },
-          { key: 'lost_reason', header: '失注理由', width: 22 },
+          ...(readFields.has('next_step') ? [{ key: 'next_step', header: '次の一手', width: 28 }] : []),
+          ...(readFields.has('lost_reason') ? [{ key: 'lost_reason', header: '失注理由', width: 22 }] : []),
           ...(readFields.has('management_note') ? [{ key: 'management_note', header: '上長メモ', width: 26 }] : []),
           ...customCols,
         ];
@@ -180,7 +180,11 @@ export function mountXlsxExport(app: Hono<AppEnv>, db: Db): void {
           const out: Record<string, unknown> = {
             name: dto.name,
             ...(dto.account_id !== undefined ? { account_name: r.account_name } : {}),
-            title: dto.title, department: dto.department, email: dto.email, phone: dto.phone, mobile: dto.mobile,
+            ...(dto.title !== undefined ? { title: dto.title } : {}),
+            ...(dto.department !== undefined ? { department: dto.department } : {}),
+            ...(dto.email !== undefined ? { email: dto.email } : {}),
+            ...(dto.phone !== undefined ? { phone: dto.phone } : {}),
+            ...(dto.mobile !== undefined ? { mobile: dto.mobile } : {}),
             is_primary: Boolean(dto.is_primary),
             ...(dto.owner_id !== undefined ? { owner_name: r.owner_name } : {}),
           };
@@ -190,11 +194,11 @@ export function mountXlsxExport(app: Hono<AppEnv>, db: Db): void {
         const cols: ColumnSpec[] = [
           { key: 'name', header: '氏名', width: 20 },
           ...(readFields.has('account_id') ? [{ key: 'account_name', header: '取引先名', width: 24 }] : []),
-          { key: 'department', header: '部署', width: 18 },
-          { key: 'title', header: '役職', width: 16 },
-          { key: 'email', header: 'メール', width: 26 },
-          { key: 'phone', header: '電話番号', width: 16 },
-          { key: 'mobile', header: '携帯電話', width: 16 },
+          ...(readFields.has('department') ? [{ key: 'department', header: '部署', width: 18 }] : []),
+          ...(readFields.has('title') ? [{ key: 'title', header: '役職', width: 16 }] : []),
+          ...(readFields.has('email') ? [{ key: 'email', header: 'メール', width: 26 }] : []),
+          ...(readFields.has('phone') ? [{ key: 'phone', header: '電話番号', width: 16 }] : []),
+          ...(readFields.has('mobile') ? [{ key: 'mobile', header: '携帯電話', width: 16 }] : []),
           { key: 'is_primary', header: '主担当', width: 10 },
           ...(readFields.has('owner_id') ? [{ key: 'owner_name', header: '担当者', width: 16 }] : []),
           ...customCols,

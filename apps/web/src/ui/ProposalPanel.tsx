@@ -14,6 +14,7 @@ export type ProposalDto = {
   status: 'open' | 'applied' | 'rejected' | 'expired' | 'conflict' | 'superseded';
   decisionReasonCode: 'HUMAN_REJECTED' | 'REGENERATED' | null;
   baseVersion: number; fieldNames: string[]; baseValues: Record<string, unknown> | null; proposedValues: Record<string, unknown> | null;
+  hiddenFields?: string[];
   reasons: string[]; derivedFromId: string | null; humanEditedFields: string[];
   expiresAt: string; createdAt: string; updatedAt: string; payloadPurgedAt: string | null; isExpired: boolean;
 };
@@ -22,8 +23,8 @@ type ProposalAvailability = {
   available: boolean; tenantEnabled: boolean; syntheticDeclarationValid?: boolean; applyEnabled?: boolean;
   maxProposalsPerGeneration: number; dailyGenerationLimit: number;
 };
-type CurrentDealValues = { next_step: string; next_step_due_date: string | null };
-type ProposalListResponse = { dealId: string; version: number; currentValues: CurrentDealValues; proposals: ProposalDto[] };
+type CurrentDealValues = { next_step?: string; next_step_due_date?: string | null };
+type ProposalListResponse = { dealId: string; version: number; currentValues: CurrentDealValues; hiddenCurrentFields?: string[]; proposals: ProposalDto[] };
 type ProposalGenerationResponse = { result: { created: ProposalDto[]; replaced: ProposalDto[]; unchanged: ProposalDto[] }; openProposals: ProposalDto[] };
 type ProposalRejectResponse = { proposal: ProposalDto };
 type ProposalRevisionResponse = { proposal: ProposalDto; supersededProposalId: string };
@@ -99,9 +100,21 @@ function isOpenHumanRevision(p: ProposalDto): boolean {
   return p.status === 'open' && !p.isExpired && (p.derivedFromId !== null || p.humanEditedFields.length > 0);
 }
 
+const HIDDEN_VALUE_LABEL = '閲覧できません';
+
+function displayProposalValue(field: string, value: unknown, hidden: boolean): string {
+  if (hidden) return HIDDEN_VALUE_LABEL;
+  return displayValue(field, value);
+}
+
+function proposalHasHiddenFields(p?: ProposalDto | null): boolean {
+  return p?.effectKind === 'deal.update' && (p.hiddenFields?.length ?? 0) > 0;
+}
+
 function revisionSummary(p: ProposalDto): string {
   if (!p.proposedValues) return '（値を表示できません）';
-  return p.fieldNames.map((f) => `${fieldLabel(f)}: ${displayValue(f, p.proposedValues?.[f])}`).join(' / ');
+  const hiddenSet = new Set(p.hiddenFields ?? []);
+  return p.fieldNames.map((f) => `${fieldLabel(f)}: ${displayProposalValue(f, p.proposedValues?.[f], hiddenSet.has(f))}`).join(' / ');
 }
 
 type RevisionConfirmation = { mode: 'create' | 'regenerate'; text: string; revisions: ProposalDto[]; changed: boolean };
@@ -185,20 +198,34 @@ function ProposalWorkspace({ dealId, dealVersion, dealName, availability, onDirt
     }
   }, []);
 
+  const applyProposalList = useCallback((r: ProposalListResponse) => {
+    setList(r);
+    setApplyConfirm((prev) => {
+      if (!prev) return prev;
+      const target = r.proposals.find((p) => p.id === prev.id);
+      return (!target || target.status !== 'open' || target.isExpired || proposalHasHiddenFields(target)) ? null : prev;
+    });
+    setEditingId((prev) => {
+      if (!prev) return prev;
+      const target = r.proposals.find((p) => p.id === prev);
+      return (!target || target.status !== 'open' || target.isExpired || proposalHasHiddenFields(target)) ? null : prev;
+    });
+  }, []);
+
   const loadProposals = useCallback(async (silent = false): Promise<boolean> => {
     const ticket = ++seq.current;
     if (!silent) { setLoading(true); setListError(''); }
     try {
       const r = await api<ProposalListResponse>('GET', `/deals/${encodeURIComponent(dealId)}/proposals`);
       if (!alive.current || ticket !== seq.current) return false;
-      setList(r); setListError(''); setLoading(false);
+      applyProposalList(r); setListError(''); setLoading(false);
       return true;
     } catch (e) {
       if (!alive.current || ticket !== seq.current) return false;
       setListError(errorText(e, '読み込めませんでした。')); setLoading(false);
       return false;
     }
-  }, [dealId]);
+  }, [dealId, applyProposalList]);
 
   useEffect(() => {
     // A different deal must never show the previous deal's proposals or draft text.
@@ -215,7 +242,8 @@ function ProposalWorkspace({ dealId, dealVersion, dealName, availability, onDirt
   }, [dealVersion, loadProposals]);
 
   const busy = pending !== null;
-  const confirming = applyConfirm !== null;
+  const activeConfirmTarget = applyConfirm ? list?.proposals.find((p) => p.id === applyConfirm.id) : undefined;
+  const confirming = applyConfirm !== null && Boolean(activeConfirmTarget) && !proposalHasHiddenFields(activeConfirmTarget);
   const overLimit = text.length > MAX_INPUT_LENGTH;
   const canMutate = tenantEnabled && syntheticValid;
   const hasUnsavedEdits = editingId !== null || text.trim().length > 0;
@@ -266,7 +294,7 @@ function ProposalWorkspace({ dealId, dealVersion, dealName, availability, onDirt
           api<{ conflictingRevisionIds: string[] }>('POST', `/deals/${encodeURIComponent(dealId)}/proposals/conflicts`, { text: submitted }).catch(() => null),
         ]);
         if (!alive.current) return;
-        if (latest) setList(latest);
+        if (latest) applyProposalList(latest);
         const openHumanRevisions = (latest?.proposals ?? []).filter(isOpenHumanRevision);
         const conflictIds = Array.isArray(conflicts?.conflictingRevisionIds) ? new Set(conflicts.conflictingRevisionIds.map(String)) : null;
         const revisions = conflictIds ? openHumanRevisions.filter((r) => conflictIds.has(r.id)) : [];
@@ -328,6 +356,8 @@ function ProposalWorkspace({ dealId, dealVersion, dealName, availability, onDirt
 
   const reviseProposal = async (id: string, proposedValues: Record<string, unknown>) => {
     if (busy || confirming || !canMutate) return;
+    const target = list?.proposals.find((p) => p.id === id);
+    if (proposalHasHiddenFields(target)) { setEditingId(null); return; }
     setPending({ kind: 'revise', id }); setNotice(''); clearProposalError(id);
     try {
       await api<ProposalRevisionResponse>('POST', `/proposals/${encodeURIComponent(id)}/revision`, { proposedValues });
@@ -348,6 +378,8 @@ function ProposalWorkspace({ dealId, dealVersion, dealName, availability, onDirt
 
   const startApply = (id: string) => {
     if (busy || confirming || !canMutate || !applyEnabled) return;
+    const target = list?.proposals.find((p) => p.id === id);
+    if (proposalHasHiddenFields(target)) return;
     // H4: read the parent form's DOM-backed unsaved state at click time; it can change after the last render.
     const runtimeParentDirty = checkParentUnsaved?.() === true;
     const blocked = applyBlockReason({ tenantEnabled, syntheticValid, applyEnabled, busy, confirming, hasUnsavedEdits, parentUnsaved: runtimeParentDirty });
@@ -368,6 +400,8 @@ function ProposalWorkspace({ dealId, dealVersion, dealName, availability, onDirt
   const applyProposalToServer = async () => {
     if (!applyConfirm || busy) return;
     const id = applyConfirm.id; const key = applyConfirm.key;
+    const target = list?.proposals.find((p) => p.id === id);
+    if (!target || proposalHasHiddenFields(target)) { setApplyConfirm(null); return; }
     // H4: recheck at the confirming click as well; an edit made while the dialog was open must block the API call.
     if (checkParentUnsaved?.() === true) { setProposalErrors((prev) => ({ ...prev, [id]: PARENT_UNSAVED_REASON })); setApplyConfirm(null); return; }
     setPending({ kind: 'apply', id }); setNotice(''); clearProposalError(id);
@@ -404,6 +438,8 @@ function ProposalWorkspace({ dealId, dealVersion, dealName, availability, onDirt
 
   const startEdit = (id: string) => {
     if (busy || confirming || !canMutate) return;
+    const target = list?.proposals.find((p) => p.id === id);
+    if (proposalHasHiddenFields(target)) return;
     setNotice(''); clearProposalError(id); setEditingId(id);
   };
 
@@ -513,9 +549,11 @@ function ProposalWorkspace({ dealId, dealVersion, dealName, availability, onDirt
 
       {applyConfirm && (() => {
         const target = list?.proposals.find((p) => p.id === applyConfirm.id);
-        if (!target) return null;
+        if (!target || proposalHasHiddenFields(target)) return null;
         const applying = pending?.kind === 'apply' && pending.id === target.id;
         const currentValues = list?.currentValues;
+        const hiddenCurrentSet = new Set(list?.hiddenCurrentFields ?? []);
+        const hiddenTargetSet = new Set(target.hiddenFields ?? []);
         return (
           <div role="alertdialog" aria-label="提案の適用確認" className="mt-3 rounded-fu-md border border-fu-warning/30 bg-fu-warning-soft px-3 py-2.5 text-xs leading-5">
             <p className="font-medium text-fu-warning-text">この提案を商談・タスクへ適用しますか？</p>
@@ -525,7 +563,7 @@ function ProposalWorkspace({ dealId, dealVersion, dealName, availability, onDirt
               <div className="mt-2 overflow-x-auto rounded-fu-md border border-fu-warning/20 bg-fu-surface">
                 <table className="w-full min-w-[430px] table-fixed border-collapse text-left text-xs leading-5"><caption className="sr-only">適用前の現在値・生成時の値・提案値</caption><thead><tr className="border-b border-fu-line bg-fu-sunken text-[11px] text-fu-muted"><th scope="col" className="w-[22%] px-2 py-1.5 font-medium">項目</th><th scope="col" className="px-2 py-1.5 font-medium">現在値</th><th scope="col" className="px-2 py-1.5 font-medium">生成時の値</th><th scope="col" className="px-2 py-1.5 font-medium">提案値</th></tr></thead><tbody>
                   {target.fieldNames.map((field) => (
-                    <tr key={field} className="border-b border-fu-line last:border-b-0 align-top"><th scope="row" className="px-2 py-1.5 align-top font-medium text-fu-body">{fieldLabel(field)}</th><td className="break-words whitespace-pre-wrap px-2 py-1.5 align-top text-fu-body">{target.effectKind === 'task.create' ? '（新規タスク）' : displayValue(field, field === 'next_step' ? currentValues?.next_step : currentValues?.next_step_due_date)}</td><td className="break-words whitespace-pre-wrap px-2 py-1.5 align-top text-fu-body">{target.effectKind === 'task.create' ? '（新規タスク）' : displayValue(field, target.baseValues?.[field])}</td><td className="break-words whitespace-pre-wrap px-2 py-1.5 align-top font-medium text-fu-ink">{displayValue(field, target.proposedValues?.[field])}</td></tr>
+                    <tr key={field} className="border-b border-fu-line last:border-b-0 align-top"><th scope="row" className="px-2 py-1.5 align-top font-medium text-fu-body">{fieldLabel(field)}</th><td className="break-words whitespace-pre-wrap px-2 py-1.5 align-top text-fu-body">{target.effectKind === 'task.create' ? '（新規タスク）' : displayProposalValue(field, field === 'next_step' ? currentValues?.next_step : currentValues?.next_step_due_date, hiddenCurrentSet.has(field))}</td><td className="break-words whitespace-pre-wrap px-2 py-1.5 align-top text-fu-body">{target.effectKind === 'task.create' ? '（新規タスク）' : displayProposalValue(field, target.baseValues?.[field], hiddenTargetSet.has(field))}</td><td className="break-words whitespace-pre-wrap px-2 py-1.5 align-top font-medium text-fu-ink">{displayProposalValue(field, target.proposedValues?.[field], hiddenTargetSet.has(field))}</td></tr>
                   ))}
                 </tbody></table>
               </div>
@@ -562,6 +600,7 @@ function ProposalWorkspace({ dealId, dealVersion, dealName, availability, onDirt
                 key={p.id}
                 proposal={p}
                 currentValues={list.currentValues}
+                hiddenCurrentFields={list.hiddenCurrentFields}
                 currentVersion={list.version}
                 tenantEnabled={canMutate}
                 pending={pending}
@@ -588,6 +627,7 @@ function ProposalWorkspace({ dealId, dealVersion, dealName, availability, onDirt
 type ProposalCardProps = {
   proposal: ProposalDto;
   currentValues: CurrentDealValues;
+  hiddenCurrentFields?: string[];
   currentVersion: number;
   tenantEnabled: boolean;
   pending: Pending | null;
@@ -604,7 +644,7 @@ type ProposalCardProps = {
   onStartApply: (id: string) => void;
 };
 
-function ProposalCard({ proposal: p, currentValues, currentVersion, tenantEnabled, pending, editing, error, onReject, onStartEdit, onCancelEdit, onRevise, canApply, applyDisabledReason, applying, locked, onStartApply }: ProposalCardProps) {
+function ProposalCard({ proposal: p, currentValues, hiddenCurrentFields, currentVersion, tenantEnabled, pending, editing, error, onReject, onStartEdit, onCancelEdit, onRevise, canApply, applyDisabledReason, applying, locked, onStartApply }: ProposalCardProps) {
   const busy = pending !== null;
   const controlsLocked = busy || locked;
   const rejecting = pending?.kind === 'reject' && pending.id === p.id;
@@ -615,6 +655,9 @@ function ProposalCard({ proposal: p, currentValues, currentVersion, tenantEnable
   const effect = EFFECT_META[p.effectKind] ?? { label: p.effectKind, tone: 'plain' as Tone };
   const purged = p.payloadPurgedAt !== null;
   const isRevision = p.derivedFromId !== null || p.humanEditedFields.length > 0;
+  const hiddenSet = new Set(p.hiddenFields ?? []);
+  const hiddenCurrentSet = new Set(hiddenCurrentFields ?? []);
+  const hasHiddenFields = p.effectKind === 'deal.update' && hiddenSet.size > 0;
   const hasValues = !purged && p.baseValues !== null && p.proposedValues !== null;
   const editorOpen = editing && actionable;
   const nextStepOnly = hasValues && p.fieldNames.includes('next_step') && !p.fieldNames.includes('next_step_due_date');
@@ -682,14 +725,19 @@ function ProposalCard({ proposal: p, currentValues, currentVersion, tenantEnable
                   </tr>
                 </thead>
                 <tbody>
-                  {p.fieldNames.map((field) => (
-                    <tr key={field} className="border-t border-fu-line align-top">
-                      <th scope="row" className="break-words px-2.5 py-2 font-medium text-fu-body">{fieldLabel(field)}</th>
-                      <td className="break-words whitespace-pre-wrap px-2.5 py-2 text-fu-body">{p.effectKind === 'task.create' ? '（新規タスク）' : displayValue(field, field === 'next_step' ? currentValues.next_step : currentValues.next_step_due_date)}</td>
-                      <td className={cn('break-words whitespace-pre-wrap px-2.5 py-2', p.baseValues?.[field] === undefined || p.baseValues?.[field] === null || p.baseValues?.[field] === '' ? 'text-fu-muted' : 'text-fu-body')}>{p.effectKind === 'task.create' ? '（新規タスク）' : displayValue(field, p.baseValues?.[field])}</td>
-                      <td className="break-words whitespace-pre-wrap px-2.5 py-2 font-medium text-fu-ink">{displayValue(field, p.proposedValues?.[field])}</td>
-                    </tr>
-                  ))}
+                  {p.fieldNames.map((field) => {
+                    const baseHidden = p.effectKind === 'deal.update' && hiddenSet.has(field);
+                    const proposedHidden = p.effectKind === 'deal.update' && hiddenSet.has(field);
+                    const curHidden = p.effectKind === 'deal.update' && hiddenCurrentSet.has(field);
+                    return (
+                      <tr key={field} className="border-t border-fu-line align-top">
+                        <th scope="row" className="break-words px-2.5 py-2 font-medium text-fu-body">{fieldLabel(field)}</th>
+                        <td className={cn('break-words whitespace-pre-wrap px-2.5 py-2', curHidden ? 'text-fu-muted' : 'text-fu-body')}>{p.effectKind === 'task.create' ? '（新規タスク）' : displayProposalValue(field, field === 'next_step' ? currentValues.next_step : currentValues.next_step_due_date, curHidden)}</td>
+                        <td className={cn('break-words whitespace-pre-wrap px-2.5 py-2', baseHidden || p.baseValues?.[field] === undefined || p.baseValues?.[field] === null || p.baseValues?.[field] === '' ? 'text-fu-muted' : 'text-fu-body')}>{p.effectKind === 'task.create' ? '（新規タスク）' : displayProposalValue(field, p.baseValues?.[field], baseHidden)}</td>
+                        <td className={cn('break-words whitespace-pre-wrap px-2.5 py-2', proposedHidden ? 'text-fu-muted' : 'font-medium text-fu-ink')}>{displayProposalValue(field, p.proposedValues?.[field], proposedHidden)}</td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -704,14 +752,19 @@ function ProposalCard({ proposal: p, currentValues, currentVersion, tenantEnable
         <p role="alert" className="mt-2 rounded-fu-md border border-fu-warning/25 bg-fu-warning-soft px-3 py-2 text-xs leading-5 text-fu-warning-text">商談は生成時から更新されています（生成時の版 v{p.baseVersion} → 現在の版 v{currentVersion}）。現在値と生成時の値を確認してください。</p>
       )}
 
-      {nextStepOnly && <p className="mt-2 text-xs leading-5 text-fu-muted">「次の一手」のみの提案です。次の一手の期限は変更されません。現在の次の一手期限: <span className="font-medium text-fu-body">{displayValue('next_step_due_date', currentValues.next_step_due_date)}</span></p>}
-      {actionable && (p.effectKind === 'deal.update' || p.effectKind === 'task.create') && <p className="mt-2 text-[11px] leading-4 text-fu-muted">適用すると「{EFFECT_META[p.effectKind]?.label ?? p.effectKind}」が実行されます。{p.effectKind === 'task.create' ? '同じ商談・本人に同名の未完了タスクがある場合は競合になります。' : '先に商談が更新されている場合は競合になります。'}旧ルール版で生成された提案は適用できません（再生成してください）。</p>}
+      {nextStepOnly && <p className="mt-2 text-xs leading-5 text-fu-muted">「次の一手」のみの提案です。次の一手の期限は変更されません。現在の次の一手期限: <span className="font-medium text-fu-body">{displayProposalValue('next_step_due_date', currentValues.next_step_due_date, hiddenCurrentSet.has('next_step_due_date'))}</span></p>}
+      {actionable && hasHiddenFields && (
+        <p role="note" className="mt-2 rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-2 text-xs leading-5 text-fu-muted">閲覧できない項目を含むため、修正・適用はできません（却下のみ可能です）。</p>
+      )}
+      {actionable && !hasHiddenFields && (p.effectKind === 'deal.update' || p.effectKind === 'task.create') && <p className="mt-2 text-[11px] leading-4 text-fu-muted">適用すると「{EFFECT_META[p.effectKind]?.label ?? p.effectKind}」が実行されます。{p.effectKind === 'task.create' ? '同じ商談・本人に同名の未完了タスクがある場合は競合になります。' : '先に商談が更新されている場合は競合になります。'}旧ルール版で生成された提案は適用できません（再生成してください）。</p>}
 
       {actionable && (
         <div className="mt-3 flex flex-wrap items-center justify-end gap-2 border-t border-fu-line pt-3">
-          <Button type="button" size="sm" variant="primary" disabled={controlsLocked || !canApply} title={applyDisabledReason} onClick={() => onStartApply(p.id)}>{applying ? '適用中…' : '適用'}</Button>
+          {!hasHiddenFields && (
+            <Button type="button" size="sm" variant="primary" disabled={controlsLocked || !canApply} title={applyDisabledReason} onClick={() => onStartApply(p.id)}>{applying ? '適用中…' : '適用'}</Button>
+          )}
           <Button type="button" size="sm" variant="outline" className="text-fu-negative-text" disabled={controlsLocked} onClick={() => onReject(p.id)}>{rejecting ? '却下中…' : '却下'}</Button>
-          {!editorOpen && (
+          {!hasHiddenFields && !editorOpen && (
             <Button type="button" size="sm" disabled={controlsLocked || !tenantEnabled} title={!tenantEnabled ? '提案機能が停止中のため、修正版は作成できません。' : undefined} onClick={() => onStartEdit(p.id)}>
               <Pencil className="size-3.5" aria-hidden="true" />編集して修正版を作成
             </Button>
@@ -719,7 +772,7 @@ function ProposalCard({ proposal: p, currentValues, currentVersion, tenantEnable
         </div>
       )}
 
-      {editorOpen && (
+      {editorOpen && !hasHiddenFields && (
         <RevisionEditor
           key={p.id}
           proposal={p}

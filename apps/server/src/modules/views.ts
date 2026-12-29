@@ -31,7 +31,7 @@ type ObjectConfig = {
   customType?: CustomObjectType;
   fields: Record<string, FieldSpec>;
   defaultSort: { field: string; dir: 'asc' | 'desc' };
-  searchSql: (param: string) => string;
+  searchSql: (param: string, readableFields: ReadonlySet<string>) => string;
   ownerSql: string;
 };
 
@@ -84,7 +84,13 @@ const CONTACT_CONFIG: ObjectConfig = {
   customType: 'contact',
   defaultSort: { field: 'name', dir: 'asc' },
   ownerSql: 'c.owner_id',
-  searchSql: (p) => `(c.name ilike ${p} escape '!' or c.email ilike ${p} escape '!' or a.name ilike ${p} escape '!')`,
+  searchSql: (p, readable) => {
+    const clauses: string[] = [];
+    if (readable.has('name')) clauses.push(`c.name ilike ${p} escape '!'`);
+    if (readable.has('email')) clauses.push(`c.email ilike ${p} escape '!'`);
+    if (readable.has('account_id')) clauses.push(`a.name ilike ${p} escape '!'`);
+    return clauses.length ? `(${clauses.join(' or ')})` : 'false';
+  },
   fields: {
     name: { sql: 'c.name', kind: 'text', accessField: 'name', sortable: true },
     title: { sql: 'c.title', kind: 'text', accessField: 'title', sortable: true },
@@ -427,7 +433,7 @@ export function mountViews(app: Hono<AppEnv>, db: Db): void {
       }
       if (typeof b.search === 'string' && b.search.trim()) {
         params.push(likePattern(b.search.trim().slice(0, 120)));
-        wheres.push(cfg.searchSql(`$${params.length}`));
+        wheres.push(cfg.searchSql(`$${params.length}`, readableFields));
       }
       if (objectType === 'deal' && typeof b.statusTab === 'string' && b.statusTab) {
         if (b.statusTab === 'open') wheres.push('v.is_open');

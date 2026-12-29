@@ -347,6 +347,19 @@ test('external sync supports OAuth PKCE start/callback, state replay protection,
   assert.equal(runFiltered.status, 200);
   assert.equal(runFiltered.body.inserted, 1);
   assert.equal(runFiltered.body.skippedUnknown, 1);
+  assert.equal(runFiltered.body.nextCursor, 'oauth-cursor-1');
+
+  // Widening filter from knownContactsOnly=true to false resets syncCursor so skipped items are revisited.
+  const widened = await api(USER.aoki, 'PATCH', `/sync/connections/${cb.body.id}`, { knownContactsOnly: false });
+  assert.equal(widened.status, 200);
+  assert.equal(widened.body.knownContactsOnly, false);
+  assert.equal(widened.body.syncCursor, null);
+  const runUnfiltered = await api(USER.aoki, 'POST', `/sync/connections/${cb.body.id}/run`);
+  assert.equal(runUnfiltered.status, 200);
+  assert.equal(runUnfiltered.body.inserted, 1);
+  assert.equal(runUnfiltered.body.skippedUnknown, 0);
+  // Restore knownContactsOnly=true for remaining checks.
+  assert.equal((await api(USER.aoki, 'PATCH', `/sync/connections/${cb.body.id}`, { knownContactsOnly: true })).status, 200);
 
   // 3. 401 triggers automatic refresh and single retry.
   shouldReturn401 = true;

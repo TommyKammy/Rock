@@ -562,7 +562,7 @@ const googleAdapter: SyncProviderAdapter = {
 
     for (const id of msgIds) {
       if (deletedMsgIds.has(id)) continue;
-      const detail = await gmail.users.messages.get({ userId: 'me', id, format: 'metadata', metadataHeaders: ['Subject', 'From', 'To', 'Date'] });
+      const detail = await gmail.users.messages.get({ userId: 'me', id, format: 'metadata', metadataHeaders: ['Subject', 'From', 'To', 'Cc', 'Date'] });
       const headers = detail.data.payload?.headers ?? [];
       const header = (name: string) => headers.find((h) => h.name?.toLowerCase() === name.toLowerCase())?.value ?? '';
       const rawDate = header('Date');
@@ -572,7 +572,7 @@ const googleAdapter: SyncProviderAdapter = {
         kind: 'email',
         subject: header('Subject').slice(0, MAX_SUBJECT_LEN),
         snippet: String(detail.data.snippet ?? '').slice(0, 1000),
-        participants: [header('From'), header('To')].filter(Boolean).slice(0, 20),
+        participants: [header('From'), header('To'), header('Cc')].filter(Boolean).slice(0, 20),
         occurredAt: parsedDate,
       });
     }
@@ -760,12 +760,17 @@ const microsoftAdapter: SyncProviderAdapter = {
           items.push({ externalId: `m365mail:${m.id}`, kind: 'email', subject: '', snippet: '', participants: [], occurredAt: new Date().toISOString(), deleted: true });
           continue;
         }
+        const rawParticipants = [
+          m.from?.emailAddress?.address,
+          ...(Array.isArray(m.toRecipients) ? m.toRecipients.map((r: any) => r?.emailAddress?.address) : []),
+          ...(Array.isArray(m.ccRecipients) ? m.ccRecipients.map((r: any) => r?.emailAddress?.address) : []),
+        ].filter(Boolean).map((v) => String(v).trim()).filter(Boolean);
         items.push({
           externalId: `m365mail:${m.id}`,
           kind: 'email',
           subject: String(m.subject ?? '').slice(0, MAX_SUBJECT_LEN),
           snippet: String(m.bodyPreview ?? '').slice(0, 1000),
-          participants: [m.from?.emailAddress?.address].filter(Boolean).map(String).slice(0, 20),
+          participants: [...new Set(rawParticipants)].slice(0, 20),
           occurredAt: m.receivedDateTime && !Number.isNaN(Date.parse(String(m.receivedDateTime))) ? new Date(String(m.receivedDateTime)).toISOString() : new Date().toISOString(),
         });
       }
@@ -1467,6 +1472,7 @@ export function mountExternalSync(app: Hono<AppEnv>, db: Db): void {
       const nextEnabled = b.enabled === undefined ? Boolean(cur.enabled) : bool(b.enabled, '有効');
       const nextScopes = b.scopes === undefined ? (Array.isArray(cur.scopes) ? cur.scopes : []) : validateScopes(b.scopes);
       const nextKnownOnly = b.knownContactsOnly === undefined ? cur.known_contacts_only !== false : bool(b.knownContactsOnly, '既知の取引先・担当者のみ');
+      const widenedFilter = cur.known_contacts_only !== false && nextKnownOnly === false;
       const nextTokenEncrypted = b.accessToken === undefined
         ? cur.token_encrypted
         : (b.accessToken === null || b.accessToken === '' ? null : encryptToken(text(b.accessToken, 'アクセストークン', 4096, true)));
@@ -1495,14 +1501,15 @@ export function mountExternalSync(app: Hono<AppEnv>, db: Db): void {
                 next_retry_at = null,
                 status = $8,
                 known_contacts_only = $9,
+                sync_cursor = case when $12 then null else sync_cursor end,
                 last_error_code = case when $8 = 'connected' then null else last_error_code end,
                 last_error_at = case when $8 = 'connected' then null else last_error_at end,
                 updated_at = now()
           where id = $1 and tenant_id = $10 and user_id = $11
           returning ${CONN_COLS}`,
-        [id, nextEmail, nextEnabled, nextScopes, nextTokenEncrypted, nextRefreshEncrypted, nextExpiresAt, nextStatus, nextKnownOnly, ctx.tenantId, ctx.userId],
+        [id, nextEmail, nextEnabled, nextScopes, nextTokenEncrypted, nextRefreshEncrypted, nextExpiresAt, nextStatus, nextKnownOnly, ctx.tenantId, ctx.userId, widenedFilter],
       )).rows[0];
-      await recordAudit(q, ctx, { action: 'sync.connection.update', objectType: 'external_sync_connection', objectId: id, detail: { enabled: nextEnabled, hasToken: Boolean(updated.has_token), knownContactsOnly: nextKnownOnly } });
+      await recordAudit(q, ctx, { action: 'sync.connection.update', objectType: 'external_sync_connection', objectId: id, detail: { enabled: nextEnabled, hasToken: Boolean(updated.has_token), knownContactsOnly: nextKnownOnly, cursorReset: widenedFilter } });
       return connectionDto(updated);
     });
     return c.json(saved);

@@ -833,6 +833,9 @@ export async function applyProposal(db: Db, ctx: Ctx, id: string, rawBody: unkno
         if (!aiWorkerEnabled()) {
           throw new HttpError(409, 'AI担当者試行の制御行があるDBでは、フラグOFFで適用できません。', 'AI_WORKER_TRIAL_FLAG_OFF');
         }
+        if (!envControl.exists) {
+          throw new HttpError(503, '環境制御行（ai_environment_control）が存在しないため適用できません。', 'ENV_CONTROL_MISSING');
+        }
         if (trialGate.ended_at !== null && trialGate.ended_at !== undefined) {
           throw new HttpError(409, '終了済みのAI担当者試行DBでは適用できません。', 'AI_WORKER_TRIAL_ENDED');
         }
@@ -866,11 +869,12 @@ export async function applyProposal(db: Db, ctx: Ctx, id: string, rawBody: unkno
       const existingApply = (await q(`select ${APPLY_SELECT_COLS} from rock.ai_proposal_apply where tenant_id = $1 and idempotency_key = $2`, [ctx.tenantId, idempotencyKey])).rows[0];
       if (existingApply) {
         if (String(existingApply.proposal_id).toLowerCase() !== idLower) throw new HttpError(409, 'この冪等キーは別の提案の適用に使用されています。', 'IDEMPOTENCY_KEY_CONFLICT');
-        // Re-evaluate trial & declaration expiry using post-lock DB clock before returning idempotent replay.
-        assertTrialGateWindow(new Date(nowMs));
+        // Re-read DB clock AFTER existingApply lookup (ADR-0008 R2-01) so expiry during replay lookup is caught.
+        const replayNowMs = await dbNowMs(q);
+        assertTrialGateWindow(new Date(replayNowMs));
         assertApplyPermissions(ctx, row);
         const resultPayload = existingApply.result && typeof existingApply.result === 'object' && !Array.isArray(existingApply.result) ? existingApply.result as Record<string, unknown> : {};
-        return { ok: true as const, body: applyResponse(row, existingApply, resultPayload, true, nowMs) };
+        return { ok: true as const, body: applyResponse(row, existingApply, resultPayload, true, replayNowMs) };
       }
       if (row.status === 'applied') throw new HttpError(409, 'この提案はすでに適用済みです。別の冪等キーでの再適用はできません。', 'PROPOSAL_ALREADY_APPLIED');
       if (row.status !== 'open') throw new HttpError(409, 'この提案はすでに判断済みのため適用できません。', 'PROPOSAL_NOT_OPEN');

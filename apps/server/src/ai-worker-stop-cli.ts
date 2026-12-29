@@ -78,29 +78,35 @@ export async function runAiWorkerStopCli(
         [tenantId],
       )).rows[0] as { id: string; sponsor_user_id: string; fallback_sponsor_user_id: string | null } | undefined;
 
-      // Authenticate & authorize operator directly against DB (no SSO dependency; Q3 Option A).
-      const actor = (await q(
+      // Lock actor and (if active worker exists) primary sponsor rows in deterministic id order (R1-02 / R2-04).
+      const lockUserIds = [...new Set([
+        actorId.toLowerCase(),
+        ...(worker ? [String(worker.sponsor_user_id).toLowerCase()] : []),
+      ])].sort();
+      const lockedUsers = (await q(
         `select u.id, u.name, u.active, r.is_admin
            from rock.app_user u
            join rock.sales_role r on r.id = u.role_id and r.tenant_id = u.tenant_id
-          where u.tenant_id = $1 and u.id = $2`,
-        [tenantId, actorId],
-      )).rows[0] as { id: string; name: string; active: boolean; is_admin: boolean } | undefined;
+          where u.tenant_id = $1 and u.id = any($2::uuid[])
+          order by u.id asc
+          for share of u`,
+        [tenantId, lockUserIds],
+      )).rows as { id: string; name: string; active: boolean; is_admin: boolean }[];
+      const userById = new Map(lockedUsers.map((u) => [String(u.id).toLowerCase(), u]));
+      const actor = userById.get(actorId.toLowerCase());
       if (!actor || actor.active !== true) {
         throw new Error('--actor-id はこのテナントの有効な利用者である必要があります。');
       }
+      // Compare using DB-normalized lowercase UUID (R2-04).
+      const dbActorId = String(actor.id);
       let authorized = actor.is_admin === true;
       if (!authorized && worker) {
         const primaryId = String(worker.sponsor_user_id);
         const fallbackId = worker.fallback_sponsor_user_id ? String(worker.fallback_sponsor_user_id) : null;
-        if (actorId === primaryId) {
+        if (dbActorId === primaryId) {
           authorized = true;
-        } else if (fallbackId && actorId === fallbackId) {
-          const primary = (await q(
-            'select active from rock.app_user where tenant_id = $1 and id = $2',
-            [tenantId, primaryId],
-          )).rows[0] as { active?: boolean } | undefined;
-          authorized = primary?.active !== true;
+        } else if (fallbackId && dbActorId === fallbackId) {
+          authorized = userById.get(primaryId.toLowerCase())?.active !== true;
         }
       }
       if (!authorized) {
@@ -123,10 +129,10 @@ export async function runAiWorkerStopCli(
                 updated_at = clock_timestamp()
           where singleton = true and tenant_id = $1
           returning stopped_at, stopped_by`,
-        [tenantId, stopKind, actorId, effectiveLabel, reason, keepIncidentActor],
+        [tenantId, stopKind, dbActorId, effectiveLabel, reason, keepIncidentActor],
       )).rows[0];
 
-      await recordAudit(q, { tenantId, userId: actorId }, {
+      await recordAudit(q, { tenantId, userId: dbActorId }, {
         actorLabel: effectiveLabel,
         action: stopKind === 'incident' ? 'ai_worker.cli_incident_stop' : 'ai_worker.cli_stop',
         objectType: 'ai_worker_control',

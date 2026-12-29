@@ -106,14 +106,14 @@ export function resolveDataPolicy(env: PolicyEnv = process.env, now: Date = new 
 export async function readRuntimeControlInTx(
   q: Q,
   lockMode: 'none' | 'share' | 'update' = 'share',
-): Promise<Extract<RuntimeControl, { ok: true }>> {
+): Promise<Extract<RuntimeControl, { ok: true }> & { exists: boolean }> {
   const lockSql = lockMode === 'update' ? ' for update' : lockMode === 'share' ? ' for share' : '';
   const row = (await q(
     `select runtime_stopped, external_ai_enabled, stopped_at, stopped_by, updated_at from rock.ai_environment_control where id = 1${lockSql}`,
   )).rows[0] as { runtime_stopped?: boolean; external_ai_enabled?: boolean | null; stopped_at?: string | Date | null; stopped_by?: string | null; updated_at?: string | Date | null } | undefined;
   const iso = (value: string | Date | null | undefined): string | null => value ? new Date(value).toISOString() : null;
   const externalAiOverride = typeof row?.external_ai_enabled === 'boolean' ? row.external_ai_enabled : null;
-  return { ok: true as const, runtimeStopped: row?.runtime_stopped === true, externalAiOverride, stoppedAt: iso(row?.stopped_at), stoppedBy: row?.stopped_by ?? null, updatedAt: iso(row?.updated_at) };
+  return { ok: true as const, exists: Boolean(row), runtimeStopped: row?.runtime_stopped === true, externalAiOverride, stoppedAt: iso(row?.stopped_at), stoppedBy: row?.stopped_by ?? null, updatedAt: iso(row?.updated_at) };
 }
 
 export async function readRuntimeControl(db: Db): Promise<RuntimeControl> {

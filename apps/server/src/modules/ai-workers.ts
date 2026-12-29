@@ -217,14 +217,28 @@ async function loadActiveUser(q: Q, tenantId: string, userId: string): Promise<{
   return r ? { id: String(r.id), active: r.active === true } : null;
 }
 
-async function resolveActiveSponsorId(q: Q, tenantId: string, sponsorId: string, fallbackSponsorId: string | null): Promise<string | null> {
-  const primary = await loadActiveUser(q, tenantId, sponsorId);
-  if (primary?.active) return primary.id;
-  if (fallbackSponsorId) {
-    const fallback = await loadActiveUser(q, tenantId, fallbackSponsorId);
-    if (fallback?.active) return fallback.id;
-  }
+async function resolveActiveSponsorIdLocked(
+  q: Q,
+  tenantId: string,
+  sponsorId: string,
+  fallbackSponsorId: string | null,
+): Promise<string | null> {
+  const ids = [...new Set([sponsorId, ...(fallbackSponsorId ? [fallbackSponsorId] : [])])].sort();
+  const rows = (await q(
+    `select id, active from rock.app_user
+      where tenant_id = $1 and id = any($2::uuid[])
+      order by id asc
+      for share`,
+    [tenantId, ids],
+  )).rows as { id: string; active: boolean }[];
+  const activeById = new Map(rows.map((r) => [String(r.id), r.active === true]));
+  if (activeById.get(sponsorId)) return sponsorId;
+  if (fallbackSponsorId && activeById.get(fallbackSponsorId)) return fallbackSponsorId;
   return null;
+}
+
+async function resolveActiveSponsorId(q: Q, tenantId: string, sponsorId: string, fallbackSponsorId: string | null): Promise<string | null> {
+  return resolveActiveSponsorIdLocked(q, tenantId, sponsorId, fallbackSponsorId);
 }
 
 async function lockControlRow(q: Q, tenantId: string): Promise<Record<string, any>> {
@@ -293,12 +307,14 @@ export async function authenticateAndGuardAiWorkerRequest(
   try {
     return await runWithTenant(tenantId, () => useDb.write(async (q): Promise<AiWorkerGuardResult> => {
       // Non-locking MVCC snapshot read BEFORE acquiring locks (ADR-0008 P1-01 / Q1 Option A):
-      // detects registration changes (sponsor change, expiry shorten, etc.) committed while waiting on locks.
+      // detects registration changes (sponsor change, expiry shorten, token rotate, etc.) committed while waiting on locks.
       const preSnap = (await q(
-        `select id, version from rock.ai_worker where tenant_id = $1 and status = 'active'`,
+        `select id, version, token_id from rock.ai_worker where tenant_id = $1 and status = 'active'`,
         [tenantId],
-      )).rows[0] as { id: string; version: number } | undefined;
-      const preLockWorker = preSnap ? { id: String(preSnap.id), version: Number(preSnap.version) } : null;
+      )).rows[0] as { id: string; version: number; token_id: string | null } | undefined;
+      const preLockWorker = preSnap
+        ? { id: String(preSnap.id), version: Number(preSnap.version), tokenId: preSnap.token_id ? String(preSnap.token_id) : null }
+        : null;
 
       // Lock order 1: ai_environment_control FOR SHARE
       const envControl = await readRuntimeControlInTx(q, 'share');
@@ -307,9 +323,10 @@ export async function authenticateAndGuardAiWorkerRequest(
         'select enabled, stop_kind from rock.ai_proposal_control where tenant_id = $1 for share',
         [tenantId],
       )).rows[0] as { enabled?: boolean; stop_kind?: string | null } | undefined;
-      // Lock order 3: ai_worker_control FOR SHARE
+      // Lock order 3: ai_worker_control FOR UPDATE (1 tenant / 1 active worker: serializes AI requests so
+      // the minute counter UPSERT never waits on another AI request after readDbClock() — ADR-0008 R1-01).
       const ctl = (await q(
-        `select ${CONTROL_COLS} from rock.ai_worker_control where singleton = true and tenant_id = $1 for share`,
+        `select ${CONTROL_COLS} from rock.ai_worker_control where singleton = true and tenant_id = $1 for update`,
         [tenantId],
       )).rows[0] as Record<string, any> | undefined;
       // Lock order 4: active ai_worker FOR SHARE
@@ -317,8 +334,17 @@ export async function authenticateAndGuardAiWorkerRequest(
         `select ${WORKER_COLS} from rock.ai_worker where tenant_id = $1 and status = 'active' for share`,
         [tenantId],
       )).rows[0] as Record<string, any> | undefined;
+      // Lock order 5: primary + fallback sponsors locked in deterministic id order (ADR-0008 R1-02).
+      const activeSponsorId = worker
+        ? await resolveActiveSponsorIdLocked(
+            q,
+            tenantId,
+            String(worker.sponsor_user_id),
+            worker.fallback_sponsor_user_id ? String(worker.fallback_sponsor_user_id) : null,
+          )
+        : null;
 
-      // Single wall-clock timestamp AFTER every lock has been acquired (exact ms + JST minute bucket).
+      // Single wall-clock timestamp AFTER ALL locks have been acquired (exact ms + JST minute bucket).
       const clock = await readDbClock(q);
       const dbNow = clock.now;
       const dbNowMs = clock.nowMs;
@@ -336,8 +362,6 @@ export async function authenticateAndGuardAiWorkerRequest(
       const workerId = String(worker.id);
       const tokenId = String(worker.token_id);
       const sponsorId = String(worker.sponsor_user_id);
-      const fallbackSponsorId = worker.fallback_sponsor_user_id ? String(worker.fallback_sponsor_user_id) : null;
-      const activeSponsorId = await resolveActiveSponsorId(q, tenantId, sponsorId, fallbackSponsorId);
 
       // Authenticated from here on: count minute usage and audit every denial inside the SAME transaction.
       const minute = await incrementMinuteBucket(q, tenantId, clock.minuteKey, dbNow);
@@ -385,6 +409,9 @@ export async function authenticateAndGuardAiWorkerRequest(
       if (toEpochMs(ctl.expires_at) <= dbNowMs) {
         return denyWithAudit(403, 'AI_WORKER_TRIAL_EXPIRED', '試行の有効期限が切れています。', false);
       }
+      if (!envControl.exists) {
+        return denyWithAudit(503, 'ENV_CONTROL_MISSING', '環境制御行（ai_environment_control）が存在しないためAI担当者は実行できません。', false);
+      }
       if (envControl.runtimeStopped) {
         return denyWithAudit(403, 'EMERGENCY_STOPPED', '環境単位の緊急停止が有効です。', false);
       }
@@ -417,8 +444,12 @@ export async function authenticateAndGuardAiWorkerRequest(
       if (!activeSponsorId) {
         return denyWithAudit(403, 'SPONSOR_INACTIVE', '有効な責任者（および代替責任者）がいません。', false);
       }
-      // Reject requests that waited across a registration update (e.g. sponsor change A -> B).
-      if (preLockWorker && (workerId !== preLockWorker.id || Number(worker.version) !== preLockWorker.version)) {
+      // Reject requests that waited across a registration or token update (e.g. sponsor change A -> B).
+      if (preLockWorker && (
+        workerId !== preLockWorker.id
+        || Number(worker.version) !== preLockWorker.version
+        || (preLockWorker.tokenId !== null && tokenId !== preLockWorker.tokenId)
+      )) {
         return denyWithAudit(409, 'AI_WORKER_REGISTRATION_CHANGED', 'AI担当者の登録内容（責任者等）が変更されたため、変更前の要求を拒否しました。', true);
       }
 

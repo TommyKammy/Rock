@@ -1,7 +1,7 @@
-// ADR-0008 Stage 1: AI worker separate principal, admin management APIs,
-// shared lock-ordered request authentication/control gate, and scope helper.
-// Intentionally does NOT mount /api/agent/v1 draft routes (Stage 2), does NOT create
-// rock.app_user rows, does NOT call AccessKit, and does NOT read dynamic access_policy_override.
+// ADR-0008 Stage 1 & 2: AI worker separate principal, admin management APIs,
+// single-transaction lock-ordered request guard, DB-direct next_step restriction reader, and scope helper.
+// Does NOT create rock.app_user rows and does NOT call AccessKit.
+// Reads rock.access_policy_override directly from DB ONLY to check Deal.next_step read restriction (ADR-0008 v1.2 / Q9).
 import { randomUUID } from 'node:crypto';
 import type { Hono } from 'hono';
 import { type Db, type Q, runWithTenant } from '@rock/db';
@@ -34,7 +34,7 @@ const TOKEN_FORMAT_RE = /^rock_aw_[A-Za-z0-9_-]{32,}$/;
 const FORBIDDEN_TRIAL_DBS = new Set(['rock_mvp_test_g2_20261225']);
 const RETRYABLE_PG_CODES = new Set(['40001', '40P01', '55P03', '57014']);
 
-class AuditWriteError extends Error {
+export class AuditWriteError extends Error {
   readonly cause: unknown;
   constructor(cause: unknown) {
     super(cause instanceof Error ? cause.message : String(cause));
@@ -43,7 +43,7 @@ class AuditWriteError extends Error {
   }
 }
 
-/** Shared DB safety check for both ai-worker:init and ai-worker:stop CLIs (P2-01). */
+/** Shared DB safety check for all AI worker host CLIs. */
 export function assertTrialTargetDbName(env: Record<string, string | undefined>): string {
   const dbName = (env.ROCK_DB ?? '').trim();
   if (!dbName) throw new Error('環境変数 ROCK_DB に対象データベース名を必須で指定してください（既定値へは接続しません）。');
@@ -57,22 +57,33 @@ export function assertTrialTargetDbName(env: Record<string, string | undefined>)
 }
 
 /** Exact millisecond conversion (never Date.parse(String(Date)), which truncates sub-second ms). */
-function toEpochMs(v: Date | string): number {
+export function toEpochMs(v: Date | string): number {
   return v instanceof Date ? v.getTime() : Date.parse(v);
 }
 
-/** Reads a single DB clock_timestamp() and derives both Date/ms and JST minute bucket from it (P2-03). */
-async function readDbClock(q: Q): Promise<{ now: Date; nowMs: number; minuteKey: string }> {
+/** Reads a single DB clock_timestamp() and derives Date/ms, microsecond UTC text, JST date, and JST minute bucket from it. */
+export async function readDbClock(q: Q): Promise<{ now: Date; nowMs: number; nowUs: string; minuteKey: string; dayKey: string; todayIso: string }> {
   const row = (await q(
-    `select ts, to_char(ts at time zone 'Asia/Tokyo', 'YYYYMMDDHH24MI') as minute_key
+    `select ts,
+            to_char(ts at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as now_us,
+            to_char(ts at time zone 'Asia/Tokyo', 'YYYYMMDDHH24MI') as minute_key,
+            to_char(ts at time zone 'Asia/Tokyo', 'YYYYMMDD') as day_key,
+            to_char(ts at time zone 'Asia/Tokyo', 'YYYY-MM-DD') as today_iso
        from (select clock_timestamp() as ts) t`,
-  )).rows[0] as { ts: Date | string; minute_key: string };
+  )).rows[0] as { ts: Date | string; now_us: string; minute_key: string; day_key: string; today_iso: string };
   const now = row.ts instanceof Date ? row.ts : new Date(row.ts);
-  return { now, nowMs: now.getTime(), minuteKey: String(row.minute_key) };
+  return {
+    now,
+    nowMs: now.getTime(),
+    nowUs: String(row.now_us),
+    minuteKey: String(row.minute_key),
+    dayKey: String(row.day_key),
+    todayIso: String(row.today_iso),
+  };
 }
 
 /**
- * Matches proposals.ts effective enabled/stopped semantics (ADR-0008 P1-02 / Q2 Option A):
+ * Matches proposals.ts effective enabled/stopped semantics (ADR-0008 Q2 Option A):
  * requires ROCK_P0_3_PROPOSALS_ENABLED=true AND an explicit rock.ai_proposal_control row with enabled=true.
  */
 export function evaluateProposalControlState(
@@ -88,12 +99,81 @@ export function evaluateProposalControlState(
   return { enabled: true, code: null };
 }
 
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * ADR-0008 v1.2 / Q9: reads rock.access_policy_override directly inside the caller's DB transaction
+ * (never uses the in-process authz.ts cache). Returns true if either `rep` or `manager` denies Deal.next_step.
+ * Fails closed (throws 503) if the row cannot be read or has an invalid shape.
+ */
+export async function readNextStepDeniedForTenantInTx(q: Q, tenantId: string): Promise<boolean> {
+  let row: { overrides?: unknown } | undefined;
+  try {
+    row = (await q(
+      'select overrides from rock.access_policy_override where tenant_id = $1 for share',
+      [tenantId],
+    )).rows[0];
+  } catch (e) {
+    if (e && typeof e === 'object' && RETRYABLE_PG_CODES.has(String((e as { code?: string }).code ?? ''))) throw e;
+    throw new HttpError(503, '動的権限ポリシーを確認できないため処理を中止しました。', 'POLICY_STORE_UNAVAILABLE');
+  }
+  if (!row) return false;
+  const overrides = row.overrides;
+  if (!isPlainRecord(overrides)) {
+    throw new HttpError(503, '動的権限ポリシーの形式が正しくないため処理を中止しました。', 'POLICY_STORE_UNAVAILABLE');
+  }
+  for (const role of ['rep', 'manager'] as const) {
+    const roleVal = overrides[role];
+    if (roleVal === undefined) continue;
+    if (!isPlainRecord(roleVal)) {
+      throw new HttpError(503, '動的権限ポリシーの形式が正しくないため処理を中止しました。', 'POLICY_STORE_UNAVAILABLE');
+    }
+    const denyFields = roleVal.denyFields;
+    if (denyFields === undefined) continue;
+    if (!isPlainRecord(denyFields)) {
+      throw new HttpError(503, '動的権限ポリシーの形式が正しくないため処理を中止しました。', 'POLICY_STORE_UNAVAILABLE');
+    }
+    const dealFields = denyFields.Deal;
+    if (dealFields === undefined) continue;
+    if (!Array.isArray(dealFields) || dealFields.some((x) => typeof x !== 'string')) {
+      throw new HttpError(503, '動的権限ポリシーの形式が正しくないため処理を中止しました。', 'POLICY_STORE_UNAVAILABLE');
+    }
+    if (dealFields.includes('next_step')) return true;
+  }
+  return false;
+}
+
 export type AiWorkerStopKind = 'normal' | 'incident';
 export type AiWorkerGuardAction = 'list' | 'context' | 'submit' | 'status' | 'stage1_probe';
 
+export type AiWorkerDenial = {
+  ok: false;
+  status: number;
+  code: string;
+  error: string;
+  retryable: boolean;
+  errorId?: string;
+};
+
 export type AiWorkerGuardResult =
   | { ok: true; principal: AiWorkerPrincipal; dbNow: string; minuteUsed: number }
-  | { ok: false; status: number; code: string; error: string; retryable: boolean; errorId?: string };
+  | AiWorkerDenial;
+
+export type AiWorkerGuardedContext = {
+  principal: AiWorkerPrincipal;
+  clock: { now: Date; nowMs: number; nowUs: string; minuteKey: string; dayKey: string; todayIso: string };
+  minuteUsed: number;
+  stage: '1' | '2' | '3' | 'awaiting_report';
+  denyWithAudit: (status: number, code: string, error: string, retryable: boolean, extraDetail?: Record<string, unknown>) => Promise<AiWorkerDenial>;
+};
+
+export type AiWorkerTxResult<T> =
+  | { ok: true; status: number; body: T }
+  | AiWorkerDenial;
 
 export type AiWorkerControlDto = {
   tenantId: string;
@@ -204,9 +284,13 @@ function workerDto(row: Record<string, any>, assignments: string[], nowMs: numbe
 }
 
 const WORKER_COLS = `id, tenant_id, name, role_name, sponsor_user_id, fallback_sponsor_user_id, status, version,
-  registered_expires_at, token_id, token_hash, token_expires_at, token_revoked_at, created_by, created_at, updated_at`;
+  registered_expires_at, to_char(registered_expires_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as registered_expires_at_us,
+  token_id, token_hash, token_expires_at, to_char(token_expires_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as token_expires_at_us,
+  token_revoked_at, created_by, created_at, updated_at`;
 
-const CONTROL_COLS = `singleton, tenant_id, stage, expires_at, stopped, stop_kind, stopped_at, stopped_by,
+const CONTROL_COLS = `singleton, tenant_id, stage, expires_at,
+  to_char(expires_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as expires_at_us,
+  stopped, stop_kind, stopped_at, stopped_by,
   stopped_by_label, stop_reason, resumed_at, resumed_by, resume_reason, incident_ref, ended_at, ended_by, end_reason`;
 
 async function loadActiveUser(q: Q, tenantId: string, userId: string): Promise<{ id: string; active: boolean } | null> {
@@ -267,29 +351,31 @@ async function incrementMinuteBucket(q: Q, tenantId: string, bucketKey: string, 
 
 /**
  * ADR-0008 §2.1 / §2.3 / §2.9 / §2.10 / §2.11:
- * Shared authentication and runtime guard for AI worker requests (called directly by Stage 1 tests
- * and by Stage 2 /api/agent/v1 handlers).
- * - Resolves tenant strictly from env.ROCK_TENANT_ID (never parsed from token string).
- * - Never calls AccessKit and never reads dynamic access_policy_override.
- * - Acquires locks in strict ADR order: ai_environment_control -> ai_proposal_control -> ai_worker_control -> ai_worker.
- * - Evaluates every expiry and switch against DB clock_timestamp() AFTER locks are acquired.
- * - Returns authenticated denials as values (so minute counter + denied audit commit cleanly).
+ * Single-transaction AI worker guard and business operation runner.
+ * - Lock order: ai_environment_control -> ai_proposal_control -> ai_worker_control -> ai_worker ->
+ *   sponsors -> tenant -> (optional caller beforeClockLock for proposals/deal) -> readDbClock().
+ * - Evaluates every limit and expiry using DB clock_timestamp() AFTER all locks are acquired.
+ * - Returns authenticated denials as values so minute counter and denied audit commit cleanly.
  */
-export async function authenticateAndGuardAiWorkerRequest(
+export async function runAiWorkerGuardedTx<T, L = void>(
   db: Db,
   input: {
     rawToken: string | undefined;
     runId?: string | null;
-    action?: AiWorkerGuardAction;
-    method?: string;
-    path?: string;
+    action: AiWorkerGuardAction;
+    method: string;
+    path: string;
     env?: PolicyEnv;
+    requireStage2Or3?: boolean;
+    /** Optional hook invoked AFTER auth/control/tenant locks and BEFORE readDbClock() to lock proposal/deal rows in strict ADR order. */
+    lockTargets?: (q: Q, principal: AiWorkerPrincipal) => Promise<L>;
+    handler: (q: Q, gctx: AiWorkerGuardedContext, locked: L) => Promise<AiWorkerTxResult<T>>;
   },
-): Promise<AiWorkerGuardResult> {
+): Promise<AiWorkerTxResult<T>> {
   const env = input.env ?? process.env;
-  const action = input.action ?? 'stage1_probe';
-  const method = input.method ?? 'POST';
-  const path = input.path ?? '/api/agent/v1';
+  const action = input.action;
+  const method = input.method;
+  const path = input.path;
 
   const tenantId = (env.ROCK_TENANT_ID ?? '').trim();
   if (!isUuid(tenantId)) {
@@ -305,9 +391,8 @@ export async function authenticateAndGuardAiWorkerRequest(
   const useDb = db.app ?? db;
 
   try {
-    return await runWithTenant(tenantId, () => useDb.write(async (q): Promise<AiWorkerGuardResult> => {
-      // Non-locking MVCC snapshot read BEFORE acquiring locks (ADR-0008 P1-01 / Q1 Option A):
-      // detects registration changes (sponsor change, expiry shorten, token rotate, etc.) committed while waiting on locks.
+    return await runWithTenant(tenantId, () => useDb.write(async (q): Promise<AiWorkerTxResult<T>> => {
+      // Non-locking MVCC snapshot read BEFORE acquiring locks (ADR-0008 Q1 Option A).
       const preSnap = (await q(
         `select id, version, token_id from rock.ai_worker where tenant_id = $1 and status = 'active'`,
         [tenantId],
@@ -323,8 +408,7 @@ export async function authenticateAndGuardAiWorkerRequest(
         'select enabled, stop_kind from rock.ai_proposal_control where tenant_id = $1 for share',
         [tenantId],
       )).rows[0] as { enabled?: boolean; stop_kind?: string | null } | undefined;
-      // Lock order 3: ai_worker_control FOR UPDATE (1 tenant / 1 active worker: serializes AI requests so
-      // the minute counter UPSERT never waits on another AI request after readDbClock() — ADR-0008 R1-01).
+      // Lock order 3: ai_worker_control FOR UPDATE (serializes AI requests and minute counter)
       const ctl = (await q(
         `select ${CONTROL_COLS} from rock.ai_worker_control where singleton = true and tenant_id = $1 for update`,
         [tenantId],
@@ -334,7 +418,7 @@ export async function authenticateAndGuardAiWorkerRequest(
         `select ${WORKER_COLS} from rock.ai_worker where tenant_id = $1 and status = 'active' for share`,
         [tenantId],
       )).rows[0] as Record<string, any> | undefined;
-      // Lock order 5: primary + fallback sponsors locked in deterministic id order (ADR-0008 R1-02).
+      // Lock order 5: primary + fallback sponsors locked in deterministic id order
       const activeSponsorId = worker
         ? await resolveActiveSponsorIdLocked(
             q,
@@ -343,16 +427,10 @@ export async function authenticateAndGuardAiWorkerRequest(
             worker.fallback_sponsor_user_id ? String(worker.fallback_sponsor_user_id) : null,
           )
         : null;
-      // Lock order 6: acquire FK-compatible tenant lock BEFORE reading clock_timestamp() so subsequent
-      // ai_worker_usage / audit_event INSERT FK checks never wait after clock read (ADR-0008 Round 2 P1-01).
+      // Lock order 6: FK-compatible tenant lock
       await q('select id from rock.tenant where id = $1 for key share', [tenantId]);
 
-      // Single wall-clock timestamp AFTER ALL locks have been acquired (exact ms + JST minute bucket).
-      const clock = await readDbClock(q);
-      const dbNow = clock.now;
-      const dbNowMs = clock.nowMs;
-
-      // Verify token against the active worker row. Mismatch or revoked token is unauthenticated (operational log only).
+      // Verify token against the active worker row before locking business targets or counting usage.
       if (!worker || !worker.token_hash || !worker.token_id || worker.token_revoked_at !== null) {
         recordUnknownAuthAttempt('ai_worker_bearer', method, path);
         return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'AI担当者用トークンが無効または取り消されています。', retryable: false };
@@ -365,6 +443,39 @@ export async function authenticateAndGuardAiWorkerRequest(
       const workerId = String(worker.id);
       const tokenId = String(worker.token_id);
       const sponsorId = String(worker.sponsor_user_id);
+
+      const principal: AiWorkerPrincipal = {
+        kind: 'ai_worker',
+        tenantId,
+        aiWorkerId: workerId,
+        name: String(worker.name),
+        roleName: AI_WORKER_ROLE,
+        sponsorUserId: sponsorId,
+        activeSponsorUserId: activeSponsorId ?? sponsorId,
+        tokenId,
+        runId,
+      };
+
+      // Lock order 7: caller-supplied proposal/deal locks (before reading the DB clock).
+      const locked = input.lockTargets ? await input.lockTargets(q, principal) : (undefined as unknown as L);
+
+      // Single DB wall-clock timestamp AFTER ALL locks have been acquired (ADR-0008 §2.9 / §2.10).
+      const clock = await readDbClock(q);
+      const dbNow = clock.now;
+
+      // Evaluate trial/registration/token expiry strictly at PostgreSQL microsecond precision.
+      const expiryFlags = (await q(
+        `select
+           ($2::timestamptz <= $1::timestamptz) as trial_expired,
+           ($3::timestamptz <= $1::timestamptz) as reg_expired,
+           ($4::timestamptz <= $1::timestamptz) as tok_expired`,
+        [
+          clock.nowUs,
+          ctl?.expires_at_us ? String(ctl.expires_at_us) : null,
+          worker.registered_expires_at_us ? String(worker.registered_expires_at_us) : null,
+          worker.token_expires_at_us ? String(worker.token_expires_at_us) : null,
+        ],
+      )).rows[0] as { trial_expired: boolean | null; reg_expired: boolean | null; tok_expired: boolean | null };
 
       // Authenticated from here on: count minute usage and audit every denial inside the SAME transaction.
       const minute = await incrementMinuteBucket(q, tenantId, clock.minuteKey, dbNow);
@@ -382,14 +493,20 @@ export async function authenticateAndGuardAiWorkerRequest(
           throw new AuditWriteError(auditErr);
         }
       };
-      const denyWithAudit = async (status: number, code: string, error: string, retryable: boolean): Promise<AiWorkerGuardResult> => {
+      const denyWithAudit = async (
+        status: number,
+        code: string,
+        error: string,
+        retryable: boolean,
+        extraDetail: Record<string, unknown> = {},
+      ): Promise<AiWorkerDenial> => {
         await writeAuditOrFail({
           actorLabel: String(worker.name),
           action: `ai_worker.${action}`,
           objectType: 'ai_worker',
           objectId: workerId,
           outcome: 'denied',
-          detail: { reason: code, sponsorUserId: activeSponsorId ?? sponsorId, minuteKey: minute.key, minuteUsed: minute.used },
+          detail: { reason: code, sponsorUserId: activeSponsorId ?? sponsorId, minuteKey: minute.key, minuteUsed: minute.used, ...extraDetail },
         });
         return { ok: false, status, code, error, retryable };
       };
@@ -409,7 +526,10 @@ export async function authenticateAndGuardAiWorkerRequest(
       if (ctl.stage === 'awaiting_report') {
         return denyWithAudit(403, 'AI_WORKER_AWAITING_REPORT', '試行は報告待ちのため停止中です。', false);
       }
-      if (toEpochMs(ctl.expires_at) <= dbNowMs) {
+      if (input.requireStage2Or3 && ctl.stage !== '2' && ctl.stage !== '3') {
+        return denyWithAudit(403, 'AI_WORKER_STAGE_NOT_OPEN', '現在の試行段階ではこの操作を利用できません。', false);
+      }
+      if (expiryFlags.trial_expired === true) {
         return denyWithAudit(403, 'AI_WORKER_TRIAL_EXPIRED', '試行の有効期限が切れています。', false);
       }
       if (!envControl.exists) {
@@ -438,10 +558,10 @@ export async function authenticateAndGuardAiWorkerRequest(
       if (ctl.stopped === true) {
         return denyWithAudit(403, ctl.stop_kind === 'incident' ? 'AI_WORKER_INCIDENT_STOPPED' : 'AI_WORKER_STOPPED', 'AI担当者は停止中です。', false);
       }
-      if (toEpochMs(worker.registered_expires_at) <= dbNowMs) {
+      if (expiryFlags.reg_expired === true) {
         return denyWithAudit(401, 'AI_WORKER_REGISTRATION_EXPIRED', 'AI担当者の登録期限が切れています。', false);
       }
-      if (toEpochMs(worker.token_expires_at) <= dbNowMs) {
+      if (expiryFlags.tok_expired === true) {
         return denyWithAudit(401, 'AI_WORKER_TOKEN_EXPIRED', 'AI担当者用トークンの期限が切れています。', false);
       }
       if (!activeSponsorId) {
@@ -456,35 +576,33 @@ export async function authenticateAndGuardAiWorkerRequest(
         return denyWithAudit(409, 'AI_WORKER_REGISTRATION_CHANGED', 'AI担当者の登録内容（責任者等）が変更されたため、変更前の要求を拒否しました。', true);
       }
 
-      await writeAuditOrFail({
-        actorLabel: String(worker.name),
-        action: `ai_worker.${action}`,
-        objectType: 'ai_worker',
-        objectId: workerId,
-        outcome: 'success',
-        detail: { sponsorUserId: activeSponsorId, workerVersion: Number(worker.version), minuteKey: minute.key, minuteUsed: minute.used },
-      });
-
-      const principal: AiWorkerPrincipal = {
-        kind: 'ai_worker',
-        tenantId,
-        aiWorkerId: workerId,
-        name: String(worker.name),
-        roleName: AI_WORKER_ROLE,
-        sponsorUserId: sponsorId,
-        activeSponsorUserId: activeSponsorId,
-        tokenId,
-        runId,
+      const gctx: AiWorkerGuardedContext = {
+        principal,
+        clock,
+        minuteUsed: minute.used,
+        stage: ctl.stage,
+        denyWithAudit,
       };
-      return { ok: true, principal, dbNow: dbNow.toISOString(), minuteUsed: minute.used };
+      return await input.handler(q, gctx, locked);
     }));
   } catch (e: any) {
-    const errorId = newErrorId();
     if (e instanceof AuditWriteError) {
+      // Reuse the errorId and avoid double-alerting if recordPreDisclosureAuditInTx already logged & alerted.
+      if (e.cause instanceof HttpError && e.cause.code === AUDIT_WRITE_FAILED_CODE && e.cause.errorId) {
+        return { ok: false, status: 503, code: AUDIT_WRITE_FAILED_CODE, error: e.cause.message || AUDIT_WRITE_FAILED_MESSAGES.generic, retryable: true, errorId: e.cause.errorId };
+      }
+      const errorId = newErrorId();
       logServerError(errorId, 'ai_worker.guard.audit', e.cause, { action });
       emitAuditWriteAlert(errorId, 'ai_worker.guard', { action });
       return { ok: false, status: 503, code: AUDIT_WRITE_FAILED_CODE, error: AUDIT_WRITE_FAILED_MESSAGES.generic, retryable: true, errorId };
     }
+    if (e instanceof HttpError) {
+      const errorId = e.errorId ?? newErrorId();
+      if (!e.errorId) logServerError(errorId, 'ai_worker.guard.http', e, { action, code: e.code });
+      const retryable = e.status === 503 || e.status === 429;
+      return { ok: false, status: e.status, code: e.code ?? 'AI_WORKER_ERROR', error: e.message, retryable, errorId };
+    }
+    const errorId = newErrorId();
     const pgCode = String(e?.code ?? '');
     logServerError(errorId, 'ai_worker.guard', e, { action, pgCode });
     if (RETRYABLE_PG_CODES.has(pgCode)) {
@@ -495,9 +613,61 @@ export async function authenticateAndGuardAiWorkerRequest(
 }
 
 /**
+ * Compatibility wrapper used by Stage 1 tests: runs runAiWorkerGuardedTx and records one success audit.
+ */
+export async function authenticateAndGuardAiWorkerRequest(
+  db: Db,
+  input: {
+    rawToken: string | undefined;
+    runId?: string | null;
+    action?: AiWorkerGuardAction;
+    method?: string;
+    path?: string;
+    env?: PolicyEnv;
+  },
+): Promise<AiWorkerGuardResult> {
+  const action = input.action ?? 'stage1_probe';
+  const res = await runAiWorkerGuardedTx<{ principal: AiWorkerPrincipal; dbNow: string; minuteUsed: number }>(db, {
+    rawToken: input.rawToken,
+    runId: input.runId,
+    action,
+    method: input.method ?? 'POST',
+    path: input.path ?? '/api/agent/v1',
+    env: input.env,
+    handler: async (q, gctx) => {
+      try {
+        await recordAudit(q, {
+          tenantId: gctx.principal.tenantId,
+          userId: null,
+          authMethod: 'ai_worker',
+          tokenId: gctx.principal.tokenId,
+          aiWorkerId: gctx.principal.aiWorkerId,
+          runId: gctx.principal.runId,
+        }, {
+          actorLabel: gctx.principal.name,
+          action: `ai_worker.${action}`,
+          objectType: 'ai_worker',
+          objectId: gctx.principal.aiWorkerId,
+          outcome: 'success',
+          detail: { sponsorUserId: gctx.principal.activeSponsorUserId, minuteKey: gctx.clock.minuteKey, minuteUsed: gctx.minuteUsed },
+        });
+      } catch (auditErr) {
+        throw new AuditWriteError(auditErr);
+      }
+      return {
+        ok: true,
+        status: 200,
+        body: { principal: gctx.principal, dbNow: gctx.clock.now.toISOString(), minuteUsed: gctx.minuteUsed },
+      };
+    },
+  });
+  if (!res.ok) return res;
+  return { ok: true, ...res.body };
+}
+
+/**
  * ADR-0008 §2.4: Stage 1 helper returning only deal IDs within the AI worker's fixed scope
  * (assigned sales reps, open, stalled per shared dealStallCondition, unarchived).
- * Deliberately NOT exposed via HTTP in Stage 1.
  */
 export async function listAiWorkerScopedDealIds(db: Db, principal: AiWorkerPrincipal): Promise<string[]> {
   const useDb = db.app ?? db;
@@ -652,7 +822,6 @@ export function mountAiWorkers(app: Hono<AppEnv>, db: Db): void {
         if (!fb?.active) throw new HttpError(422, '代替責任者はこのテナントの有効な利用者にしてください。', 'VALIDATION_ERROR');
       }
 
-      // ADR-0008 §2.3: shortening registration expiry to <= token expiry immediately revokes the token.
       const tokenExpIso = iso(cur.token_expires_at);
       const mustRevokeToken = Boolean(
         cur.token_hash && cur.token_revoked_at === null && tokenExpIso && nextRegMs <= Date.parse(tokenExpIso),
@@ -865,7 +1034,6 @@ export function mountAiWorkers(app: Hono<AppEnv>, db: Db): void {
         [ctx.tenantId],
       )).rows[0] as { id: string; sponsor_user_id: string; fallback_sponsor_user_id: string | null } | undefined;
 
-      // Admins OR the active sponsor (fallback sponsor only when primary sponsor is inactive) may stop.
       let authorized = Boolean(ctx.isAdmin);
       if (!authorized && worker) {
         const activeSponsorId = await resolveActiveSponsorId(q, ctx.tenantId, String(worker.sponsor_user_id), worker.fallback_sponsor_user_id ? String(worker.fallback_sponsor_user_id) : null);
@@ -946,7 +1114,6 @@ export function mountAiWorkers(app: Hono<AppEnv>, db: Db): void {
         if (!isValidIncidentRef(rawRef, todayJst)) {
           throw new HttpError(422, 'PO承認番号はPO-INC-YYYYMMDD-NN形式の実在する過去または当日のJST日付（NNは01〜99）で指定してください。', 'INVALID_APPROVAL_REF');
         }
-        // ADR-0008 Q8: separate ledger from rock.ai_proposal_incident_ref (usable once per feature).
         const ins = await q(
           `insert into rock.ai_worker_incident_ref (tenant_id, incident_ref, used_by)
            values ($1, $2, $3)

@@ -80,6 +80,46 @@ const MUTATION_CASES = [
     replacement: '        if (false && !aiWorkerEnabled()) { /* MUTATION */ }',
     testFile: 'test/ai-worker-stage1.test.ts',
   },
+  {
+    id: 'guard_agent_v1_stage_check',
+    category: 'guard',
+    file: 'apps/server/src/modules/ai-workers.ts',
+    target: '      if (input.requireStage2Or3 && ctl.stage !== \'2\' && ctl.stage !== \'3\') {\n        return denyWithAudit(403, \'AI_WORKER_STAGE_NOT_OPEN\', \'現在の試行段階ではこの操作を利用できません。\', false);\n      }',
+    replacement: '      if (false && input.requireStage2Or3) { /* MUTATION */ }',
+    testFile: 'test/ai-worker-stage2.test.ts',
+  },
+  {
+    id: 'authz_agent_v1_scope_filter',
+    category: 'authz',
+    file: 'apps/server/src/modules/agent-v1.ts',
+    target: 'async function isDealInScope(q: Q, principal: AiWorkerPrincipal, dealId: string, dbNowIso: string): Promise<boolean> {',
+    replacement: 'async function isDealInScope(_q: Q, _principal: AiWorkerPrincipal, _dealId: string, _dbNowIso: string): Promise<boolean> { return true; } async function _unusedScope(q: Q, principal: AiWorkerPrincipal, dealId: string, dbNowIso: string): Promise<boolean> { /* MUTATION */',
+    testFile: 'test/ai-worker-stage2.test.ts',
+  },
+  {
+    id: 'guard_agent_v1_fingerprint',
+    category: 'guard',
+    file: 'apps/server/src/modules/agent-v1.ts',
+    target: '        if (snap.fingerprint !== String(ctxRow.fingerprint)) {\n          return gctx.denyWithAudit(409, \'CONTEXT_FINGERPRINT_MISMATCH\', \'経緯取得後に商談の関連情報が変更されたため、下書きを保存できません。\', false);\n        }',
+    replacement: '        if (false && snap.fingerprint !== String(ctxRow.fingerprint)) { /* MUTATION */ }',
+    testFile: 'test/ai-worker-stage2.test.ts',
+  },
+  {
+    id: 'authz_agent_v1_next_step_restrict',
+    category: 'authz',
+    file: 'apps/server/src/modules/agent-v1.ts',
+    target: '        if (parsedInput.effectKind === \'deal.update\' && nextStepRestricted) {\n          return gctx.denyWithAudit(403, \'FIELD_NOT_AVAILABLE\', \'このテナントでは次の一手の制限により商談更新の下書きを作成できません。\', false);\n        }',
+    replacement: '        if (false && parsedInput.effectKind === \'deal.update\' && nextStepRestricted) { /* MUTATION */ }',
+    testFile: 'test/ai-worker-stage2.test.ts',
+  },
+  {
+    id: 'audit_agent_v1_pre_disclosure',
+    category: 'audit',
+    file: 'apps/server/src/modules/agent-v1.ts',
+    target: '    await recordPreDisclosureAuditInTx(q, workerActor(gctx.principal), {',
+    replacement: '    if (false) await recordPreDisclosureAuditInTx(q, workerActor(gctx.principal), { /* MUTATION */',
+    testFile: 'test/ai-worker-stage2.test.ts',
+  },
 ];
 
 function runCli() {

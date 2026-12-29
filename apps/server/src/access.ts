@@ -162,18 +162,19 @@ export function dealStallCondition(clockExpr = 'now()', dealAlias = 'd', stageAl
 }
 
 /**
- * ADR-0008 §2.4: AI worker deal scope CTE.
+ * ADR-0008 §2.4: builds the AI worker deal scope CTE using the caller-provided DB clock expression.
  * Only open, stalled, unarchived deals owned by explicitly assigned sales reps (no visible_users, team, or sharing rules).
  * $1 = tenant_id, $2 = ai_worker_id.
  */
-export const AI_WORKER_VISIBLE_DEALS = `aw_cfg as (
+export function aiWorkerVisibleDealsCte(clockExpr = 'clock_timestamp()'): string {
+  return `aw_cfg as (
   select coalesce(p.stall_days, ${STALL_DAYS}) as stall_days
   from (select 1) _
   left join rock.sales_process p on p.tenant_id = $1
 ), aw_v as (
   select d.id, d.tenant_id, d.account_id, d.name, d.stage, d.close_date, d.next_step, d.next_step_due_date,
     d.owner_id, d.version, d.last_contact_at, d.created_at, d.updated_at,
-    greatest(0, extract(day from clock_timestamp() - coalesce(d.last_contact_at, d.created_at)))::int as quiet_days
+    greatest(0, extract(day from ${clockExpr} - coalesce(d.last_contact_at, d.created_at)))::int as quiet_days
   from rock.deal d
   join rock.ai_worker_assignment awa
     on awa.tenant_id = d.tenant_id and awa.ai_worker_id = $2 and awa.sales_user_id = d.owner_id
@@ -182,8 +183,11 @@ export const AI_WORKER_VISIBLE_DEALS = `aw_cfg as (
   cross join aw_cfg
   where d.tenant_id = $1
     and d.archived_at is null
-    and ${dealStallCondition('clock_timestamp()', 'd', 'ps', 'aw_cfg')}
+    and ${dealStallCondition(clockExpr, 'd', 'ps', 'aw_cfg')}
 )`;
+}
+
+export const AI_WORKER_VISIBLE_DEALS = aiWorkerVisibleDealsCte('clock_timestamp()');
 
 /** CTE `v`: exactly the deals this user may see. $1 = tenant, $2 = user. Lists, totals and details all start from it. */
 export const VISIBLE_DEALS = `cfg as (

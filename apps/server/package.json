@@ -8,6 +8,7 @@
     "proposals:investigate": "node src/proposal-investigate-cli.ts",
     "proposals:reconcile": "node src/proposal-reconcile-cli.ts",
     "ai-worker:init": "node src/ai-worker-init-cli.ts",
+    "ai-worker:advance-stage": "node src/ai-worker-stage-cli.ts",
     "ai-worker:stop": "node src/ai-worker-stop-cli.ts",
     "monitor": "node src/monitor-cli.ts",
     "typecheck": "tsc --noEmit",

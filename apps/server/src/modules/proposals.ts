@@ -105,7 +105,7 @@ async function lockOwnedProposal(q: Q, ctx: Ctx, id: string, opts: { requireWrit
   const row = (await q(
     `select p.* from rock.ai_change_proposal p
        join rock.deal d on d.id = p.target_id and d.tenant_id = p.tenant_id
-      where p.id = $3 and p.tenant_id = $1 and p.created_by = $2 and d.archived_at is null
+      where p.id = $3 and p.tenant_id = $1 and p.created_by = $2 and p.origin_kind = 'rule' and d.archived_at is null
         and ${accessPredicate}
       for update of p`,
     [ctx.tenantId, ctx.userId, id],
@@ -129,7 +129,7 @@ async function readOwnedProposal(q: Q, ctx: Ctx, id: string): Promise<Record<str
   return (await q(
     `select ${PROPOSAL_SELECT_COLS} from rock.ai_change_proposal p
        join rock.deal d on d.id = p.target_id and d.tenant_id = p.tenant_id
-      where p.id = $3 and p.tenant_id = $1 and p.created_by = $2 and d.archived_at is null
+      where p.id = $3 and p.tenant_id = $1 and p.created_by = $2 and p.origin_kind = 'rule' and d.archived_at is null
         and ${dealReadablePredicate('d', '$1', '$2')}`,
     [ctx.tenantId, ctx.userId, id],
   )).rows[0];
@@ -326,7 +326,7 @@ export async function listDealProposals(db: Db, ctx: Ctx, dealId: string) {
     const nowMs = await dbNowMs(q);
     const rows = (await q(
       `select ${PROPOSAL_SELECT_COLS} from rock.ai_change_proposal p
-        where p.tenant_id = $1 and p.target_id = $3 and p.created_by = $2
+        where p.tenant_id = $1 and p.target_id = $3 and p.created_by = $2 and p.origin_kind = 'rule'
         order by p.created_at desc, p.id desc limit 50`,
       [ctx.tenantId, ctx.userId, dealId],
     )).rows;
@@ -384,7 +384,7 @@ function sameDraft(row: Record<string, any>, draft: { proposedValues: Record<str
 async function openProposalsFor(q: Q, ctx: Ctx, dealId: string, nowMs: number, dealReadFields: ReadonlySet<string>): Promise<ProposalDto[]> {
   const rows = (await q(
     `select ${PROPOSAL_SELECT_COLS} from rock.ai_change_proposal p
-      where p.tenant_id = $1 and p.target_id = $3 and p.created_by = $2 and p.status = 'open'
+      where p.tenant_id = $1 and p.target_id = $3 and p.created_by = $2 and p.origin_kind = 'rule' and p.status = 'open'
       order by p.created_at asc, p.id asc limit 2`,
     [ctx.tenantId, ctx.userId, dealId],
   )).rows;
@@ -431,7 +431,7 @@ async function computeCandidateConflicts(
   const openNextSteps = canReadNextStep
     ? (await q(
       `select proposed_values->>'next_step' as next_step from rock.ai_change_proposal
-        where tenant_id = $1 and created_by = $2 and target_id = $3 and effect_kind = 'deal.update'
+        where tenant_id = $1 and created_by = $2 and target_id = $3 and origin_kind = 'rule' and effect_kind = 'deal.update'
           and status = 'open' and expires_at > clock_timestamp()`,
       [ctx.tenantId, ctx.userId, deal.id],
     )).rows.map((r: any) => String(r.next_step ?? '')).filter(Boolean)
@@ -507,7 +507,7 @@ export async function previewProposalConflicts(db: Db, ctx: Ctx, dealId: string,
     if (!canUpdateDeal && !canCreateTask) throw new HttpError(403, '提案を作成する権限がありません。', 'NO_GRANT');
     const openRows = (await q(
       `select ${PROPOSAL_SELECT_COLS} from rock.ai_change_proposal p
-        where p.tenant_id = $1 and p.created_by = $2 and p.target_id = $3 and p.status = 'open'
+        where p.tenant_id = $1 and p.created_by = $2 and p.target_id = $3 and p.origin_kind = 'rule' and p.status = 'open'
         order by p.id`,
       [ctx.tenantId, ctx.userId, dealId],
     )).rows;
@@ -542,7 +542,7 @@ export async function generateProposals(db: Db, ctx: Ctx, dealId: string, body: 
       // (deal.update then task.create) could deadlock when two open proposals have the opposite UUID order.
       const lockedOpenRows = (await q(
         `select * from rock.ai_change_proposal
-          where tenant_id = $1 and created_by = $2 and target_id = $3 and status = 'open'
+          where tenant_id = $1 and created_by = $2 and target_id = $3 and origin_kind = 'rule' and status = 'open'
           order by id for update`,
         [ctx.tenantId, ctx.userId, dealId],
       )).rows;
@@ -686,9 +686,11 @@ export async function reviseProposal(db: Db, ctx: Ctx, id: string, body: unknown
     const inserted = (await q(
       `insert into rock.ai_change_proposal
         (tenant_id, target_type, target_id, effect_kind, base_version, base_values, proposed_values, evidence, field_names, generator, origin_kind, derived_from_id, human_edited_fields, status, expires_at, created_by)
-       values ($1, 'deal', $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::text[], $9::jsonb, 'rule', $10, $11::text[], 'open', $12, $13)
+       select $1, 'deal', $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::text[], $9::jsonb, 'rule', p.id, $11::text[], 'open', p.expires_at, $12
+         from rock.ai_change_proposal p
+        where p.tenant_id = $1 and p.id = $10
        returning ${PROPOSAL_RETURN_COLS}`,
-      [ctx.tenantId, parent.target_id, parent.effect_kind, Number(parent.base_version), JSON.stringify(parent.base_values), JSON.stringify(normalized), JSON.stringify(inheritedEvidence), parent.field_names, JSON.stringify(parent.generator), String(parent.id), humanEditedFields, parent.expires_at, ctx.userId],
+      [ctx.tenantId, parent.target_id, parent.effect_kind, Number(parent.base_version), JSON.stringify(parent.base_values), JSON.stringify(normalized), JSON.stringify(inheritedEvidence), parent.field_names, JSON.stringify(parent.generator), String(parent.id), humanEditedFields, ctx.userId],
     )).rows[0];
     await recordAudit(q, ctx, {
       action: 'ai_proposal.revised', objectType: 'ai_proposal', objectId: String(inserted.id),
@@ -755,10 +757,14 @@ export async function purgeProposals(db: Db, ctx: Ctx): Promise<{ expired: numbe
       ));
       if (upd.rowCount) {
         purged += 1;
+        // ADR-0008 §2.7: purge AI worker idempotency records together with their proposal payload.
+        await q('delete from rock.ai_worker_idempotency where tenant_id = $1 and proposal_id = $2', [ctx.tenantId, row.id]);
         row.payload_purged_at = new Date(nowMs).toISOString();
         await auditProposalState(q, ctx, row, 'ai_proposal.purged', 'purged');
       }
     }
+    // ADR-0008 §2.7: remove expired AI worker context records (bodies are never stored).
+    await q('delete from rock.ai_worker_context where tenant_id = $1 and expires_at <= $2::timestamptz', [ctx.tenantId, new Date(nowMs).toISOString()]);
     return { expired, purged };
   });
 }

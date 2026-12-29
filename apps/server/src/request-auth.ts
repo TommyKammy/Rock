@@ -9,6 +9,7 @@ import { logServerError, newErrorId } from './error-response.ts';
 import type { AppEnv } from './env.ts';
 import { resolveUser } from './usecases.ts';
 import { ensureTenantPolicyLoaded } from './modules/access-policy.ts';
+import { aiWorkerEnabled } from './features.ts';
 import { validateDevAuthConfig } from './runtime-config.ts';
 import { isUuid } from './validation.ts';
 
@@ -182,10 +183,28 @@ export function hasAiWorkerTokenHeader(c: Context<AppEnv>): boolean {
   return false;
 }
 
+/** Paths that belong to the ADR-0008 Stage 2 AI worker API. */
+export function isAgentV1Path(path: string): boolean {
+  return path === '/api/agent/v1' || path.startsWith('/api/agent/v1/');
+}
+
+/** Detects any human credential (session cookie, dev header, or Web-to-Lead form token). */
+function hasHumanCredential(c: Context<AppEnv>): boolean {
+  const session = readSessionToken(c);
+  if (session && session.trim().length > 0) return true;
+  const devUser = c.req.header('x-rock-user');
+  if (devUser && devUser.trim().length > 0) return true;
+  const formToken = c.req.header('x-rock-form-token');
+  if (formToken && formToken.trim().length > 0) return true;
+  return false;
+}
+
 /**
  * Request authentication middleware.
- * - Rejects any request carrying an AI worker token (`rock_aw_*`) BEFORE public-path dispatch,
- *   even when combined with a valid human session, x-rock-user header, or valid Web-to-Lead form token.
+ * - When ROCK_AI_WORKER_ENABLED=true, /api/agent/v1/* bypasses human auth/AccessKit ONLY when no human
+ *   credential is present; human cookies, x-rock-user, or x-rock-form-token are rejected with 401.
+ * - Rejects any request carrying an AI worker token (`rock_aw_*`) BEFORE public-path dispatch on all
+ *   other paths (and on /api/agent/v1/* when the flag is OFF), even when combined with a human credential.
  * - dev: the existing x-rock-user picker (GET /api/users stays public for the picker).
  * - sso: x-rock-user is ignored; only an opaque session cookie is accepted. Public
  *   paths are /api/auth/* and /api/scim/v2/*. Unsafe methods need Origin/CSRF.
@@ -193,6 +212,16 @@ export function hasAiWorkerTokenHeader(c: Context<AppEnv>): boolean {
 export function authMiddleware(db: Db, opts: { enforceDevRuntimeGate?: boolean } = {}): MiddlewareHandler<AppEnv> {
   return async (c, next) => {
     if (c.req.path === '/api/healthz') { await next(); return; }
+    // ADR-0008 Stage 2: /api/agent/v1/* accepts ONLY AI worker bearer tokens when the trial flag is ON.
+    // Any human session cookie, x-rock-user header, or X-Rock-Form-Token is rejected (even when combined with rock_aw_*).
+    if (aiWorkerEnabled() && isAgentV1Path(c.req.path)) {
+      if (hasHumanCredential(c)) {
+        recordUnknownAuthAttempt('ai_worker_bearer', c.req.method, c.req.path);
+        throw new HttpError(401, 'AI担当者用APIでは人の認証情報は使用できません。', 'HUMAN_CREDENTIAL_NOT_ALLOWED');
+      }
+      await next();
+      return;
+    }
     // ADR-0008 §2.3: single-point rejection before public path dispatch (blocks /api/*, /api/v1/*, /api/mcp, /api/scim/v2/*, /api/v1/web-to-lead/*).
     if (hasAiWorkerTokenHeader(c)) {
       recordUnknownAuthAttempt('ai_worker_bearer', c.req.method, c.req.path);

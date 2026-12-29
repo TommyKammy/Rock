@@ -52,6 +52,7 @@ import { mountAccessPolicy } from './modules/access-policy.ts';
 import { mountCustomObjects } from './modules/custom-objects.ts';
 import { mountPageLayouts } from './modules/page-layouts.ts';
 import { mountAiWorkers } from './modules/ai-workers.ts';
+import { mountAgentV1 } from './modules/agent-v1.ts';
 import { mountI18n } from './i18n.ts';
 import { recordHttpLatencyMs, withHttpSpan } from './observability.ts';
 import { authMiddleware } from './request-auth.ts';
@@ -75,6 +76,10 @@ export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean }
     }
     if (c.req.path === '/api/mcp') {
       return c.json({ jsonrpc: '2.0', id: null, error: { code: -32600, message: '送信データが大きすぎます。', data: { code: 'PAYLOAD_TOO_LARGE', errorId } } }, 413);
+    }
+    if (c.req.path === '/api/agent/v1' || c.req.path.startsWith('/api/agent/v1/')) {
+      c.header('Cache-Control', 'no-store');
+      return c.json({ error: '送信データが大きすぎます。', code: 'PAYLOAD_TOO_LARGE', retryable: false, errorId }, 413);
     }
     return jsonError(c, 413, '送信データが大きすぎます。', 'PAYLOAD_TOO_LARGE', { errorId, alreadyLogged: true });
   };
@@ -128,13 +133,31 @@ export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean }
       }
       const errorId = e.errorId ?? newErrorId();
       const alreadyLogged = Boolean(e.errorId);
+      if (c.req.path === '/api/agent/v1' || c.req.path.startsWith('/api/agent/v1/')) {
+        c.header('Cache-Control', 'no-store');
+        c.header(ERROR_ID_HEADER, errorId);
+        return c.json({ error: e.message, code, retryable: e.status === 503 || e.status === 429, errorId }, e.status as 400 | 401 | 403 | 404 | 409 | 410 | 413 | 422 | 429 | 500 | 503);
+      }
       return jsonError(c, e.status, e.message, code, { errorId, cause: e, alreadyLogged, preserveMessage: true });
     }
     const errorId = newErrorId();
     logServerError(errorId, `${c.req.method} ${c.req.path}`, e);
+    if (c.req.path === '/api/agent/v1' || c.req.path.startsWith('/api/agent/v1/')) {
+      c.header('Cache-Control', 'no-store');
+      c.header(ERROR_ID_HEADER, errorId);
+      return c.json({ error: 'サーバーで問題が起きました。もう一度お試しください。', code: 'INTERNAL_ERROR', retryable: true, errorId }, 500);
+    }
     return jsonError(c, 500, 'サーバーで問題が起きました。もう一度お試しください。', 'INTERNAL_ERROR', { errorId, alreadyLogged: true });
   });
-  app.notFound((c) => jsonError(c, 404, '見つかりません。', 'NOT_FOUND'));
+  app.notFound((c) => {
+    if (c.req.path === '/api/agent/v1' || c.req.path.startsWith('/api/agent/v1/')) {
+      const errorId = newErrorId();
+      c.header('Cache-Control', 'no-store');
+      c.header(ERROR_ID_HEADER, errorId);
+      return c.json({ error: '見つかりません。', code: 'NOT_FOUND', retryable: false, errorId }, 404);
+    }
+    return jsonError(c, 404, '見つかりません。', 'NOT_FOUND');
+  });
   const json = async (c: Context<AppEnv>) => {
     try {
       const body = await c.req.json();
@@ -218,5 +241,6 @@ export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean }
   mountCustomObjects(app, db);
   mountPageLayouts(app, db);
   mountAiWorkers(app, db);
+  mountAgentV1(app, db);
   return app;
 }

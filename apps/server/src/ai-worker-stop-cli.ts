@@ -44,7 +44,7 @@ function parseArgs(args: string[]): {
     else if (key === '--reason') reason = read();
     else if (key === '--actor-id') actorId = read();
     else if (key === '--actor-label') actorLabel = read();
-    else throw new Error(`不明な引数です: ${a}（--tenant-id --actor-id --reason [--stop-kind normal|incident] [--actor-label NAME]）`);
+    else throw new Error(`不明な引数です: ${a}（--tenant-id --actor-id --reason [--stop-kind normal|incident] [--actor-label NAME] を指定してください）`);
   }
   if (!isUuid(tenantId)) throw new Error('--tenant-id にテナントの UUID を指定してください。');
   if (stopKind !== 'normal' && stopKind !== 'incident') throw new Error('--stop-kind は normal または incident を指定してください。');

@@ -1,0 +1,431 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Rock AI Worker Agent API v1",
+    "version": "1.0.0",
+    "description": "Dedicated 4-route HTTP API for the ADR-0008 AI worker principal (synthetic-data-only trial, stage 2+). Kept separate from /api/v1/openapi.json. No apply, reject, revise, deal update, task create, or approval routes exist."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8790",
+      "description": "Local loopback host only"
+    }
+  ],
+  "security": [
+    {
+      "BearerAuth": []
+    }
+  ],
+  "paths": {
+    "/api/agent/v1/deals": {
+      "get": {
+        "operationId": "listStalledDeals",
+        "summary": "List stalled open deals assigned to the authenticated AI worker",
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string", "format": "uuid" }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "minimum": 1, "maximum": 50, "default": 50 }
+          },
+          {
+            "$ref": "#/components/parameters/RunIdHeader"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Stalled deals page",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DealListResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/ErrorResponse" },
+          "403": { "$ref": "#/components/responses/ErrorResponse" },
+          "404": { "$ref": "#/components/responses/ErrorResponse" },
+          "409": { "$ref": "#/components/responses/ErrorResponse" },
+          "422": { "$ref": "#/components/responses/ErrorResponse" },
+          "429": { "$ref": "#/components/responses/ErrorResponse" },
+          "500": { "$ref": "#/components/responses/ErrorResponse" },
+          "503": { "$ref": "#/components/responses/ErrorResponse" }
+        }
+      }
+    },
+    "/api/agent/v1/deals/{id}/context": {
+      "get": {
+        "operationId": "getDealContext",
+        "summary": "Fetch minimal context for one in-scope stalled deal and mint a 24-hour contextId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string", "format": "uuid" }
+          },
+          {
+            "$ref": "#/components/parameters/RunIdHeader"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deal context snapshot (without bodies persisted in Rock)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DealContextResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/ErrorResponse" },
+          "403": { "$ref": "#/components/responses/ErrorResponse" },
+          "404": { "$ref": "#/components/responses/ErrorResponse" },
+          "409": { "$ref": "#/components/responses/ErrorResponse" },
+          "429": { "$ref": "#/components/responses/ErrorResponse" },
+          "500": { "$ref": "#/components/responses/ErrorResponse" },
+          "503": { "$ref": "#/components/responses/ErrorResponse" }
+        }
+      }
+    },
+    "/api/agent/v1/drafts": {
+      "post": {
+        "operationId": "submitDraft",
+        "summary": "Submit one draft proposal for an in-scope stalled deal",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200,
+              "pattern": "^[\\x21-\\x7E]{1,200}$"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/RunIdHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/DraftSubmitRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Draft created (or idempotently replayed with initial status)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DraftSubmitResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/ErrorResponse" },
+          "401": { "$ref": "#/components/responses/ErrorResponse" },
+          "403": { "$ref": "#/components/responses/ErrorResponse" },
+          "404": { "$ref": "#/components/responses/ErrorResponse" },
+          "409": { "$ref": "#/components/responses/ErrorResponse" },
+          "410": { "$ref": "#/components/responses/ErrorResponse" },
+          "413": { "$ref": "#/components/responses/ErrorResponse" },
+          "422": { "$ref": "#/components/responses/ErrorResponse" },
+          "429": { "$ref": "#/components/responses/ErrorResponse" },
+          "500": { "$ref": "#/components/responses/ErrorResponse" },
+          "503": { "$ref": "#/components/responses/ErrorResponse" }
+        }
+      },
+      "get": {
+        "operationId": "getDraftStatusByIdempotencyKey",
+        "summary": "Look up draft status by Idempotency-Key header (never passed in URL)",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200,
+              "pattern": "^[\\x21-\\x7E]{1,200}$"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/RunIdHeader"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current draft status",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DraftStatusResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/ErrorResponse" },
+          "403": { "$ref": "#/components/responses/ErrorResponse" },
+          "404": { "$ref": "#/components/responses/ErrorResponse" },
+          "409": { "$ref": "#/components/responses/ErrorResponse" },
+          "422": { "$ref": "#/components/responses/ErrorResponse" },
+          "429": { "$ref": "#/components/responses/ErrorResponse" },
+          "500": { "$ref": "#/components/responses/ErrorResponse" },
+          "503": { "$ref": "#/components/responses/ErrorResponse" }
+        }
+      }
+    },
+    "/api/agent/v1/drafts/{id}": {
+      "get": {
+        "operationId": "getDraftStatus",
+        "summary": "Look up draft status by draftId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string", "format": "uuid" }
+          },
+          {
+            "$ref": "#/components/parameters/RunIdHeader"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current draft status",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DraftStatusResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/ErrorResponse" },
+          "403": { "$ref": "#/components/responses/ErrorResponse" },
+          "404": { "$ref": "#/components/responses/ErrorResponse" },
+          "409": { "$ref": "#/components/responses/ErrorResponse" },
+          "429": { "$ref": "#/components/responses/ErrorResponse" },
+          "500": { "$ref": "#/components/responses/ErrorResponse" },
+          "503": { "$ref": "#/components/responses/ErrorResponse" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "BearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Dedicated AI worker token prefixed with rock_aw_"
+      }
+    },
+    "parameters": {
+      "RunIdHeader": {
+        "name": "X-Rock-Run-Id",
+        "in": "header",
+        "required": false,
+        "schema": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+        }
+      }
+    },
+    "responses": {
+      "ErrorResponse": {
+        "description": "Fixed-code error envelope",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/AgentError" }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "AgentError": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["error", "code", "retryable", "errorId"],
+        "properties": {
+          "error": { "type": "string" },
+          "code": { "type": "string" },
+          "retryable": { "type": "boolean" },
+          "errorId": { "type": "string" }
+        }
+      },
+      "DealListItem": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "name", "stage", "ownerId", "stalledDays"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "name": { "type": "string" },
+          "stage": { "type": "string" },
+          "ownerId": { "type": "string", "format": "uuid" },
+          "stalledDays": { "type": "integer", "minimum": 0 }
+        }
+      },
+      "DealListResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["deals", "hasMore", "nextCursor"],
+        "properties": {
+          "deals": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/DealListItem" }
+          },
+          "hasMore": { "type": "boolean" },
+          "nextCursor": { "type": ["string", "null"], "format": "uuid" }
+        }
+      },
+      "ContextDeal": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "stage", "closeDate", "nextStepRestricted"],
+        "properties": {
+          "name": { "type": "string" },
+          "stage": { "type": "string" },
+          "closeDate": { "type": "string" },
+          "nextStepRestricted": { "type": "boolean" },
+          "nextStep": { "type": "string" },
+          "nextStepDueDate": { "type": ["string", "null"] }
+        }
+      },
+      "ContextDocument": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "id", "updatedAt", "text"],
+        "properties": {
+          "kind": { "const": "note_document" },
+          "id": { "type": "string", "format": "uuid" },
+          "updatedAt": { "type": "string" },
+          "text": { "type": "string" }
+        }
+      },
+      "ContextActivity": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "id", "createdAt", "body"],
+        "properties": {
+          "kind": { "type": "string", "enum": ["note", "call", "meeting", "email"] },
+          "id": { "type": "integer", "minimum": 1 },
+          "createdAt": { "type": "string" },
+          "body": { "type": "string" }
+        }
+      },
+      "DealContextResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["contextId", "deal", "documents", "activities", "truncated"],
+        "properties": {
+          "contextId": { "type": "string", "format": "uuid" },
+          "deal": { "$ref": "#/components/schemas/ContextDeal" },
+          "documents": {
+            "type": "array",
+            "maxItems": 50,
+            "items": { "$ref": "#/components/schemas/ContextDocument" }
+          },
+          "activities": {
+            "type": "array",
+            "maxItems": 100,
+            "items": { "$ref": "#/components/schemas/ContextActivity" }
+          },
+          "truncated": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["documents", "activities"],
+            "properties": {
+              "documents": { "type": "boolean" },
+              "activities": { "type": "boolean" }
+            }
+          }
+        }
+      },
+      "DealUpdateProposedValues": {
+        "type": "object",
+        "additionalProperties": false,
+        "minProperties": 1,
+        "properties": {
+          "next_step": { "type": "string", "minLength": 1, "maxLength": 500 },
+          "next_step_due_date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" }
+        }
+      },
+      "TaskCreateProposedValues": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["title"],
+        "properties": {
+          "title": { "type": "string", "minLength": 1, "maxLength": 150 },
+          "kind": { "type": "string", "enum": ["todo", "call", "meeting", "email"] },
+          "priority": { "type": "string", "enum": ["low", "normal", "high"] },
+          "due_date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" }
+        }
+      },
+      "DraftSubmitRequest": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["dealId", "effectKind", "proposedValues", "contextId", "citedRefs"],
+            "properties": {
+              "dealId": { "type": "string", "format": "uuid" },
+              "effectKind": { "const": "deal.update" },
+              "proposedValues": { "$ref": "#/components/schemas/DealUpdateProposedValues" },
+              "contextId": { "type": "string", "format": "uuid" },
+              "citedRefs": {
+                "type": "array",
+                "maxItems": 150,
+                "items": { "type": "string", "pattern": "^(?:note_document:[0-9a-f-]{36}|deal_event:[1-9][0-9]*)$" }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["dealId", "effectKind", "proposedValues", "contextId", "citedRefs"],
+            "properties": {
+              "dealId": { "type": "string", "format": "uuid" },
+              "effectKind": { "const": "task.create" },
+              "proposedValues": { "$ref": "#/components/schemas/TaskCreateProposedValues" },
+              "contextId": { "type": "string", "format": "uuid" },
+              "citedRefs": {
+                "type": "array",
+                "maxItems": 150,
+                "items": { "type": "string", "pattern": "^(?:note_document:[0-9a-f-]{36}|deal_event:[1-9][0-9]*)$" }
+              }
+            }
+          }
+        ]
+      },
+      "DraftSubmitResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["draftId", "status"],
+        "properties": {
+          "draftId": { "type": "string", "format": "uuid" },
+          "status": {
+            "type": "string",
+            "enum": ["open", "applied", "rejected", "expired", "conflict", "superseded"]
+          }
+        }
+      },
+      "DraftStatusResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["draftId", "status", "reasonCode"],
+        "properties": {
+          "draftId": { "type": "string", "format": "uuid" },
+          "status": {
+            "type": "string",
+            "enum": ["open", "applied", "rejected", "expired", "conflict", "superseded"]
+          },
+          "reasonCode": { "type": ["string", "null"] }
+        }
+      }
+    }
+  }
+}

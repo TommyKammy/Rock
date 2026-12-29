@@ -16,7 +16,7 @@
  - **タスク**：ToDo・電話・打合せ・メール。完了すると商談の活動履歴に残る。電話・打合せ・メールは顧客接点として停滞を解除し、社内 ToDo は解除しない
 - **見積（CPQ-lite）**：商品カタログ、スナップショット定価、明細、値引き率・金額のサーバー計算。基準（既定10%）を超える値引きや自由明細は上長承認が必要
 - **活動と議事録**：[TimelineKit](https://github.com/TommyKammy/TimelineKit) の活動フィード、[Nobita](https://github.com/TommyKammy/Nobita) のリッチ文書エディタによる議事録
- - **権限・監査・テナント分離**：[AccessKit](https://github.com/TommyKammy/AccessKit) による層①の機能・項目権限（部下に上長メモを見せない）と SQL の可視範囲（層②）。HTTP アプリは非所有者ロール `rock_app` で接続し、Phase 0 時点の業務22表に加え以降に追加したテナント単位の表を含め **全38表**（`rock` スキーマ全43表）に PostgreSQL のテナント RLS を適用（全表の分類は [docs/data-ownership.md](docs/data-ownership.md)）。監査テーブルは追記専用（権限剥奪＋トリガー）
+ - **権限・監査・テナント分離**：[AccessKit](https://github.com/TommyKammy/AccessKit) による層①の機能・項目権限（部下に上長メモを見せない）と SQL の可視範囲（層②）。HTTP アプリは非所有者ロール `rock_app` で接続し、Phase 0 時点の業務22表に加え以降に追加したテナント単位の表を含め **全84表**（`rock` スキーマ全89表、移行 `050` 時点）に PostgreSQL のテナント RLS を適用（全表の分類は [docs/data-ownership.md](docs/data-ownership.md)）。監査テーブルは追記専用（権限剥奪＋トリガー）
 - **設定・管理・検索**：Proodの管理画面を参考にしたグループ化ナビゲーション（営業設定／AI・モデル／データ・連携／組織・監査）で、営業プロセス、カスタム項目、データ保持、AIゲートウェイ（LiteLLM／ローカル互換API）、CSV入出力、重複統合、Webhook、APIトークン、SCIMロール同期、利用者・ロール、担当の一括移管、監査ログを1カテゴリずつ表示。横断検索（ヘッダーの「検索」から商談・取引先・担当者・リードを検索）
  - **組織管理・通知・予実・分析**：管理者による利用者追加・編集・ロール変更（最後の管理者保護、セッション失効）と担当の一括移管。承認依頼/結果・タスク割当/期限・移管の通知センターと再試行付き outbox ワーカー。月別目標と着地見込み（予測画面）、次の一手の期限と超過表示。分析・レビュー画面（週次案件レビュー、受注率・失注理由・滞留・活動の定型レポート、予測ブリッジ。EChartsグラフの選択と、GridStack.jsによるウィジェットのドラッグ・リサイズ・ユーザー別レイアウト保存に対応）
 - **ID 連携**：OIDC（Authorization Code + PKCE）、SAML（SP-initiated）、SCIM 2.0 Users / Groups（[mock-idp](https://github.com/ssojet/mock-idp) で検証）
@@ -89,7 +89,7 @@ node apps/server/src/main.ts
 | 既存 DB に未適用の移行だけ適用 | `pnpm db:migrate` |
 | バックアップ作成（既定 `.local/backups`） | `./scripts/backup.sh` |
 | バックアップ復元（訓練は検証用 DB へ） | `./scripts/restore.sh <backup.dump> rock_mvp_test_restore_check` |
-| `pnpm monitor`（任意見本） / `pnpm ai-worker:stop`（停止専用） | 外部監視 CLI / ADR-0008 AI担当者試行の停止専用 CLI（`ROCK_DB` 必須、初期化は `pnpm ai-worker:init`、`ROCK_AI_WORKER_ENABLED=true` 既定 OFF） |
+| `pnpm monitor`（任意見本） / `pnpm ai-worker:advance-stage` / `pnpm ai-worker:stop` | 外部監視 CLI / ADR-0008 AI担当者試行の段階進行 CLI（所有者接続・1段階ずつ） / 停止専用 CLI（`ROCK_DB` 必須、初期化は `pnpm ai-worker:init`、`ROCK_AI_WORKER_ENABLED=true` 既定 OFF） |
 | mock-idp を起動（ID 連携テスト用） | `docker run --rm -d --name rock-mock-idp -p 127.0.0.1:7070:7070 --add-host=host.docker.internal:host-gateway -e MOCKIDP_BASE_URL=http://127.0.0.1:7070 ghcr.io/ssojet/mock-idp@sha256:d92068e81b94fe465953dc198080ce9005a53518a3e1637bb953349deab76f14` |
 
  `pnpm test` は `packages/db/test/*.test.ts`（移行・RLS・監査追記専用・020の提案終端/事故台帳ガード・021の適用実行者CHECKを含む12テスト）、`apps/web/test/*.test.ts`（37テスト：Nobita 10・AIアシスタント会話履歴 5・提案UI/停止画面 7・jsdom実DOM 15）、`apps/server/test/*.test.ts`（361テスト：Phase A・B の `pg-boss`/見積税計算・PDF・外部通知・保存ビュー・一括編集・関係者ロール・取引先階層・添付ファイル・Excel出力を含む）を順に実行します（Phase B 完了時点・合計 **410テスト**）。OIDC / SAML / SCIM のテストは `127.0.0.1:7070` の mock-idp に接続します。Docker Desktop では mock-idp コンテナからホストの SCIM 受信サーバーへ `host.docker.internal` で届くよう `--add-host=host.docker.internal:host-gateway` を付けます。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）でも同じイメージを digest 固定でサービスとして起動します。
@@ -112,7 +112,7 @@ mise をシェルで有効にしていない場合は、`pnpm` の前に `mise e
  - 既定の `dev` 認証は仮ログイン。本番・公開には `sso` と HTTPS が必須で、`ROCK_ENV=production` では設定不備や `dev` 認証を起動時に拒否。
 - `outbox_event` は通知・Webhookの配送ワーカーが処理します（イベントごとの再試行・指数バックオフあり）。
  - 監査ログは `rock_app` の UPDATE/DELETE/TRUNCATE 権限剥奪＋トリガーで追記専用。ただし同一テナント内の権限変更と読み取りの直列化（固定 epoch）や監査の完全網羅性・改ざん検知は未実装。
- - テナント RLS はテナント単位の **59表**に適用（コンテキストなしは0行、越境書込み拒否）。対象外の5表（`tenant` / `sales_role` / `app_user` / `ai_environment_control` / `schema_migration`）を含め全64表の分類は [docs/data-ownership.md](docs/data-ownership.md)。
+ - テナント RLS はテナント単位の **84表**に適用（コンテキストなしは0行、越境書込み拒否）。対象外の5表（`tenant` / `sales_role` / `app_user` / `ai_environment_control` / `schema_migration`）を含め全89表の分類は [docs/data-ownership.md](docs/data-ownership.md)。
 - 限定パイロット前の残課題：実 IdP でのブラウザ E2E、クラウド環境での TLS/リバースプロキシ/監視、オフサイトバックアップ自動化、ペネトレーションテスト。仮説は未実施・未検証で、D22により30分検証を限定的な2bの開始条件から外し、2b内の上長・担当者への聞き取り（2組以上）と本格展開前のPO確認に置き換えた（仮説が支持されたという意味ではない）。詳細は [docs/operations.md](docs/operations.md)。
  - Phase 1〜3 および Phase A として、組織管理・通知（外部メール/Slack オプトイン配送含む）・予実・分析レビュー（ECharts＋GridStack.jsによるカスタマイズ可能なダッシュボードを含む）・CSV移行（取引先/担当者/商談）・重複検知/統合・Excel向けCSV出力・見積PDF/消費税/採用見積/有効期限確定ガード・`pg-boss` 非同期ジョブ基盤・承認エンジン既定 `host` 化・確率/停滞日数の設定化・保持/匿名化・Webhook・読み取り専用APIトークン/MCP・議事録からのルールベース更新案（旧アシスタント経路はD6で既定停止中）・保存済み提案のルールv3プレビュー・SCIMグループのオプトインロール同期まで実装済み。外部カレンダー/メール双方向同期、外部LLMによるAI更新案、業種テンプレートは未実装または顧客・同意待ちで見送り。詳細と残リスクは [docs/oss-integration.md](docs/oss-integration.md) 第8章以降。
 - Draflow の既定台帳は SQLite。複数インスタンス運用では PostgreSQL 台帳を推奨。

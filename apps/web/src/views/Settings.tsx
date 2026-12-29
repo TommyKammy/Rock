@@ -32,6 +32,7 @@ type AuditRow = {
   id: number; occurred_at: string; actor_id: string | null; actor_name: string | null; actor_label: string;
   action: string; object_type: string; object_id: string; outcome: string; detail: Record<string, unknown>;
   auth_method?: string | null; token_id?: string | null; token_name?: string | null;
+  ai_worker_id?: string | null; ai_worker_name?: string | null; run_id?: string | null;
 };
 type AdminUser = { id: string; name: string; role: string; email: string | null; active: boolean; is_admin: boolean };
 type ImportResult = { total: number; imported: number; skipped: number; errors: { row: number; message: string }[]; errorsTruncated?: number; acceptedKeys?: string[] };
@@ -905,7 +906,7 @@ function AuditPanel({ rev, say }: { rev: number; say: (m: string, bad?: boolean)
   useEffect(() => { if (rev) reload(); }, [rev, reload]);
   return (
     <section className="min-w-0">
-      <SettingsHeader icon={ShieldCheck} title="監査ログ" description="更新・拒否・ログイン・取込などを新しい順に最大100件表示します。APIトークンによる操作は認証方式とトークンIDで画面操作と見分けられます。" actions={<><select aria-label="結果で絞り込む" value={outcome} onChange={(e) => setOutcome(e.target.value)} className={selectClass}><option value="">すべての結果</option><option value="success">成功</option><option value="denied">拒否</option><option value="failure">失敗</option></select><select aria-label="認証方式で絞り込む" value={authMethod} onChange={(e) => setAuthMethod(e.target.value)} className={selectClass}><option value="">すべての認証</option><option value="api_token">APIトークン</option><option value="oidc">OIDC</option><option value="saml">SAML</option><option value="dev">開発</option></select><input aria-label="トークンIDで絞り込む" value={tokenId} onChange={(e) => setTokenId(e.target.value)} placeholder="トークンID (UUID)" className={cn(inputClass, 'w-44 font-mono text-xs')} /><Button size="sm" disabled={exporting || !tokenIdValid} onClick={() => void exportCsv()}><Download className="size-3.5" />CSV書き出し</Button><Button size="sm" onClick={() => void reload()}><RefreshCw className="size-3.5" />読み直す</Button></>} />
+      <SettingsHeader icon={ShieldCheck} title="監査ログ" description="更新・拒否・ログイン・取込などを新しい順に最大100件表示します。APIトークン・AI担当者による操作は認証方式とIDで画面操作と見分けられます。" actions={<><select aria-label="結果で絞り込む" value={outcome} onChange={(e) => setOutcome(e.target.value)} className={selectClass}><option value="">すべての結果</option><option value="success">成功</option><option value="denied">拒否</option><option value="failure">失敗</option></select><select aria-label="認証方式で絞り込む" value={authMethod} onChange={(e) => setAuthMethod(e.target.value)} className={selectClass}><option value="">すべての認証</option><option value="ai_worker">AI担当者</option><option value="api_token">APIトークン</option><option value="oidc">OIDC</option><option value="saml">SAML</option><option value="dev">開発</option></select><input aria-label="トークンIDで絞り込む" value={tokenId} onChange={(e) => setTokenId(e.target.value)} placeholder="トークンID (UUID)" className={cn(inputClass, 'w-44 font-mono text-xs')} /><Button size="sm" disabled={exporting || !tokenIdValid} onClick={() => void exportCsv()}><Download className="size-3.5" />CSV書き出し</Button><Button size="sm" onClick={() => void reload()}><RefreshCw className="size-3.5" />読み直す</Button></>} />
       <SettingsBody>
         {!tokenIdValid && <p className="mb-3 text-xs text-fu-danger-text">トークンIDはUUID形式で入力してください。</p>}
         {error && <Stale error={error} />}
@@ -915,8 +916,8 @@ function AuditPanel({ rev, say }: { rev: number; say: (m: string, bad?: boolean)
             <tbody>{data.map((a) => { const o = OUTCOME[a.outcome] ?? { label: a.outcome, tone: 'plain' as const }; const detail = a.detail && Object.keys(a.detail).length ? JSON.stringify(a.detail) : ''; return (
               <tr key={a.id} className="border-t border-fu-line align-top">
                 <td className={cn(table.td, 'py-2.5 whitespace-nowrap text-xs text-fu-muted')}>{when(a.occurred_at)}</td>
-                <td className={cn(table.td, 'py-2.5 whitespace-nowrap')}>{a.actor_name ?? (a.actor_label || 'システム')}</td>
-                <td className={cn(table.td, 'py-2.5 whitespace-nowrap text-xs')}>{a.auth_method === 'api_token' ? <><Badge tone="yellow">APIトークン</Badge>{a.token_id && <span className="ml-1.5 font-mono text-[11px] text-fu-muted">{a.token_id.slice(0, 8)}</span>}</> : (a.auth_method ?? '—')}</td>
+                <td className={cn(table.td, 'py-2.5 whitespace-nowrap')}>{a.auth_method === 'ai_worker' ? (a.ai_worker_name ?? a.actor_name ?? (a.actor_label || 'AI担当者')) : (a.actor_name ?? (a.actor_label || 'システム'))}</td>
+                <td className={cn(table.td, 'py-2.5 whitespace-nowrap text-xs')}>{a.auth_method === 'ai_worker' ? <><Badge tone="blue">AI担当者</Badge>{a.run_id && <span className="ml-1.5 font-mono text-[11px] text-fu-muted">{a.run_id.slice(0, 12)}</span>}{a.token_id && <span className="ml-1.5 font-mono text-[11px] text-fu-muted">{a.token_id.slice(0, 8)}</span>}</> : a.auth_method === 'api_token' ? <><Badge tone="yellow">APIトークン</Badge>{a.token_id && <span className="ml-1.5 font-mono text-[11px] text-fu-muted">{a.token_id.slice(0, 8)}</span>}</> : (a.auth_method ?? '—')}</td>
                 <td className={cn(table.td, 'py-2.5 font-mono text-xs')}>{a.action}</td>
                 <td className={cn(table.td, 'py-2.5 text-xs text-fu-muted')}>{a.object_type}{a.object_id ? ' ' + a.object_id.slice(0, 8) : ''}</td>
                 <td className={cn(table.td, 'py-2.5')}><Badge tone={o.tone}>{o.label}</Badge></td>

@@ -152,7 +152,8 @@ export function mountOrg(app: Hono<AppEnv>, db: Db): void {
     if (b.active !== undefined) patch.active = bool(b.active, '有効');
     const updatedUser = await db.write(async (q) => {
       // Serialise role/active changes per tenant so two admins cannot concurrently remove the last active admin.
-      await q('select id from rock.tenant where id = $1 for update', [ctx.tenantId]);
+      // FOR NO KEY UPDATE avoids conflicting with PostgreSQL FK FOR KEY SHARE checks on rock.tenant (ADR-0008 P1-01).
+      await q('select id from rock.tenant where id = $1 for no key update', [ctx.tenantId]);
       const cur = (await q(`${USER_SELECT} where u.id = $1 and u.tenant_id = $2 for update of u`, [id, ctx.tenantId])).rows[0];
       if (!cur) throw new HttpError(404, USER_NOT_FOUND);
       let nextRoleId = cur.role_id as string; let nextIsAdmin = Boolean(cur.is_admin);

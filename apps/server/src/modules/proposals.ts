@@ -8,8 +8,8 @@ import { updateDealInTx } from '../usecases.ts';
 import { createTaskInTx } from './tasks.ts';
 import { check } from '../authz.ts';
 import { recordAudit, recordDenied } from '../audit.ts';
-import { resolveDataPolicy } from '../data-policy.ts';
-import { p03ApplyEnabled, p03ProposalsEnabled } from '../features.ts';
+import { readRuntimeControlInTx, resolveDataPolicy } from '../data-policy.ts';
+import { aiWorkerEnabled, p03ApplyEnabled, p03ProposalsEnabled } from '../features.ts';
 import { readJson, requireId } from '../http.ts';
 import { defaultErrorCode, jsonError } from '../error-response.ts';
 import { enterProposalApply } from '../proposal-apply-entry.ts';
@@ -802,9 +802,84 @@ export async function applyProposal(db: Db, ctx: Ctx, id: string, rawBody: unkno
     if (!idempotencyKey || idempotencyKey.length > 200) throw new HttpError(422, '冪等キーは1〜200文字で指定してください。', 'INVALID_VALUE');
 
     const outcome = await db.write(async (q) => {
+      // Non-locking cross-tenant check (ADR-0008 P2-03): non-trial DBs must NOT lock ai_environment_control.
+      let hasTrialControl = false;
+      try {
+        const hc = (await q('select rock.ai_worker_has_control() as e')).rows[0];
+        if (!hc) {
+          throw new HttpError(503, 'AI担当者試行の制御状態を確認できないため、適用を中止しました。', 'AI_WORKER_TRIAL_CHECK_FAILED');
+        }
+        hasTrialControl = hc.e === true;
+      } catch (e) {
+        if (e instanceof HttpError) throw e;
+        const pgCode = e && typeof e === 'object' ? String((e as { code?: string }).code ?? '') : '';
+        if (['40001', '40P01', '55P03', '57014'].includes(pgCode)) throw e;
+        throw new HttpError(503, 'AI担当者試行の制御状態を確認できないため、適用を中止しました。', 'AI_WORKER_TRIAL_CHECK_FAILED');
+      }
+      // Lock order on trial DBs (ADR-0008 §2.10): ai_environment_control -> ai_proposal_control -> ai_worker_control -> proposal -> deal.
+      const envControl = hasTrialControl ? await readRuntimeControlInTx(q, 'share') : null;
       // 1. Control row FOR SHARE (same order as generation FOR UPDATE and revision SHARE). D30 stop check precedes idempotent replay.
       const ctl = (await q('select enabled from rock.ai_proposal_control where tenant_id = $1 for share', [ctx.tenantId])).rows[0];
       if (!ctl?.enabled) throw new HttpError(409, '提案機能はこのテナントでは停止中です。', 'PROPOSALS_TENANT_DISABLED');
+      // ADR-0008 §2.1 / §2.10: When a singleton ai_worker_control row exists in this DB (visible cross-tenant via SECURITY DEFINER),
+      // ALL applies (including rule proposals and idempotent replays) require flag ON, stage='3', unexpired, not ended,
+      // and valid synthetic-only / emergency-stop-off / external-AI-off / MCP-off conditions.
+      // Expiry and synthetic-only declaration are re-evaluated using DB clock_timestamp() AFTER all required locks.
+      let trialGate: {
+        has_control?: boolean;
+        stage?: string | null;
+        expires_at?: string | Date | null;
+        ended_at?: string | Date | null;
+        db_now?: string | Date | null;
+      } | undefined;
+      try {
+        trialGate = (await q('select has_control, stage, expires_at, ended_at, db_now from rock.ai_worker_trial_gate_status()')).rows[0];
+      } catch (e) {
+        const pgCode = e && typeof e === 'object' ? String((e as { code?: string }).code ?? '') : '';
+        if (['40001', '40P01', '55P03', '57014'].includes(pgCode)) throw e;
+        throw new HttpError(503, 'AI担当者試行の制御状態を確認できないため、適用を中止しました。', 'AI_WORKER_TRIAL_CHECK_FAILED');
+      }
+      if (!trialGate) {
+        throw new HttpError(503, 'AI担当者試行の制御状態を確認できないため、適用を中止しました。', 'AI_WORKER_TRIAL_CHECK_FAILED');
+      }
+      // If a trial control row was created concurrently after the non-locking peek, fail retryably so the retry locks envControl first.
+      if (trialGate.has_control === true && !envControl) {
+        throw new HttpError(503, '他の操作と競合したため適用を完了できませんでした。少し待ってから再試行してください。', 'APPLY_RETRY_REQUIRED');
+      }
+      const assertTrialGateWindow = (evalNow: Date): void => {
+        if (trialGate?.has_control !== true) return;
+        if (!aiWorkerEnabled()) {
+          throw new HttpError(409, 'AI担当者試行の制御行があるDBでは、フラグOFFで適用できません。', 'AI_WORKER_TRIAL_FLAG_OFF');
+        }
+        if (!envControl || !envControl.exists) {
+          throw new HttpError(503, '環境制御行（ai_environment_control）が存在しないため適用できません。', 'ENV_CONTROL_MISSING');
+        }
+        if (trialGate.ended_at !== null && trialGate.ended_at !== undefined) {
+          throw new HttpError(409, '終了済みのAI担当者試行DBでは適用できません。', 'AI_WORKER_TRIAL_ENDED');
+        }
+        if (trialGate.stage !== '3') {
+          throw new HttpError(409, 'AI担当者試行DBでは段階3の間だけ適用できます。', 'AI_WORKER_TRIAL_STAGE_BLOCKED');
+        }
+        const expiresMs = trialGate.expires_at instanceof Date
+          ? trialGate.expires_at.getTime()
+          : (trialGate.expires_at ? Date.parse(String(trialGate.expires_at)) : NaN);
+        if (!Number.isFinite(expiresMs) || expiresMs <= evalNow.getTime()) {
+          throw new HttpError(409, 'AI担当者試行の有効期限が切れているため適用できません。', 'AI_WORKER_TRIAL_EXPIRED');
+        }
+        const envPolicy = resolveDataPolicy(process.env, evalNow);
+        const externalAiEffective = envControl.externalAiOverride === true || envControl.externalAiOverride === false
+          ? envControl.externalAiOverride
+          : envPolicy.externalAiEnvEnabled;
+        if (envControl.runtimeStopped || envPolicy.effectiveMode !== 'synthetic-only' || externalAiEffective || envPolicy.mcpEnvEnabled) {
+          throw new HttpError(409, 'AI担当者試行の環境条件（合成データ宣言・緊急停止解除・外部AI/MCP無効）を満たさないため適用できません。', 'AI_WORKER_TRIAL_ENV_BLOCKED');
+        }
+      };
+      if (trialGate.has_control === true) {
+        const gateNow = trialGate.db_now instanceof Date
+          ? trialGate.db_now
+          : (trialGate.db_now ? new Date(String(trialGate.db_now)) : new Date());
+        assertTrialGateWindow(gateNow);
+      }
       // 2. Proposal row FOR UPDATE, creator-only and target-deal write-visibility/archived check.
       const row = await lockOwnedProposal(q, ctx, idLower, { requireWritable: true });
       const nowMs = await dbNowMs(q);
@@ -812,9 +887,12 @@ export async function applyProposal(db: Db, ctx: Ctx, id: string, rawBody: unkno
       const existingApply = (await q(`select ${APPLY_SELECT_COLS} from rock.ai_proposal_apply where tenant_id = $1 and idempotency_key = $2`, [ctx.tenantId, idempotencyKey])).rows[0];
       if (existingApply) {
         if (String(existingApply.proposal_id).toLowerCase() !== idLower) throw new HttpError(409, 'この冪等キーは別の提案の適用に使用されています。', 'IDEMPOTENCY_KEY_CONFLICT');
+        // Re-read DB clock AFTER existingApply lookup on trial DBs (ADR-0008 R2-01 / P2-03).
+        const replayNowMs = trialGate.has_control === true ? await dbNowMs(q) : nowMs;
+        if (trialGate.has_control === true) assertTrialGateWindow(new Date(replayNowMs));
         assertApplyPermissions(ctx, row);
         const resultPayload = existingApply.result && typeof existingApply.result === 'object' && !Array.isArray(existingApply.result) ? existingApply.result as Record<string, unknown> : {};
-        return { ok: true as const, body: applyResponse(row, existingApply, resultPayload, true, nowMs) };
+        return { ok: true as const, body: applyResponse(row, existingApply, resultPayload, true, replayNowMs) };
       }
       if (row.status === 'applied') throw new HttpError(409, 'この提案はすでに適用済みです。別の冪等キーでの再適用はできません。', 'PROPOSAL_ALREADY_APPLIED');
       if (row.status !== 'open') throw new HttpError(409, 'この提案はすでに判断済みのため適用できません。', 'PROPOSAL_NOT_OPEN');
@@ -867,6 +945,12 @@ export async function applyProposal(db: Db, ctx: Ctx, id: string, rawBody: unkno
       if (typeof due === 'string' && due < today) return await markApplyConflict(q, ctx, row);
       // 6. Lock the target deal FOR UPDATE (after control/proposal), then check stage and CAS (permission was checked above).
       const deal = await dealForUpdate(q, ctx, String(row.target_id));
+      // ADR-0008 §2.9 / §2.10 (P1-03 / P2-03): re-check trial expiry and synthetic declaration using DB clock_timestamp()
+      // AFTER acquiring every lock on trial DBs (non-trial DBs skip extra clock round-trip).
+      if (trialGate.has_control === true) {
+        const postDealNowMs = await dbNowMs(q);
+        assertTrialGateWindow(new Date(postDealNowMs));
+      }
       if (!OPEN_STAGES.includes(String(deal.stage))) return await markApplyConflict(q, ctx, row);
       if (row.effect_kind === 'deal.update') {
         if (Number(deal.version) !== Number(row.base_version)) return await markApplyConflict(q, ctx, row);

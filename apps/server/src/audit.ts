@@ -10,7 +10,7 @@ export type ExistenceTable =
   | 'note_document' | 'product' | 'app_user' | 'forecast_snapshot' | 'webhook_endpoint' | 'api_token';
 export type ExistenceScope = 'same_tenant' | 'other_tenant' | 'none';
 export type AuditOperation = 'read' | 'create' | 'update' | 'delete' | 'approve' | 'export' | 'auth' | 'other';
-export type UnknownCredentialKind = 'cookie' | 'dev_header' | 'mcp_bearer' | 'scim_bearer' | 'monitor_bearer' | 'web_to_lead_token';
+export type UnknownCredentialKind = 'cookie' | 'dev_header' | 'mcp_bearer' | 'scim_bearer' | 'monitor_bearer' | 'web_to_lead_token' | 'ai_worker_bearer';
 
 let deniedWriteFailures = 0;
 const unknownAuthAttempts: Record<UnknownCredentialKind, number> = {
@@ -20,6 +20,7 @@ const unknownAuthAttempts: Record<UnknownCredentialKind, number> = {
   scim_bearer: 0,
   monitor_bearer: 0,
   web_to_lead_token: 0,
+  ai_worker_bearer: 0,
 };
 
 /** Operational counters for audit-write alerts and unrecognized-credential attempts (in-process). */
@@ -67,8 +68,8 @@ export const AUDIT_WRITE_FAILED_MESSAGES = {
 } as const;
 
 export type AuditOutcome = 'success' | 'denied' | 'failure';
-export type AuthMethod = 'oidc' | 'saml' | 'dev' | 'api_token';
-export type Actor = { tenantId: string; userId?: string | null; authMethod?: AuthMethod; tokenId?: string };
+export type AuthMethod = 'oidc' | 'saml' | 'dev' | 'api_token' | 'ai_worker';
+export type Actor = { tenantId: string; userId?: string | null; authMethod?: AuthMethod; tokenId?: string; aiWorkerId?: string | null; runId?: string | null };
 export type AuditEntry = {
   action: string; objectType?: string; objectId?: string | null; outcome?: AuditOutcome;
   detail?: Record<string, unknown>; actorLabel?: string;
@@ -259,11 +260,13 @@ function sanitizeAuditDetail(raw?: Record<string, unknown>): Record<string, unkn
 export async function recordAudit(q: Q, actor: Actor, e: AuditEntry): Promise<void> {
   const detail = sanitizeAuditDetail(e.detail);
   const authMethod = actor.authMethod ?? null;
-  const tokenId = actor.authMethod === 'api_token' && actor.tokenId && isUuid(actor.tokenId) ? actor.tokenId : null;
+  const tokenId = (actor.authMethod === 'api_token' || actor.authMethod === 'ai_worker') && actor.tokenId && isUuid(actor.tokenId) ? actor.tokenId : null;
+  const aiWorkerId = actor.aiWorkerId && isUuid(actor.aiWorkerId) ? actor.aiWorkerId : null;
+  const runId = typeof actor.runId === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(actor.runId) ? actor.runId : null;
   await q(
-    `insert into rock.audit_event (tenant_id, actor_id, actor_label, action, object_type, object_id, outcome, detail, auth_method, token_id)
-     values ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10::uuid)`,
-    [actor.tenantId, actor.userId ?? null, e.actorLabel ?? '', e.action, e.objectType ?? '', e.objectId ?? '', e.outcome ?? 'success', JSON.stringify(detail), authMethod, tokenId],
+    `insert into rock.audit_event (tenant_id, actor_id, actor_label, action, object_type, object_id, outcome, detail, auth_method, token_id, ai_worker_id, run_id)
+     values ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10::uuid, $11::uuid, $12)`,
+    [actor.tenantId, actor.userId ?? null, e.actorLabel ?? '', e.action, e.objectType ?? '', e.objectId ?? '', e.outcome ?? 'success', JSON.stringify(detail), authMethod, tokenId, aiWorkerId, runId],
   );
 }
 

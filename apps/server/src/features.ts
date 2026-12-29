@@ -28,3 +28,8 @@ export function p03ApplyEnabled(env: FeatureEnv = process.env): boolean {
 export function legacyMinutesAssistantEnabled(env: FeatureEnv = process.env): boolean {
   return enabled(env.ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED);
 }
+
+/** ADR-0008: AI worker synthetic-only draft trial flag. Default-off; exact "true" required. */
+export function aiWorkerEnabled(env: FeatureEnv = process.env): boolean {
+  return enabled(env.ROCK_AI_WORKER_ENABLED);
+}

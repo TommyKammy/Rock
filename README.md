@@ -89,6 +89,7 @@ node apps/server/src/main.ts
 | 既存 DB に未適用の移行だけ適用 | `pnpm db:migrate` |
 | バックアップ作成（既定 `.local/backups`） | `./scripts/backup.sh` |
 | バックアップ復元（訓練は検証用 DB へ） | `./scripts/restore.sh <backup.dump> rock_mvp_test_restore_check` |
+| `pnpm monitor`（任意見本） / `pnpm ai-worker:stop`（停止専用） | 外部監視 CLI / ADR-0008 AI担当者試行の停止専用 CLI（`ROCK_DB` 必須、初期化は `pnpm ai-worker:init`、`ROCK_AI_WORKER_ENABLED=true` 既定 OFF） |
 | mock-idp を起動（ID 連携テスト用） | `docker run --rm -d --name rock-mock-idp -p 127.0.0.1:7070:7070 --add-host=host.docker.internal:host-gateway -e MOCKIDP_BASE_URL=http://127.0.0.1:7070 ghcr.io/ssojet/mock-idp@sha256:d92068e81b94fe465953dc198080ce9005a53518a3e1637bb953349deab76f14` |
 
  `pnpm test` は `packages/db/test/*.test.ts`（移行・RLS・監査追記専用・020の提案終端/事故台帳ガード・021の適用実行者CHECKを含む12テスト）、`apps/web/test/*.test.ts`（37テスト：Nobita 10・AIアシスタント会話履歴 5・提案UI/停止画面 7・jsdom実DOM 15）、`apps/server/test/*.test.ts`（361テスト：Phase A・B の `pg-boss`/見積税計算・PDF・外部通知・保存ビュー・一括編集・関係者ロール・取引先階層・添付ファイル・Excel出力を含む）を順に実行します（Phase B 完了時点・合計 **410テスト**）。OIDC / SAML / SCIM のテストは `127.0.0.1:7070` の mock-idp に接続します。Docker Desktop では mock-idp コンテナからホストの SCIM 受信サーバーへ `host.docker.internal` で届くよう `--add-host=host.docker.internal:host-gateway` を付けます。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）でも同じイメージを digest 固定でサービスとして起動します。

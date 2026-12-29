@@ -14,6 +14,8 @@
     "db:migrate": "pnpm --filter @rock/db migrate",
     "ai:local": "node apps/server/src/litellm-local.ts",
     "eval:f1": "node apps/server/src/evaluation/f1-cli.ts",
+    "ai-worker:init": "pnpm --filter @rock/server ai-worker:init",
+    "ai-worker:stop": "pnpm --filter @rock/server ai-worker:stop",
     "monitor": "pnpm --filter @rock/server monitor",
     "audit:deps": "node scripts/audit-deps.mjs",
     "check:secrets": "node scripts/check-secrets.mjs",

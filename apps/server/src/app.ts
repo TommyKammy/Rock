@@ -51,6 +51,7 @@ import { mountEmailTemplates } from './modules/email-templates.ts';
 import { mountAccessPolicy } from './modules/access-policy.ts';
 import { mountCustomObjects } from './modules/custom-objects.ts';
 import { mountPageLayouts } from './modules/page-layouts.ts';
+import { mountAiWorkers } from './modules/ai-workers.ts';
 import { mountI18n } from './i18n.ts';
 import { recordHttpLatencyMs, withHttpSpan } from './observability.ts';
 import { authMiddleware } from './request-auth.ts';
@@ -216,5 +217,6 @@ export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean }
   mountAccessPolicy(app, db);
   mountCustomObjects(app, db);
   mountPageLayouts(app, db);
+  mountAiWorkers(app, db);
   return app;
 }

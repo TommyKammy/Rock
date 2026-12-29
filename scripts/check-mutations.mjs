@@ -56,6 +56,30 @@ const MUTATION_CASES = [
     replacement: '    if (false && !egressGate.allowed) continue; /* MUTATION */',
     testFile: 'test/egress-policy.test.ts',
   },
+  {
+    id: 'authz_ai_worker_header_reject',
+    category: 'authz',
+    file: 'apps/server/src/request-auth.ts',
+    target: '    if (hasAiWorkerTokenHeader(c)) {\n      recordUnknownAuthAttempt(\'ai_worker_bearer\', c.req.method, c.req.path);\n      throw new HttpError(401, \'AI担当者用トークンはこの入口では使用できません。\', \'AI_WORKER_TOKEN_NOT_ALLOWED\');\n    }',
+    replacement: '    if (false && hasAiWorkerTokenHeader(c)) { /* MUTATION */ }',
+    testFile: 'test/ai-worker-stage1.test.ts',
+  },
+  {
+    id: 'guard_ai_worker_stopped',
+    category: 'guard',
+    file: 'apps/server/src/modules/ai-workers.ts',
+    target: '      if (ctl.stopped === true) {\n        return denyWithAudit(403, ctl.stop_kind === \'incident\' ? \'AI_WORKER_INCIDENT_STOPPED\' : \'AI_WORKER_STOPPED\', \'AI担当者は停止中です。\', false);\n      }',
+    replacement: '      if (false && ctl.stopped === true) { return denyWithAudit(403, \'MUTATION\', \'MUTATION\', false); }',
+    testFile: 'test/ai-worker-stage1.test.ts',
+  },
+  {
+    id: 'guard_rule_apply_trial_control',
+    category: 'guard',
+    file: 'apps/server/src/modules/proposals.ts',
+    target: '        if (!aiWorkerEnabled()) {\n          throw new HttpError(409, \'AI担当者試行の制御行があるDBでは、フラグOFFで適用できません。\', \'AI_WORKER_TRIAL_FLAG_OFF\');\n        }',
+    replacement: '        if (false && !aiWorkerEnabled()) { /* MUTATION */ }',
+    testFile: 'test/ai-worker-stage1.test.ts',
+  },
 ];
 
 function runCli() {

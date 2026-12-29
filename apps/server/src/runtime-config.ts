@@ -3,7 +3,7 @@
 import type { DbCore } from '@rock/db';
 import { validateApprovalConfig } from './approval-config.ts';
 import { resolveDataPolicy } from './data-policy.ts';
-import { legacyMinutesAssistantEnabled, p03ApplyEnabled, p03ProposalsEnabled } from './features.ts';
+import { aiWorkerEnabled, legacyMinutesAssistantEnabled, p03ApplyEnabled, p03ProposalsEnabled } from './features.ts';
 import { isLoopbackHostname, normalizeHost } from './host-policy.ts';
 
 export type RuntimeEnv = Record<string, string | undefined>;
@@ -55,6 +55,7 @@ export const PRODUCTION_FORBIDDEN_DEV_FLAGS = [
   'ROCK_F2_RETRIEVAL_ENABLED',
   'ROCK_P0_3_PROPOSALS_ENABLED',
   'ROCK_P0_3_APPLY_ENABLED',
+  'ROCK_AI_WORKER_ENABLED',
   'ROCK_DRAFLOW_DISABLED',
   'ROCK_EXTERNAL_AI_ENABLED',
   'ROCK_MCP_ENABLED',
@@ -213,6 +214,34 @@ export function validateDevAuthConfig(env: RuntimeEnv = process.env, now: Date =
   return errors;
 }
 
+/**
+ * ADR-0008 §2.1: startup prerequisites when ROCK_AI_WORKER_ENABLED=true.
+ * Shared by the HTTP server and any separate worker process.
+ */
+export function validateAiWorkerStartupConfig(env: RuntimeEnv = process.env, runtimeMode: RuntimeMode = resolveRuntimeEnv(env).mode): string[] {
+  if (!aiWorkerEnabled(env)) return [];
+  const errors: string[] = [];
+  if (runtimeMode === 'production') {
+    errors.push('本番構成では ROCK_AI_WORKER_ENABLED=true を使用できません。');
+  }
+  if (!UUID_RE.test((env.ROCK_TENANT_ID ?? '').trim())) {
+    errors.push('ROCK_AI_WORKER_ENABLED=true では試行テナントの ROCK_TENANT_ID（UUID）を明示してください。');
+  }
+  if ((env.ROCK_WEBHOOK_EGRESS_ENABLED ?? '').trim().toLowerCase() !== 'false') {
+    errors.push('ROCK_AI_WORKER_ENABLED=true では ROCK_WEBHOOK_EGRESS_ENABLED=false を明示してください。');
+  }
+  if ((env.ROCK_EXTERNAL_SYNC_ENABLED ?? '').trim().toLowerCase() !== 'false') {
+    errors.push('ROCK_AI_WORKER_ENABLED=true では ROCK_EXTERNAL_SYNC_ENABLED=false を明示してください。');
+  }
+  if ((env.ROCK_SMTP_HOST ?? '').trim() !== '') {
+    errors.push('ROCK_AI_WORKER_ENABLED=true では SMTP 送信先（ROCK_SMTP_HOST）を空にしてください。');
+  }
+  if ((env.ROCK_SLACK_BOT_TOKEN ?? '').trim() !== '' || (env.ROCK_SLACK_WEBHOOK_URL ?? '').trim() !== '') {
+    errors.push('ROCK_AI_WORKER_ENABLED=true では Slack 送信先（ROCK_SLACK_BOT_TOKEN / ROCK_SLACK_WEBHOOK_URL）を空にしてください。');
+  }
+  return errors;
+}
+
 /** Returns Japanese error messages; an empty array means the process may start. */
 export function validateRuntimeConfig(env: RuntimeEnv = process.env, now: Date = new Date()): string[] {
   const { mode: runtimeMode, errors } = resolveRuntimeEnv(env);
@@ -282,6 +311,9 @@ export function validateRuntimeConfig(env: RuntimeEnv = process.env, now: Date =
     if (legacyMinutesAssistantEnabled(env)) errors.push('ROCK_P0_3_APPLY_ENABLED=true と ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED=true は同時に使用できません（旧アシスタント経路をOFFにしてください）。');
     if (policy.effectiveMode !== 'synthetic-only') errors.push('ROCK_P0_3_APPLY_ENABLED=true には有効な合成データ専用宣言（ROCK_DATA_MODE=synthetic-only と承認者・用途・有効期限内の期限）が必要です。');
   }
+
+  // ADR-0008: AI worker trial startup prerequisites (fail-closed across every environment when enabled).
+  errors.push(...validateAiWorkerStartupConfig(env, runtimeMode));
 
   if (runtimeMode !== 'production') {
     if (authMode === 'dev') errors.push(...validateDevAuthConfig(env, now));

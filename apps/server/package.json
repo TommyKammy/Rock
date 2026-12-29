@@ -7,6 +7,8 @@
     "proposals:purge": "node src/proposal-purge-cli.ts",
     "proposals:investigate": "node src/proposal-investigate-cli.ts",
     "proposals:reconcile": "node src/proposal-reconcile-cli.ts",
+    "ai-worker:init": "node src/ai-worker-init-cli.ts",
+    "ai-worker:stop": "node src/ai-worker-stop-cli.ts",
     "monitor": "node src/monitor-cli.ts",
     "typecheck": "tsc --noEmit",
     "test": "ROCK_ENV=test node --test --test-concurrency=1 --test-reporter=spec 'test/*.test.ts'"

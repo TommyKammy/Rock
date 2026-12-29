@@ -8,8 +8,8 @@ import { updateDealInTx } from '../usecases.ts';
 import { createTaskInTx } from './tasks.ts';
 import { check } from '../authz.ts';
 import { recordAudit, recordDenied } from '../audit.ts';
-import { resolveDataPolicy } from '../data-policy.ts';
-import { p03ApplyEnabled, p03ProposalsEnabled } from '../features.ts';
+import { readRuntimeControlInTx, resolveDataPolicy } from '../data-policy.ts';
+import { aiWorkerEnabled, p03ApplyEnabled, p03ProposalsEnabled } from '../features.ts';
 import { readJson, requireId } from '../http.ts';
 import { defaultErrorCode, jsonError } from '../error-response.ts';
 import { enterProposalApply } from '../proposal-apply-entry.ts';
@@ -802,9 +802,54 @@ export async function applyProposal(db: Db, ctx: Ctx, id: string, rawBody: unkno
     if (!idempotencyKey || idempotencyKey.length > 200) throw new HttpError(422, '冪等キーは1〜200文字で指定してください。', 'INVALID_VALUE');
 
     const outcome = await db.write(async (q) => {
+      // Lock order (ADR-0008 §2.10): ai_environment_control -> ai_proposal_control -> ai_worker_control -> proposal -> deal.
+      const envControl = await readRuntimeControlInTx(q, 'share');
       // 1. Control row FOR SHARE (same order as generation FOR UPDATE and revision SHARE). D30 stop check precedes idempotent replay.
       const ctl = (await q('select enabled from rock.ai_proposal_control where tenant_id = $1 for share', [ctx.tenantId])).rows[0];
       if (!ctl?.enabled) throw new HttpError(409, '提案機能はこのテナントでは停止中です。', 'PROPOSALS_TENANT_DISABLED');
+      // ADR-0008 §2.1 / §2.10: When a singleton ai_worker_control row exists in this DB (visible cross-tenant via SECURITY DEFINER),
+      // ALL applies (including rule proposals and idempotent replays) require flag ON, stage='3', unexpired, not ended,
+      // and valid synthetic-only / emergency-stop-off / external-AI-off / MCP-off conditions.
+      let trialGate: {
+        has_control?: boolean;
+        stage?: string | null;
+        expires_at?: string | Date | null;
+        ended_at?: string | Date | null;
+        db_now?: string | Date | null;
+      } | undefined;
+      try {
+        trialGate = (await q('select has_control, stage, expires_at, ended_at, db_now from rock.ai_worker_trial_gate_status()')).rows[0];
+      } catch {
+        throw new HttpError(503, 'AI担当者試行の制御状態を確認できないため、適用を中止しました。', 'AI_WORKER_TRIAL_CHECK_FAILED');
+      }
+      if (!trialGate) {
+        throw new HttpError(503, 'AI担当者試行の制御状態を確認できないため、適用を中止しました。', 'AI_WORKER_TRIAL_CHECK_FAILED');
+      }
+      if (trialGate.has_control === true) {
+        if (!aiWorkerEnabled()) {
+          throw new HttpError(409, 'AI担当者試行の制御行があるDBでは、フラグOFFで適用できません。', 'AI_WORKER_TRIAL_FLAG_OFF');
+        }
+        if (trialGate.ended_at !== null && trialGate.ended_at !== undefined) {
+          throw new HttpError(409, '終了済みのAI担当者試行DBでは適用できません。', 'AI_WORKER_TRIAL_ENDED');
+        }
+        if (trialGate.stage !== '3') {
+          throw new HttpError(409, 'AI担当者試行DBでは段階3の間だけ適用できます。', 'AI_WORKER_TRIAL_STAGE_BLOCKED');
+        }
+        const gateNow = trialGate.db_now ? new Date(trialGate.db_now) : new Date();
+        if (!trialGate.expires_at || new Date(trialGate.expires_at).getTime() <= gateNow.getTime()) {
+          throw new HttpError(409, 'AI担当者試行の有効期限が切れているため適用できません。', 'AI_WORKER_TRIAL_EXPIRED');
+        }
+        if (!envControl.ok) {
+          throw new HttpError(503, '環境制御状態を確認できないため適用を中止しました。', 'POLICY_STORE_UNAVAILABLE');
+        }
+        const envPolicy = resolveDataPolicy(process.env, gateNow);
+        const externalAiEffective = envControl.externalAiOverride === true || envControl.externalAiOverride === false
+          ? envControl.externalAiOverride
+          : envPolicy.externalAiEnvEnabled;
+        if (envControl.runtimeStopped || envPolicy.effectiveMode !== 'synthetic-only' || externalAiEffective || envPolicy.mcpEnvEnabled) {
+          throw new HttpError(409, 'AI担当者試行の環境条件（合成データ宣言・緊急停止解除・外部AI/MCP無効）を満たさないため適用できません。', 'AI_WORKER_TRIAL_ENV_BLOCKED');
+        }
+      }
       // 2. Proposal row FOR UPDATE, creator-only and target-deal write-visibility/archived check.
       const row = await lockOwnedProposal(q, ctx, idLower, { requireWritable: true });
       const nowMs = await dbNowMs(q);

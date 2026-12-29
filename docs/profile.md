@@ -65,8 +65,8 @@
 | `/api/v1/web-to-lead/:slug` (`mountWebToLead`) | フォーム専用ハッシュ化トークン＋Origin/CORS＋ハニーポット＋レート制限＋Public API ゲート（管理 API は管理者限定 Session Cookie） | Web-to-Lead 公開受付・フォーム管理 |
 | `/api/mcp` (`mountTokens`) | API トークン（合成専用ゲート＋緊急停止＋事前開示監査） | 読み取り専用 MCP ツール |
 | `pg-boss` | 内部ワーカー（最小権限 `rock_app`、`migrate: false`） | outbox / webhook / 外部通知配送 / 契約更新アラート（`rock.renewal.check`） |
-| CLI (`proposals:purge`, `proposals:investigate`, `proposals:reconcile`, `monitor`) | ホスト実行（`ROCK_DB` 必須・有効管理者検証） | 提案保守・突合・監視 |
-| `mountAdmin`, `mountOrg`, `mountScimSettings`, `mountEgressPolicies`, `mountAccessPolicy` | Session Cookie（SSO 時 `Origin` 必須）/ 管理者・上長認可 | 管理・組織・SCIM設定・外部送信ポリシー・動的権限ポリシー |
+| CLI (`proposals:purge`, `proposals:investigate`, `proposals:reconcile`, `ai-worker:init`, `ai-worker:stop`, `monitor`) | ホスト実行（`ROCK_DB` 必須。`ai-worker:init` は所有者接続・空提案DB限定、`ai-worker:stop` は停止専用） | 提案保守・突合・AI担当者試行初期化/緊急停止・監視 |
+| `mountAdmin`, `mountOrg`, `mountScimSettings`, `mountEgressPolicies`, `mountAccessPolicy`, `mountAiWorkers` | Session Cookie（SSO 時 `Origin` 必須）/ 管理者・上長（停止は有効責任者も可）認可。`mountAiWorkers` は `ROCK_AI_WORKER_ENABLED=true` 限定・AccessKit/動的ポリシー非依存 | 管理・組織・SCIM設定・外部送信ポリシー・動的権限ポリシー・AI担当者管理/停止 |
 | `mountContacts`, `mountLeads`, `mountTasks`, `mountCommerce`, `mountContracts`, `mountCases`, `mountDocuments`, `mountTimeline` | Session Cookie + AccessKit + RLS | 顧客・リード・タスク・見積/承認・契約/資産・ケース・議事録・タイムライン |
 | `mountForecast`, `mountQuotas`, `mountInsights`, `mountSemanticReports`, `mountDashboards`, `mountViews` | Session Cookie + AccessKit + RLS | 予測・予算・分析・定型レポート・保存ビュー |
 | `mountData`, `mountProcess`, `mountRelations`, `mountAttachments`, `mountXlsxExport`, `mountPipelines`, `mountCustomObjects`, `mountPageLayouts` | Session Cookie + AccessKit + RLS | CSV・プロセス・関係者・添付・Excel・パイプライン・カスタムオブジェクト/数式・レイアウト |

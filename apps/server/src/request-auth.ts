@@ -171,8 +171,21 @@ export function assertSameOriginOrCsrf(c: Context<AppEnv>): void {
   }
 }
 
+export const AI_WORKER_TOKEN_PREFIX = 'rock_aw_';
+
+/** Detects an AI worker token in Authorization or X-Rock-Form-Token headers (case-insensitive prefix check). */
+export function hasAiWorkerTokenHeader(c: Context<AppEnv>): boolean {
+  const auth = (c.req.header('authorization') ?? '').trim();
+  if (auth && /(?:^|\s)rock_aw_/i.test(auth)) return true;
+  const formToken = (c.req.header('x-rock-form-token') ?? '').trim();
+  if (formToken && /^rock_aw_/i.test(formToken)) return true;
+  return false;
+}
+
 /**
  * Request authentication middleware.
+ * - Rejects any request carrying an AI worker token (`rock_aw_*`) BEFORE public-path dispatch,
+ *   even when combined with a valid human session, x-rock-user header, or valid Web-to-Lead form token.
  * - dev: the existing x-rock-user picker (GET /api/users stays public for the picker).
  * - sso: x-rock-user is ignored; only an opaque session cookie is accepted. Public
  *   paths are /api/auth/* and /api/scim/v2/*. Unsafe methods need Origin/CSRF.
@@ -180,6 +193,11 @@ export function assertSameOriginOrCsrf(c: Context<AppEnv>): void {
 export function authMiddleware(db: Db, opts: { enforceDevRuntimeGate?: boolean } = {}): MiddlewareHandler<AppEnv> {
   return async (c, next) => {
     if (c.req.path === '/api/healthz') { await next(); return; }
+    // ADR-0008 §2.3: single-point rejection before public path dispatch (blocks /api/*, /api/v1/*, /api/mcp, /api/scim/v2/*, /api/v1/web-to-lead/*).
+    if (hasAiWorkerTokenHeader(c)) {
+      recordUnknownAuthAttempt('ai_worker_bearer', c.req.method, c.req.path);
+      throw new HttpError(401, 'AI担当者用トークンはこの入口では使用できません。', 'AI_WORKER_TOKEN_NOT_ALLOWED');
+    }
     const mode = getAuthMode();
     if (isPublicApiPath(c.req.path)) {
       // SCIM sets its own tenant context per bearer token inside its wrapper. Auth routes use the single SSO tenant.

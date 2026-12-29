@@ -8,6 +8,22 @@ export type Ctx = {
   authMethod?: 'oidc' | 'saml' | 'dev' | 'api_token';
   sessionId?: string; authProvider?: string; tokenId?: string;
 };
+
+/**
+ * ADR-0008 §2.3: AI worker principal, strictly distinct from human Ctx.
+ * Intentionally omits userId, roles, and isAdmin so TypeScript refuses passing an AI worker into human usecases or AccessKit.
+ */
+export type AiWorkerPrincipal = {
+  readonly kind: 'ai_worker';
+  readonly tenantId: string;
+  readonly aiWorkerId: string;
+  readonly name: string;
+  readonly roleName: 'stalled_deal_drafter';
+  readonly sponsorUserId: string;
+  readonly activeSponsorUserId: string;
+  readonly tokenId: string;
+  readonly runId: string | null;
+};
 export class HttpError extends Error {
   status: number;
   code?: string;
@@ -140,6 +156,35 @@ export function caseWritablePredicate(alias = 'cs', tenantParam = '$1', userPara
 export const READABLE_DEAL_PREDICATE = dealReadablePredicate('d', '$1', '$2');
 export const WRITABLE_DEAL_PREDICATE = dealWritablePredicate('d', '$1', '$2');
 
+/** Shared stall condition used by both human VISIBLE_DEALS and AI worker scope (ADR-0008 §2.4). */
+export function dealStallCondition(clockExpr = 'now()', dealAlias = 'd', stageAlias = 'ps', cfgAlias = 'cfg'): string {
+  return `(${dealAlias}.stage in ${OPEN} and coalesce(${dealAlias}.last_contact_at, ${dealAlias}.created_at) < ${clockExpr} - make_interval(days => coalesce(${stageAlias}.stall_days, ${cfgAlias}.stall_days)))`;
+}
+
+/**
+ * ADR-0008 §2.4: AI worker deal scope CTE.
+ * Only open, stalled, unarchived deals owned by explicitly assigned sales reps (no visible_users, team, or sharing rules).
+ * $1 = tenant_id, $2 = ai_worker_id.
+ */
+export const AI_WORKER_VISIBLE_DEALS = `aw_cfg as (
+  select coalesce(p.stall_days, ${STALL_DAYS}) as stall_days
+  from (select 1) _
+  left join rock.sales_process p on p.tenant_id = $1
+), aw_v as (
+  select d.id, d.tenant_id, d.account_id, d.name, d.stage, d.close_date, d.next_step, d.next_step_due_date,
+    d.owner_id, d.version, d.last_contact_at, d.created_at, d.updated_at,
+    greatest(0, extract(day from clock_timestamp() - coalesce(d.last_contact_at, d.created_at)))::int as quiet_days
+  from rock.deal d
+  join rock.ai_worker_assignment awa
+    on awa.tenant_id = d.tenant_id and awa.ai_worker_id = $2 and awa.sales_user_id = d.owner_id
+  left join rock.pipeline_stage ps
+    on ps.tenant_id = d.tenant_id and ps.pipeline_id = d.pipeline_id and ps.key = d.stage
+  cross join aw_cfg
+  where d.tenant_id = $1
+    and d.archived_at is null
+    and ${dealStallCondition('clock_timestamp()', 'd', 'ps', 'aw_cfg')}
+)`;
+
 /** CTE `v`: exactly the deals this user may see. $1 = tenant, $2 = user. Lists, totals and details all start from it. */
 export const VISIBLE_DEALS = `cfg as (
   select coalesce(p.stall_days, 14) as stall_days,
@@ -158,7 +203,7 @@ export const VISIBLE_DEALS = `cfg as (
     -- Stall is measured from the last customer-facing contact, falling back to creation when there has been none.
     -- Record edits (manager notes, amount/date changes, internal comments) update touched_at but never last_contact_at.
     greatest(0, extract(day from now() - coalesce(d.last_contact_at, d.created_at)))::int as quiet_days,
-    (d.stage in ${OPEN} and coalesce(d.last_contact_at, d.created_at) < now() - make_interval(days => coalesce(ps.stall_days, cfg.stall_days))) as is_stalled,
+    ${dealStallCondition('now()', 'd', 'ps', 'cfg')} as is_stalled,
     (d.stage in ${OPEN} and d.close_date < current_date) as is_overdue
     ,(d.stage in ${OPEN} and d.next_step_due_date is not null and d.next_step_due_date < current_date) as is_next_step_overdue,
     -- Configured pipeline stage probability when set, otherwise tenant-wide stage probability (won=100, lost=0 fixed).

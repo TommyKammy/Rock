@@ -193,7 +193,7 @@ function parseSort(v: unknown): number {
 // ============================================================================
 const AUDIT_OUTCOMES = ['success', 'denied', 'failure'] as const;
 
-const AUTH_METHODS = ['oidc', 'saml', 'dev', 'api_token'] as const;
+const AUTH_METHODS = ['oidc', 'saml', 'dev', 'api_token', 'ai_worker'] as const;
 
 async function listAudit(
   db: Db,
@@ -225,10 +225,13 @@ async function listAudit(
   }
   vals.push(limit);
   return db.read(async (q) => (await q(
-    `select e.id, e.occurred_at, e.actor_id, coalesce(nullif(u.name, ''), e.actor_label) as actor_name, e.actor_label,
+    `select e.id, e.occurred_at, e.actor_id, coalesce(nullif(u.name, ''), nullif(aw.name, ''), e.actor_label) as actor_name, e.actor_label,
        e.action, e.object_type, e.object_id, e.outcome, e.detail,
        coalesce(e.auth_method, nullif(e.detail->>'authMethod', '')) as auth_method,
        coalesce(e.token_id::text, nullif(e.detail->>'tokenId', ''), nullif(e.detail->'actor'->>'tokenId', '')) as token_id,
+       e.ai_worker_id,
+       aw.name as ai_worker_name,
+       e.run_id,
        t.name as token_name,
        tu.name as token_owner_name,
        tcu.name as token_created_by_name,
@@ -237,6 +240,7 @@ async function listAudit(
        t.revoked_at as token_revoked_at
      from rock.audit_event e
      left join rock.app_user u on u.id = e.actor_id and u.tenant_id = e.tenant_id
+     left join rock.ai_worker aw on aw.id = e.ai_worker_id and aw.tenant_id = e.tenant_id
      left join rock.api_token t on t.tenant_id = e.tenant_id and t.id::text = coalesce(
        e.token_id::text,
        nullif(e.detail->>'tokenId', ''),
@@ -737,6 +741,9 @@ export function mountAdmin(app: Hono<AppEnv>, db: Db): void {
       { key: 'token_name' },
       { key: 'token_owner_name' },
       { key: 'token_created_by_name' },
+      { key: 'ai_worker_id' },
+      { key: 'ai_worker_name' },
+      { key: 'run_id' },
       { key: 'action' },
       { key: 'object_type' },
       { key: 'object_id' },

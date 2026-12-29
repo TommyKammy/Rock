@@ -21,6 +21,7 @@ const SHAPED_PATTERNS = [
   { id: 'github_token', re: /\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g },
   { id: 'slack_token', re: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g },
   { id: 'openai_or_stripe_key', re: /\b(?:sk-[A-Za-z0-9]{20,}|sk_live_[A-Za-z0-9]{16,}|pk_live_[A-Za-z0-9]{16,})\b/g },
+  { id: 'rock_ai_worker_token', re: /\brock_aw_[A-Za-z0-9_-]{20,}\b/g },
 ];
 
 const LOCAL_URL_ALLOW = [

@@ -14,7 +14,29 @@ import { projectRead, validateWrite, type WriteTarget } from '@accesskit/protect
 import { HttpError, type Ctx } from './access.ts';
 
 export type AccessType = 'Deal' | 'Account' | 'Contact' | 'Quote' | 'Lead' | 'Task' | 'Product' | 'NoteDocument' | 'Contract' | 'InstalledAsset' | 'Case';
-type Role = 'rep' | 'manager' | 'admin';
+export type Role = 'rep' | 'manager' | 'admin';
+export type OverridableRole = 'rep' | 'manager';
+export const OVERRIDABLE_ROLES: readonly OverridableRole[] = ['rep', 'manager'];
+export const LOCKED_SENSITIVE_FIELDS: Partial<Record<AccessType, readonly string[]>> = {
+  Deal: ['management_note'],
+  Product: ['cost_price'],
+};
+// Strictly fields whose read projection and/or write checks are enforced end-to-end by existing routes.
+export const OVERRIDABLE_FIELDS: Partial<Record<AccessType, readonly string[]>> = {
+  Deal: ['management_note', 'lost_reason', 'next_step', 'primary_contact_id'],
+  Contact: ['email', 'phone', 'mobile', 'title', 'department'],
+  Product: ['cost_price'],
+};
+export type RoleOverride = {
+  denyActions?: Partial<Record<AccessType, string[]>>;
+  denyFields?: Partial<Record<AccessType, string[]>>;
+};
+export type PolicyOverrides = Partial<Record<OverridableRole, RoleOverride>>;
+export type TenantPolicySnapshot = {
+  policyRevision: number;
+  accessEpoch: string;
+  overrides: PolicyOverrides;
+};
 const ROLES: Role[] = ['rep', 'manager', 'admin'];
 const SEMANTICS = 'strict/1' as const;
 const EPOCH = 'rock-access-v1';
@@ -295,31 +317,185 @@ for (const t of TYPE_NAMES) {
 const POLICY_ID = 'rock-crm-policy';
 const sha256 = (v: unknown) => 'sha256:' + createHash('sha256').update(JSON.stringify(v)).digest('hex');
 const catalogDigest = sha256(catalog);
-const compiledByTenant = new Map<string, CompiledPolicy>();
+type CompiledTenantPolicy = { revision: number; epoch: string; overrides: PolicyOverrides; compiled: CompiledPolicy };
+const compiledByTenant = new Map<string, CompiledTenantPolicy>();
 
-/** Compiles once per tenant at first use. Any policy error fails closed. */
-export function policyFor(tenantId: string): CompiledPolicy {
-  const hit = compiledByTenant.get(tenantId);
-  if (hit) return hit;
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) return false;
+  const p = Object.getPrototypeOf(v);
+  return p === Object.prototype || p === null;
+}
+
+/**
+ * Validates restrictive policy overrides.
+ * - admin is immutable (prevents admin lockout).
+ * - Only denyActions / denyFields are permitted on rep / manager (prevents self-escalation,
+ *   including granting Quote.approve, Product.create, management_note, or cost_price).
+ * - Primary identifier field `id` cannot be denied on reads.
+ */
+export function validatePolicyOverrides(raw: unknown): PolicyOverrides {
+  if (!isPlainRecord(raw)) {
+    throw new HttpError(422, '権限ポリシーの上書き設定はオブジェクトで指定してください。', 'VALIDATION_ERROR');
+  }
+  const out: PolicyOverrides = {};
+  for (const [roleKey, roleVal] of Object.entries(raw)) {
+    if (roleKey === 'admin') {
+      throw new HttpError(422, '管理者（admin）ロールの権限は変更できません（締め出し防止）。', 'ADMIN_LOCKOUT_PREVENTED');
+    }
+    if (roleKey !== 'rep' && roleKey !== 'manager') {
+      throw new HttpError(422, `未知のロールです: ${roleKey}`, 'VALIDATION_ERROR');
+    }
+    if (!isPlainRecord(roleVal)) {
+      throw new HttpError(422, `${roleKey} の設定はオブジェクトで指定してください。`, 'VALIDATION_ERROR');
+    }
+    const roleOut: RoleOverride = {};
+    for (const [sectionKey, sectionVal] of Object.entries(roleVal)) {
+      if (sectionKey !== 'denyActions' && sectionKey !== 'denyFields') {
+        throw new HttpError(422, `許可されていない権限設定キーです: ${sectionKey}（権限の拡大は許可されていません）`, 'PRIVILEGE_ESCALATION_DENIED');
+      }
+      if (!isPlainRecord(sectionVal)) {
+        throw new HttpError(422, `${roleKey}.${sectionKey} はオブジェクトで指定してください。`, 'VALIDATION_ERROR');
+      }
+      const normalizedMap: Partial<Record<AccessType, string[]>> = {};
+      for (const [resKey, listRaw] of Object.entries(sectionVal)) {
+        if (!TYPE_NAMES.includes(resKey as AccessType)) {
+          throw new HttpError(422, `未知のリソース種別です: ${resKey}`, 'VALIDATION_ERROR');
+        }
+        const type = resKey as AccessType;
+        if (!Array.isArray(listRaw)) {
+          throw new HttpError(422, `${roleKey}.${sectionKey}.${type} は配列で指定してください。`, 'VALIDATION_ERROR');
+        }
+        const validSet = sectionKey === 'denyActions'
+          ? new Set(Object.keys(ACTIONS[type]).filter((a) => a !== 'read'))
+          : new Set(OVERRIDABLE_FIELDS[type] ?? []);
+        const items = new Set<string>();
+        for (const item of listRaw) {
+          if (typeof item !== 'string' || !validSet.has(item)) {
+            throw new HttpError(422, `${type} で制限可能な${sectionKey === 'denyActions' ? '操作' : '項目'}ではありません: ${String(item)}`, 'VALIDATION_ERROR');
+          }
+          items.add(item);
+        }
+        if (items.size > 0) normalizedMap[type] = [...items].sort();
+      }
+      if (Object.keys(normalizedMap).length > 0) roleOut[sectionKey] = normalizedMap;
+    }
+    if (Object.keys(roleOut).length > 0) out[roleKey] = roleOut;
+  }
+  return out;
+}
+
+function buildEffectiveGrants(overrides: PolicyOverrides): Grant[] {
+  const effective: Grant[] = [];
+  for (const t of TYPE_NAMES) {
+    for (const role of ROLES) {
+      const roleOverride = role === 'admin' ? undefined : overrides[role];
+      const deniedActions = new Set(roleOverride?.denyActions?.[t] ?? []);
+      const deniedFields = new Set(roleOverride?.denyFields?.[t] ?? []);
+      for (const [action, baseFields] of Object.entries(GRANTS_TABLE[t][role])) {
+        if (!baseFields) continue;
+        if (deniedActions.has(action)) continue;
+        const fields = deniedFields.size > 0
+          ? baseFields.filter((f) => f === 'id' || !deniedFields.has(f))
+          : [...baseFields];
+        effective.push({
+          id: `${role}-${t}-${action}`,
+          principalKinds: ['human'],
+          roles: [role],
+          action,
+          subjectType: t,
+          conditions: [],
+          fields,
+        });
+      }
+    }
+  }
+  return effective;
+}
+
+function compileTenantPolicy(tenantId: string, revision: number, epoch: string, overrides: PolicyOverrides): CompiledTenantPolicy {
+  const effectiveGrants = buildEffectiveGrants(overrides);
   const policy: PolicyDefinition = {
-    schemaVersion: 1, semanticsVersion: SEMANTICS, id: POLICY_ID, tenantId, revision: 1, mandatoryDenies: [], grants,
+    schemaVersion: 1, semanticsVersion: SEMANTICS, id: POLICY_ID, tenantId, revision, mandatoryDenies: [], grants: effectiveGrants,
   };
   let result: ReturnType<typeof compilePolicy>;
   try {
     result = compilePolicy(
-      policy, { id: policy.id, revision: policy.revision, digest: sha256({ policy, tenantId }), semanticsVersion: SEMANTICS },
+      policy, { id: policy.id, revision: policy.revision, digest: sha256({ policy, tenantId, epoch }), semanticsVersion: SEMANTICS },
       catalog, { id: catalog.id, revision: catalog.revision, digest: catalogDigest }, createCaslProvider(),
     );
-  } catch (e) {
+  } catch {
     throw new HttpError(503, '権限設定を読み込めませんでした。', 'ACCESSKIT_COMPILE_ERROR');
   }
   if (result.status !== 'ok') throw new Error('AccessKit policy compilation failed: ' + JSON.stringify(result));
-  compiledByTenant.set(tenantId, result.compiled);
-  return result.compiled;
+  return { revision, epoch, overrides, compiled: result.compiled };
+}
+
+/** Verifies that a policy override compiles cleanly with AccessKit without updating the cache. */
+export function verifyTenantPolicyCompiles(tenantId: string, revision: number, epoch: string, overrides: PolicyOverrides): void {
+  const validated = validatePolicyOverrides(overrides ?? {});
+  compileTenantPolicy(tenantId, revision, epoch, validated);
+}
+
+/** Applies a persisted dynamic policy snapshot for a tenant monotonically (never rolls back revision). */
+export function applyTenantPolicySnapshot(tenantId: string, snapshot: TenantPolicySnapshot): void {
+  const hit = compiledByTenant.get(tenantId);
+  if (hit && snapshot.policyRevision < hit.revision) return;
+  if (hit && hit.revision === snapshot.policyRevision && hit.epoch === snapshot.accessEpoch) return;
+  const validated = validatePolicyOverrides(snapshot.overrides ?? {});
+  compiledByTenant.set(tenantId, compileTenantPolicy(tenantId, snapshot.policyRevision, snapshot.accessEpoch, validated));
+}
+
+/** Evicts a tenant's cached compiled policy so the next request recompiles from DB/baseline. */
+export function invalidateTenantPolicy(tenantId: string): void {
+  compiledByTenant.delete(tenantId);
+}
+
+/** Returns the active revision, epoch, and overrides cached for a tenant. */
+export function getTenantPolicyMeta(tenantId: string): TenantPolicySnapshot {
+  const hit = compiledByTenant.get(tenantId);
+  if (!hit) return { policyRevision: 1, accessEpoch: EPOCH, overrides: {} };
+  return { policyRevision: hit.revision, accessEpoch: hit.epoch, overrides: hit.overrides };
+}
+
+/** Returns baseline resource x role x actions/fields metadata for the admin Access Policy UI. */
+export function getBaselineActionMatrix() {
+  return TYPE_NAMES.map((type) => ({
+    resource: type,
+    actions: Object.keys(ACTIONS[type]),
+    overridableActions: Object.keys(ACTIONS[type]).filter((a) => a !== 'read'),
+    fields: Object.keys(SPECS[type]),
+    overridableFields: [...(OVERRIDABLE_FIELDS[type] ?? [])],
+    lockedFields: [...(LOCKED_SENSITIVE_FIELDS[type] ?? [])],
+    roleGrants: {
+      rep: Object.fromEntries(Object.entries(GRANTS_TABLE[type].rep).map(([a, f]) => [a, [...f]])),
+      manager: Object.fromEntries(Object.entries(GRANTS_TABLE[type].manager).map(([a, f]) => [a, [...f]])),
+      admin: Object.fromEntries(Object.entries(GRANTS_TABLE[type].admin).map(([a, f]) => [a, [...f]])),
+    },
+  }));
+}
+
+/** Compiles once per tenant at first use. Any policy error fails closed. */
+export function policyFor(tenantId: string): CompiledPolicy {
+  const hit = compiledByTenant.get(tenantId);
+  if (hit) return hit.compiled;
+  const compiled = compileTenantPolicy(tenantId, 1, EPOCH, {});
+  compiledByTenant.set(tenantId, compiled);
+  return compiled.compiled;
 }
 
 export function principalOf(ctx: Ctx): PrincipalSnapshot {
-  return { id: ctx.userId, kind: 'human', tenantId: ctx.tenantId, active: true, membershipActive: true, roles: ctx.roles ?? ['rep'], accessEpoch: EPOCH };
+  const epoch = compiledByTenant.get(ctx.tenantId)?.epoch ?? EPOCH;
+  // Higher roles in Rock strictly subsume lower baseline grants (admin ⊇ manager ⊇ rep).
+  // Evaluating the single highest effective role ensures manager-scoped denies cannot be bypassed via additive `rep`.
+  const rawRoles = ctx.roles ?? ['rep'];
+  const effectiveRoles: string[] = rawRoles.includes('admin')
+    ? ['admin']
+    : rawRoles.includes('manager')
+      ? ['manager']
+      : rawRoles.includes('rep')
+        ? ['rep']
+        : [...rawRoles];
+  return { id: ctx.userId, kind: 'human', tenantId: ctx.tenantId, active: true, membershipActive: true, roles: effectiveRoles, accessEpoch: epoch };
 }
 
 function probe(type: AccessType, ctx: Ctx): ResourceSnapshot {
@@ -332,7 +508,8 @@ function snapshot(type: AccessType, ctx: Ctx, row: { id: string; version: number
 }
 
 function rawDecision(ctx: Ctx, type: AccessType, action: string, resource: ResourceSnapshot): AuthorizationDecision {
-  return authorize(policyFor(ctx.tenantId), { principal: principalOf(ctx), resource, action, expectedAccessEpoch: EPOCH });
+  const epoch = compiledByTenant.get(ctx.tenantId)?.epoch ?? EPOCH;
+  return authorize(policyFor(ctx.tenantId), { principal: principalOf(ctx), resource, action, expectedAccessEpoch: epoch });
 }
 
 export type AccessDecision = { allow: boolean; fields: string[]; reasonCode?: string };

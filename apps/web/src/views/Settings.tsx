@@ -8,6 +8,7 @@ import { Badge, Button, CloseButton, Empty, Field, FormFooter, Loading, Modal, S
 import { cn } from '@/lib/utils';
 import type { CustomDef } from '@/ui/CustomFields';
 import { SettingsBody, SettingsHeader } from '@/ui/SettingsChrome';
+import { AccessPolicyPanel } from './AccessPolicyPanel';
 import { AiGatewayPanel } from './AiGatewayPanel';
 import { AiGovernancePanel } from './AiGovernancePanel';
 import { AutomationPanel } from './AutomationPanel';
@@ -64,6 +65,7 @@ const SETTINGS_GROUPS: SettingsGroup[] = [
   { label: '組織・監査', items: [
     { id: 'my-tokens', label: '自分名義のAPIトークン', icon: KeyRound },
     { id: 'users', label: '利用者とロール', icon: Users },
+    { id: 'access-policy', label: '権限ポリシー管理', icon: ShieldCheck },
     { id: 'handover', label: '担当の一括移管', icon: ArrowRightLeft },
     { id: 'audit', label: '監査ログ', icon: ShieldCheck },
   ] },
@@ -75,7 +77,7 @@ export function Settings({ me, rev, changed, say }: ViewProps) {
   const canImport = Boolean(me.capabilities.Lead?.import) || Boolean(me.isManager);
   const allowed = new Set<string>(['my-tokens', 'external-sync', 'email-templates']);
   if (me.isManager || me.isAdmin) { allowed.add('sales-process'); allowed.add('pipelines'); allowed.add('products'); allowed.add('price-books'); allowed.add('sharing-rules'); allowed.add('automation'); }
-  if (me.isAdmin) { allowed.add('ai-gateway'); allowed.add('ai-governance'); allowed.add('proposal-control'); allowed.add('custom-fields'); allowed.add('retention'); allowed.add('web-to-lead'); allowed.add('webhooks'); allowed.add('tokens'); allowed.add('scim'); allowed.add('users'); allowed.add('handover'); allowed.add('audit'); }
+  if (me.isAdmin) { allowed.add('ai-gateway'); allowed.add('ai-governance'); allowed.add('proposal-control'); allowed.add('custom-fields'); allowed.add('retention'); allowed.add('web-to-lead'); allowed.add('webhooks'); allowed.add('tokens'); allowed.add('scim'); allowed.add('users'); allowed.add('access-policy'); allowed.add('handover'); allowed.add('audit'); }
   if (canExport || canImport) allowed.add('data');
   if (canImport) allowed.add('duplicates');
   const groups = SETTINGS_GROUPS.map((g) => ({ ...g, items: g.items.filter((i) => allowed.has(i.id)) })).filter((g) => g.items.length > 0);
@@ -124,6 +126,7 @@ export function Settings({ me, rev, changed, say }: ViewProps) {
       case 'my-tokens': return <MyTokensPanel say={say} />;
       case 'scim': return <ScimSettingsPanel changed={changed} say={say} />;
       case 'users': return <UsersPanel rev={rev} changed={changed} say={say} />;
+      case 'access-policy': return <AccessPolicyPanel changed={changed} say={say} />;
       case 'handover': return <HandoverPage rev={rev} changed={changed} say={say} />;
       case 'audit': return <AuditPanel rev={rev} say={say} />;
       default: return null;

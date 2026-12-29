@@ -295,6 +295,9 @@ export async function convertLead(db: Db, ctx: Ctx, rawId: string, body: unknown
     const existingAccountId = b.accountId === undefined || b.accountId === null || b.accountId === '' ? null : uuid(b.accountId, '取引先');
     const existingContactId = b.contactId === undefined || b.contactId === null || b.contactId === '' ? null : uuid(b.contactId, '担当者');
     if (existingContactId && !existingAccountId) throw bad('既存の担当者を選ぶときは、取引先も指定してください。');
+    if (!existingAccountId) assertAllowed(ctx, 'Account', 'create');
+    if (!existingContactId) assertAllowed(ctx, 'Contact', 'create');
+    assertAllowed(ctx, 'Deal', 'create');
     let accountId: string;
     if (existingAccountId) {
       const existing = await q('select id from rock.account where id = $1 and tenant_id = $2 and archived_at is null', [existingAccountId, ctx.tenantId]);

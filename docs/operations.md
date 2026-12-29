@@ -370,7 +370,7 @@ curl -fsS --max-time 10 \
 
 ## 15. Step 4a 機能（Web-to-Lead・メールテンプレート送信 UI）（移行 `047`）
 
-- **Web-to-Lead（`rock.web_to_lead_form` / `POST /api/v1/web-to-lead/:slug`）**：管理者専用 CRUD（既定 OFF）。公開受付は Step 0 `evaluatePublicApiGate`（緊急停止含む）、ハッシュ化トークン（`rock_w2l_<tenantId>.<random>`、`timingSafeEqual`）、レート制限、許可オリジン検証＋CORS preflight（`OPTIONS`）、予約項目衝突を拒否するハニーポット、書込トランザクション内 `FOR SHARE` 再確認、`actor_label = 'web_to_lead'` 監査・`lead.created` outbox 記録を強制します。
+- **Web-to-Lead（`rock.web_to_lead_form` / `POST /api/v1/web-to-lead/:slug`）**：管理者専用 CRUD（既定 OFF）。公開受付は Step 0 `evaluatePublicApiGate`（緊急停止含む）、ハッシュ化トークン（`rock_w2l_<tenantId>.<random>`、`timingSafeEqual`）、レート制限、許可オリジン検証＋CORS preflight（`OPTIONS`）、予約項目衝突を拒否するハニーポット、書込トランザクション内 `FOR UPDATE` 再確認、`actor_label = 'web_to_lead'` 監査・`lead.created` outbox 記録を強制します。
 - **メールテンプレート・送信 UI（`rock.email_template` / `SendEmailModal`）**：共有テンプレート作成・共有化は上長・管理者限定（個人テンプレートは作成者本人と管理者のみ編集・削除可、スコープ別一意制約）。`POST /api/email-templates/:id/render` は商談/担当者の可視性と `Deal.amount` 閲覧権限を再検証したうえで `$` 解釈なしの関数リテラル置換を行います。送信は既存の `POST /api/sync/send-email`（事前監査 fail-closed＋外部同期ゲート）を経由し、`recorded: false` 時は警告を表示して重複送信を防ぎます。
 
 

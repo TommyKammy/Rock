@@ -1,6 +1,6 @@
 import { Send } from 'lucide-react';
-import { type FormEvent, useEffect, useState } from 'react';
-import { api } from '@/lib/api';
+import { type FormEvent, useEffect, useRef, useState } from 'react';
+import { ApiError, api } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { Button, CloseButton, Field, Modal, formOk, inputClass, selectClass } from '@/ui/kit';
 import type { EmailTemplate } from '@/views/EmailTemplatesPanel';
@@ -44,6 +44,9 @@ export function SendEmailModal({
   const [error, setError] = useState('');
   const [warning, setWarning] = useState('');
   const [sendUnknown, setSendUnknown] = useState(false);
+  const renderSeqRef = useRef(0);
+
+  useEffect(() => () => { renderSeqRef.current += 1; }, []);
 
   useEffect(() => {
     let alive = true;
@@ -71,6 +74,8 @@ export function SendEmailModal({
   }, []);
 
   const onSelectContact = (nextId: string) => {
+    renderSeqRef.current += 1;
+    setRendering(false);
     setContactId(nextId);
     const found = contacts.find((c) => c.id === nextId);
     setTo(found?.email ?? '');
@@ -78,8 +83,12 @@ export function SendEmailModal({
   };
 
   const applyTemplate = async (nextTplId: string) => {
+    const seq = ++renderSeqRef.current;
     setTemplateId(nextTplId);
-    if (!nextTplId) return;
+    if (!nextTplId) {
+      setRendering(false);
+      return;
+    }
     setRendering(true);
     setError('');
     try {
@@ -87,14 +96,14 @@ export function SendEmailModal({
         dealId,
         ...(contactId ? { contactId } : {}),
       });
+      if (seq !== renderSeqRef.current) return;
       setSubject(rendered.subject);
       setBody(rendered.body);
     } catch (err) {
-      const apiErr = err as Error & { code?: string };
-      setError(apiErr.message);
-      if (apiErr.code === 'EMAIL_SEND_UNKNOWN') setSendUnknown(true);
+      if (seq !== renderSeqRef.current) return;
+      setError((err as Error).message);
     } finally {
-      setRendering(false);
+      if (seq === renderSeqRef.current) setRendering(false);
     }
   };
 
@@ -122,9 +131,19 @@ export function SendEmailModal({
       onSent();
       onClose();
     } catch (err) {
-      const apiErr = err as Error & { code?: string };
-      setError(apiErr.message);
-      if (apiErr.code === 'EMAIL_SEND_UNKNOWN') setSendUnknown(true);
+      const isApiErr = err instanceof ApiError;
+      const isUnknownOutcome =
+        (isApiErr && (err.code === 'EMAIL_SEND_UNKNOWN' || (!err.code && (err.status === 0 || err.status < 400 || err.status >= 500)))) ||
+        !isApiErr;
+      if (isUnknownOutcome) {
+        setSendUnknown(true);
+        const msg = isApiErr && err.code === 'EMAIL_SEND_UNKNOWN'
+          ? err.message
+          : `${(err as Error).message} メール送信の結果を確認できませんでした。重複送信を避けるため、送信済みフォルダーを確認してください。`;
+        setError(msg);
+      } else {
+        setError((err as Error).message);
+      }
     } finally {
       setSending(false);
     }

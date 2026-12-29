@@ -278,7 +278,7 @@ export function mountWebToLead(app: Hono<AppEnv>, db: Db): void {
              from rock.web_to_lead_form f
              left join rock.app_user u on u.id = f.default_owner_id and u.tenant_id = f.tenant_id
             where f.id = $1 and f.tenant_id = $2
-            for share of f`,
+            for update of f`,
           [form.id, tenantId],
         )).rows[0];
         if (!locked || !locked.enabled || !constantTimeEqual(String(locked.token_hash), tokenHash)) {

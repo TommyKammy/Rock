@@ -212,3 +212,85 @@ test('SendEmailModal applies rendered template and surfaces recorded=false warni
   await act(async () => { root.unmount(); });
   container.remove();
 });
+
+test('SendEmailModal discards stale template render response when contact changes during pending render', async () => {
+  let resolveRender!: (res: any) => void;
+  handler = (method, path) => {
+    if (method === 'GET' && path === '/api/sync/connections') {
+      return jsonResponse(200, { items: [{ id: 'c1', provider: 'google', accountEmail: 'aoki@example.jp', enabled: true, hasToken: true }] });
+    }
+    if (method === 'GET' && path === '/api/email-templates') {
+      return jsonResponse(200, { items: [{ id: 't1', name: '見積送付', category: 'quote', subjectTemplate: '{{deal.name}}', bodyTemplate: '{{contact.name}}様', shared: true, createdBy: 'm1', createdByName: '課長', createdAt: '', updatedAt: '' }] });
+    }
+    if (method === 'POST' && path === '/api/email-templates/t1/render') {
+      return new Promise((resolve) => { resolveRender = resolve; });
+    }
+    return jsonResponse(404, { error: 'not found' });
+  };
+  const { root, container } = await mount(SendEmailModal, {
+    dealId: 'd1',
+    dealName: '新CRM案件',
+    contacts: [
+      { id: 'ct1', name: '佐藤', email: 'sato@customer.jp' },
+      { id: 'ct2', name: '鈴木', email: 'suzuki@customer.jp' },
+    ],
+    onClose: () => {},
+    onSent: () => {},
+    say: () => {},
+  });
+  const tplSelect = container.querySelector('select[aria-label="テンプレートを差し込む"]') as HTMLSelectElement;
+  const contactSelect = container.querySelector('select[aria-label="担当者から選択"]') as HTMLSelectElement;
+  setNativeValue(tplSelect, 't1');
+  await flush(10);
+  assert.ok(resolveRender);
+  // Switch contact before render resolves.
+  setNativeValue(contactSelect, 'ct2');
+  await flush(10);
+  assert.equal((container.querySelector('input[aria-label="宛先メールアドレス"]') as HTMLInputElement).value, 'suzuki@customer.jp');
+  assert.equal(tplSelect.value, '');
+  // Now resolve the stale render for ct1.
+  await act(async () => {
+    resolveRender(jsonResponse(200, { templateId: 't1', templateName: '見積送付', subject: '佐藤向け件名', body: '佐藤様' }));
+    await new Promise((r) => setTimeout(r, 25));
+  });
+  assert.equal((container.querySelector('input[aria-label="件名"]') as HTMLInputElement).value, '');
+  assert.equal((container.querySelector('textarea[aria-label="本文"]') as HTMLTextAreaElement).value, '');
+  assert.equal((container.querySelector('input[aria-label="宛先メールアドレス"]') as HTMLInputElement).value, 'suzuki@customer.jp');
+  await act(async () => { root.unmount(); });
+  container.remove();
+});
+
+test('SendEmailModal treats transport and response-decode failures on send as unknown delivery outcomes', async () => {
+  for (const mode of ['network', 'bad_json'] as const) {
+    handler = (method, path) => {
+      if (method === 'GET' && path === '/api/sync/connections') {
+        return jsonResponse(200, { items: [{ id: 'c1', provider: 'google', accountEmail: 'aoki@example.jp', enabled: true, hasToken: true }] });
+      }
+      if (method === 'GET' && path === '/api/email-templates') {
+        return jsonResponse(200, { items: [] });
+      }
+      if (method === 'POST' && path === '/api/sync/send-email') {
+        if (mode === 'network') throw new TypeError('Failed to fetch');
+        return { ok: true, status: 200, json: async () => { throw new SyntaxError('Unexpected end of JSON input'); } };
+      }
+      return jsonResponse(404, { error: 'not found' });
+    };
+    const { root, container } = await mount(SendEmailModal, {
+      dealId: 'd1',
+      dealName: '新CRM案件',
+      contacts: [{ id: 'ct1', name: '佐藤', email: 'sato@customer.jp' }],
+      onClose: () => {},
+      onSent: () => {},
+      say: () => {},
+    });
+    setNativeValue(container.querySelector('input[aria-label="件名"]'), 'テスト件名');
+    setNativeValue(container.querySelector('textarea[aria-label="本文"]'), 'テスト本文');
+    const sendBtn = buttonByText(container, 'メールを送信')!;
+    await act(async () => { sendBtn.closest('form')!.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true })); });
+    await flush(35);
+    assert.equal(sendBtn.disabled, true, `send button must stay disabled on ${mode}`);
+    assert.ok(container.textContent?.includes('送信済みフォルダーを確認してください'), `warning must show on ${mode}`);
+    await act(async () => { root.unmount(); });
+    container.remove();
+  }
+});

@@ -258,6 +258,18 @@ $$;
 REVOKE ALL ON FUNCTION rock.ai_worker_trial_gate_status() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION rock.ai_worker_trial_gate_status() TO rock_app;
 
+-- Non-locking cross-tenant existence check so non-trial DBs never acquire ai_environment_control locks (ADR-0008 P2-03).
+CREATE FUNCTION rock.ai_worker_has_control()
+RETURNS boolean
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = pg_catalog, rock
+AS $$
+  SELECT EXISTS (SELECT 1 FROM rock.ai_worker_control WHERE singleton = true);
+$$;
+REVOKE ALL ON FUNCTION rock.ai_worker_has_control() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION rock.ai_worker_has_control() TO rock_app;
+
 COMMENT ON TABLE rock.ai_worker_control IS 'ADR-0008: singleton trial control row (created only by owner-role init CLI).';
 COMMENT ON TABLE rock.ai_worker IS 'ADR-0008: AI worker principal separate from rock.app_user.';
 COMMENT ON TABLE rock.ai_worker_assignment IS 'ADR-0008: explicit sales-rep assignment for AI worker deal scope.';

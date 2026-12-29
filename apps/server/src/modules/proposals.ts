@@ -802,8 +802,22 @@ export async function applyProposal(db: Db, ctx: Ctx, id: string, rawBody: unkno
     if (!idempotencyKey || idempotencyKey.length > 200) throw new HttpError(422, '冪等キーは1〜200文字で指定してください。', 'INVALID_VALUE');
 
     const outcome = await db.write(async (q) => {
-      // Lock order (ADR-0008 §2.10): ai_environment_control -> ai_proposal_control -> ai_worker_control -> proposal -> deal.
-      const envControl = await readRuntimeControlInTx(q, 'share');
+      // Non-locking cross-tenant check (ADR-0008 P2-03): non-trial DBs must NOT lock ai_environment_control.
+      let hasTrialControl = false;
+      try {
+        const hc = (await q('select rock.ai_worker_has_control() as e')).rows[0];
+        if (!hc) {
+          throw new HttpError(503, 'AI担当者試行の制御状態を確認できないため、適用を中止しました。', 'AI_WORKER_TRIAL_CHECK_FAILED');
+        }
+        hasTrialControl = hc.e === true;
+      } catch (e) {
+        if (e instanceof HttpError) throw e;
+        const pgCode = e && typeof e === 'object' ? String((e as { code?: string }).code ?? '') : '';
+        if (['40001', '40P01', '55P03', '57014'].includes(pgCode)) throw e;
+        throw new HttpError(503, 'AI担当者試行の制御状態を確認できないため、適用を中止しました。', 'AI_WORKER_TRIAL_CHECK_FAILED');
+      }
+      // Lock order on trial DBs (ADR-0008 §2.10): ai_environment_control -> ai_proposal_control -> ai_worker_control -> proposal -> deal.
+      const envControl = hasTrialControl ? await readRuntimeControlInTx(q, 'share') : null;
       // 1. Control row FOR SHARE (same order as generation FOR UPDATE and revision SHARE). D30 stop check precedes idempotent replay.
       const ctl = (await q('select enabled from rock.ai_proposal_control where tenant_id = $1 for share', [ctx.tenantId])).rows[0];
       if (!ctl?.enabled) throw new HttpError(409, '提案機能はこのテナントでは停止中です。', 'PROPOSALS_TENANT_DISABLED');
@@ -828,12 +842,16 @@ export async function applyProposal(db: Db, ctx: Ctx, id: string, rawBody: unkno
       if (!trialGate) {
         throw new HttpError(503, 'AI担当者試行の制御状態を確認できないため、適用を中止しました。', 'AI_WORKER_TRIAL_CHECK_FAILED');
       }
+      // If a trial control row was created concurrently after the non-locking peek, fail retryably so the retry locks envControl first.
+      if (trialGate.has_control === true && !envControl) {
+        throw new HttpError(503, '他の操作と競合したため適用を完了できませんでした。少し待ってから再試行してください。', 'APPLY_RETRY_REQUIRED');
+      }
       const assertTrialGateWindow = (evalNow: Date): void => {
         if (trialGate?.has_control !== true) return;
         if (!aiWorkerEnabled()) {
           throw new HttpError(409, 'AI担当者試行の制御行があるDBでは、フラグOFFで適用できません。', 'AI_WORKER_TRIAL_FLAG_OFF');
         }
-        if (!envControl.exists) {
+        if (!envControl || !envControl.exists) {
           throw new HttpError(503, '環境制御行（ai_environment_control）が存在しないため適用できません。', 'ENV_CONTROL_MISSING');
         }
         if (trialGate.ended_at !== null && trialGate.ended_at !== undefined) {

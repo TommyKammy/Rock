@@ -120,21 +120,60 @@ function todayJstCompact(): string {
   return d.toISOString().slice(0, 10).replaceAll('-', '');
 }
 
-/** Deterministic PID-level blocking barrier using pg_blocking_pids() (R2-02). */
-async function waitForBlockedByPid(targetDb: ReturnType<typeof openDb>, holderPid: number, timeoutMs = 3000): Promise<void> {
+/** Deterministic exact waiter->holder PID barrier using pg_blocking_pids() (R2-02 / P2-01). */
+async function waitForBlockedByPid(
+  targetDb: ReturnType<typeof openDb>,
+  holderPid: number,
+  waiterPid?: number,
+  timeoutMs = 3000,
+): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const row = (await targetDb.read((q) => q(
-      `select count(*)::int as n
-         from pg_stat_activity a
-        where a.datname = current_database()
-          and $1::int = any(pg_blocking_pids(a.pid))`,
-      [holderPid],
-    ))).rows[0];
+    const row = (await targetDb.read((q) => waiterPid
+      ? q(
+          `select count(*)::int as n
+             from pg_stat_activity a
+            where a.datname = current_database()
+              and a.pid = $2::int
+              and $1::int = any(pg_blocking_pids(a.pid))`,
+          [holderPid, waiterPid],
+        )
+      : q(
+          `select count(*)::int as n
+             from pg_stat_activity a
+            where a.datname = current_database()
+              and $1::int = any(pg_blocking_pids(a.pid))`,
+          [holderPid],
+        ))).rows[0];
     if (Number(row?.n ?? 0) > 0) return;
     await new Promise((r) => setTimeout(r, 10));
   }
-  throw new Error(`Timed out waiting for a session blocked by holder PID ${holderPid}`);
+  throw new Error(`Timed out waiting for ${waiterPid ? `waiter PID ${waiterPid}` : 'a session'} blocked by holder PID ${holderPid}`);
+}
+
+/** Captures the actual pg_backend_pid() of a waiter DB/app transaction on its first query. */
+function createPidCapturingDb(baseDb: ReturnType<typeof openDb>) {
+  let resolved = false;
+  let resolvePid!: (pid: number) => void;
+  const pidPromise = new Promise<number>((r) => { resolvePid = r; });
+  const wrapWrite = (origWrite: Db['write']): Db['write'] => async (fn: any) => origWrite(async (q) => {
+    if (!resolved) {
+      resolved = true;
+      resolvePid(Number((await q('select pg_backend_pid() as pid')).rows[0].pid));
+    }
+    return fn(q);
+  });
+  const wrappedDb = {
+    read: baseDb.read,
+    close: baseDb.close,
+    write: wrapWrite(baseDb.write),
+    app: baseDb.app ? {
+      read: baseDb.app.read,
+      close: baseDb.app.close,
+      write: wrapWrite(baseDb.app.write),
+    } : undefined,
+  } as unknown as Db;
+  return { wrappedDb, pidPromise, pausedApp: createApp(wrappedDb) };
 }
 
 /** Pause helper for AI guard (Order B) or real HTTP mutations (Order A), exposing holder PID cleanly. */
@@ -293,15 +332,17 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
     `select coalesce(sum(used_count), 0)::int as n from rock.ai_worker_usage where tenant_id = $1 and bucket_key <> '202601010000'`,
     [TENANT],
   )))).rows[0].n);
-  const countRunAudit = async (runId: string, outcome?: 'success' | 'denied') => Number((await runWithTenant(TENANT, () => appDb.read((q) => outcome
-    ? q(
-        `select count(*)::int as n from rock.audit_event where tenant_id = $1 and auth_method = 'ai_worker' and run_id = $2 and outcome = $3`,
-        [TENANT, runId, outcome],
-      )
-    : q(
-        `select count(*)::int as n from rock.audit_event where tenant_id = $1 and auth_method = 'ai_worker' and run_id = $2`,
-        [TENANT, runId],
-      )))).rows[0].n);
+  const countRunAudit = async (runId: string, expectedOutcome?: 'success' | 'denied') => {
+    const rows = (await runWithTenant(TENANT, () => appDb.read((q) => q(
+      `select outcome from rock.audit_event where tenant_id = $1 and auth_method = 'ai_worker' and run_id = $2`,
+      [TENANT, runId],
+    )))).rows as { outcome: string }[];
+    if (expectedOutcome !== undefined) {
+      const wrong = rows.filter((r) => r.outcome !== expectedOutcome);
+      assert.equal(wrong.length, 0, `run_id ${runId} had unexpected audit outcomes: ${JSON.stringify(wrong)}`);
+    }
+    return rows.length;
+  };
   const bizEventTotals = async () => {
     const r = (await db.read((q) => q(
       `select (select count(*)::int from rock.deal_event where tenant_id = $1) as de,
@@ -579,18 +620,24 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
   assert.deepEqual(await listAiWorkerScopedDealIds(db, okRes.principal), []);
   assert.equal((await api(USER.director, 'PUT', '/admin/ai-worker/assignments', { salesUserIds: [USER.aoki] })).status, 200);
 
-  // P2-04: Unauthorized Web stop writes EXACTLY 1 denied audit (no duplicate from global error handler).
-  const stopDenyPre = Number((await db.read((q) => q(
-    `select count(*)::int as n from rock.audit_event where tenant_id = $1 and action = 'ai_worker.stop' and outcome = 'denied'`,
-    [TENANT],
-  ))).rows[0].n);
+  // P2-04: Unauthorized Web stop writes EXACTLY 1 denied audit total (0 http.post_denied duplicates).
+  const auditDenyCounts = async () => {
+    const r = (await db.read((q) => q(
+      `select
+         (select count(*)::int from rock.audit_event where tenant_id = $1 and outcome = 'denied') as total_denied,
+         (select count(*)::int from rock.audit_event where tenant_id = $1 and action = 'ai_worker.stop' and outcome = 'denied') as stop_denied,
+         (select count(*)::int from rock.audit_event where tenant_id = $1 and action = 'http.post_denied') as http_denied`,
+      [TENANT],
+    ))).rows[0];
+    return { total: Number(r.total_denied), stop: Number(r.stop_denied), http: Number(r.http_denied) };
+  };
+  const stopDenyPre = await auditDenyCounts();
   const unauthStopRes = await api(USER.aoki, 'POST', '/admin/ai-worker/stop', { stopKind: 'normal', reason: 'unauthorized web stop' });
   assert.equal(unauthStopRes.status, 403);
-  const stopDenyPost = Number((await db.read((q) => q(
-    `select count(*)::int as n from rock.audit_event where tenant_id = $1 and action = 'ai_worker.stop' and outcome = 'denied'`,
-    [TENANT],
-  ))).rows[0].n);
-  assert.equal(stopDenyPost - stopDenyPre, 1, 'unauthorized Web stop must write exactly 1 denial audit');
+  const stopDenyPost = await auditDenyCounts();
+  assert.equal(stopDenyPost.total - stopDenyPre.total, 1, 'total denied audit delta must be exactly 1');
+  assert.equal(stopDenyPost.stop - stopDenyPre.stop, 1, 'ai_worker.stop denied audit delta must be exactly 1');
+  assert.equal(stopDenyPost.http - stopDenyPre.http, 0, 'http.post_denied must not be emitted when denialAudited=true');
 
   // Stop CLI auth + R2-04/P2-02 real hex-letter uppercase UUID non-admin sponsor + 4-eyes Web resume.
   await assert.rejects(() => runAiWorkerStopCli(['--tenant-id', TENANT, '--stop-kind', 'normal', '--reason', 'no actor'], { ROCK_DB: DB }));
@@ -698,7 +745,7 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
   }
   await db.write((q) => q("update rock.ai_worker_control set expires_at = '2027-03-31T23:59:59+09:00' where singleton = true"));
 
-  // R1-02 + R2-02 + R2-03: Full dual-order concurrency matrix via REAL HTTP endpoints + pg_blocking_pids().
+  // R1-02 + R2-02 + R2-03 + P2-01: Full dual-order concurrency matrix with exact waiter+holder PIDs and leak-free cleanup.
   const runOrderA = async (
     label: string,
     matchSql: RegExp,
@@ -707,20 +754,30 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
     token = activeTok,
   ) => {
     const { pausedApp, locked, release } = createPausedMutationApp(db, matchSql);
+    const { wrappedDb: waiterDb, pidPromise: waiterPidPromise } = createPidCapturingDb(db);
     const mutProm = mutate(pausedApp);
     const mutPid = await Promise.race([
       locked,
       mutProm.then((r) => { throw new Error(`${label} Order A mutation ended before pausing: ${r.status} ${JSON.stringify(r.body)}`); }),
     ]);
-    let aiProm: Promise<Awaited<ReturnType<typeof authenticateAndGuardAiWorkerRequest>>>;
+    let aiProm: Promise<Awaited<ReturnType<typeof authenticateAndGuardAiWorkerRequest>>> | undefined;
     const usagePre = await countMinuteUsage();
+    let waitErr: unknown;
     try {
-      aiProm = authenticateAndGuardAiWorkerRequest(db, { rawToken: token, runId, env: BASE_ENV });
-      await waitForBlockedByPid(db, mutPid);
+      aiProm = authenticateAndGuardAiWorkerRequest(waiterDb, { rawToken: token, runId, env: BASE_ENV });
+      const waiterPid = await waiterPidPromise;
+      await waitForBlockedByPid(db, mutPid, waiterPid);
+    } catch (e) {
+      waitErr = e;
     } finally {
       release();
     }
-    const [mutR, aiR] = await Promise.all([mutProm, aiProm!]);
+    const [mutSettle, aiSettle] = await Promise.allSettled([mutProm, ...(aiProm ? [aiProm] : [])]);
+    if (waitErr) throw waitErr;
+    if (mutSettle.status === 'rejected') throw mutSettle.reason;
+    if (!aiSettle || aiSettle.status === 'rejected') throw aiSettle?.reason ?? new Error(`${label} Order A AI promise missing`);
+    const mutR = mutSettle.value;
+    const aiR = aiSettle.value;
     assert.ok(mutR.status >= 200 && mutR.status < 300, `${label} Order A mut status ${mutR.status}`);
     return { mutR, aiR, usageDelta: (await countMinuteUsage()) - usagePre, auditCount: (outcome?: 'success' | 'denied') => countRunAudit(runId, outcome) };
   };
@@ -728,25 +785,35 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
   const runOrderB = async (
     label: string,
     pauseMatch: RegExp,
-    mutate: () => Promise<{ status: number; body: any }>,
+    mutate: (waiterApp: ReturnType<typeof createApp>) => Promise<{ status: number; body: any }>,
     runId: string,
     token = activeTok,
   ) => {
     const { wrappedDb, locked, release } = createPausedGuardDb(db, pauseMatch);
+    const { pausedApp: waiterApp, pidPromise: waiterPidPromise } = createPidCapturingDb(db);
     const aiProm = authenticateAndGuardAiWorkerRequest(wrappedDb, { rawToken: token, runId, env: BASE_ENV });
     const usagePreB = await countMinuteUsage();
     const aiPid = await Promise.race([
       locked,
       aiProm.then((r) => { throw new Error(`${label} Order B AI guard ended before pausing: ${JSON.stringify(r)}`); }),
     ]);
-    let mutProm: Promise<{ status: number; body: any }>;
+    let mutProm: Promise<{ status: number; body: any }> | undefined;
+    let waitErr: unknown;
     try {
-      mutProm = mutate();
-      await waitForBlockedByPid(db, aiPid);
+      mutProm = mutate(waiterApp);
+      const waiterPid = await waiterPidPromise;
+      await waitForBlockedByPid(db, aiPid, waiterPid);
+    } catch (e) {
+      waitErr = e;
     } finally {
       release();
     }
-    const [aiR, mutR] = await Promise.all([aiProm, mutProm!]);
+    const [aiSettle, mutSettle] = await Promise.allSettled([aiProm, ...(mutProm ? [mutProm] : [])]);
+    if (waitErr) throw waitErr;
+    if (aiSettle.status === 'rejected') throw aiSettle.reason;
+    if (!mutSettle || mutSettle.status === 'rejected') throw mutSettle?.reason ?? new Error(`${label} Order B mut promise missing`);
+    const aiR = aiSettle.value;
+    const mutR = mutSettle.value;
     assert.ok(mutR.status >= 200 && mutR.status < 300, `${label} Order B mut status ${mutR.status}`);
     return { aiR, mutR, usageDelta: (await countMinuteUsage()) - usagePreB, auditCount: (outcome?: 'success' | 'denied') => countRunAudit(runId, outcome) };
   };
@@ -762,7 +829,7 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
     assert.equal(afterA.ok, true);
     if (afterA.ok) assert.equal(afterA.principal.activeSponsorUserId, USER_ADMIN2);
 
-    const b = await runOrderB('sponsor', /from rock\.ai_worker_control\b[\s\S]*for (?:share|update)/i, () => api(USER.director, 'PATCH', '/admin/ai-worker', { sponsorUserId: USER.director }), 'run-sp-b');
+    const b = await runOrderB('sponsor', /from rock\.ai_worker_control\b[\s\S]*for (?:share|update)/i, (wApp) => apiWith(wApp, USER.director, 'PATCH', '/admin/ai-worker', { sponsorUserId: USER.director }), 'run-sp-b');
     assert.equal(b.aiR.ok, true);
     if (b.aiR.ok) assert.equal(b.aiR.principal.activeSponsorUserId, USER_ADMIN2);
     assert.equal(b.usageDelta, 1);
@@ -779,7 +846,7 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
     const afterA = await authenticateAndGuardAiWorkerRequest(db, { rawToken: activeTok, runId: 'run-shp-a-new', env: BASE_ENV });
     assert.equal(afterA.ok, true);
 
-    const b = await runOrderB('shorten-preserve', /from rock\.ai_worker_control\b[\s\S]*for (?:share|update)/i, () => api(USER.director, 'PATCH', '/admin/ai-worker', { registeredExpiresAt: isoPlusDays(20) }), 'run-shp-b');
+    const b = await runOrderB('shorten-preserve', /from rock\.ai_worker_control\b[\s\S]*for (?:share|update)/i, (wApp) => apiWith(wApp, USER.director, 'PATCH', '/admin/ai-worker', { registeredExpiresAt: isoPlusDays(20) }), 'run-shp-b');
     assert.equal(b.aiR.ok, true);
     assert.equal(b.usageDelta, 1);
     assert.equal(await b.auditCount('success'), 1);
@@ -796,7 +863,7 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
     activeTok = a.mutR.body.token as string;
 
     const prevTok = activeTok;
-    const b = await runOrderB('reissue', /from rock\.ai_worker_control\b[\s\S]*for (?:share|update)/i, () => api(USER.director, 'POST', '/admin/ai-worker/token', { ttlDays: 10 }), 'run-rei-b', prevTok);
+    const b = await runOrderB('reissue', /from rock\.ai_worker_control\b[\s\S]*for (?:share|update)/i, (wApp) => apiWith(wApp, USER.director, 'POST', '/admin/ai-worker/token', { ttlDays: 10 }), 'run-rei-b', prevTok);
     assert.equal(b.aiR.ok, true);
     assert.equal(b.usageDelta, 1);
     assert.equal(await b.auditCount('success'), 1);
@@ -813,7 +880,7 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
     assert.equal(await a.auditCount(), 0);
 
     const freshTok = (await api(USER.director, 'POST', '/admin/ai-worker/token', { ttlDays: 10 })).body.token as string;
-    const b = await runOrderB('revoke', /from rock\.ai_worker_control\b[\s\S]*for (?:share|update)/i, () => api(USER.director, 'DELETE', '/admin/ai-worker/token'), 'run-rev-b', freshTok);
+    const b = await runOrderB('revoke', /from rock\.ai_worker_control\b[\s\S]*for (?:share|update)/i, (wApp) => apiWith(wApp, USER.director, 'DELETE', '/admin/ai-worker/token'), 'run-rev-b', freshTok);
     assert.equal(b.aiR.ok, true);
     assert.equal(b.usageDelta, 1);
     assert.equal(await b.auditCount('success'), 1);
@@ -830,7 +897,7 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
     assert.equal(await a.auditCount(), 0);
 
     const tB = (await api(USER.director, 'POST', '/admin/ai-worker/token', { ttlDays: 4 })).body.token as string;
-    const b = await runOrderB('shorten-revoke', /from rock\.ai_worker_control\b[\s\S]*for (?:share|update)/i, () => api(USER.director, 'PATCH', '/admin/ai-worker', { registeredExpiresAt: isoPlusDays(2) }), 'run-shr-b', tB);
+    const b = await runOrderB('shorten-revoke', /from rock\.ai_worker_control\b[\s\S]*for (?:share|update)/i, (wApp) => apiWith(wApp, USER.director, 'PATCH', '/admin/ai-worker', { registeredExpiresAt: isoPlusDays(2) }), 'run-shr-b', tB);
     assert.equal(b.aiR.ok, true);
     assert.equal(b.usageDelta, 1);
     assert.equal(await b.auditCount('success'), 1);
@@ -848,7 +915,7 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
     assert.equal(await a.auditCount('denied'), 1);
     assert.equal((await api(USER.director, 'POST', '/admin/ai-worker/resume', { reason: 'resume for stop B' })).status, 200);
 
-    const b = await runOrderB('stop', /from rock\.ai_worker_control\b[\s\S]*for (?:share|update)/i, () => api(USER.director, 'POST', '/admin/ai-worker/stop', { stopKind: 'normal', reason: 'order B stop' }), 'run-stop-b', activeTok);
+    const b = await runOrderB('stop', /from rock\.ai_worker_control\b[\s\S]*for (?:share|update)/i, (wApp) => apiWith(wApp, USER.director, 'POST', '/admin/ai-worker/stop', { stopKind: 'normal', reason: 'order B stop' }), 'run-stop-b', activeTok);
     assert.equal(b.aiR.ok, true);
     assert.equal(b.usageDelta, 1);
     assert.equal(await b.auditCount('success'), 1);
@@ -892,7 +959,7 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
         const b = await runOrderB(
           'primary-deact-handover',
           /from rock\.app_user\b[\s\S]*for share/i,
-          () => api(USER_ADMIN3, 'PATCH', `/admin/users/${USER.director}`, { active: false }),
+          (wApp) => apiWith(wApp, USER_ADMIN3, 'PATCH', `/admin/users/${USER.director}`, { active: false }),
           'run-prim-deact-b',
           activeTok,
         );
@@ -929,7 +996,7 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
       const b = await runOrderB(
         'final-deact',
         /from rock\.app_user\b[\s\S]*for share/i,
-        () => api(USER_ADMIN3, 'PATCH', `/admin/users/${USER_ADMIN2}`, { active: false }),
+        (wApp) => apiWith(wApp, USER_ADMIN3, 'PATCH', `/admin/users/${USER_ADMIN2}`, { active: false }),
         'run-deact-b',
         activeTok,
       );
@@ -1101,13 +1168,27 @@ test('ADR-0008 Stage 1: DB without ai_worker_control allows normal rule apply vi
       [TENANT, USER.director],
     ));
     const { dealId, proposalId } = await insertRealRuleProposal(cleanDb, TENANT, USER.director, '通常DB適用');
-    // P2-03: Concurrent env-control toggle alongside normal DB applyProposal must complete cleanly (no deadlock/503).
-    const [res] = await Promise.all([
-      runWithTenant(TENANT, () => applyProposal(cleanDb.app!, dirCtx, proposalId, { idempotencyKey: 'no-ctl-apply' })),
-      setExternalAiEnabled(cleanDb, dirCtx, true, { env: BASE_ENV }),
-    ]);
-    await setExternalAiEnabled(cleanDb, dirCtx, false, { env: BASE_ENV });
-    assert.equal(res.ok, true);
+    // P2-03: Hold FOR UPDATE on rock.ai_environment_control and prove non-trial DB apply + replay NEVER block on it!
+    await cleanDb.write((q) => q('insert into rock.ai_environment_control (id, runtime_stopped) values (1, false) on conflict (id) do nothing'));
+    let markEnvLocked!: () => void;
+    let releaseEnvLock!: () => void;
+    const envLocked = new Promise<void>((r) => { markEnvLocked = r; });
+    const envGate = new Promise<void>((r) => { releaseEnvLock = r; });
+    const envLockHolder = cleanDb.write(async (q) => {
+      await q('select id from rock.ai_environment_control where id = 1 for update');
+      markEnvLocked();
+      await envGate;
+    });
+    try {
+      await envLocked;
+      const res = await runWithTenant(TENANT, () => applyProposal(cleanDb.app!, dirCtx, proposalId, { idempotencyKey: 'no-ctl-apply' }));
+      assert.equal(res.ok, true);
+      const replay = await runWithTenant(TENANT, () => applyProposal(cleanDb.app!, dirCtx, proposalId, { idempotencyKey: 'no-ctl-apply' }));
+      assert.equal(replay.ok, true);
+    } finally {
+      releaseEnvLock();
+      await envLockHolder;
+    }
     assert.equal((await cleanDb.read((q) => q('select next_step from rock.deal where id = $1', [dealId]))).rows[0].next_step, '提案で更新された手順');
   } finally {
     await cleanDb.close();

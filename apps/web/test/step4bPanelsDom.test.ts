@@ -200,6 +200,71 @@ test('PageLayoutsPanel saves layout sections and CustomObjects displays computed
   const c = await mount(CustomObjects, { me: { user: { id: 'u1', name: '青木', role: '営業' }, isManager: false, isAdmin: false, capabilities: {}, team: [] }, owner: '', setOwner: () => {}, open: () => {}, go: () => {}, rev: 0, changed: () => {}, say: () => {} });
   assert.ok(c.container.textContent?.includes('導入A'));
   assert.ok(c.container.textContent?.includes('1000'));
+  assert.ok(c.container.querySelector('input[aria-label="レコード検索"]'));
+  await act(async () => { c.root.unmount(); });
+  c.container.remove();
+});
+
+test('CustomObjectsAdminPanel clears busy preview state when formula changes mid-flight', async () => {
+  let resolveFirst!: (val: unknown) => void;
+  let calls = 0;
+  handler = (method, path) => {
+    if (method === 'GET' && path.startsWith('/api/custom-objects')) {
+      return jsonResponse(200, { items: [{ id: 'o1', key: 'project', label: 'PJ', pluralLabel: 'PJ一覧', description: '', visibilityScope: 'owner_hierarchy', active: true, revision: 1, fields: [] }] });
+    }
+    if (method === 'POST' && path === '/api/custom-objects/project/formula-preview') {
+      calls += 1;
+      if (calls === 1) {
+        return new Promise((resolve) => { resolveFirst = resolve; });
+      }
+      return jsonResponse(200, { ok: true, value: 42 });
+    }
+    return jsonResponse(404, { error: 'not found' });
+  };
+  const { root, container } = await mount(CustomObjectsAdminPanel, { say: () => {} });
+  setNativeValue(container.querySelector('select[aria-label="項目型"]'), 'formula');
+  setNativeValue(container.querySelector('input[aria-label="数式"]'), '1 + 1');
+  const previewBtn = buttonByText(container, '試算')!;
+  await act(async () => { previewBtn.click(); });
+  assert.equal(previewBtn.disabled, true);
+  // Edit formula while first preview is in-flight -> busy state must clear so user can re-run.
+  setNativeValue(container.querySelector('input[aria-label="数式"]'), '40 + 2');
+  await flush(15);
+  assert.equal(previewBtn.disabled, false);
+  await act(async () => { previewBtn.click(); });
+  await flush(35);
+  assert.ok(container.textContent?.includes('42'));
+  resolveFirst(jsonResponse(200, { ok: true, value: 999 }));
+  await flush(25);
+  assert.ok(container.textContent?.includes('42'));
+  assert.equal(container.textContent?.includes('999'), false);
+  await act(async () => { root.unmount(); });
+  container.remove();
+});
+
+test('CustomObjects shows pagination controls when hasMore is true', async () => {
+  handler = (method, path) => {
+    if (method === 'GET' && path === '/api/custom-objects') {
+      return jsonResponse(200, { items: [{ id: 'o1', key: 'project', label: 'PJ', pluralLabel: 'PJ一覧', description: '', visibilityScope: 'owner_hierarchy', active: true, revision: 1, fields: [] }] });
+    }
+    if (method === 'GET' && path === '/api/custom-objects/project/records') {
+      return jsonResponse(200, { object: { id: 'o1', key: 'project', label: 'PJ', pluralLabel: 'PJ一覧', description: '', visibilityScope: 'owner_hierarchy', active: true, revision: 1, fields: [] }, items: [{ id: 'r1', objectDefId: 'o1', name: 'Page1Item', ownerId: 'u1', ownerName: '青木', values: {}, computed: {}, computedErrors: {}, version: 1, updatedAt: '' }], hasMore: true, offset: 0, limit: 50 });
+    }
+    if (method === 'GET' && path === '/api/custom-objects/project/records?limit=50&offset=50') {
+      return jsonResponse(200, { object: { id: 'o1', key: 'project', label: 'PJ', pluralLabel: 'PJ一覧', description: '', visibilityScope: 'owner_hierarchy', active: true, revision: 1, fields: [] }, items: [{ id: 'r2', objectDefId: 'o1', name: 'Page2Item', ownerId: 'u1', ownerName: '青木', values: {}, computed: {}, computedErrors: {}, version: 1, updatedAt: '' }], hasMore: false, offset: 50, limit: 50 });
+    }
+    if (method === 'GET' && path.startsWith('/api/page-layouts')) return jsonResponse(200, { items: [] });
+    if (method === 'GET' && path === '/api/accounts') return jsonResponse(200, []);
+    if (method === 'GET' && path === '/api/deals') return jsonResponse(200, []);
+    return jsonResponse(404, { error: 'not found' });
+  };
+  const c = await mount(CustomObjects, { me: { user: { id: 'u1', name: '青木', role: '営業' }, isManager: false, isAdmin: false, capabilities: {}, team: [] }, owner: '', setOwner: () => {}, open: () => {}, go: () => {}, rev: 0, changed: () => {}, say: () => {} });
+  assert.ok(c.container.textContent?.includes('Page1Item'));
+  const nextBtn = buttonByText(c.container, '次へ')!;
+  assert.ok(nextBtn && !nextBtn.disabled);
+  await act(async () => { nextBtn.click(); });
+  await flush(35);
+  assert.ok(c.container.textContent?.includes('Page2Item'));
   await act(async () => { c.root.unmount(); });
   c.container.remove();
 });

@@ -65,6 +65,11 @@ export function CustomObjectsAdminPanel({ say }: { say: (m: string, bad?: boolea
   const [previewResult, setPreviewResult] = useState<string | null>(null);
   const [busy, setBusy] = useState('');
   const previewSeqRef = useRef(0);
+  const invalidatePreview = () => {
+    previewSeqRef.current += 1;
+    setPreviewResult(null);
+    setBusy((prev) => (prev === 'preview' ? '' : prev));
+  };
 
   const activeObj = objects.find((o) => o.key === selectedKey) ?? objects.find((o) => o.active) ?? null;
 
@@ -221,7 +226,7 @@ export function CustomObjectsAdminPanel({ say }: { say: (m: string, bad?: boolea
                 <button
                   key={o.id}
                   type="button"
-                  onClick={() => { previewSeqRef.current += 1; setPreviewResult(null); setSelectedKey(o.key); }}
+                  onClick={() => { invalidatePreview(); setSelectedKey(o.key); }}
                   className={cn(
                     'rounded-full border px-3 py-1 text-xs font-medium',
                     activeObj?.key === o.key
@@ -277,11 +282,11 @@ export function CustomObjectsAdminPanel({ say }: { say: (m: string, bad?: boolea
                 <>
                   <label className="text-xs text-fu-muted sm:col-span-2">
                     数式 (CEL)（例: record.budget - record.spent）
-                    <input aria-label="数式" value={formulaExpr} onChange={(e) => { previewSeqRef.current += 1; setPreviewResult(null); setFormulaExpr(e.target.value); }} required placeholder="record.budget - record.spent" className={cn(inputClass, 'mt-1 w-full font-mono text-xs')} />
+                    <input aria-label="数式" value={formulaExpr} onChange={(e) => { invalidatePreview(); setFormulaExpr(e.target.value); }} required placeholder="record.budget - record.spent" className={cn(inputClass, 'mt-1 w-full font-mono text-xs')} />
                   </label>
                   <label className="text-xs text-fu-muted">
                     戻り型
-                    <select aria-label="数式の戻り型" value={formulaReturnType} onChange={(e) => { previewSeqRef.current += 1; setPreviewResult(null); setFormulaReturnType(e.target.value as 'number' | 'text' | 'boolean'); }} className={cn(selectClass, 'mt-1 w-full')}>
+                    <select aria-label="数式の戻り型" value={formulaReturnType} onChange={(e) => { invalidatePreview(); setFormulaReturnType(e.target.value as 'number' | 'text' | 'boolean'); }} className={cn(selectClass, 'mt-1 w-full')}>
                       <option value="number">数値 (number)</option>
                       <option value="text">文字列 (text)</option>
                       <option value="boolean">真偽値 (boolean)</option>
@@ -289,7 +294,7 @@ export function CustomObjectsAdminPanel({ say }: { say: (m: string, bad?: boolea
                   </label>
                   <label className="text-xs text-fu-muted sm:col-span-2">
                     プレビュー用サンプル JSON
-                    <input aria-label="サンプルJSON" value={sampleJson} onChange={(e) => { previewSeqRef.current += 1; setPreviewResult(null); setSampleJson(e.target.value); }} placeholder='{"budget":1000,"spent":250}' className={cn(inputClass, 'mt-1 w-full font-mono text-xs')} />
+                    <input aria-label="サンプルJSON" value={sampleJson} onChange={(e) => { invalidatePreview(); setSampleJson(e.target.value); }} placeholder='{"budget":1000,"spent":250}' className={cn(inputClass, 'mt-1 w-full font-mono text-xs')} />
                   </label>
                   <div className="flex items-end gap-2">
                     <Button type="button" size="sm" variant="outline" disabled={busy === 'preview'} onClick={() => void runPreview()}>

@@ -117,6 +117,13 @@ test('dynamic access policy prevents admin lockout/escalation, rotates epoch, en
   const convertDenied = await api(USER.aoki, 'POST', `/leads/${leadCreated.body.id}/convert`, {});
   assert.equal(convertDenied.status, 403);
 
+  // CSV imports enforce dynamic denyActions on Deal.create.
+  const importDenied = await api(USER.east, 'POST', '/imports/deals', {
+    csv: 'name,accountName,stage,amount,closeDate\nBlocked CSV,Acme,contact,1000,2026-12-31',
+    dryRun: true,
+  });
+  assert.equal(importDenied.status, 403);
+
   // Admin retains full Deal.create capability.
   const adminMe = await api(USER.director, 'GET', '/me');
   assert.equal(adminMe.body.capabilities.Deal.create, true);
@@ -163,10 +170,43 @@ test('dynamic access policy prevents admin lockout/escalation, rotates epoch, en
   const repMeRestored = await api(USER.aoki, 'GET', '/me');
   assert.equal(repMeRestored.body.capabilities.Deal.create, true);
 
-  // Audit entries recorded.
+  // Dynamic field denials apply to CSV imports and lead conversion.
+  const fieldDeny = await api(USER.director, 'PUT', '/admin/access-policy', {
+    expectedRevision: 3,
+    overrides: {
+      manager: { denyFields: { Contact: ['email'] } },
+      rep: { denyFields: { Contact: ['email'], Deal: ['primary_contact_id'] } },
+    },
+  });
+  assert.equal(fieldDeny.status, 200);
+  const existingAcct = (await runWithTenant(TENANT, () => db.read((q) => q(
+    'select name from rock.account where tenant_id = $1 and archived_at is null limit 1',
+    [TENANT],
+  )))).rows[0];
+  assert.ok(existingAcct);
+  const importFieldDenied = await api(USER.east, 'POST', '/imports/contacts', {
+    csv: `accountName,name,email\n${existingAcct.name},Deny Email User,blocked@example.com`,
+    dryRun: true,
+  });
+  assert.equal(importFieldDenied.status, 403);
+  assert.equal(importFieldDenied.body.code, 'FIELD_NOT_ALLOWED');
+
+  const leadWithEmail = await api(USER.aoki, 'POST', '/leads', { companyName: 'メール拒否社', email: 'lead@example.com', source: 'web' });
+  assert.equal(leadWithEmail.status, 201);
+  const convertEmailDenied = await api(USER.aoki, 'POST', `/leads/${leadWithEmail.body.id}/convert`, {});
+  assert.equal(convertEmailDenied.status, 403);
+  assert.equal(convertEmailDenied.body.code, 'FIELD_NOT_ALLOWED');
+
+  const leadNoEmail = await api(USER.aoki, 'POST', '/leads', { companyName: '連絡先非リンク社', source: 'web' });
+  assert.equal(leadNoEmail.status, 201);
+  const convertNoPrimary = await api(USER.aoki, 'POST', `/leads/${leadNoEmail.body.id}/convert`, {});
+  assert.equal(convertNoPrimary.status, 201);
+  assert.equal(convertNoPrimary.body.deal.primary_contact_id ?? null, null);
+
+  // Audit entries recorded (initial update, reset, fieldDeny).
   const auditCnt = (await runWithTenant(TENANT, () => db.read((q) => q(
     "select count(*)::int as n from rock.audit_event where tenant_id = $1 and action in ('access_policy.update', 'access_policy.reset') and outcome = 'success'",
     [TENANT],
   )))).rows[0]?.n ?? 0;
-  assert.equal(auditCnt, 2);
+  assert.equal(auditCnt, 3);
 });

@@ -23,14 +23,31 @@ type CustomRecord = {
 type AccountOpt = { id: string; name: string };
 type DealOpt = { id: string; name: string };
 
+const PAGE_SIZE = 50;
+
 export function CustomObjects({ say }: ViewProps) {
   const { data: objsData, error: objsError } = useData<{ items: CustomObjectDef[] }>('/custom-objects', { pollMs: null });
   const objects = objsData?.items ?? [];
   const [selectedKey, setSelectedKey] = useState('');
+  const [searchInput, setSearchInput] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [offset, setOffset] = useState(0);
   const activeKey = objects.some((o) => o.key === selectedKey) ? selectedKey : objects[0]?.key ?? '';
 
-  const { data: recData, error: recError, reload } = useData<{ object: CustomObjectDef; items: CustomRecord[] }>(
-    activeKey ? `/custom-objects/${encodeURIComponent(activeKey)}/records` : '/custom-objects',
+  const recordsPath = useMemo(() => {
+    if (!activeKey) return '/custom-objects';
+    const params = new URLSearchParams();
+    if (searchQuery) params.set('q', searchQuery);
+    if (offset > 0) {
+      params.set('limit', String(PAGE_SIZE));
+      params.set('offset', String(offset));
+    }
+    const qs = params.toString();
+    return `/custom-objects/${encodeURIComponent(activeKey)}/records${qs ? `?${qs}` : ''}`;
+  }, [activeKey, searchQuery, offset]);
+
+  const { data: recData, error: recError, reload } = useData<{ object: CustomObjectDef; items: CustomRecord[]; hasMore?: boolean; offset?: number; limit?: number }>(
+    recordsPath,
     { pollMs: null },
   );
   const { data: layoutData } = useData<{ items: PageLayout[] }>(
@@ -192,7 +209,7 @@ export function CustomObjects({ say }: ViewProps) {
           <button
             key={o.id}
             type="button"
-            onClick={() => { setSelectedKey(o.key); setName(''); setVals({}); }}
+            onClick={() => { setSelectedKey(o.key); setName(''); setVals({}); setSearchInput(''); setSearchQuery(''); setOffset(0); }}
             className={cn(
               'rounded-full border px-3 py-1.5 text-xs font-medium',
               o.key === activeKey
@@ -237,37 +254,79 @@ export function CustomObjects({ say }: ViewProps) {
       )}
 
       {activeObj && (
-        <div className={table.wrap}>
-          <table className={table.table}>
-            <thead className={table.head}>
-              <tr>
-                <th className={table.th}>レコード名</th>
-                <th className={table.th}>担当者</th>
-                {formulaFields.map((f) => <th key={f.key} className={table.th}>{f.label}（数式）</th>)}
-                <th className={table.th}>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {records.length === 0 ? (
-                <tr><td className="px-4 py-6 text-center text-xs text-fu-muted" colSpan={3 + formulaFields.length}>レコードがありません。</td></tr>
-              ) : records.map((r) => (
-                <tr key={r.id} className={table.row}>
-                  <td className={cn(table.td, 'font-medium text-fu-ink')}>{r.name}</td>
-                  <td className={table.td}>{r.ownerName ?? '—'}</td>
-                  {formulaFields.map((f) => (
-                    <td key={f.key} className={cn(table.td, 'font-mono text-xs')}>
-                      {r.computedErrors?.[f.key] ? <Badge tone="red">{r.computedErrors[f.key]}</Badge> : String(r.computed?.[f.key] ?? '—')}
-                    </td>
-                  ))}
-                  <td className={table.td}>
-                    <Button size="sm" variant="outline" disabled={busy === `arch:${r.id}`} onClick={() => void archiveRecord(r)}>
-                      <Trash2 className="size-3.5" />アーカイブ
-                    </Button>
-                  </td>
+        <div className="space-y-2">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              setSearchQuery(searchInput.trim());
+              setOffset(0);
+            }}
+            className="flex flex-wrap items-center gap-2"
+          >
+            <input
+              aria-label="レコード検索"
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+              placeholder="レコード名で検索..."
+              className={cn(inputClass, 'w-full max-w-xs')}
+            />
+            <Button type="submit" size="sm" variant="outline">検索</Button>
+            {(searchQuery || searchInput) && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => { setSearchInput(''); setSearchQuery(''); setOffset(0); }}
+              >
+                クリア
+              </Button>
+            )}
+          </form>
+          <div className={table.wrap}>
+            <table className={table.table}>
+              <thead className={table.head}>
+                <tr>
+                  <th className={table.th}>レコード名</th>
+                  <th className={table.th}>担当者</th>
+                  {formulaFields.map((f) => <th key={f.key} className={table.th}>{f.label}（数式）</th>)}
+                  <th className={table.th}>操作</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {records.length === 0 ? (
+                  <tr><td className="px-4 py-6 text-center text-xs text-fu-muted" colSpan={3 + formulaFields.length}>レコードがありません。</td></tr>
+                ) : records.map((r) => (
+                  <tr key={r.id} className={table.row}>
+                    <td className={cn(table.td, 'font-medium text-fu-ink')}>{r.name}</td>
+                    <td className={table.td}>{r.ownerName ?? '—'}</td>
+                    {formulaFields.map((f) => (
+                      <td key={f.key} className={cn(table.td, 'font-mono text-xs')}>
+                        {r.computedErrors?.[f.key] ? <Badge tone="red">{r.computedErrors[f.key]}</Badge> : String(r.computed?.[f.key] ?? '—')}
+                      </td>
+                    ))}
+                    <td className={table.td}>
+                      <Button size="sm" variant="outline" disabled={busy === `arch:${r.id}`} onClick={() => void archiveRecord(r)}>
+                        <Trash2 className="size-3.5" />アーカイブ
+                      </Button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {(offset > 0 || recData?.hasMore) && (
+            <div className="flex items-center justify-between text-xs text-fu-muted">
+              <span>{records.length === 0 ? '0 件' : `${offset + 1}〜${offset + records.length} 件を表示`}</span>
+              <div className="flex gap-2">
+                <Button size="sm" variant="outline" disabled={offset === 0} onClick={() => setOffset((o) => Math.max(0, o - PAGE_SIZE))}>
+                  前へ
+                </Button>
+                <Button size="sm" variant="outline" disabled={!recData?.hasMore} onClick={() => setOffset((o) => o + PAGE_SIZE)}>
+                  次へ
+                </Button>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

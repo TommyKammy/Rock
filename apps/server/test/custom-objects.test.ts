@@ -162,7 +162,64 @@ test('custom objects enforce admin DDL, standard key collision guard, formula cy
   assert.equal('deal' in hayaseShared.body.values, false, 'invisible lookup_deal must be stripped on read');
   assert.equal(hayaseShared.body.computed.deal_ref, '', 'invisible lookup_deal must not leak via formula');
 
+  // Deleting a field strips stored values so recreating the same key does not resurface stale data.
+  const tempField = await api(USER.director, 'POST', '/custom-objects/project/fields', {
+    key: 'legacy_tag', label: '旧タグ', type: 'text',
+  });
+  assert.equal(tempField.status, 201);
+  const taggedRec = await api(USER.aoki, 'PATCH', `/custom-objects/project/records/${rec.body.id}`, {
+    version: 2,
+    values: { legacy_tag: 'stale-secret' },
+  });
+  assert.equal(taggedRec.status, 200);
+  assert.equal(taggedRec.body.values.legacy_tag, 'stale-secret');
+  assert.equal((await api(USER.director, 'DELETE', `/custom-objects/project/fields/${tempField.body.id}`)).status, 200);
+  const recreatedField = await api(USER.director, 'POST', '/custom-objects/project/fields', {
+    key: 'legacy_tag', label: '新タグ', type: 'text',
+  });
+  assert.equal(recreatedField.status, 201);
+  const afterReuse = await api(USER.aoki, 'GET', `/custom-objects/project/records/${rec.body.id}`);
+  assert.equal(afterReuse.status, 200);
+  assert.equal('legacy_tag' in afterReuse.body.values, false, 'reused field key must not resurrect deleted values');
+
+  // Pagination offset & hasMore work cleanly.
+  const rec2 = await api(USER.aoki, 'POST', '/custom-objects/project/records', {
+    name: 'CRM導入PJ 2',
+    values: { budget: 2000 },
+  });
+  assert.equal(rec2.status, 201);
+  const page1 = await api(USER.aoki, 'GET', '/custom-objects/project/records?limit=1&offset=0');
+  assert.equal(page1.status, 200);
+  assert.equal(page1.body.items.length, 1);
+  assert.equal(page1.body.hasMore, true);
+  const page2 = await api(USER.aoki, 'GET', '/custom-objects/project/records?limit=1&offset=1');
+  assert.equal(page2.status, 200);
+  assert.equal(page2.body.items.length, 1);
+  assert.notEqual(page1.body.items[0].id, page2.body.items[0].id);
+  assert.equal(page2.body.hasMore, false);
+
+  // Field reactivation must succeed even when 20 active custom objects exist.
+  const disabledField = await api(USER.director, 'PATCH', `/custom-objects/project/fields/${recreatedField.body.id}`, {
+    revision: 1,
+    active: false,
+  });
+  assert.equal(disabledField.status, 200);
+  // Already have 2 active objects (`project`, `shared_note`); add 18 more to hit MAX_OBJECTS_PER_TENANT = 20.
+  for (let i = 1; i <= 18; i++) {
+    const extra = await api(USER.director, 'POST', '/custom-objects', {
+      key: `cap_obj_${i}`,
+      label: `上限${i}`,
+    });
+    assert.equal(extra.status, 201);
+  }
+  const reactivated = await api(USER.director, 'PATCH', `/custom-objects/project/fields/${recreatedField.body.id}`, {
+    revision: 2,
+    active: true,
+  });
+  assert.equal(reactivated.status, 200);
+  assert.equal(reactivated.body.active, true);
+
   // Archive record.
-  assert.equal((await api(USER.aoki, 'POST', `/custom-objects/project/records/${rec.body.id}/archive`, { version: 2 })).status, 200);
+  assert.equal((await api(USER.aoki, 'POST', `/custom-objects/project/records/${rec.body.id}/archive`, { version: 3 })).status, 200);
   assert.equal((await api(USER.aoki, 'GET', `/custom-objects/project/records/${rec.body.id}`)).status, 404);
 });

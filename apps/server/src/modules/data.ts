@@ -3,7 +3,7 @@ import type { Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
 import { HttpError, ownerVisiblePredicate, visibleUserIds, type Ctx } from '../access.ts';
 import { emitEvent, emitEventsBatch, extractRequestTargetIds, recordAudit, recordDenied } from '../audit.ts';
-import { check } from '../authz.ts';
+import { assertAllowed, check, type AccessType } from '../authz.ts';
 import type { AppEnv } from '../env.ts';
 import { readJson } from '../http.ts';
 import { EMAIL_RE, only, uuid, validateCorporateNumber } from '../validation.ts';
@@ -440,14 +440,60 @@ const IMPORTERS: Record<string, Importer> = {
   },
 };
 
+const OBJECT_TYPE_TO_ACCESS: Record<Importer['objectType'], AccessType> = {
+  account: 'Account',
+  contact: 'Contact',
+  deal: 'Deal',
+  product: 'Product',
+};
+
+function findDeniedImportField(objectType: Importer['objectType'], allowedFields: Set<string>, value: Record<string, any>): string | null {
+  const has = (v: unknown) => v !== null && v !== undefined && v !== '';
+  const checks: [string, unknown][] = objectType === 'account'
+    ? [
+      ['name', value.name],
+      ['industry', value.industry],
+      ['website', value.website],
+      ['phone', value.phone],
+      ['address', value.address],
+      ['description', value.description],
+      ['account_code', value.accountCode],
+      ['corporate_number', value.corporateNumber],
+      ['billing_address', value.billingAddress],
+      ['payment_terms', value.paymentTerms],
+    ]
+    : objectType === 'contact'
+      ? [
+        ['name', value.name],
+        ['title', value.title],
+        ['department', value.department],
+        ['email', value.email],
+        ['phone', value.phone],
+        ['mobile', value.mobile],
+      ]
+      : objectType === 'deal'
+        ? [
+          ['name', value.name],
+          ['next_step', value.nextStep],
+          ['lost_reason', value.lostReason],
+        ]
+        : [];
+  for (const [field, val] of checks) {
+    if (has(val) && !allowedFields.has(field)) return field;
+  }
+  return null;
+}
+
 function makeImportRoute(db: Db, importer: Importer) {
   return async function handler(c: any) {
     const ctx = c.var.ctx as Ctx;
+    let allowedFields: Set<string>;
     try {
       if (importer.adminOnly && !ctx.isAdmin) {
         throw new HttpError(403, 'この操作には管理者の権限が必要です。', 'NOT_ADMIN');
       }
       requireDataRole(ctx);
+      allowedFields = new Set(assertAllowed(ctx, OBJECT_TYPE_TO_ACCESS[importer.objectType], 'create'));
     } catch (e) {
       if (e instanceof HttpError) {
         await recordDenied(db, ctx, importer.auditAction, importer.objectType, '', { reason: e.code ?? 'NO_GRANT' });
@@ -496,6 +542,12 @@ function makeImportRoute(db: Db, importer: Importer) {
         }
         accepted.push(planned);
       }
+      for (const item of accepted) {
+        const deniedField = findDeniedImportField(importer.objectType, allowedFields, item.value);
+        if (deniedField) {
+          throw new HttpError(403, `この項目（${deniedField}）を変更する権限がありません。`, 'FIELD_NOT_ALLOWED');
+        }
+      }
       if (!dryRun) {
         for (let i = 0; i < accepted.length; i += INSERT_BATCH_SIZE) {
           const slice = accepted.slice(i, i + INSERT_BATCH_SIZE).map((item) => item.value);
@@ -516,7 +568,17 @@ function makeImportRoute(db: Db, importer: Importer) {
         ...(dryRun && trackDuplicates ? { acceptedKeys } : {}),
       };
     };
-    return c.json(dryRun ? await db.read(run) : await db.write(run));
+    let res: ImportResult;
+    try {
+      res = dryRun ? await db.read(run) : await db.write(run);
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 403 && !e.denialAudited) {
+        await recordDenied(db, ctx, importer.auditAction, importer.objectType, '', { reason: e.code ?? 'FIELD_NOT_ALLOWED' });
+        e.denialAudited = true;
+      }
+      throw e;
+    }
+    return c.json(res);
   };
 }
 

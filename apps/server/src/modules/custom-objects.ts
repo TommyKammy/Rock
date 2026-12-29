@@ -702,16 +702,6 @@ export function mountCustomObjects(app: Hono<AppEnv>, db: Db): void {
         required = false;
       }
       const active = b.active === undefined ? cur.active : bool(b.active, '有効');
-      if (active && !cur.active) {
-        await q("select pg_advisory_xact_lock(hashtext('custom_object_def:' || $1))", [ctx.tenantId]);
-        const cnt = (await q(
-          'select count(*)::int as n from rock.custom_object_def where tenant_id = $1 and active = true',
-          [ctx.tenantId],
-        )).rows[0]?.n ?? 0;
-        if (cnt >= MAX_OBJECTS_PER_TENANT) {
-          throw new HttpError(409, `カスタムオブジェクトは最大${MAX_OBJECTS_PER_TENANT}件まで有効化できます。`, 'LIMIT_EXCEEDED');
-        }
-      }
       const sort = b.sort === undefined ? cur.sort : (typeof b.sort === 'number' && Number.isSafeInteger(b.sort) ? b.sort : (() => { throw new HttpError(422, 'sort は整数で指定してください。', 'VALIDATION_ERROR'); })());
 
       const next = (await q(
@@ -741,8 +731,16 @@ export function mountCustomObjects(app: Hono<AppEnv>, db: Db): void {
         [ctx.tenantId, loaded.obj.id, fieldId],
       )).rows[0];
       if (!cur) throw new HttpError(404, '項目が見つかりません。', 'NOT_FOUND');
+      const fieldKey = String(cur.key);
+      // Remove historical values for the deleted key from all records (including archived) so key reuse never resurfaces stale data.
+      const stripped = await q(
+        `update rock.custom_object_record
+            set values = values - $3::text
+          where tenant_id = $1 and object_def_id = $2 and values ? $3::text`,
+        [ctx.tenantId, loaded.obj.id, fieldKey],
+      );
       await q('delete from rock.custom_object_field where tenant_id = $1 and object_def_id = $2 and id = $3', [ctx.tenantId, loaded.obj.id, fieldId]);
-      await recordAudit(q, ctx, { action: 'custom_object_field.delete', objectType: 'custom_object_field', objectId: fieldId, detail: { objectKey: objKey, fieldKey: String(cur.key) } });
+      await recordAudit(q, ctx, { action: 'custom_object_field.delete', objectType: 'custom_object_field', objectId: fieldId, detail: { objectKey: objKey, fieldKey, strippedRecords: stripped.rowCount ?? 0 } });
       return { ok: true as const };
     });
     return c.json(out);
@@ -771,6 +769,8 @@ export function mountCustomObjects(app: Hono<AppEnv>, db: Db): void {
     const qText = c.req.query('q')?.trim() ?? '';
     const limitRaw = Number(c.req.query('limit') ?? 50);
     const limit = Number.isInteger(limitRaw) && limitRaw >= 1 && limitRaw <= MAX_LIST_LIMIT ? limitRaw : 50;
+    const offsetRaw = Number(c.req.query('offset') ?? 0);
+    const offset = Number.isInteger(offsetRaw) && offsetRaw >= 0 && offsetRaw <= 100_000 ? offsetRaw : 0;
 
     const data = await db.read(async (q) => {
       const loaded = await loadObjectAndFields(q, ctx.tenantId, objKey, { activeOnly: true });
@@ -785,20 +785,28 @@ export function mountCustomObjects(app: Hono<AppEnv>, db: Db): void {
         params.push(`%${qText}%`);
         where += ` and r.name ilike $${params.length}`;
       }
-      params.push(limit);
-      const rows = (await q(
+      params.push(limit + 1);
+      const limitIdx = params.length;
+      params.push(offset);
+      const offsetIdx = params.length;
+      const fetched = (await q(
         `select ${REC_COLS}
            from rock.custom_object_record r
            left join rock.app_user u on u.id = r.owner_id and u.tenant_id = r.tenant_id
           where ${where}
           order by r.updated_at desc, r.id desc
-          limit $${params.length}`,
+          limit $${limitIdx} offset $${offsetIdx}`,
         params,
       )).rows;
+      const hasMore = fetched.length > limit;
+      const rows = hasMore ? fetched.slice(0, limit) : fetched;
       const visibleDeals = await loadVisibleDealIds(q, ctx, rows, loaded.fields);
       return {
         object: objectDto(loaded.obj, loaded.fields),
         items: rows.map((row) => recordDto(row, loaded.fields, visibleDeals)),
+        limit,
+        offset,
+        hasMore,
       };
     });
     return c.json(data);

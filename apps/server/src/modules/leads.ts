@@ -295,9 +295,25 @@ export async function convertLead(db: Db, ctx: Ctx, rawId: string, body: unknown
     const existingAccountId = b.accountId === undefined || b.accountId === null || b.accountId === '' ? null : uuid(b.accountId, '取引先');
     const existingContactId = b.contactId === undefined || b.contactId === null || b.contactId === '' ? null : uuid(b.contactId, '担当者');
     if (existingContactId && !existingAccountId) throw bad('既存の担当者を選ぶときは、取引先も指定してください。');
-    if (!existingAccountId) assertAllowed(ctx, 'Account', 'create');
-    if (!existingContactId) assertAllowed(ctx, 'Contact', 'create');
-    assertAllowed(ctx, 'Deal', 'create');
+    const accountFields = !existingAccountId ? new Set(assertAllowed(ctx, 'Account', 'create')) : null;
+    const contactFields = !existingContactId ? new Set(assertAllowed(ctx, 'Contact', 'create')) : null;
+    const dealFields = new Set(assertAllowed(ctx, 'Deal', 'create'));
+    const ensureAllowedField = (allowed: Set<string>, field: string, value: unknown, label: string) => {
+      if (value !== null && value !== undefined && value !== '' && !allowed.has(field)) {
+        throw new HttpError(403, `${label}を変更する権限がありません。`, 'FIELD_NOT_ALLOWED');
+      }
+    };
+    if (accountFields) {
+      ensureAllowedField(accountFields, 'name', cur.company_name, '取引先名');
+    }
+    if (contactFields) {
+      ensureAllowedField(contactFields, 'title', cur.title, '役職');
+      ensureAllowedField(contactFields, 'email', cur.email, 'メールアドレス');
+      ensureAllowedField(contactFields, 'phone', cur.phone, '電話番号');
+    }
+    if (existingContactId && !dealFields.has('primary_contact_id')) {
+      throw new HttpError(403, '主担当者を変更する権限がありません。', 'FIELD_NOT_ALLOWED');
+    }
     let accountId: string;
     if (existingAccountId) {
       const existing = await q('select id from rock.account where id = $1 and tenant_id = $2 and archived_at is null', [existingAccountId, ctx.tenantId]);
@@ -328,10 +344,11 @@ export async function convertLead(db: Db, ctx: Ctx, rawId: string, body: unknown
         [ctx.tenantId, accountId, contactName, cur.title, cur.email, cur.phone, cur.owner_id],
       )).rows[0].id as string;
     }
+    const dealPrimaryContactId = dealFields.has('primary_contact_id') ? contactId : null;
     const dealId = (await q(
       `insert into rock.deal (tenant_id, account_id, owner_id, name, stage, amount, close_date, primary_contact_id, next_step)
          values ($1, $2, $3, $4, $5, $6, coalesce($7::date, current_date + 30), $8, '') returning id`,
-      [ctx.tenantId, accountId, cur.owner_id, dealName, stage, dealAmount, closeDate, contactId],
+      [ctx.tenantId, accountId, cur.owner_id, dealName, stage, dealAmount, closeDate, dealPrimaryContactId],
     )).rows[0].id as string;
     await q(
       `insert into rock.deal_event (tenant_id, deal_id, actor_id, kind) values ($1, $2, $3, 'created')`,

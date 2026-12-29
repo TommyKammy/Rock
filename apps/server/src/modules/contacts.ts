@@ -91,7 +91,7 @@ export async function readVisibleContact(q: Q, ctx: Ctx, id: string): Promise<Re
 // ---- contacts
 
 export const listContacts = (db: Db, ctx: Ctx, filter: { accountId?: string | null; q?: string | null; archived?: boolean } = {}) => db.read(async (q) => {
-  assertAllowed(ctx, 'Contact', 'read');
+  const readableFields = new Set(assertAllowed(ctx, 'Contact', 'read'));
   const archived = filter.archived === true;
   const params: unknown[] = [ctx.tenantId, ctx.userId];
   let where = archived ? `c.tenant_id = $1 and c.archived_at is not null and ${ownerVisiblePredicate('c.owner_id', '$1', '$2')}` : VISIBLE_CONTACT;
@@ -104,7 +104,13 @@ export const listContacts = (db: Db, ctx: Ctx, filter: { accountId?: string | nu
   if (term) {
     params.push(`%${escapeLike(term)}%`);
     const p = `$${params.length}`;
-    where += ` and (c.name ilike ${p} escape '\\' or c.email ilike ${p} escape '\\' or c.department ilike ${p} escape '\\' or a.name ilike ${p} escape '\\')`;
+    const clauses: string[] = [];
+    if (readableFields.has('name')) clauses.push(`c.name ilike ${p} escape '\\'`);
+    if (readableFields.has('email')) clauses.push(`c.email ilike ${p} escape '\\'`);
+    if (readableFields.has('department')) clauses.push(`c.department ilike ${p} escape '\\'`);
+    if (readableFields.has('account_id')) clauses.push(`a.name ilike ${p} escape '\\'`);
+    if (clauses.length === 0) return [];
+    where += ` and (${clauses.join(' or ')})`;
   }
   const select = archived ? CONTACT_SELECT.replace('c.version', 'c.version, c.archived_at') : CONTACT_SELECT;
   const rows = (await q(`${select} where ${where} order by ${archived ? 'c.archived_at desc, ' : ''}a.name, c.is_primary desc, c.name, c.id`, params)).rows;

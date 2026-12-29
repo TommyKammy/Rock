@@ -11,6 +11,7 @@ import { check } from '../authz.ts';
 import { readJson, requireId } from '../http.ts';
 import { oneOf, only, text } from '../validation.ts';
 import { VISIBLE_TASK } from './tasks.ts';
+import { readableDealEventKinds } from '../usecases.ts';
 
 const CUBES = ['deals', 'quotes', 'quote_lines', 'tasks', 'activities'] as const;
 type CubeName = (typeof CUBES)[number];
@@ -245,8 +246,10 @@ async function runSemanticQuery(db: Db, ctx: Ctx, nq: NormalizedQuery) {
   } else if (nq.cube === 'tasks') {
     baseSql = `from rock.task t where ${VISIBLE_TASK}`;
   } else {
+    const allowedKinds = readableDealEventKinds(ctx).filter((k) => k !== 'management_note');
+    params.push(allowedKinds);
     cte = `with ${VISIBLE_DEALS} `;
-    baseSql = "from rock.deal_event e join v on v.id = e.deal_id where e.tenant_id = $1 and e.kind <> 'management_note'";
+    baseSql = `from rock.deal_event e join v on v.id = e.deal_id where e.tenant_id = $1 and e.kind <> 'management_note' and e.kind = any($${params.length}::text[])`;
   }
 
   const whereSql = whereClauses.length

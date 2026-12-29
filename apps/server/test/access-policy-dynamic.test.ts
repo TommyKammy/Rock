@@ -203,6 +203,42 @@ test('dynamic access policy prevents admin lockout/escalation, rotates epoch, en
   assert.equal(convertNoPrimary.status, 201);
   assert.equal(convertNoPrimary.body.deal.primary_contact_id ?? null, null);
 
+  // Secondary reads (deal contacts & duplicates) strip denied Contact.email; merge rejects denied field fill.
+  const acctRow = (await runWithTenant(TENANT, () => db.read((q) => q(
+    'select id from rock.account where tenant_id = $1 and archived_at is null limit 1',
+    [TENANT],
+  )))).rows[0];
+  const dupEmail = 'dup-mask@example.com';
+  const c1 = await api(USER.director, 'POST', '/contacts', { accountId: acctRow.id, name: '連絡先1', email: '', ownerId: USER.east });
+  const c2 = await api(USER.director, 'POST', '/contacts', { accountId: acctRow.id, name: '連絡先2', email: dupEmail, ownerId: USER.east });
+  const c3 = await api(USER.director, 'POST', '/contacts', { accountId: acctRow.id, name: '連絡先3', email: dupEmail, ownerId: USER.east });
+  assert.equal(c1.status, 201);
+  assert.equal(c2.status, 201);
+  assert.equal(c3.status, 201);
+  const addRole = await api(USER.director, 'POST', `/deals/${aokiDeal.id}/contacts`, { contactId: c2.body.id, role: 'champion' });
+  assert.equal(addRole.status, 201);
+  const mgrRoles = await api(USER.east, 'GET', `/deals/${aokiDeal.id}/contacts`);
+  assert.equal(mgrRoles.status, 200);
+  const maskedRole = mgrRoles.body.items.find((r: any) => r.contactId === c2.body.id);
+  assert.ok(maskedRole);
+  assert.equal('contactEmail' in maskedRole, false, 'denied Contact.email must be omitted in deal contacts response');
+
+  const mgrDups = await api(USER.east, 'GET', '/duplicates');
+  assert.equal(mgrDups.status, 200);
+  assert.equal(
+    mgrDups.body.groups.some((g: any) => g.entity === 'contact' && g.match === 'email'),
+    false,
+    'denied Contact.email must not produce email duplicate group keys',
+  );
+
+  const mgrMergeDenied = await api(USER.east, 'POST', '/duplicates/merge', {
+    entity: 'contact',
+    primaryId: c1.body.id,
+    duplicateIds: [c2.body.id],
+  });
+  assert.equal(mgrMergeDenied.status, 403);
+  assert.equal(mgrMergeDenied.body.code, 'FIELD_NOT_ALLOWED');
+
   // Audit entries recorded (initial update, reset, fieldDeny).
   const auditCnt = (await runWithTenant(TENANT, () => db.read((q) => q(
     "select count(*)::int as n from rock.audit_event where tenant_id = $1 and action in ('access_policy.update', 'access_policy.reset') and outcome = 'success'",

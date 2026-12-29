@@ -58,8 +58,12 @@ export function PageLayoutsPanel({ say }: { say: (m: string, bad?: boolean) => v
   }, [objectKey, ready, current?.id, current?.revision]);
 
   const addSection = () => {
-    const idx = sections.length + 1;
-    setSections((prev) => [...prev, { id: `section_${idx}`, title: `セクション ${idx}`, columns: 2, fieldsText: '' }]);
+    setSections((prev) => {
+      const existing = new Set(prev.map((s) => s.id.trim()));
+      let n = 2;
+      while (existing.has(`section_${n}`)) n += 1;
+      return [...prev, { id: `section_${n}`, title: `セクション ${n}`, columns: 2, fieldsText: '' }];
+    });
   };
 
   const updateSection = (i: number, patch: Partial<{ id: string; title: string; columns: 1 | 2; fieldsText: string }>) => {

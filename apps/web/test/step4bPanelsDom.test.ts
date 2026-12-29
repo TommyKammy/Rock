@@ -199,10 +199,40 @@ test('PageLayoutsPanel saves layout sections and CustomObjects displays computed
 
   const c = await mount(CustomObjects, { me: { user: { id: 'u1', name: '青木', role: '営業' }, isManager: false, isAdmin: false, capabilities: {}, team: [] }, owner: '', setOwner: () => {}, open: () => {}, go: () => {}, rev: 0, changed: () => {}, say: () => {} });
   assert.ok(c.container.textContent?.includes('導入A'));
+  assert.ok(c.container.textContent?.includes('500'));
   assert.ok(c.container.textContent?.includes('1000'));
   assert.ok(c.container.querySelector('input[aria-label="レコード検索"]'));
   await act(async () => { c.root.unmount(); });
   c.container.remove();
+});
+
+test('PageLayoutsPanel generates unique section IDs after deleting a middle section', async () => {
+  let savedLayout: any = null;
+  handler = (method, path, body) => {
+    if (method === 'GET' && path === '/api/custom-objects') return jsonResponse(200, { items: [] });
+    if (method === 'GET' && path.startsWith('/api/page-layouts')) return jsonResponse(200, { items: [] });
+    if (method === 'PUT' && path === '/api/page-layouts/deal') {
+      savedLayout = body;
+      return jsonResponse(200, { id: 'l1', objectKey: 'deal', name: body.name, sections: body.sections, isDefault: true, revision: 1 });
+    }
+    return jsonResponse(404, { error: 'not found' });
+  };
+  const { root, container } = await mount(PageLayoutsPanel, { say: () => {} });
+  const addBtn = buttonByText(container, 'セクションを追加')!;
+  await act(async () => { addBtn.click(); });
+  await act(async () => { addBtn.click(); });
+  // Delete the middle section (index 1).
+  const removeBtns = [...container.querySelectorAll('button')].filter((b) => b.textContent?.includes('セクション削除'));
+  assert.equal(removeBtns.length, 3);
+  await act(async () => { (removeBtns[1] as HTMLButtonElement).click(); });
+  await act(async () => { addBtn.click(); });
+  await act(async () => { container.querySelector('form')!.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true })); });
+  await flush(35);
+  const ids = savedLayout?.sections.map((s: any) => s.id) ?? [];
+  assert.equal(ids.length, 3);
+  assert.equal(new Set(ids).size, 3, `expected unique section IDs, got ${ids.join(',')}`);
+  await act(async () => { root.unmount(); });
+  container.remove();
 });
 
 test('CustomObjectsAdminPanel clears busy preview state when formula changes mid-flight', async () => {

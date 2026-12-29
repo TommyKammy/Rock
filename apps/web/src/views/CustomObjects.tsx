@@ -92,6 +92,17 @@ export function CustomObjects({ say }: ViewProps) {
     return out;
   }, [layout, inputFields]);
 
+  const accountNames = useMemo(() => new Map((accounts ?? []).map((a) => [a.id, a.name])), [accounts]);
+  const dealNames = useMemo(() => new Map((deals ?? []).map((d) => [d.id, d.name])), [deals]);
+
+  const formatFieldValue = (f: CustomObjectField, raw: unknown): string => {
+    if (raw === undefined || raw === null || raw === '') return '—';
+    if (f.type === 'boolean') return raw === true ? 'はい' : raw === false ? 'いいえ' : '—';
+    if (f.type === 'lookup_account') return accountNames.get(String(raw)) ?? String(raw);
+    if (f.type === 'lookup_deal') return dealNames.get(String(raw)) ?? '—';
+    return String(raw);
+  };
+
   const setVal = (key: string, v: string) => setVals((prev) => ({ ...prev, [key]: v }));
 
   const createRecord = async (e: FormEvent) => {
@@ -288,17 +299,23 @@ export function CustomObjects({ say }: ViewProps) {
                 <tr>
                   <th className={table.th}>レコード名</th>
                   <th className={table.th}>担当者</th>
+                  {inputFields.map((f) => <th key={f.key} className={table.th}>{f.label}</th>)}
                   {formulaFields.map((f) => <th key={f.key} className={table.th}>{f.label}（数式）</th>)}
                   <th className={table.th}>操作</th>
                 </tr>
               </thead>
               <tbody>
                 {records.length === 0 ? (
-                  <tr><td className="px-4 py-6 text-center text-xs text-fu-muted" colSpan={3 + formulaFields.length}>レコードがありません。</td></tr>
+                  <tr><td className="px-4 py-6 text-center text-xs text-fu-muted" colSpan={3 + inputFields.length + formulaFields.length}>レコードがありません。</td></tr>
                 ) : records.map((r) => (
                   <tr key={r.id} className={table.row}>
                     <td className={cn(table.td, 'font-medium text-fu-ink')}>{r.name}</td>
                     <td className={table.td}>{r.ownerName ?? '—'}</td>
+                    {inputFields.map((f) => (
+                      <td key={f.key} className={cn(table.td, 'text-xs text-fu-body')}>
+                        {formatFieldValue(f, r.values?.[f.key])}
+                      </td>
+                    ))}
                     {formulaFields.map((f) => (
                       <td key={f.key} className={cn(table.td, 'font-mono text-xs')}>
                         {r.computedErrors?.[f.key] ? <Badge tone="red">{r.computedErrors[f.key]}</Badge> : String(r.computed?.[f.key] ?? '—')}

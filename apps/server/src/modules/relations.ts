@@ -14,15 +14,16 @@ const CONTACT_NOT_FOUND = '担当者が見つかりません。';
 const ACCOUNT_NOT_FOUND = '取引先が見つかりません。';
 const VISIBLE_CONTACT = `c.tenant_id = $1 and c.archived_at is null and ${ownerVisiblePredicate('c.owner_id', '$1', '$2')}`;
 
-function contactRoleDto(r: Record<string, any>) {
+function contactRoleDto(r: Record<string, any>, contactReadFields?: Set<string>) {
+  const canRead = (f: string) => !contactReadFields || contactReadFields.has(f);
   return {
     id: r.id,
     dealId: r.deal_id,
     contactId: r.contact_id,
     contactName: r.contact_name,
-    contactTitle: r.contact_title ?? '',
-    contactDepartment: r.contact_department ?? '',
-    contactEmail: r.contact_email ?? '',
+    ...(canRead('title') ? { contactTitle: r.contact_title ?? '' } : {}),
+    ...(canRead('department') ? { contactDepartment: r.contact_department ?? '' } : {}),
+    ...(canRead('email') ? { contactEmail: r.contact_email ?? '' } : {}),
     role: r.role,
     isPrimary: Boolean(r.is_primary),
     note: r.note ?? '',
@@ -114,7 +115,7 @@ export function mountRelations(app: Hono<AppEnv>, db: Db): void {
     const dealId = requireId(c.req.param('id'), DEAL_NOT_FOUND);
     const items = await db.read(async (q) => {
       assertAllowed(ctx, 'Deal', 'read');
-      assertAllowed(ctx, 'Contact', 'read');
+      const contactReadFields = new Set(assertAllowed(ctx, 'Contact', 'read'));
       await assertDealReadable(q, ctx, dealId);
       const records = (await q(
         `select r.id, r.deal_id, r.contact_id, c.name as contact_name, c.title as contact_title,
@@ -129,7 +130,7 @@ export function mountRelations(app: Hono<AppEnv>, db: Db): void {
           order by r.is_primary desc, c.name asc, r.id asc`,
         [ctx.tenantId, ctx.userId, dealId],
       )).rows;
-      return records.map(contactRoleDto);
+      return records.map((row) => contactRoleDto(row, contactReadFields));
     });
     return c.json({ items });
   });
@@ -178,7 +179,9 @@ export function mountRelations(app: Hono<AppEnv>, db: Db): void {
           where r.id = $1 and r.tenant_id = $2`,
         [upserted.id, ctx.tenantId],
       )).rows[0];
-      return contactRoleDto(joined);
+      const contactDecision = check(ctx, 'Contact', 'read');
+      const contactReadFields = new Set(contactDecision.allow ? contactDecision.fields : []);
+      return contactRoleDto(joined, contactReadFields);
     });
     return c.json(saved, 201);
   });
@@ -219,7 +222,9 @@ export function mountRelations(app: Hono<AppEnv>, db: Db): void {
           where r.id = $1 and r.tenant_id = $2`,
         [existing.id, ctx.tenantId],
       )).rows[0];
-      return contactRoleDto(joined);
+      const contactDecision = check(ctx, 'Contact', 'read');
+      const contactReadFields = new Set(contactDecision.allow ? contactDecision.fields : []);
+      return contactRoleDto(joined, contactReadFields);
     });
     return c.json(saved);
   });

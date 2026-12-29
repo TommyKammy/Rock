@@ -49,6 +49,8 @@ import { mountEgressPolicies } from './modules/egress-policies.ts';
 import { mountWebToLead } from './modules/web-to-lead.ts';
 import { mountEmailTemplates } from './modules/email-templates.ts';
 import { mountAccessPolicy } from './modules/access-policy.ts';
+import { mountCustomObjects } from './modules/custom-objects.ts';
+import { mountPageLayouts } from './modules/page-layouts.ts';
 import { mountI18n } from './i18n.ts';
 import { recordHttpLatencyMs, withHttpSpan } from './observability.ts';
 import { authMiddleware } from './request-auth.ts';
@@ -212,5 +214,7 @@ export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean }
   mountEgressPolicies(app, db);
   mountEmailTemplates(app, db);
   mountAccessPolicy(app, db);
+  mountCustomObjects(app, db);
+  mountPageLayouts(app, db);
   return app;
 }

@@ -412,3 +412,50 @@ test('CEL engine (@marcbachmann/cel-js) enforces compatibility corpus, fail-clos
     assert.equal(/\bFunction\s*\(/.test(src), false, `found Function() in ${file}`);
   }
 });
+
+test('Step 1b-2: automation templates list and create rules safely without raw CEL', async () => {
+  // Rep denied.
+  assert.equal((await api(USER.aoki, 'GET', '/automation/templates')).status, 403);
+  assert.equal((await api(USER.aoki, 'POST', '/automation/rules/from-template', {
+    templateId: 'high_value_deal_task', name: 'Denied', params: {},
+  })).status, 403);
+
+  // Manager can list templates.
+  const list = await api(USER.east, 'GET', '/automation/templates');
+  assert.equal(list.status, 200);
+  assert.equal(list.body.items.length, 5);
+
+  // Manager cannot create tenant-scoped rule from template.
+  assert.equal((await api(USER.east, 'POST', '/automation/rules/from-template', {
+    templateId: 'high_value_deal_task', name: 'GlobalDenied', scope: 'tenant', params: { minAmount: 500000 },
+  })).status, 403);
+
+  // Unknown template & invalid integer rejected with 422.
+  assert.equal((await api(USER.east, 'POST', '/automation/rules/from-template', {
+    templateId: 'unknown_tpl', name: 'Bad', params: {},
+  })).status, 422);
+  assert.equal((await api(USER.east, 'POST', '/automation/rules/from-template', {
+    templateId: 'high_value_deal_task', name: 'BadInt', params: { minAmount: -1 },
+  })).status, 422);
+  assert.equal((await api(USER.east, 'POST', '/automation/rules/from-template', {
+    templateId: 'negotiation_next_step', name: 'BadNull', params: { nextStep: null },
+  })).status, 422);
+
+  // Valid template creation fires via outbox.
+  const created = await api(USER.east, 'POST', '/automation/rules/from-template', {
+    templateId: 'high_value_deal_task',
+    name: 'テンプレ高額商談フォロー',
+    params: { minAmount: 2_000_000, taskTitle: 'テンプレ自動タスク', dueDays: 1, priority: 'high' },
+  });
+  assert.equal(created.status, 201);
+  assert.equal(created.body.scope, 'team');
+  assert.equal(created.body.triggerEvent, 'deal.created');
+
+  const acc = (await api(USER.east, 'GET', '/accounts')).body[0];
+  const bigDeal = (await api(USER.east, 'POST', '/deals', {
+    accountId: acc.id, name: 'TemplateTriggerDeal', stage: 'contact', amount: 2_500_000, closeDate: '2027-12-01',
+  })).body;
+  await dispatchOutbox(db.app!);
+  const tasks = (await api(USER.east, 'GET', `/tasks?dealId=${bigDeal.id}`)).body as any[];
+  assert.ok(tasks.some((t) => t.title === 'テンプレ自動タスク'));
+});

@@ -243,7 +243,7 @@ test('dynamic access policy prevents admin lockout/escalation, rotates epoch, en
   const denyDealFields = await api(USER.director, 'PUT', '/admin/access-policy', {
     expectedRevision: 4,
     overrides: {
-      rep: { denyFields: { Deal: ['next_step', 'lost_reason'] } },
+      rep: { denyFields: { Deal: ['next_step', 'lost_reason'], Contact: ['email'] } },
       manager: { denyFields: { Deal: ['next_step', 'lost_reason'] } },
     },
   });
@@ -258,6 +258,10 @@ test('dynamic access policy prevents admin lockout/escalation, rotates epoch, en
   const repMeFields = await api(USER.aoki, 'GET', '/me');
   assert.equal(repMeFields.status, 200);
   assert.equal(repMeFields.body.dealCreateFields.includes('next_step'), false);
+  assert.equal(repMeFields.body.dealUpdateFields.includes('next_step'), false);
+  assert.equal(repMeFields.body.dealUpdateFields.includes('lost_reason'), false);
+  assert.equal(repMeFields.body.contactCreateFields.includes('email'), false);
+  assert.equal(repMeFields.body.contactUpdateFields.includes('email'), false);
 
   // Audit entries recorded (initial update, reset, fieldDeny, denyDealFields).
   const auditCnt = (await runWithTenant(TENANT, () => db.read((q) => q(

@@ -127,14 +127,20 @@ export function ContactForm({ contact, accounts, defaultAccountId, me, onClose, 
   const { data: defs } = useData<CustomDef[]>('/custom-fields?objectType=contact');
   const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
   const isEdit = Boolean(contact);
+  const allowedFields = isEdit ? me.contactUpdateFields : me.contactCreateFields;
+  const canField = (f: string) => !allowedFields || allowedFields.includes(f);
   const title = isEdit ? '担当者を編集' : '担当者を追加';
   const submit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault(); e.stopPropagation();
     const f = e.currentTarget; if (!formOk(f)) return;
     const v = new FormData(f);
     const body: Record<string, unknown> = {
-      name: String(v.get('name') ?? ''), title: String(v.get('title') ?? ''), department: String(v.get('department') ?? ''),
-      email: String(v.get('email') ?? ''), phone: String(v.get('phone') ?? ''), mobile: String(v.get('mobile') ?? ''),
+      name: String(v.get('name') ?? ''),
+      ...(canField('title') ? { title: String(v.get('title') ?? '') } : {}),
+      ...(canField('department') ? { department: String(v.get('department') ?? '') } : {}),
+      ...(canField('email') ? { email: String(v.get('email') ?? '') } : {}),
+      ...(canField('phone') ? { phone: String(v.get('phone') ?? '') } : {}),
+      ...(canField('mobile') ? { mobile: String(v.get('mobile') ?? '') } : {}),
       isPrimary: v.get('isPrimary') === 'on',
     };
     if (me.isManager) body.ownerId = String(v.get('ownerId') ?? '');
@@ -165,11 +171,11 @@ export function ContactForm({ contact, accounts, defaultAccountId, me, onClose, 
             )}
           </div>
           <Field label="氏名" error="氏名を入力してください。">{(p) => <input {...p} name="name" required maxLength={100} pattern=".*\S.*" defaultValue={contact?.name} autoFocus className={inputClass} />}</Field>
-          <Field label="役職（任意）">{(p) => <input {...p} name="title" maxLength={60} defaultValue={contact?.title} placeholder="例：部長" className={inputClass} />}</Field>
-          <Field label="部署（任意）">{(p) => <input {...p} name="department" maxLength={60} defaultValue={contact?.department} placeholder="例：情報システム部" className={inputClass} />}</Field>
-          <Field label="メールアドレス（任意）" error="メールアドレスの形式が正しくありません。">{(p) => <input {...p} name="email" type="email" maxLength={254} defaultValue={contact?.email} placeholder="name@example.example" className={inputClass} />}</Field>
-          <Field label="電話番号（任意）">{(p) => <input {...p} name="phone" type="tel" maxLength={40} defaultValue={contact?.phone} placeholder="03-0000-0000" className={inputClass} />}</Field>
-          <Field label="携帯電話（任意）">{(p) => <input {...p} name="mobile" type="tel" maxLength={40} defaultValue={contact?.mobile} placeholder="090-0000-0000" className={inputClass} />}</Field>
+          {canField('title') && <Field label="役職（任意）">{(p) => <input {...p} name="title" maxLength={60} defaultValue={contact?.title} placeholder="例：部長" className={inputClass} />}</Field>}
+          {canField('department') && <Field label="部署（任意）">{(p) => <input {...p} name="department" maxLength={60} defaultValue={contact?.department} placeholder="例：情報システム部" className={inputClass} />}</Field>}
+          {canField('email') && <Field label="メールアドレス（任意）" error="メールアドレスの形式が正しくありません。">{(p) => <input {...p} name="email" type="email" maxLength={254} defaultValue={contact?.email} placeholder="name@example.example" className={inputClass} />}</Field>}
+          {canField('phone') && <Field label="電話番号（任意）">{(p) => <input {...p} name="phone" type="tel" maxLength={40} defaultValue={contact?.phone} placeholder="03-0000-0000" className={inputClass} />}</Field>}
+          {canField('mobile') && <Field label="携帯電話（任意）">{(p) => <input {...p} name="mobile" type="tel" maxLength={40} defaultValue={contact?.mobile} placeholder="090-0000-0000" className={inputClass} />}</Field>}
           {me.isManager && (
             <Field label="担当者">{(p) => <select {...p} name="ownerId" defaultValue={contact?.owner_id ?? me.user.id} className={inputClass}>{me.team.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}</select>}</Field>
           )}

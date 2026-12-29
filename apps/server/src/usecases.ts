@@ -70,6 +70,9 @@ export const me = (db: Db, ctx: Ctx) => db.read(async (q) => {
     stallDays: Number((await q('select coalesce((select stall_days from rock.sales_process where tenant_id = $1), 14) as n', [ctx.tenantId])).rows[0].n),
     capabilities: capabilitiesFor(ctx),
     dealCreateFields: check(ctx, 'Deal', 'create').fields,
+    dealUpdateFields: check(ctx, 'Deal', 'update').fields,
+    contactCreateFields: check(ctx, 'Contact', 'create').fields,
+    contactUpdateFields: check(ctx, 'Contact', 'update').fields,
   };
 });
 

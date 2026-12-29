@@ -16,6 +16,7 @@ let AccessPolicyPanel: any;
 let CustomObjectsAdminPanel: any;
 let PageLayoutsPanel: any;
 let CustomObjects: any;
+let ContactForm: any;
 let handler: (method: string, path: string, body: any) => any;
 
 const jsonResponse = (status: number, body: unknown) => ({
@@ -66,6 +67,10 @@ before(async () => {
   (globalThis as any).ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
   (w as any).matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });
   (w as any).confirm = () => true;
+  if (w.HTMLDialogElement?.prototype && !w.HTMLDialogElement.prototype.showModal) {
+    w.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+    w.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new w.Event('close')); };
+  }
   (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
   (globalThis as any).fetch = async (input: any, init: any = {}) => {
     const method = String(init.method ?? 'GET').toUpperCase();
@@ -93,6 +98,7 @@ before(async () => {
   CustomObjectsAdminPanel = (await vite.ssrLoadModule('/src/views/CustomObjectsAdminPanel.tsx')).CustomObjectsAdminPanel;
   PageLayoutsPanel = (await vite.ssrLoadModule('/src/views/PageLayoutsPanel.tsx')).PageLayoutsPanel;
   CustomObjects = (await vite.ssrLoadModule('/src/views/CustomObjects.tsx')).CustomObjects;
+  ContactForm = (await vite.ssrLoadModule('/src/views/Contacts.tsx')).ContactForm;
 });
 
 after(async () => {
@@ -233,6 +239,46 @@ test('PageLayoutsPanel generates unique section IDs after deleting a middle sect
   assert.equal(new Set(ids).size, 3, `expected unique section IDs, got ${ids.join(',')}`);
   await act(async () => { root.unmount(); });
   container.remove();
+});
+
+test('ContactForm omits denied fields from create and edit payloads', async () => {
+  const sent: Array<{ method: string; path: string; body: any }> = [];
+  handler = (method, path, body) => {
+    if (method === 'GET' && path.startsWith('/api/custom-fields')) return jsonResponse(200, []);
+    if ((method === 'POST' && path === '/api/contacts') || (method === 'PATCH' && path === '/api/contacts/c1')) {
+      sent.push({ method, path, body });
+      return jsonResponse(200, { id: 'c1', account_id: 'a1', name: body.name, version: 2 });
+    }
+    return jsonResponse(404, { error: 'not found' });
+  };
+  const me = {
+    user: { id: 'u1', name: '青木', role: '営業' },
+    team: [],
+    isManager: false,
+    isAdmin: false,
+    stallDays: 14,
+    capabilities: {},
+    contactCreateFields: ['name', 'title', 'department', 'phone', 'mobile'],
+    contactUpdateFields: ['name', 'title', 'department', 'phone', 'mobile'],
+  };
+  const accounts = [{ id: 'a1', name: 'テスト社' }];
+  const createView = await mount(ContactForm, { contact: null, accounts, defaultAccountId: 'a1', me, onClose: () => {}, onSaved: () => {} });
+  assert.equal(createView.container.querySelector('input[name="email"]'), null);
+  setNativeValue(createView.container.querySelector('input[name="name"]'), '新規担当');
+  await act(async () => { createView.container.querySelector('form')!.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true })); });
+  await flush(35);
+  assert.equal('email' in sent[0].body, false);
+  await act(async () => { createView.root.unmount(); });
+  createView.container.remove();
+
+  const editView = await mount(ContactForm, { contact: { id: 'c1', account_id: 'a1', account_name: 'テスト社', name: '既存担当', version: 1, is_primary: false }, accounts, me, onClose: () => {}, onSaved: () => {} });
+  assert.equal(editView.container.querySelector('input[name="email"]'), null);
+  setNativeValue(editView.container.querySelector('input[name="name"]'), '更新担当');
+  await act(async () => { editView.container.querySelector('form')!.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true })); });
+  await flush(35);
+  assert.equal('email' in sent[1].body, false);
+  await act(async () => { editView.root.unmount(); });
+  editView.container.remove();
 });
 
 test('CustomObjectsAdminPanel clears busy preview state when formula changes mid-flight', async () => {

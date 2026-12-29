@@ -75,7 +75,9 @@ export type AuditEntry = {
   detail?: Record<string, unknown>; actorLabel?: string;
 };
 
-export type DisclosureActor = { userId: string; tokenId?: string };
+export type DisclosureActor =
+  | { userId: string; tokenId?: string }
+  | { aiWorkerId: string; sponsorUserId: string; tokenId: string; runId?: string | null };
 export type DisclosureToolTarget = {
   tool: string;
   kind: string;
@@ -120,6 +122,11 @@ export type DisclosureTarget = {
   roundCount?: number;
   roundIds?: string[];
   tools?: DisclosureToolTarget[];
+  /** ADR-0008 §2.11: integer deal_event IDs kept separate from UUID-only ids[]. */
+  activityIds?: number[];
+  documentIds?: string[];
+  contextId?: string;
+  proposalStatus?: string;
 };
 export type McpDisclosureDestination = {
   kind: 'mcp_client';
@@ -142,7 +149,14 @@ export type AiDisclosureDestination = {
   effort: string | null;
   apiStyle: 'chat' | 'responses';
 };
-export type DisclosureDestination = McpDisclosureDestination | AiDisclosureDestination;
+export type AiWorkerDisclosureDestination = {
+  kind: 'ai_worker';
+  channel: 'agent_v1';
+  aiWorkerId: string;
+  tokenId: string;
+  route: string;
+};
+export type DisclosureDestination = McpDisclosureDestination | AiDisclosureDestination | AiWorkerDisclosureDestination;
 export type PreDisclosureAuditInput = {
   action: string;
   objectType: string;
@@ -174,14 +188,29 @@ export function collectUniqueUuids(values: Iterable<unknown>, max?: number): str
 }
 
 function validatePreDisclosureAudit(input: PreDisclosureAuditInput): void {
-  if (!hasText(input.actor?.userId)) throw new Error('pre_disclosure_audit_missing_actor');
-  if (input.destination?.kind === 'mcp_client' && !hasText(input.actor.tokenId)) {
-    throw new Error('pre_disclosure_audit_missing_token_id');
+  const isAiWorker = input.destination?.kind === 'ai_worker';
+  if (isAiWorker) {
+    const a = input.actor as { aiWorkerId?: string; sponsorUserId?: string; tokenId?: string };
+    if (!hasText(a?.aiWorkerId) || !isUuid(a.aiWorkerId) || !hasText(a?.sponsorUserId) || !isUuid(a.sponsorUserId) || !hasText(a?.tokenId) || !isUuid(a.tokenId)) {
+      throw new Error('pre_disclosure_audit_missing_ai_worker_actor');
+    }
+  } else {
+    const a = input.actor as { userId?: string; tokenId?: string };
+    if (!hasText(a?.userId)) throw new Error('pre_disclosure_audit_missing_actor');
+    if (input.destination?.kind === 'mcp_client' && !hasText(a.tokenId)) {
+      throw new Error('pre_disclosure_audit_missing_token_id');
+    }
   }
   if (!hasText(input.target?.kind)) throw new Error('pre_disclosure_audit_missing_target_kind');
   if (!Number.isInteger(input.target.count) || input.target.count < 0) throw new Error('pre_disclosure_audit_invalid_target_count');
   if (!Array.isArray(input.target.ids) || input.target.ids.some((id) => !isUuid(id))) {
     throw new Error('pre_disclosure_audit_invalid_target_ids');
+  }
+  if (input.target.documentIds !== undefined && (!Array.isArray(input.target.documentIds) || input.target.documentIds.some((id) => !isUuid(id)))) {
+    throw new Error('pre_disclosure_audit_invalid_document_ids');
+  }
+  if (input.target.activityIds !== undefined && (!Array.isArray(input.target.activityIds) || input.target.activityIds.some((id) => !Number.isSafeInteger(id) || id <= 0))) {
+    throw new Error('pre_disclosure_audit_invalid_activity_ids');
   }
   if (input.target.memberIds !== undefined && (!Array.isArray(input.target.memberIds) || input.target.memberIds.some((id) => !isUuid(id)))) {
     throw new Error('pre_disclosure_audit_invalid_member_ids');
@@ -199,7 +228,70 @@ function validatePreDisclosureAudit(input: PreDisclosureAuditInput): void {
     }
     return;
   }
+  if (input.destination?.kind === 'ai_worker') {
+    if (!hasText(input.destination.channel) || !hasText(input.destination.aiWorkerId) || !isUuid(input.destination.aiWorkerId) || !hasText(input.destination.tokenId) || !isUuid(input.destination.tokenId) || !hasText(input.destination.route)) {
+      throw new Error('pre_disclosure_audit_missing_ai_worker_destination');
+    }
+    return;
+  }
   throw new Error('pre_disclosure_audit_invalid_destination');
+}
+
+function buildPreDisclosureDetail(input: PreDisclosureAuditInput): Record<string, unknown> {
+  let actor: DisclosureActor;
+  if ('aiWorkerId' in input.actor) {
+    actor = {
+      aiWorkerId: input.actor.aiWorkerId,
+      sponsorUserId: input.actor.sponsorUserId,
+      tokenId: input.actor.tokenId,
+      ...(input.actor.runId ? { runId: input.actor.runId } : {}),
+    };
+  } else {
+    actor = input.actor.tokenId
+      ? { userId: input.actor.userId, tokenId: input.actor.tokenId }
+      : { userId: input.actor.userId };
+  }
+  return {
+    ...(input.extra ?? {}),
+    actor,
+    target: input.target,
+    purpose: input.purpose,
+    destination: input.destination,
+  };
+}
+
+/**
+ * Writes a mandatory pre-disclosure audit record inside the caller's DB transaction.
+ * Fails closed: any validation or DB error emits an alert and throws HTTP 503 AUDIT_WRITE_FAILED
+ * so the surrounding transaction rolls back atomically.
+ */
+export async function recordPreDisclosureAuditInTx(q: Q, actorCtx: Actor, input: PreDisclosureAuditInput & { actorLabel?: string }): Promise<void> {
+  const failureMessage = input.failureMessage ?? AUDIT_WRITE_FAILED_MESSAGES.generic;
+  const logContext = input.logContext ?? 'audit.pre_disclosure_write_tx';
+  try {
+    validatePreDisclosureAudit(input);
+    const detail = buildPreDisclosureDetail(input);
+    await recordAudit(q, actorCtx, {
+      action: input.action,
+      objectType: input.objectType,
+      objectId: input.objectId,
+      outcome: 'success',
+      actorLabel: input.actorLabel,
+      detail,
+    });
+  } catch (e) {
+    const errorId = newErrorId();
+    logServerError(errorId, logContext, e, {
+      action: input.action,
+      objectType: input.objectType,
+      ...(input.actor?.tokenId ? { tokenId: input.actor.tokenId } : {}),
+    });
+    emitAuditWriteAlert(errorId, logContext, {
+      action: input.action,
+      objectType: input.objectType,
+    });
+    throw new HttpError(503, failureMessage, AUDIT_WRITE_FAILED_CODE, errorId);
+  }
 }
 
 /**
@@ -211,16 +303,7 @@ export async function recordPreDisclosureAudit(db: Db, actorCtx: Actor, input: P
   const logContext = input.logContext ?? 'audit.pre_disclosure_write';
   try {
     validatePreDisclosureAudit(input);
-    const actor: DisclosureActor = input.actor.tokenId
-      ? { userId: input.actor.userId, tokenId: input.actor.tokenId }
-      : { userId: input.actor.userId };
-    const detail: Record<string, unknown> = {
-      ...(input.extra ?? {}),
-      actor,
-      target: input.target,
-      purpose: input.purpose,
-      destination: input.destination,
-    };
+    const detail = buildPreDisclosureDetail(input);
     await db.write((q) => recordAudit(q, actorCtx, {
       action: input.action,
       objectType: input.objectType,

@@ -33,7 +33,7 @@
 
 **正本**（C-01a）
 
-詳細は [docs/data-ownership.md](data-ownership.md)（全 65 表・RLS 60 / 対象外 5）。
+詳細は [docs/data-ownership.md](data-ownership.md)（全 89 表・RLS 84 / 対象外 5）。
 
 | データ | 正本 | 受け取り元（ほかから受け取る場合） |
 |---|---|---|
@@ -64,8 +64,9 @@
 | `/api/v1` (`mountPublicApi`) | API トークン（`api:read` / `api:write`、チャネルポリシー・冪等キー） | 業務 CRUD ユースケース |
 | `/api/v1/web-to-lead/:slug` (`mountWebToLead`) | フォーム専用ハッシュ化トークン＋Origin/CORS＋ハニーポット＋レート制限＋Public API ゲート（管理 API は管理者限定 Session Cookie） | Web-to-Lead 公開受付・フォーム管理 |
 | `/api/mcp` (`mountTokens`) | API トークン（合成専用ゲート＋緊急停止＋事前開示監査） | 読み取り専用 MCP ツール |
+| `/api/agent/v1` (`mountAgentV1`) | AI担当者専用 Bearer トークン（`rock_aw_`、人間セッション併用拒否・`ROCK_AI_WORKER_ENABLED=true` かつ段階 2/3 限定・4入口のみ・単一Tx事前開示監査） | 停滞商談一覧・経緯・下書き保存・下書き状態照会（OpenAPI: `docs/agent-v1.openapi.json`） |
 | `pg-boss` | 内部ワーカー（最小権限 `rock_app`、`migrate: false`） | outbox / webhook / 外部通知配送 / 契約更新アラート（`rock.renewal.check`） |
-| CLI (`proposals:purge`, `proposals:investigate`, `proposals:reconcile`, `ai-worker:init`, `ai-worker:stop`, `monitor`) | ホスト実行（`ROCK_DB` 必須。`ai-worker:init` は所有者接続・空提案DB限定、`ai-worker:stop` は停止専用） | 提案保守・突合・AI担当者試行初期化/緊急停止・監視 |
+| CLI (`proposals:purge`, `proposals:investigate`, `proposals:reconcile`, `ai-worker:init`, `ai-worker:advance-stage`, `ai-worker:stop`, `monitor`) | ホスト実行（`ROCK_DB` 必須。`ai-worker:init` / `ai-worker:advance-stage` は所有者接続限定、`ai-worker:stop` は停止専用） | 提案保守・突合・AI担当者試行初期化/段階進行/緊急停止・監視 |
 | `mountAdmin`, `mountOrg`, `mountScimSettings`, `mountEgressPolicies`, `mountAccessPolicy`, `mountAiWorkers` | Session Cookie（SSO 時 `Origin` 必須）/ 管理者・上長（停止は有効責任者も可）認可。`mountAiWorkers` は `ROCK_AI_WORKER_ENABLED=true` 限定・AccessKit/動的ポリシー非依存 | 管理・組織・SCIM設定・外部送信ポリシー・動的権限ポリシー・AI担当者管理/停止 |
 | `mountContacts`, `mountLeads`, `mountTasks`, `mountCommerce`, `mountContracts`, `mountCases`, `mountDocuments`, `mountTimeline` | Session Cookie + AccessKit + RLS | 顧客・リード・タスク・見積/承認・契約/資産・ケース・議事録・タイムライン |
 | `mountForecast`, `mountQuotas`, `mountInsights`, `mountSemanticReports`, `mountDashboards`, `mountViews` | Session Cookie + AccessKit + RLS | 予測・予算・分析・定型レポート・保存ビュー |

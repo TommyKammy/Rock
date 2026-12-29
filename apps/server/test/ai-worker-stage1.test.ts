@@ -567,11 +567,7 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
   if (!missingEnvCtl.ok) assert.equal(missingEnvCtl.code, 'ENV_CONTROL_MISSING');
   await db.write((q) => q('insert into rock.ai_environment_control (id, runtime_stopped) values (1, false)'));
 
-  await db.write((q) => q("update rock.ai_worker_control set stage = 'awaiting_report' where singleton = true"));
-  const awaitingRes = await authenticateAndGuardAiWorkerRequest(db, { rawToken: aiToken, runId: 'run-awaiting', env: BASE_ENV });
-  assert.equal(awaitingRes.ok, false);
-  if (!awaitingRes.ok) assert.equal(awaitingRes.code, 'AI_WORKER_AWAITING_REPORT');
-  await db.write((q) => q("update rock.ai_worker_control set stage = '1' where singleton = true"));
+  // awaiting_report is verified after monotonic 1 -> 2 -> 3 -> awaiting_report advancement at the end (migration 050).
 
   const mcpOnRes = await authenticateAndGuardAiWorkerRequest(db, { rawToken: aiToken, runId: 'run-mcp-on', env: { ...BASE_ENV, ROCK_MCP_ENABLED: 'true' } });
   assert.equal(mcpOnRes.ok, false);
@@ -762,10 +758,14 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
     ]);
     let aiProm: Promise<Awaited<ReturnType<typeof authenticateAndGuardAiWorkerRequest>>> | undefined;
     const usagePre = await countMinuteUsage();
+    const withWaitTimeout = <T,>(p: Promise<T>, msg: string): Promise<T> => new Promise<T>((res, rej) => {
+      const t = setTimeout(() => rej(new Error(msg)), 5000);
+      p.then((v) => { clearTimeout(t); res(v); }, (e) => { clearTimeout(t); rej(e); });
+    });
     let waitErr: unknown;
     try {
       aiProm = authenticateAndGuardAiWorkerRequest(waiterDb, { rawToken: token, runId, env: BASE_ENV });
-      const waiterPid = await waiterPidPromise;
+      const waiterPid = await withWaitTimeout(waiterPidPromise, `${label} Order A waiter pid timeout`);
       await waitForBlockedByPid(db, mutPid, waiterPid);
     } catch (e) {
       waitErr = e;
@@ -798,10 +798,14 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
       aiProm.then((r) => { throw new Error(`${label} Order B AI guard ended before pausing: ${JSON.stringify(r)}`); }),
     ]);
     let mutProm: Promise<{ status: number; body: any }> | undefined;
+    const withWaitTimeout = <T,>(p: Promise<T>, msg: string): Promise<T> => new Promise<T>((res, rej) => {
+      const t = setTimeout(() => rej(new Error(msg)), 5000);
+      p.then((v) => { clearTimeout(t); res(v); }, (e) => { clearTimeout(t); rej(e); });
+    });
     let waitErr: unknown;
     try {
       mutProm = mutate(waiterApp);
-      const waiterPid = await waiterPidPromise;
+      const waiterPid = await withWaitTimeout(waiterPidPromise, `${label} Order B waiter pid timeout`);
       await waitForBlockedByPid(db, aiPid, waiterPid);
     } catch (e) {
       waitErr = e;
@@ -1072,6 +1076,8 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
   assert.equal(Number((await db.read((q) => q('select count(*)::int as n from rock.ai_proposal_apply where proposal_id = $1', [bPropId]))).rows[0].n), 0);
 
   // R2-05: Missing ai_environment_control row on trial DB blocks applyProposal.
+  // Migration 050 enforces monotonic 1 -> 2 -> 3 advancement.
+  await db.write((q) => q("update rock.ai_worker_control set stage = '2' where singleton = true"));
   await db.write((q) => q("update rock.ai_worker_control set stage = '3', expires_at = '2027-03-31T23:59:59+09:00' where singleton = true"));
   await db.write((q) => q('delete from rock.ai_environment_control where id = 1'));
   await assert.rejects(async () => { await runWithTenant(TENANT_B, () => applyProposal(appDb, bCtx, bPropId, { idempotencyKey: bKey })); },
@@ -1121,8 +1127,13 @@ test('ADR-0008 Stage 1 [#1-#6 + Q8 + R1/R2]: CLIs, 5-table RLS, single-point tok
     (e: any) => e?.status === 409 && e?.code === 'AI_WORKER_TRIAL_EXPIRED');
   assert.equal(replayDelayHit, true, 'idempotent replay delay hook must have executed');
 
-  // End trial -> irreversible; AI worker refused AND replay at stage='3' refused with AI_WORKER_TRIAL_ENDED.
-  await db.write((q) => q("update rock.ai_worker_control set stage = '3', expires_at = '2027-03-31T23:59:59+09:00' where singleton = true"));
+  // Advance 3 -> awaiting_report monotonically and verify AI_WORKER_AWAITING_REPORT guard before ending trial.
+  await db.write((q) => q("update rock.ai_worker_control set stage = 'awaiting_report', expires_at = '2027-03-31T23:59:59+09:00' where singleton = true"));
+  const awaitingRes = await authenticateAndGuardAiWorkerRequest(db, { rawToken: activeTok, runId: 'run-awaiting', env: BASE_ENV });
+  assert.equal(awaitingRes.ok, false);
+  if (!awaitingRes.ok) assert.equal(awaitingRes.code, 'AI_WORKER_AWAITING_REPORT');
+
+  // End trial -> irreversible; AI worker refused AND replay at awaiting_report refused with AI_WORKER_TRIAL_ENDED.
   assert.equal((await api(USER.director, 'POST', '/admin/ai-worker/end', { reason: 'Trial finished' })).status, 200);
   const afterEnd = await authenticateAndGuardAiWorkerRequest(db, { rawToken: activeTok, env: BASE_ENV });
   assert.equal(afterEnd.ok, false);

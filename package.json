@@ -15,6 +15,7 @@
     "ai:local": "node apps/server/src/litellm-local.ts",
     "eval:f1": "node apps/server/src/evaluation/f1-cli.ts",
     "ai-worker:init": "pnpm --filter @rock/server ai-worker:init",
+    "ai-worker:advance-stage": "pnpm --filter @rock/server ai-worker:advance-stage",
     "ai-worker:stop": "pnpm --filter @rock/server ai-worker:stop",
     "monitor": "pnpm --filter @rock/server monitor",
     "audit:deps": "node scripts/audit-deps.mjs",

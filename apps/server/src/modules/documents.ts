@@ -139,16 +139,48 @@ async function documentDto(q: Q, ctx: Ctx, id: string): Promise<NoteDocumentDto>
   return toDto(r.rows[0]);
 }
 
-/** Locks one writable, non-archived document for an update or archive. Invisible and missing look the same. */
+/**
+ * Locks one writable, non-archived document for an update or archive.
+ * For deal documents, acquires the parent rock.deal row lock FIRST (deal -> note_document)
+ * to match ADR-0008 §2.6 / §2.10 and avoid deadlocks with AI worker context/submit transactions.
+ * Re-checks deal_id equality after locking the document row. Invisible and missing look the same.
+ */
 async function visibleDocumentForUpdate(q: Q, ctx: Ctx, id: string): Promise<NoteDocumentRow> {
+  // Non-locking peek to learn whether the document belongs to a deal.
+  const peek = (await q(
+    `select deal_id from rock.note_document where id = $1 and tenant_id = $2 and archived_at is null`,
+    [id, ctx.tenantId],
+  )).rows[0] as { deal_id: string | null } | undefined;
+  if (!peek) throw new HttpError(404, '文書が見つかりません。');
+
+  const peekDealId = peek.deal_id ? String(peek.deal_id) : null;
+  if (peekDealId) {
+    // Lock order: deal FOR UPDATE -> note_document FOR UPDATE.
+    // Enforce writable visibility on the deal so unauthorized callers still receive 404 without modifying deal columns.
+    const dealRow = (await q(
+      `select d.id from rock.deal d
+        where d.id = $3 and d.tenant_id = $1 and d.archived_at is null
+          and ${dealWritablePredicate('d', '$1', '$2')}
+        for update`,
+      [ctx.tenantId, ctx.userId, peekDealId],
+    )).rows[0];
+    if (!dealRow) throw new HttpError(404, '文書が見つかりません。');
+  }
+
   const r = await q(
     `select n.* from rock.note_document n
       where n.id = $3 and n.tenant_id = $1 and n.archived_at is null and ${DOC_WRITABLE}
       for update`,
     [ctx.tenantId, ctx.userId, id],
   );
-  if (!r.rows[0]) throw new HttpError(404, '文書が見つかりません。');
-  return r.rows[0] as NoteDocumentRow;
+  const locked = r.rows[0] as NoteDocumentRow | undefined;
+  if (!locked) throw new HttpError(404, '文書が見つかりません。');
+  // Re-verify deal_id matches what we locked (fail closed as retryable if mutated concurrently).
+  const lockedDealId = locked.deal_id ? String(locked.deal_id) : null;
+  if (lockedDealId !== peekDealId) {
+    throw new HttpError(409, '文書が同時に更新されました。最新の内容を読み直してください。');
+  }
+  return locked;
 }
 
 async function listDealDocuments(db: Db, ctx: Ctx, rawId: string): Promise<NoteDocumentDto[]> {

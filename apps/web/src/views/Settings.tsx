@@ -1,4 +1,4 @@
-import { Archive, ArrowRightLeft, Bot, Copy, Download, FileSpreadsheet, FileUp, KeyRound, Layers, Link2, LockKeyhole, Mail, Package, Pencil, RefreshCw, Share2, ShieldCheck, SlidersHorizontal, Tags, UserPlus, Users, Webhook, Workflow, Zap, type LucideIcon } from 'lucide-react';
+import { Archive, ArrowRightLeft, Bot, Copy, Download, FileSpreadsheet, FileUp, KeyRound, Layers, Link2, LockKeyhole, Mail, Package, Pencil, RefreshCw, Share2, ShieldAlert, ShieldCheck, SlidersHorizontal, Tags, UserPlus, Users, Webhook, Workflow, Zap, type LucideIcon } from 'lucide-react';
 import { type FormEvent, useEffect, useRef, useState } from 'react';
 import type { ViewProps } from '@/App';
 import { api, currentUser, useData } from '@/lib/api';
@@ -9,6 +9,7 @@ import { cn } from '@/lib/utils';
 import type { CustomDef } from '@/ui/CustomFields';
 import { SettingsBody, SettingsHeader } from '@/ui/SettingsChrome';
 import { AiGatewayPanel } from './AiGatewayPanel';
+import { AiGovernancePanel } from './AiGovernancePanel';
 import { AutomationPanel } from './AutomationPanel';
 import { ExternalSyncPanel } from './ExternalSyncPanel';
 import { PipelineSettingsPanel } from './PipelineSettingsPanel';
@@ -45,6 +46,7 @@ const SETTINGS_GROUPS: SettingsGroup[] = [
   ] },
   { label: 'AI・モデル', items: [
     { id: 'ai-gateway', label: 'AIゲートウェイ', icon: Bot },
+    { id: 'ai-governance', label: 'AIガバナンス管理', icon: ShieldAlert },
     { id: 'proposal-control', label: '提案機能の停止・再開', icon: ShieldCheck },
   ] },
   { label: 'データ・連携', items: [
@@ -69,7 +71,7 @@ export function Settings({ me, rev, changed, say }: ViewProps) {
   const canImport = Boolean(me.capabilities.Lead?.import) || Boolean(me.isManager);
   const allowed = new Set<string>(['my-tokens', 'external-sync']);
   if (me.isManager || me.isAdmin) { allowed.add('sales-process'); allowed.add('pipelines'); allowed.add('products'); allowed.add('price-books'); allowed.add('sharing-rules'); allowed.add('automation'); }
-  if (me.isAdmin) { allowed.add('ai-gateway'); allowed.add('proposal-control'); allowed.add('custom-fields'); allowed.add('retention'); allowed.add('webhooks'); allowed.add('tokens'); allowed.add('scim'); allowed.add('users'); allowed.add('handover'); allowed.add('audit'); }
+  if (me.isAdmin) { allowed.add('ai-gateway'); allowed.add('ai-governance'); allowed.add('proposal-control'); allowed.add('custom-fields'); allowed.add('retention'); allowed.add('webhooks'); allowed.add('tokens'); allowed.add('scim'); allowed.add('users'); allowed.add('handover'); allowed.add('audit'); }
   if (canExport || canImport) allowed.add('data');
   if (canImport) allowed.add('duplicates');
   const groups = SETTINGS_GROUPS.map((g) => ({ ...g, items: g.items.filter((i) => allowed.has(i.id)) })).filter((g) => g.items.length > 0);
@@ -105,6 +107,7 @@ export function Settings({ me, rev, changed, say }: ViewProps) {
       case 'automation': return <AutomationPanel isAdmin={me.isAdmin} say={say} />;
       case 'custom-fields': return <CustomFieldsPanel rev={rev} changed={changed} say={say} />;
       case 'ai-gateway': return <AiGatewayPanel />;
+      case 'ai-governance': return <AiGovernancePanel say={say} />;
       case 'proposal-control': return <ProposalControlPanel />;
       case 'retention': return <RetentionPanel say={say} />;
       case 'external-sync': return <ExternalSyncPanel say={say} />;

@@ -14,6 +14,7 @@ let createRoot: any;
 let dom: JSDOM;
 let ExternalSyncPanel: any;
 let AutomationPanel: any;
+let AiGovernancePanel: any;
 let handler: (method: string, path: string, body: any) => any;
 
 const jsonResponse = (status: number, body: unknown) => ({
@@ -89,6 +90,7 @@ before(async () => {
   });
   ExternalSyncPanel = (await vite.ssrLoadModule('/src/views/ExternalSyncPanel.tsx')).ExternalSyncPanel;
   AutomationPanel = (await vite.ssrLoadModule('/src/views/AutomationPanel.tsx')).AutomationPanel;
+  AiGovernancePanel = (await vite.ssrLoadModule('/src/views/AiGovernancePanel.tsx')).AiGovernancePanel;
 });
 
 after(async () => {
@@ -220,6 +222,111 @@ test('AutomationPanel creates rules from templates without exposing raw CEL inpu
   assert.equal(createdPayload?.params?.minAmount, 1000000);
   assert.ok(container.textContent?.includes('役員フォロー自動化'));
   assert.ok(notices.some((n) => n.msg.includes('作成しました')));
+
+  await act(async () => { root.unmount(); });
+  container.remove();
+});
+
+test('AiGovernancePanel switches tabs, resets ZDR attestation per endpoint, reloads policies on purpose change, and displays usage/DLP status', async () => {
+  const notices: Array<{ msg: string; bad: boolean }> = [];
+  const savedRoutes: any[] = [];
+  let savedPolicy: any = null;
+  handler = (method, path, body) => {
+    if (method === 'GET' && path === '/api/ai/governance/routes') {
+      return jsonResponse(200, {
+        items: [{
+          id: 'r-1', routeKey: 'zdr-main', provider: 'openai', endpointOrigin: 'https://api.openai.com',
+          zdrAttested: true, approvedBy: 'u-1', expiresAt: '2099-01-01T00:00:00Z', enabled: true, updatedAt: '2026-12-29T00:00:00Z',
+        }],
+      });
+    }
+    if (method === 'POST' && path === '/api/ai/governance/routes') {
+      if (body.enabled && !body.zdrAttested) {
+        return jsonResponse(422, { error: 'ZDR 確認が必要です。' });
+      }
+      savedRoutes.push(body);
+      return jsonResponse(201, {
+        id: `r-${savedRoutes.length + 1}`, ...body, approvedBy: 'u-1', updatedAt: '2026-12-29T00:00:00Z',
+      });
+    }
+    if (method === 'GET' && path === '/api/ai/governance/policies') {
+      return jsonResponse(200, {
+        items: [
+          {
+            id: 'p-1', purpose: 'qa_assistant', allowedFields: ['name', 'stage'],
+            allowFreeText: true, maxTokensPerReq: 2000, dailyUserTokenCap: 20000, dailyTenantTokenCap: 200000,
+            enabled: true, updatedAt: '2026-12-29T00:00:00Z',
+          },
+          {
+            id: 'p-2', purpose: 'email_draft', allowedFields: ['subject'],
+            allowFreeText: false, maxTokensPerReq: 1000, dailyUserTokenCap: 5000, dailyTenantTokenCap: 50000,
+            enabled: false, updatedAt: '2026-12-29T00:00:00Z',
+          },
+        ],
+      });
+    }
+    if (method === 'POST' && path === '/api/ai/governance/policies') {
+      savedPolicy = body;
+      return jsonResponse(201, { id: 'p-saved', ...body, updatedAt: '2026-12-29T00:00:00Z' });
+    }
+    if (method === 'GET' && path === '/api/ai/governance/usage') {
+      return jsonResponse(200, {
+        effectiveMode: 'synthetic-only',
+        presidioConfigured: false,
+        today: { promptTokens: 120, completionTokens: 80, totalTokens: 200, estimatedCostMicroUsd: 400, requestCount: 2 },
+        byPurpose: [{ purpose: 'qa_assistant', totalTokens: 200, estimatedCostMicroUsd: 400, requestCount: 2 }],
+        items: [{
+          id: 'l-1', userName: '森川 玲', purpose: 'qa_assistant', routeKey: 'zdr-main',
+          model: 'gpt-test', promptTokens: 120, completionTokens: 80, estimatedCostMicroUsd: 400, createdAt: '2026-12-29T00:00:00Z',
+        }],
+      });
+    }
+    return jsonResponse(404, { error: 'not found' });
+  };
+
+  const { root, container } = await mount(AiGovernancePanel, { say: (msg: string, bad = false) => notices.push({ msg, bad }) });
+  assert.ok(container.textContent?.includes('zdr-main'));
+  const routeKeyInput = container.querySelector('input[aria-label="ルートキー"]') as HTMLInputElement;
+  const zdrCheckbox = container.querySelector('input[aria-label="ZDR確認済み"]') as HTMLInputElement;
+  const enableCheckbox = container.querySelector('input[aria-label="ルートを有効にする"]') as HTMLInputElement;
+  assert.equal(enableCheckbox.disabled, true);
+  await act(async () => {
+    setNativeValue(routeKeyInput, 'zdr-backup');
+    zdrCheckbox.click();
+  });
+  await act(async () => { enableCheckbox.click(); });
+  const saveBtn = buttonByText(container, '承認ルートを保存')!;
+  await act(async () => { saveBtn.closest('form')!.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true })); });
+  await flush(35);
+  assert.equal(savedRoutes[0]?.routeKey, 'zdr-backup');
+  assert.equal(savedRoutes[0]?.zdrAttested, true);
+  assert.equal(savedRoutes[0]?.enabled, true);
+  // After save, ZDR attestation & enable toggle are reset for the next endpoint.
+  assert.equal(zdrCheckbox.checked, false);
+  assert.equal(enableCheckbox.disabled, true);
+  assert.ok(notices.some((n) => n.msg.includes('承認ルートを保存')));
+
+  await act(async () => { buttonByText(container, '用途別ポリシー')!.click(); });
+  await flush(35);
+  assert.ok(container.textContent?.includes('AI質問応答'));
+  // Load qa_assistant (enabled=true, allowFreeText=true), then switch selector to email_draft (enabled=false, allowFreeText=false).
+  const editBtns = [...container.querySelectorAll('button')].filter((b) => b.textContent?.trim() === '編集');
+  await act(async () => { editBtns[0]!.click(); });
+  const purposeSelect = container.querySelector('select[aria-label="AI用途"]') as HTMLSelectElement;
+  await act(async () => { setNativeValue(purposeSelect, 'email_draft'); });
+  const savePolicyBtn = buttonByText(container, 'ポリシーを保存')!;
+  await act(async () => { savePolicyBtn.closest('form')!.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true })); });
+  await flush(35);
+  assert.equal(savedPolicy?.purpose, 'email_draft');
+  assert.equal(savedPolicy?.enabled, false);
+  assert.equal(savedPolicy?.allowFreeText, false);
+  assert.deepEqual(savedPolicy?.allowedFields, ['subject']);
+
+  await act(async () => { buttonByText(container, '利用台帳・DLP状態')!.click(); });
+  await flush(35);
+  assert.ok(container.textContent?.includes('200'));
+  assert.ok(container.textContent?.includes('未設定'));
+  assert.ok(container.textContent?.includes('森川 玲'));
 
   await act(async () => { root.unmount(); });
   container.remove();

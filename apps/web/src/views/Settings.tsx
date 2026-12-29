@@ -1,4 +1,4 @@
-import { Archive, ArrowRightLeft, Bot, Copy, Download, FileSpreadsheet, FileUp, KeyRound, Layers, Link2, LockKeyhole, Package, Pencil, RefreshCw, Share2, ShieldCheck, SlidersHorizontal, Tags, UserPlus, Users, Webhook, Workflow, type LucideIcon } from 'lucide-react';
+import { Archive, ArrowRightLeft, Bot, Copy, Download, FileSpreadsheet, FileUp, KeyRound, Layers, Link2, LockKeyhole, Mail, Package, Pencil, RefreshCw, Share2, ShieldAlert, ShieldCheck, SlidersHorizontal, Tags, UserPlus, Users, Webhook, Workflow, Zap, type LucideIcon } from 'lucide-react';
 import { type FormEvent, useEffect, useRef, useState } from 'react';
 import type { ViewProps } from '@/App';
 import { api, currentUser, useData } from '@/lib/api';
@@ -9,6 +9,9 @@ import { cn } from '@/lib/utils';
 import type { CustomDef } from '@/ui/CustomFields';
 import { SettingsBody, SettingsHeader } from '@/ui/SettingsChrome';
 import { AiGatewayPanel } from './AiGatewayPanel';
+import { AiGovernancePanel } from './AiGovernancePanel';
+import { AutomationPanel } from './AutomationPanel';
+import { ExternalSyncPanel } from './ExternalSyncPanel';
 import { PipelineSettingsPanel } from './PipelineSettingsPanel';
 import { PriceBooksPanel } from './PriceBooksPanel';
 import { ProductsPanel } from './ProductsPanel';
@@ -37,14 +40,17 @@ const SETTINGS_GROUPS: SettingsGroup[] = [
     { id: 'products', label: '製品マスタ', icon: Package },
     { id: 'price-books', label: '価格表', icon: Tags },
     { id: 'sharing-rules', label: '共有ルール', icon: Share2 },
+    { id: 'automation', label: '自動化ルール', icon: Zap },
     { id: 'custom-fields', label: 'カスタム項目', icon: SlidersHorizontal },
     { id: 'retention', label: 'データ保持・匿名化', icon: Archive },
   ] },
   { label: 'AI・モデル', items: [
     { id: 'ai-gateway', label: 'AIゲートウェイ', icon: Bot },
+    { id: 'ai-governance', label: 'AIガバナンス管理', icon: ShieldAlert },
     { id: 'proposal-control', label: '提案機能の停止・再開', icon: ShieldCheck },
   ] },
   { label: 'データ・連携', items: [
+    { id: 'external-sync', label: 'メール・予定同期', icon: Mail },
     { id: 'data', label: 'データの入出力', icon: FileSpreadsheet },
     { id: 'duplicates', label: '重複候補の統合', icon: Copy },
     { id: 'webhooks', label: 'Webhook', icon: Webhook },
@@ -63,9 +69,9 @@ const ADMIN_ONLY_NOTICE = 'カスタム項目の定義、監査ログ、利用�
 export function Settings({ me, rev, changed, say }: ViewProps) {
   const canExport = Boolean(me.capabilities.Deal?.export);
   const canImport = Boolean(me.capabilities.Lead?.import) || Boolean(me.isManager);
-  const allowed = new Set<string>(['my-tokens']);
-  if (me.isManager || me.isAdmin) { allowed.add('sales-process'); allowed.add('pipelines'); allowed.add('products'); allowed.add('price-books'); allowed.add('sharing-rules'); }
-  if (me.isAdmin) { allowed.add('ai-gateway'); allowed.add('proposal-control'); allowed.add('custom-fields'); allowed.add('retention'); allowed.add('webhooks'); allowed.add('tokens'); allowed.add('scim'); allowed.add('users'); allowed.add('handover'); allowed.add('audit'); }
+  const allowed = new Set<string>(['my-tokens', 'external-sync']);
+  if (me.isManager || me.isAdmin) { allowed.add('sales-process'); allowed.add('pipelines'); allowed.add('products'); allowed.add('price-books'); allowed.add('sharing-rules'); allowed.add('automation'); }
+  if (me.isAdmin) { allowed.add('ai-gateway'); allowed.add('ai-governance'); allowed.add('proposal-control'); allowed.add('custom-fields'); allowed.add('retention'); allowed.add('webhooks'); allowed.add('tokens'); allowed.add('scim'); allowed.add('users'); allowed.add('handover'); allowed.add('audit'); }
   if (canExport || canImport) allowed.add('data');
   if (canImport) allowed.add('duplicates');
   const groups = SETTINGS_GROUPS.map((g) => ({ ...g, items: g.items.filter((i) => allowed.has(i.id)) })).filter((g) => g.items.length > 0);
@@ -98,10 +104,13 @@ export function Settings({ me, rev, changed, say }: ViewProps) {
       case 'products': return <ProductsPanel isAdmin={me.isAdmin} changed={changed} say={say} />;
       case 'price-books': return <PriceBooksPanel isAdmin={me.isAdmin} changed={changed} say={say} />;
       case 'sharing-rules': return <SharingRulesPanel say={say} />;
+      case 'automation': return <AutomationPanel isAdmin={me.isAdmin} say={say} />;
       case 'custom-fields': return <CustomFieldsPanel rev={rev} changed={changed} say={say} />;
       case 'ai-gateway': return <AiGatewayPanel />;
+      case 'ai-governance': return <AiGovernancePanel say={say} />;
       case 'proposal-control': return <ProposalControlPanel />;
       case 'retention': return <RetentionPanel say={say} />;
+      case 'external-sync': return <ExternalSyncPanel say={say} />;
       case 'data': return <DataPanel isAdmin={me.isAdmin} canExport={canExport} canImport={canImport} changed={changed} say={say} />;
       case 'duplicates': return <DuplicatePanel changed={changed} say={say} />;
       case 'webhooks': return <WebhooksPanel say={say} />;
@@ -587,47 +596,48 @@ function WebhooksPanel({ say }: { say: (m: string, bad?: boolean) => void }) {
   );
 }
 
-type RetentionData = { policy: { leadArchiveDays: number; contactAnonymizeDays: number; dealArchiveDays: number }; updatedAt: string | null; updatedBy: string | null; preview: { leads: number; contacts: number; deals: number } };
+type RetentionData = { policy: { leadArchiveDays: number; contactAnonymizeDays: number; dealArchiveDays: number; syncedActivityPurgeDays: number }; updatedAt: string | null; updatedBy: string | null; preview: { leads: number; contacts: number; deals: number; syncedActivities: number } };
 
 function RetentionPanel({ say }: { say: (m: string, bad?: boolean) => void }) {
   const { data, error, reload } = useData<RetentionData>('/retention');
-  const [lead, setLead] = useState('365'); const [contact, setContact] = useState('1095'); const [deal, setDeal] = useState('730');
+  const [lead, setLead] = useState('365'); const [contact, setContact] = useState('1095'); const [deal, setDeal] = useState('730'); const [synced, setSynced] = useState('180');
   const [busy, setBusy] = useState('');
-  useEffect(() => { if (!data) return; setLead(String(data.policy.leadArchiveDays)); setContact(String(data.policy.contactAnonymizeDays)); setDeal(String(data.policy.dealArchiveDays)); }, [data?.updatedAt]);
+  useEffect(() => { if (!data) return; setLead(String(data.policy.leadArchiveDays)); setContact(String(data.policy.contactAnonymizeDays)); setDeal(String(data.policy.dealArchiveDays)); setSynced(String(data.policy.syncedActivityPurgeDays)); }, [data?.updatedAt]);
   const save = async (e: FormEvent) => {
     e.preventDefault(); setBusy('save');
-    try { await api('PUT', '/retention', { policy: { leadArchiveDays: Number(lead), contactAnonymizeDays: Number(contact), dealArchiveDays: Number(deal) } }); await reload(); say('データ保持ポリシーを保存しました。'); }
+    try { await api('PUT', '/retention', { policy: { leadArchiveDays: Number(lead), contactAnonymizeDays: Number(contact), dealArchiveDays: Number(deal), syncedActivityPurgeDays: Number(synced) } }); await reload(); say('データ保持ポリシーを保存しました。'); }
     catch (x) { say((x as Error).message, true); } finally { setBusy(''); }
   };
   const run = async () => {
     if (!data) return;
-    if (!window.confirm('保持ルールを今すぐ実行します。\n・未変換リード ' + data.preview.leads + '件をアーカイブ\n・対象担当者 ' + data.preview.contacts + '件の個人情報を匿名化\n・完了済み商談 ' + data.preview.deals + '件をアーカイブ\n\nこの操作は元に戻せません。よろしいですか？')) return;
+    if (!window.confirm('保持ルールを今すぐ実行します。\n・未変換リード ' + data.preview.leads + '件をアーカイブ\n・対象担当者 ' + data.preview.contacts + '件の個人情報を匿名化\n・完了済み商談 ' + data.preview.deals + '件をアーカイブ\n・未記録の同期メール/予定 ' + data.preview.syncedActivities + '件を削除\n\nこの操作は元に戻せません。よろしいですか？')) return;
     setBusy('run');
-    try { const r = await api<{ counts: { leads: number; contacts: number; deals: number } }>('POST', '/retention/run', { confirm: true }); await reload(); say('保持ルールを実行しました：リード ' + r.counts.leads + '件・担当者 ' + r.counts.contacts + '件・商談 ' + r.counts.deals + '件。'); }
+    try { const r = await api<{ counts: { leads: number; contacts: number; deals: number; syncedActivities: number } }>('POST', '/retention/run', { confirm: true }); await reload(); say('保持ルールを実行しました：リード ' + r.counts.leads + '件・担当者 ' + r.counts.contacts + '件・商談 ' + r.counts.deals + '件・同期メール/予定 ' + r.counts.syncedActivities + '件。'); }
     catch (x) { say((x as Error).message, true); } finally { setBusy(''); }
   };
   return (
     <section className="min-w-0">
-      <SettingsHeader icon={Archive} title="データ保持・匿名化ポリシー" description="保持期間を過ぎたデータを、削除ではなく「アーカイブ」または「個人情報の匿名化」で扱います。既定では何も自動実行しません。実行は管理者が内容を確認したうえで明示的に行います。監査ログ・outboxに件数のみ記録します（顧客の保存年限・法務判断に応じて設定してください）。" />
+      <SettingsHeader icon={Archive} title="データ保持・匿名化ポリシー" description="保持期間を過ぎたデータを、削除ではなく「アーカイブ」または「個人情報の匿名化」で扱います（未記録の同期メール・予定のみ保持期限超過後に削除）。既定では何も自動実行しません。実行は管理者が内容を確認したうえで明示的に行います。監査ログ・outboxに件数のみ記録します（顧客の保存年限・法務判断に応じて設定してください）。" />
       <SettingsBody>
         <Stale error={error} />
         {!data ? <Loading error={error} /> : (
           <>
             <form onSubmit={(e) => void save(e)}>
-              <div className="grid gap-4 sm:grid-cols-3">
+              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                 <label className="text-xs leading-5 text-fu-muted">未変換リードのアーカイブ（日）<input aria-label="リード保持日数" type="number" min={30} max={3650} value={lead} onChange={(e) => setLead(e.target.value)} className={cn(inputClass, 'mt-1 w-full tabular-nums')} /></label>
                 <label className="text-xs leading-5 text-fu-muted">担当者の匿名化（日）<input aria-label="担当者保持日数" type="number" min={180} max={3650} value={contact} onChange={(e) => setContact(e.target.value)} className={cn(inputClass, 'mt-1 w-full tabular-nums')} /></label>
                 <label className="text-xs leading-5 text-fu-muted">完了商談のアーカイブ（日）<input aria-label="商談保持日数" type="number" min={90} max={3650} value={deal} onChange={(e) => setDeal(e.target.value)} className={cn(inputClass, 'mt-1 w-full tabular-nums')} /></label>
+                <label className="text-xs leading-5 text-fu-muted">同期メール/予定の保持日数（日）<input aria-label="同期メール/予定の保持日数" type="number" min={7} max={3650} value={synced} onChange={(e) => setSynced(e.target.value)} className={cn(inputClass, 'mt-1 w-full tabular-nums')} /></label>
               </div>
               <div className="mt-3 flex justify-end"><Button type="submit" size="sm" variant="primary" disabled={Boolean(busy)}>{busy === 'save' ? '保存中…' : 'ポリシーを保存'}</Button></div>
             </form>
             <div className="mt-5 rounded-fu-md border border-fu-line bg-fu-sunken p-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <p className="text-sm font-medium">現在のポリシーでの対象件数（プレビュー・未実行）</p>
-                <div className="flex flex-wrap gap-1.5 text-xs"><Badge tone="plain">リード {data.preview.leads}件</Badge><Badge tone="plain">担当者 {data.preview.contacts}件</Badge><Badge tone="plain">商談 {data.preview.deals}件</Badge></div>
+                <div className="flex flex-wrap gap-1.5 text-xs"><Badge tone="plain">リード {data.preview.leads}件</Badge><Badge tone="plain">担当者 {data.preview.contacts}件</Badge><Badge tone="plain">商談 {data.preview.deals}件</Badge><Badge tone="plain">同期メール/予定 {data.preview.syncedActivities}件</Badge></div>
               </div>
-              <p className="mt-2 text-xs leading-5 text-fu-muted">担当者の匿名化は、進行中の商談の主担当または未完了タスクに紐づく担当者を除外します。商談アーカイブは受注・失注済みのみが対象です。リードは未変換のみ対象です。{data.updatedAt ? '最終更新: ' + when(data.updatedAt) + '（' + (data.updatedBy ?? '管理者') + '）' : '未設定（既定値）'}</p>
-              <div className="mt-3"><Button size="sm" variant="outline" disabled={Boolean(busy) || (data.preview.leads + data.preview.contacts + data.preview.deals === 0)} onClick={() => void run()}>{busy === 'run' ? '実行中…' : '確認したうえで保持ルールを実行'}</Button></div>
+              <p className="mt-2 text-xs leading-5 text-fu-muted">担当者の匿名化は、進行中の商談の主担当または未完了タスクに紐づく担当者を除外します。商談アーカイブは受注・失注済みのみが対象です。リードは未変換のみ対象です。同期メール/予定は商談へ記録済みの履歴を保持し、未記録のみ削除します。{data.updatedAt ? '最終更新: ' + when(data.updatedAt) + '（' + (data.updatedBy ?? '管理者') + '）' : '未設定（既定値）'}</p>
+              <div className="mt-3"><Button size="sm" variant="outline" disabled={Boolean(busy) || (data.preview.leads + data.preview.contacts + data.preview.deals + data.preview.syncedActivities === 0)} onClick={() => void run()}>{busy === 'run' ? '実行中…' : '確認したうえで保持ルールを実行'}</Button></div>
             </div>
           </>
         )}

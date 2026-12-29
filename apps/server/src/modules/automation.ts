@@ -447,7 +447,219 @@ export async function evaluateAutomationRules(
   return executedRules;
 }
 
+export const AUTOMATION_TEMPLATES = [
+  {
+    id: 'high_value_deal_task',
+    label: '高額商談の作成時にフォロータスクを作成',
+    description: '指定金額以上の進行中商談が作成されたら、担当者にフォロータスクを自動作成します。',
+    triggerEvent: 'deal.created' as const,
+    params: [
+      { key: 'minAmount', label: '対象金額（円以上）', type: 'integer', defaultValue: 1_000_000, min: 0, max: 1_000_000_000 },
+      { key: 'taskTitle', label: 'タスク名', type: 'text', defaultValue: '高額商談の初回フォロー', maxLength: 120 },
+      { key: 'dueDays', label: '期限（日後）', type: 'integer', defaultValue: 2, min: 0, max: 90 },
+      { key: 'priority', label: '優先度', type: 'select', defaultValue: 'high', options: ['low', 'normal', 'high'] },
+    ],
+  },
+  {
+    id: 'stage_proposal_task',
+    label: '提案ステージ移行時に確認タスクを作成',
+    description: '商談が指定ステージへ進んだら、提案内容や見積の確認タスクを自動作成します。',
+    triggerEvent: 'deal.stage_changed' as const,
+    params: [
+      { key: 'targetStage', label: '対象ステージ', type: 'select', defaultValue: 'proposal', options: ['contact', 'discovery', 'proposal', 'negotiation'] },
+      { key: 'taskTitle', label: 'タスク名', type: 'text', defaultValue: '提案書・見積内容のレビュー', maxLength: 120 },
+      { key: 'dueDays', label: '期限（日後）', type: 'integer', defaultValue: 3, min: 0, max: 90 },
+      { key: 'priority', label: '優先度', type: 'select', defaultValue: 'normal', options: ['low', 'normal', 'high'] },
+    ],
+  },
+  {
+    id: 'closed_won_handover',
+    label: '受注確定時に引き継ぎタスク＆通知',
+    description: '商談が受注確定したら、導入引き継ぎタスクと担当者向け通知を自動で作成します。',
+    triggerEvent: 'opportunity.closed_won' as const,
+    params: [
+      { key: 'taskTitle', label: 'タスク名', type: 'text', defaultValue: '契約・導入引き継ぎの準備', maxLength: 120 },
+      { key: 'dueDays', label: '期限（日後）', type: 'integer', defaultValue: 3, min: 0, max: 90 },
+      { key: 'notifyTitle', label: '通知タイトル', type: 'text', defaultValue: '受注が確定しました', maxLength: 120 },
+    ],
+  },
+  {
+    id: 'negotiation_next_step',
+    label: '交渉ステージ移行時に次の一手を自動設定',
+    description: '商談が指定ステージへ移行した際、標準の「次の一手」を商談に自動記録します。',
+    triggerEvent: 'deal.stage_changed' as const,
+    params: [
+      { key: 'targetStage', label: '対象ステージ', type: 'select', defaultValue: 'negotiation', options: ['contact', 'discovery', 'proposal', 'negotiation'] },
+      { key: 'nextStep', label: '設定する次の一手', type: 'text', defaultValue: '最終条件の擦り合わせと決裁日程の確認', maxLength: 500 },
+    ],
+  },
+  {
+    id: 'quote_approval_notify',
+    label: '高額見積の承認依頼時に担当者へ通知',
+    description: '進行中商談で指定金額以上の見積が承認依頼されたら、商談担当者へアプリ内通知を送ります。',
+    triggerEvent: 'quote.approval_requested' as const,
+    params: [
+      { key: 'minTotal', label: '見積合計（円以上）', type: 'integer', defaultValue: 1_000_000, min: 0, max: 1_000_000_000 },
+      { key: 'notifyTitle', label: '通知タイトル', type: 'text', defaultValue: '高額見積の承認依頼が提出されました', maxLength: 120 },
+      { key: 'notifyBody', label: '通知本文', type: 'text', defaultValue: '承認状況を確認のうえフォローしてください。', maxLength: 500 },
+    ],
+  },
+] as const;
+
+const TEMPLATE_STAGE_KEYS = ['contact', 'discovery', 'proposal', 'negotiation'] as const;
+const TEMPLATE_PRIORITIES = ['low', 'normal', 'high'] as const;
+
+function parseBoundedInt(raw: unknown, fallback: number, min: number, max: number, label: string): number {
+  const val = raw === undefined ? fallback : raw;
+  if (typeof val !== 'number' || !Number.isInteger(val) || val < min || val > max) {
+    throw new HttpError(422, `${label} は ${min}〜${max} の整数で指定してください。`, 'VALIDATION_ERROR');
+  }
+  return val;
+}
+
+function buildRuleFromTemplate(templateId: string, rawParams: unknown): { triggerEvent: (typeof TRIGGER_EVENTS)[number]; conditionCel: string; actions: AutomationAction[] } {
+  const obj = rawParams === undefined ? {} : rawParams;
+  if (typeof obj !== 'object' || obj === null || Array.isArray(obj)) {
+    throw new HttpError(422, 'params はオブジェクトで指定してください。', 'VALIDATION_ERROR');
+  }
+  const p = obj as Record<string, unknown>;
+  switch (templateId) {
+    case 'high_value_deal_task': {
+      const a = only(p, ['minAmount', 'taskTitle', 'dueDays', 'priority']);
+      const minAmount = parseBoundedInt(a.minAmount, 1_000_000, 0, 1_000_000_000, '対象金額');
+      const title = text(a.taskTitle === undefined ? '高額商談の初回フォロー' : a.taskTitle, 'タスク名', 120);
+      const dueDays = parseBoundedInt(a.dueDays, 2, 0, 90, '期限日数');
+      const priority = a.priority === undefined ? 'high' : oneOf(a.priority, TEMPLATE_PRIORITIES, '優先度');
+      return {
+        triggerEvent: 'deal.created',
+        conditionCel: `deal.amount >= ${minAmount} && deal.is_open == true`,
+        actions: [{ type: 'create_task', title, priority, dueDays }],
+      };
+    }
+    case 'stage_proposal_task': {
+      const a = only(p, ['targetStage', 'taskTitle', 'dueDays', 'priority']);
+      const targetStage = a.targetStage === undefined ? 'proposal' : oneOf(a.targetStage, TEMPLATE_STAGE_KEYS, '対象ステージ');
+      const title = text(a.taskTitle === undefined ? '提案書・見積内容のレビュー' : a.taskTitle, 'タスク名', 120);
+      const dueDays = parseBoundedInt(a.dueDays, 3, 0, 90, '期限日数');
+      const priority = a.priority === undefined ? 'normal' : oneOf(a.priority, TEMPLATE_PRIORITIES, '優先度');
+      return {
+        triggerEvent: 'deal.stage_changed',
+        conditionCel: `event.to == "${targetStage}"`,
+        actions: [{ type: 'create_task', title, priority, dueDays }],
+      };
+    }
+    case 'closed_won_handover': {
+      const a = only(p, ['taskTitle', 'dueDays', 'notifyTitle']);
+      const title = text(a.taskTitle === undefined ? '契約・導入引き継ぎの準備' : a.taskTitle, 'タスク名', 120);
+      const dueDays = parseBoundedInt(a.dueDays, 3, 0, 90, '期限日数');
+      const notifyTitle = text(a.notifyTitle === undefined ? '受注が確定しました' : a.notifyTitle, '通知タイトル', 120);
+      return {
+        triggerEvent: 'opportunity.closed_won',
+        conditionCel: 'true',
+        actions: [
+          { type: 'create_task', title, priority: 'high', dueDays },
+          { type: 'send_notification', title: notifyTitle, body: '引き継ぎタスクを確認してください。' },
+        ],
+      };
+    }
+    case 'negotiation_next_step': {
+      const a = only(p, ['targetStage', 'nextStep']);
+      const targetStage = a.targetStage === undefined ? 'negotiation' : oneOf(a.targetStage, TEMPLATE_STAGE_KEYS, '対象ステージ');
+      const nextStep = text(a.nextStep === undefined ? '最終条件の擦り合わせと決裁日程の確認' : a.nextStep, '次の一手', 500);
+      return {
+        triggerEvent: 'deal.stage_changed',
+        conditionCel: `event.to == "${targetStage}"`,
+        actions: [{ type: 'update_deal_next_step', nextStep }],
+      };
+    }
+    case 'quote_approval_notify': {
+      const a = only(p, ['minTotal', 'notifyTitle', 'notifyBody']);
+      const minTotal = parseBoundedInt(a.minTotal, 1_000_000, 0, 1_000_000_000, '見積合計');
+      const notifyTitle = text(a.notifyTitle === undefined ? '高額見積の承認依頼が提出されました' : a.notifyTitle, '通知タイトル', 120);
+      const notifyBody = text(a.notifyBody === undefined ? '承認状況を確認のうえフォローしてください。' : a.notifyBody, '通知本文', 500, false);
+      return {
+        triggerEvent: 'quote.approval_requested',
+        conditionCel: `quote.total >= ${minTotal} && deal.is_open == true`,
+        actions: [{ type: 'send_notification', title: notifyTitle, body: notifyBody }],
+      };
+    }
+    default:
+      throw new HttpError(422, `未知のテンプレートです: ${templateId}`, 'VALIDATION_ERROR');
+  }
+}
+
 export function mountAutomation(app: Hono<AppEnv>, db: Db): void {
+  app.get('/automation/templates', async (c) => {
+    const ctx = c.var.ctx;
+    if (!isAutomationAdmin(ctx)) {
+      await throwDenied(db, ctx, { action: 'automation_template.list', objectType: 'automation_rule', detail: { reason: 'NO_GRANT' } }, new HttpError(403, '自動化テンプレートの参照は上長以上の権限が必要です。', 'NO_GRANT'));
+    }
+    return c.json({
+      items: AUTOMATION_TEMPLATES.map((t) => ({
+        id: t.id,
+        label: t.label,
+        description: t.description,
+        triggerEvent: t.triggerEvent,
+        params: t.params.map((p) => ({
+          key: p.key,
+          label: p.label,
+          type: p.type,
+          defaultValue: p.defaultValue,
+          ...('min' in p ? { min: p.min } : {}),
+          ...('max' in p ? { max: p.max } : {}),
+          ...('maxLength' in p ? { maxLength: p.maxLength } : {}),
+          ...('options' in p ? { options: [...p.options] } : {}),
+        })),
+      })),
+    });
+  });
+
+  app.post('/automation/rules/from-template', async (c) => {
+    const ctx = c.var.ctx;
+    if (!isAutomationAdmin(ctx)) {
+      await throwDenied(db, ctx, { action: 'automation_rule.create_from_template', objectType: 'automation_rule', detail: { reason: 'NO_GRANT' } }, new HttpError(403, '自動化ルールの作成は上長以上の権限が必要です。', 'NO_GRANT'));
+    }
+    const b = only(await readJson(c), ['templateId', 'name', 'scope', 'enabled', 'params']);
+    const templateId = text(b.templateId, 'テンプレートID', 64, true);
+    const name = text(b.name, 'ルール名', 80);
+    const defaultScope: RuleScope = ctx.isAdmin ? 'tenant' : 'team';
+    const scope = b.scope === undefined ? defaultScope : oneOf(b.scope, RULE_SCOPES, 'スコープ');
+    if (scope === 'tenant' && !ctx.isAdmin) {
+      await throwDenied(db, ctx, { action: 'automation_rule.create_from_template', objectType: 'automation_rule', detail: { reason: 'ADMIN_REQUIRED_FOR_TENANT_SCOPE' } }, new HttpError(403, '全社スコープの自動化ルール作成は管理者権限が必要です。', 'NO_GRANT'));
+    }
+    const enabled = b.enabled === undefined ? true : bool(b.enabled, '有効');
+    const built = buildRuleFromTemplate(templateId, b.params);
+    const conditionCel = validateCelExpression(built.conditionCel);
+    const actions = validateActions(built.actions);
+
+    const saved = await db.write(async (q) => {
+      if (enabled) {
+        await q("select pg_advisory_xact_lock(hashtext('rock_auto_limit:' || $1 || ':' || $2))", [ctx.tenantId, built.triggerEvent]);
+        const cnt = (await q(
+          'select count(*)::int as n from rock.automation_rule where tenant_id = $1 and trigger_event = $2 and enabled = true',
+          [ctx.tenantId, built.triggerEvent],
+        )).rows[0]?.n ?? 0;
+        if (cnt >= MAX_RULES_PER_EVENT) {
+          throw new HttpError(422, `同一トリガーの有効な自動化ルールは最大${MAX_RULES_PER_EVENT}件までです。`, 'RULE_LIMIT_EXCEEDED');
+        }
+      }
+      const inserted = (await q(
+        `insert into rock.automation_rule (tenant_id, name, scope, enabled, trigger_event, condition_cel, actions_json, created_by, updated_by)
+         values ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $8)
+         returning id, name, scope, enabled, trigger_event, condition_cel, actions_json, created_by, updated_by, created_at, updated_at`,
+        [ctx.tenantId, name, scope, enabled, built.triggerEvent, conditionCel, JSON.stringify(actions), ctx.userId],
+      )).rows[0];
+      await recordAudit(q, ctx, {
+        action: 'automation_rule.create_from_template',
+        objectType: 'automation_rule',
+        objectId: inserted.id,
+        detail: { templateId, name, scope, triggerEvent: built.triggerEvent, actionCount: actions.length },
+      });
+      return ruleDto(inserted);
+    });
+    return c.json(saved, 201);
+  });
+
   app.get('/automation/rules', async (c) => {
     const ctx = c.var.ctx;
     if (!isAutomationAdmin(ctx)) {
@@ -499,6 +711,7 @@ export function mountAutomation(app: Hono<AppEnv>, db: Db): void {
 
     const saved = await db.write(async (q) => {
       if (enabled) {
+        await q("select pg_advisory_xact_lock(hashtext('rock_auto_limit:' || $1 || ':' || $2))", [ctx.tenantId, triggerEvent]);
         const cnt = (await q(
           'select count(*)::int as n from rock.automation_rule where tenant_id = $1 and trigger_event = $2 and enabled = true',
           [ctx.tenantId, triggerEvent],
@@ -541,6 +754,7 @@ export function mountAutomation(app: Hono<AppEnv>, db: Db): void {
       const nextCel = b.conditionCel === undefined ? cur.condition_cel : validateCelExpression(b.conditionCel);
       const nextActions = b.actions === undefined ? cur.actions_json : validateActions(b.actions);
       if (nextEnabled && (!cur.enabled || nextTrigger !== cur.trigger_event)) {
+        await q("select pg_advisory_xact_lock(hashtext('rock_auto_limit:' || $1 || ':' || $2))", [ctx.tenantId, nextTrigger]);
         const cnt = (await q(
           'select count(*)::int as n from rock.automation_rule where tenant_id = $1 and trigger_event = $2 and enabled = true and id <> $3',
           [ctx.tenantId, nextTrigger, id],

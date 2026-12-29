@@ -321,3 +321,22 @@ test('PR #22 P1-1: recordGovernedAiUsage persists actual usage even when exceedi
     (e: any) => e?.status === 429 && e?.code === 'AI_QUOTA_EXCEEDED',
   );
 });
+
+test('Step 1b-3: GET /ai/governance/usage is admin-only with denial audit and matches ledger aggregates', async () => {
+  const denied = await api(USER.aoki, 'GET', '/ai/governance/usage');
+  assert.equal(denied.status, 403);
+  const deniedAudit = (await runWithTenant(TENANT, () => db.read((q) => q(
+    "select count(*)::int as n from rock.audit_event where tenant_id = $1 and action = 'ai_usage.list' and outcome = 'denied'",
+    [TENANT],
+  )))).rows[0]?.n ?? 0;
+  assert.ok(deniedAudit >= 1);
+
+  const ok = await api(USER.director, 'GET', '/ai/governance/usage');
+  assert.equal(ok.status, 200);
+  assert.equal(ok.body.effectiveMode, 'synthetic-only');
+  assert.equal(ok.body.presidioConfigured, false);
+  assert.ok(ok.body.today.totalTokens > 0);
+  assert.equal(ok.body.today.totalTokens, ok.body.today.promptTokens + ok.body.today.completionTokens);
+  assert.ok(Array.isArray(ok.body.byPurpose) && ok.body.byPurpose.length >= 1);
+  assert.ok(Array.isArray(ok.body.items) && ok.body.items.some((x: any) => x.model === 'over-budget-model'));
+});

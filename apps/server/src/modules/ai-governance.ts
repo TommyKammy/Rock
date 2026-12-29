@@ -426,6 +426,79 @@ function mountAiGovernanceAdminRoutes(app: Hono<AppEnv>, db: Db): void {
     });
     return c.json(saved, 201);
   });
+
+  // Admin-only usage ledger summary & DLP/data-policy status.
+  app.get('/ai/governance/usage', async (c) => {
+    const ctx = c.var.ctx;
+    await requireAdmin(ctx, db, 'ai_usage.list', 'ai_usage_ledger');
+    const envPolicy = resolveDataPolicy();
+    const presidioConfigured = Boolean(process.env.ROCK_PRESIDIO_URL?.trim());
+    const data = await db.read(async (q) => {
+      const summaryRow = (await q(
+        `select
+           coalesce(sum(prompt_tokens), 0)::bigint as prompt_tokens,
+           coalesce(sum(completion_tokens), 0)::bigint as completion_tokens,
+           coalesce(sum(estimated_cost_micro_usd), 0)::bigint as estimated_cost_micro_usd,
+           count(*)::int as request_count
+         from rock.ai_usage_ledger
+         where tenant_id = $1 and created_at >= date_trunc('day', now())`,
+        [ctx.tenantId],
+      )).rows[0];
+      const byPurposeRows = (await q(
+        `select
+           purpose,
+           coalesce(sum(prompt_tokens + completion_tokens), 0)::bigint as total_tokens,
+           coalesce(sum(estimated_cost_micro_usd), 0)::bigint as estimated_cost_micro_usd,
+           count(*)::int as request_count
+         from rock.ai_usage_ledger
+         where tenant_id = $1 and created_at >= date_trunc('day', now())
+         group by purpose
+         order by purpose asc`,
+        [ctx.tenantId],
+      )).rows;
+      const ledgerRows = (await q(
+        `select l.id, u.name as user_name, l.purpose, l.route_key, l.model,
+                l.prompt_tokens, l.completion_tokens, l.estimated_cost_micro_usd, l.created_at
+           from rock.ai_usage_ledger l
+           left join rock.app_user u on u.id = l.user_id and u.tenant_id = l.tenant_id
+          where l.tenant_id = $1
+          order by l.created_at desc, l.id desc
+          limit 100`,
+        [ctx.tenantId],
+      )).rows;
+      const promptTokens = Number(summaryRow?.prompt_tokens ?? 0);
+      const completionTokens = Number(summaryRow?.completion_tokens ?? 0);
+      return {
+        effectiveMode: envPolicy.effectiveMode,
+        presidioConfigured,
+        today: {
+          promptTokens,
+          completionTokens,
+          totalTokens: promptTokens + completionTokens,
+          estimatedCostMicroUsd: Number(summaryRow?.estimated_cost_micro_usd ?? 0),
+          requestCount: Number(summaryRow?.request_count ?? 0),
+        },
+        byPurpose: byPurposeRows.map((r) => ({
+          purpose: String(r.purpose),
+          totalTokens: Number(r.total_tokens ?? 0),
+          estimatedCostMicroUsd: Number(r.estimated_cost_micro_usd ?? 0),
+          requestCount: Number(r.request_count ?? 0),
+        })),
+        items: ledgerRows.map((r) => ({
+          id: String(r.id),
+          userName: r.user_name ? String(r.user_name) : null,
+          purpose: String(r.purpose),
+          routeKey: String(r.route_key),
+          model: String(r.model),
+          promptTokens: Number(r.prompt_tokens ?? 0),
+          completionTokens: Number(r.completion_tokens ?? 0),
+          estimatedCostMicroUsd: Number(r.estimated_cost_micro_usd ?? 0),
+          createdAt: r.created_at,
+        })),
+      };
+    });
+    return c.json(data);
+  });
 }
 
 export type QaAssistantFieldPolicy = {

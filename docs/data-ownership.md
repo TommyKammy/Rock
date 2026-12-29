@@ -2,8 +2,8 @@
 
 Rock が扱う業務データ・ID連携データ・派生データおよび全 DB テーブルの「正本（System of Record）」「受け取り元」「再生成可否」を一覧にした公開文書です。
 
-- **検証ベースライン**：DB 移行 `045_step3a_case_management.sql`（2026-12-28 時点）
-- **スキーマ規模**：`rock` スキーマ全 **74 テーブル**（テナント RLS 有効 **69** / 対象外 **5**）。これとは別に非同期ジョブキュー用に `pg-boss`（MIT）管理スキーマ `pgboss` を所有者移行で作成し、実行時ロール `rock_app` には最小権限 DML/EXECUTE のみを付与します（業務正本は引き続き `rock` スキーマ）。
+- **検証ベースライン**：DB 移行 `046_step1b_external_sync_oauth_retention.sql`（2026-12-29 時点）
+- **スキーマ規模**：`rock` スキーマ全 **75 テーブル**（テナント RLS 有効 **70** / 対象外 **5**）。これとは別に非同期ジョブキュー用に `pg-boss`（MIT）管理スキーマ `pgboss`（キュー 5 系統：`rock.outbox.dispatch` / `rock.webhook.deliver` / `rock.notification.send` / `rock.renewal.check` / `rock.sync.poll`）を所有者移行で作成し、実行時ロール `rock_app` には最小権限 DML/EXECUTE のみを付与します（業務正本は引き続き `rock` スキーマ）。
 - **前提**：Rock は合成データ限定の実験開発アプリです。この文書はデータ所有権と設計境界の整理であり、実顧客データの投入承認や本番適合を意味しません。
 
 ---
@@ -78,7 +78,7 @@ Rock は **Better Auth を使用していません**。認証セッションは 
 
 ---
 
-## 5. 全 DB テーブル分類（全 65 テーブル）
+## 5. 全 DB テーブル分類（全 75 テーブル）
 
 分類は Issue #13 の 4 区分（**正本** / **ほかから受け取った写し** / **作り直せるもの** / **それ以外**）に従います。
 
@@ -125,7 +125,7 @@ Rock は **Better Auth を使用していません**。認証セッションは 
 
 独立したマテリアライズドビュー・集計キャッシュ表・専用検索索引表は存在しません（第4章参照）。
 
-### 5.4 それ以外（送信予定・設定・セッション・制御・移行履歴など：47 テーブル）
+### 5.4 それ以外（送信予定・設定・セッション・制御・移行履歴など：48 テーブル）
 
 | テーブル | RLS | 区分・用途 |
 |---|---|---|
@@ -160,8 +160,9 @@ Rock は **Better Auth を使用していません**。認証セッションは 
 | `rock.automation_rule` | 有効 | ノーコード業務自動化ルール定義（`scope`: `'tenant'` / `'team'`、`@marcbachmann/cel-js` 条件式・許可済みアクション） |
 | `rock.egress_channel_policy` | 有効 | テナント別外部送信チャネルポリシー（`public_api` / `webhook` / `external_sync` / `surf` の承認・許可ホスト・項目・責任者・有効期限） |
 | `rock.automation_run` | 有効 | 自動化ルール実行履歴・重複防止・再帰深さガード |
-| `rock.external_sync_connection` | 有効 | ユーザー別メール・カレンダー同期接続（AES-256-GCM 暗号化トークン・既定 OFF） |
-| `rock.synced_activity` | 有効 | 外部メール・予定の差分同期データ（選択記録前は本人のみ参照可） |
+| `rock.external_sync_connection` | 有効 | ユーザー別メール・カレンダー同期接続（AES-256-GCM 暗号化トークン・更新トークン・アカウント識別子・世代番号・既定 OFF・既知連絡先限定） |
+| `rock.external_sync_oauth_state` | 有効 | OAuth 2.0 PKCE 認可 state と暗号化 code_verifier（単回消費・期限切れ削除、`rock_app` は UPDATE 権限剥奪、Step 1b） |
+| `rock.synced_activity` | 有効 | 外部メール・予定の差分同期データ（選択記録前は本人のみ参照可・未記録行のみ保持ポリシー対象） |
 | `rock.deal_team_member` | 有効 | 商談チームによる動的共有（`read` / `write`、PG RLS と二重防御） |
 | `rock.sharing_rule` | 有効 | 部門横断の共有ルール（上長・管理者管理、PG RLS と二重防御） |
 | `rock.custom_report` | 有効 | 保存済みカスタムレポート（Cube 互換ホワイトリスト集計・個人/チーム共有） |

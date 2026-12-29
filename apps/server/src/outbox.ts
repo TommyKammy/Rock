@@ -188,16 +188,30 @@ export async function dispatchOutbox(db: Db, options: { limit?: number } = {}): 
 import { deliverExternalNotifications } from './external-notifications.ts';
 import { evaluateAutomationRules } from './modules/automation.ts';
 import { processContractRenewalAlerts } from './modules/contracts.ts';
+import { processScheduledExternalSyncs } from './modules/external-sync.ts';
 
 /** Starts a background polling worker for the lifetime of the server. Returns an async stop function that waits for the in-flight tick. */
-export function startOutboxWorker(db: Db, options: { intervalMs?: number; renewalIntervalMs?: number; limit?: number; stopTimeoutMs?: number } = {}): () => Promise<void> {
+export function startOutboxWorker(db: Db, options: { intervalMs?: number; renewalIntervalMs?: number; syncIntervalMs?: number; limit?: number; stopTimeoutMs?: number } = {}): () => Promise<void> {
   const intervalMs = Math.max(1000, options.intervalMs ?? 15000);
   const renewalIntervalMs = Math.max(60_000, options.renewalIntervalMs ?? 3_600_000);
+  const syncIntervalMs = Math.max(60_000, options.syncIntervalMs ?? 300_000);
   const stopTimeoutMs = Math.max(1000, options.stopTimeoutMs ?? 10_000);
   let stopped = false;
   let running: Promise<void> | null = null;
+  let syncRunning: Promise<void> | null = null;
   let lastRenewalMs = 0;
+  let lastSyncMs = 0;
+  const startSyncIfDue = () => {
+    const now = Date.now();
+    if (stopped || syncRunning || now - lastSyncMs < syncIntervalMs) return;
+    lastSyncMs = now;
+    syncRunning = processScheduledExternalSyncs(db)
+      .then(() => undefined)
+      .catch((e) => { logServerError(newErrorId(), 'outbox.worker.sync', e); })
+      .finally(() => { syncRunning = null; });
+  };
   const tick = async () => {
+    startSyncIfDue();
     if (running || stopped) return;
     running = (async () => {
       try {
@@ -223,9 +237,10 @@ export function startOutboxWorker(db: Db, options: { intervalMs?: number; renewa
   return async () => {
     stopped = true;
     clearInterval(timer);
-    if (!running) return;
+    const pending = [running, syncRunning].filter((p): p is Promise<void> => p !== null);
+    if (pending.length === 0) return;
     await Promise.race([
-      running,
+      Promise.allSettled(pending),
       new Promise<void>((resolve) => {
         const t = setTimeout(resolve, stopTimeoutMs);
         t.unref?.();

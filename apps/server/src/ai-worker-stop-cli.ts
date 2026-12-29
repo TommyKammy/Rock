@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openAppDb, runWithTenant } from '@rock/db';
 import { recordAudit } from './audit.ts';
+import { assertTrialTargetDbName } from './modules/ai-workers.ts';
 import { isUuid } from './validation.ts';
 
 export type StopCliResult = {
@@ -11,6 +12,7 @@ export type StopCliResult = {
   tenantId: string;
   stopKind: 'normal' | 'incident';
   stoppedAt: string;
+  stoppedBy: string;
   reason: string;
 };
 
@@ -18,13 +20,13 @@ function parseArgs(args: string[]): {
   tenantId: string;
   stopKind: 'normal' | 'incident';
   reason: string;
-  actorId: string | null;
+  actorId: string;
   actorLabel: string;
 } {
   let tenantId = '';
   let stopKind = 'incident';
   let reason = '';
-  let actorId: string | null = null;
+  let actorId = '';
   let actorLabel = '';
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
@@ -42,13 +44,13 @@ function parseArgs(args: string[]): {
     else if (key === '--reason') reason = read();
     else if (key === '--actor-id') actorId = read();
     else if (key === '--actor-label') actorLabel = read();
-    else throw new Error(`不明な引数です: ${a}（--tenant-id --reason [--stop-kind normal|incident] [--actor-id UUID | --actor-label NAME]）`);
+    else throw new Error(`不明な引数です: ${a}（--tenant-id --actor-id --reason [--stop-kind normal|incident] [--actor-label NAME]）`);
   }
   if (!isUuid(tenantId)) throw new Error('--tenant-id にテナントの UUID を指定してください。');
   if (stopKind !== 'normal' && stopKind !== 'incident') throw new Error('--stop-kind は normal または incident を指定してください。');
   if (!reason.trim() || reason.trim().length > 500) throw new Error('--reason は 1〜500 文字で指定してください。');
-  if (actorId !== null && !isUuid(actorId)) throw new Error('--actor-id は UUID 形式で指定してください。');
-  const label = actorLabel.trim() || (actorId ? '' : 'ai_worker_stop_cli');
+  if (!isUuid(actorId)) throw new Error('--actor-id に操作者（有効な管理者または責任者）の UUID を必須で指定してください。');
+  const label = actorLabel.trim();
   if (label.length > 80) throw new Error('--actor-label は 80 文字以内にしてください。');
   return { tenantId, stopKind, reason: reason.trim(), actorId, actorLabel: label };
 }
@@ -58,29 +60,57 @@ export async function runAiWorkerStopCli(
   env: Record<string, string | undefined> = process.env,
 ): Promise<StopCliResult> {
   const { tenantId, stopKind, reason, actorId, actorLabel } = parseArgs(args);
-  const dbName = (env.ROCK_DB ?? '').trim();
-  if (!dbName) throw new Error('環境変数 ROCK_DB に対象データベース名を必須で指定してください（既定値へは接続しません）。');
+  const dbName = assertTrialTargetDbName(env);
 
   const db = openAppDb(dbName);
   try {
     return await runWithTenant(tenantId, () => db.write(async (q) => {
+      // Lock order: ai_worker_control FOR UPDATE -> ai_worker FOR SHARE (matches ADR-0008 §2.10).
       const ctl = (await q(
         `select stopped, stop_kind, stopped_by, stopped_by_label from rock.ai_worker_control
           where singleton = true and tenant_id = $1 for update`,
         [tenantId],
       )).rows[0] as { stopped: boolean; stop_kind: string | null; stopped_by: string | null; stopped_by_label: string | null } | undefined;
       if (!ctl) throw new Error('指定されたテナントの ai_worker_control 行が見つかりません。');
+      const worker = (await q(
+        `select id, sponsor_user_id, fallback_sponsor_user_id from rock.ai_worker
+          where tenant_id = $1 and status = 'active' for share`,
+        [tenantId],
+      )).rows[0] as { id: string; sponsor_user_id: string; fallback_sponsor_user_id: string | null } | undefined;
+
+      // Authenticate & authorize operator directly against DB (no SSO dependency; Q3 Option A).
+      const actor = (await q(
+        `select u.id, u.name, u.active, r.is_admin
+           from rock.app_user u
+           join rock.sales_role r on r.id = u.role_id and r.tenant_id = u.tenant_id
+          where u.tenant_id = $1 and u.id = $2`,
+        [tenantId, actorId],
+      )).rows[0] as { id: string; name: string; active: boolean; is_admin: boolean } | undefined;
+      if (!actor || actor.active !== true) {
+        throw new Error('--actor-id はこのテナントの有効な利用者である必要があります。');
+      }
+      let authorized = actor.is_admin === true;
+      if (!authorized && worker) {
+        const primaryId = String(worker.sponsor_user_id);
+        const fallbackId = worker.fallback_sponsor_user_id ? String(worker.fallback_sponsor_user_id) : null;
+        if (actorId === primaryId) {
+          authorized = true;
+        } else if (fallbackId && actorId === fallbackId) {
+          const primary = (await q(
+            'select active from rock.app_user where tenant_id = $1 and id = $2',
+            [tenantId, primaryId],
+          )).rows[0] as { active?: boolean } | undefined;
+          authorized = primary?.active !== true;
+        }
+      }
+      if (!authorized) {
+        throw new Error('--actor-id に AI 担当者を停止する権限がありません（有効な管理者または責任者が必要です）。');
+      }
       if (ctl.stopped && ctl.stop_kind === 'incident' && stopKind === 'normal') {
         throw new Error('事故停止を通常停止へ降格することはできません。');
       }
-      if (actorId) {
-        const user = (await q(
-          'select id from rock.app_user where tenant_id = $1 and id = $2',
-          [tenantId, actorId],
-        )).rows[0];
-        if (!user) throw new Error('--actor-id がこのテナントに存在しません。');
-      }
 
+      const effectiveLabel = actorLabel || String(actor.name);
       const keepIncidentActor = ctl.stopped && ctl.stop_kind === 'incident' && stopKind === 'incident';
       const updated = (await q(
         `update rock.ai_worker_control
@@ -92,12 +122,12 @@ export async function runAiWorkerStopCli(
                 stop_reason = $5,
                 updated_at = clock_timestamp()
           where singleton = true and tenant_id = $1
-          returning stopped_at`,
-        [tenantId, stopKind, actorId, actorLabel || null, reason, keepIncidentActor],
+          returning stopped_at, stopped_by`,
+        [tenantId, stopKind, actorId, effectiveLabel, reason, keepIncidentActor],
       )).rows[0];
 
       await recordAudit(q, { tenantId, userId: actorId }, {
-        actorLabel: actorLabel || 'ai_worker_stop_cli',
+        actorLabel: effectiveLabel,
         action: stopKind === 'incident' ? 'ai_worker.cli_incident_stop' : 'ai_worker.cli_stop',
         objectType: 'ai_worker_control',
         objectId: tenantId,
@@ -110,6 +140,7 @@ export async function runAiWorkerStopCli(
         tenantId,
         stopKind,
         stoppedAt: new Date(updated.stopped_at).toISOString(),
+        stoppedBy: String(updated.stopped_by),
         reason,
       };
     }));

@@ -5,9 +5,9 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openDb } from '@rock/db';
 import { recordAudit } from './audit.ts';
+import { assertTrialTargetDbName } from './modules/ai-workers.ts';
 import { isUuid } from './validation.ts';
 
-const FORBIDDEN_DBS = new Set(['rock_mvp_test_g2_20261225']);
 const DEFAULT_MAX_EXPIRES_AT = '2027-03-31T23:59:59+09:00';
 const HARD_CAP_MS = Date.parse('2027-04-01T00:00:00+09:00');
 const ISO_TS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
@@ -56,14 +56,7 @@ export async function runAiWorkerInitCli(
   env: Record<string, string | undefined> = process.env,
 ): Promise<InitCliResult> {
   const { tenantId, expiresAt, actorId } = parseArgs(args);
-  const dbName = (env.ROCK_DB ?? '').trim();
-  if (!dbName) throw new Error('環境変数 ROCK_DB に対象データベース名を必須で指定してください（既定値へは接続しません）。');
-  if (!/^rock_mvp_test_[a-z0-9_]+$/.test(dbName)) {
-    throw new Error(`対象 DB 名 ${dbName} は rock_mvp_test_<slug> 形式である必要があります。`);
-  }
-  if (FORBIDDEN_DBS.has(dbName)) {
-    throw new Error(`対象 DB ${dbName}（G2-local 等）では AI 担当者試行を開始できません。`);
-  }
+  const dbName = assertTrialTargetDbName(env);
 
   // Owner connection intentionally bypasses RLS so cross-tenant existing proposals/controls cannot be hidden.
   const db = openDb(dbName);
@@ -81,6 +74,8 @@ export async function runAiWorkerInitCli(
         if (!actor) throw new Error('--actor-id はこのテナントの有効な管理者である必要があります。');
       }
 
+      // Serialize against concurrent proposal inserts across ALL tenants before checking count = 0 (P2-02).
+      await q('lock table rock.ai_change_proposal in share mode');
       const proposalCount = Number((await q('select count(*)::int as n from rock.ai_change_proposal')).rows[0]?.n ?? 0);
       if (proposalCount > 0) {
         throw new Error('すでに提案の記録がある DB では AI 担当者試行を開始できません。');
@@ -89,7 +84,8 @@ export async function runAiWorkerInitCli(
       if (existingCtl) {
         throw new Error('すでに ai_worker_control 行が存在する DB では再開始できません。');
       }
-      const nowMs = Date.parse(String((await q('select clock_timestamp()::timestamptz::text as t')).rows[0].t));
+      const tsRaw = (await q('select clock_timestamp() as ts')).rows[0].ts as Date | string;
+      const nowMs = tsRaw instanceof Date ? tsRaw.getTime() : Date.parse(String(tsRaw));
       if (Date.parse(expiresAt) <= nowMs) {
         throw new Error('--expires-at は現在時刻より後を指定してください。');
       }

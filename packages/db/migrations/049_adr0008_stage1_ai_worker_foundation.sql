@@ -129,6 +129,7 @@ CREATE TABLE rock.ai_worker (
   sponsor_user_id uuid NOT NULL,
   fallback_sponsor_user_id uuid,
   status text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+  version integer NOT NULL DEFAULT 1 CHECK (version >= 1),
   registered_expires_at timestamptz NOT NULL,
   token_id uuid,
   token_hash text,

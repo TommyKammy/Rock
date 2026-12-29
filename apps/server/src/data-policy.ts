@@ -100,20 +100,20 @@ export function resolveDataPolicy(env: PolicyEnv = process.env, now: Date = new 
  * Reads rock.ai_environment_control inside the caller's already-open transaction
  * (optionally locking the singleton row FOR SHARE or FOR UPDATE).
  * ADR-0008 §2.10: required so checks after lock acquisition never observe a stale snapshot.
+ * Intentionally lets SQL exceptions propagate to the transaction boundary so PostgreSQL's
+ * aborted-transaction state (25P02) never masks lock/deadlock/timeout errors.
  */
-export async function readRuntimeControlInTx(q: Q, lockMode: 'none' | 'share' | 'update' = 'share'): Promise<RuntimeControl> {
-  try {
-    const lockSql = lockMode === 'update' ? ' for update' : lockMode === 'share' ? ' for share' : '';
-    const row = (await q(
-      `select runtime_stopped, external_ai_enabled, stopped_at, stopped_by, updated_at from rock.ai_environment_control where id = 1${lockSql}`,
-    )).rows[0] as { runtime_stopped?: boolean; external_ai_enabled?: boolean | null; stopped_at?: string | Date | null; stopped_by?: string | null; updated_at?: string | Date | null } | undefined;
-    const iso = (value: string | Date | null | undefined): string | null => value ? new Date(value).toISOString() : null;
-    const externalAiOverride = typeof row?.external_ai_enabled === 'boolean' ? row.external_ai_enabled : null;
-    return { ok: true as const, runtimeStopped: row?.runtime_stopped === true, externalAiOverride, stoppedAt: iso(row?.stopped_at), stoppedBy: row?.stopped_by ?? null, updatedAt: iso(row?.updated_at) };
-  } catch (e) {
-    logServerError(newErrorId(), 'data_policy.control_read_tx', e);
-    return { ok: false, error: 'policy_store_unavailable' };
-  }
+export async function readRuntimeControlInTx(
+  q: Q,
+  lockMode: 'none' | 'share' | 'update' = 'share',
+): Promise<Extract<RuntimeControl, { ok: true }>> {
+  const lockSql = lockMode === 'update' ? ' for update' : lockMode === 'share' ? ' for share' : '';
+  const row = (await q(
+    `select runtime_stopped, external_ai_enabled, stopped_at, stopped_by, updated_at from rock.ai_environment_control where id = 1${lockSql}`,
+  )).rows[0] as { runtime_stopped?: boolean; external_ai_enabled?: boolean | null; stopped_at?: string | Date | null; stopped_by?: string | null; updated_at?: string | Date | null } | undefined;
+  const iso = (value: string | Date | null | undefined): string | null => value ? new Date(value).toISOString() : null;
+  const externalAiOverride = typeof row?.external_ai_enabled === 'boolean' ? row.external_ai_enabled : null;
+  return { ok: true as const, runtimeStopped: row?.runtime_stopped === true, externalAiOverride, stoppedAt: iso(row?.stopped_at), stoppedBy: row?.stopped_by ?? null, updatedAt: iso(row?.updated_at) };
 }
 
 export async function readRuntimeControl(db: Db): Promise<RuntimeControl> {

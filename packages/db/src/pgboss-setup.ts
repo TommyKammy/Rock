@@ -10,6 +10,7 @@ export const ROCK_JOB_QUEUES = [
   'rock.webhook.deliver',
   'rock.notification.send',
   'rock.renewal.check',
+  'rock.sync.poll',
 ] as const;
 export type RockJobQueue = (typeof ROCK_JOB_QUEUES)[number];
 

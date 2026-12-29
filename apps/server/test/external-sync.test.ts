@@ -4,7 +4,7 @@ import { openDb, runWithTenant } from '@rock/db';
 import { TENANT, USER } from '@rock/db/seed';
 import { setup } from '@rock/db/setup';
 import { createApp } from '../src/app.ts';
-import { setSyncProviderForTest } from '../src/modules/external-sync.ts';
+import { processScheduledExternalSyncs, setSyncProviderForTest } from '../src/modules/external-sync.ts';
 import { enableSyntheticTestPolicy } from './helpers/data-policy-env.ts';
 
 const DB = 'rock_mvp_test_external_sync';
@@ -82,11 +82,12 @@ test('external sync encrypts tokens, enforces opt-in & user isolation, syncs ide
   });
   assert.equal(badEnable.status, 409);
 
-  // Disabled connection with no token can be created.
+  // Disabled connection with no token can be created (disable knownContactsOnly to test raw delta behavior).
   const disabledConn = await api(USER.aoki, 'POST', '/sync/connections', {
     provider: 'google',
     accountEmail: 'aoki@example.com',
     enabled: false,
+    knownContactsOnly: false,
   });
   assert.equal(disabledConn.status, 201);
   assert.equal(disabledConn.body.enabled, false);
@@ -237,4 +238,204 @@ test('external sync encrypts tokens, enforces opt-in & user isolation, syncs ide
   // Delete connection removes activities via cascade.
   assert.equal((await api(USER.aoki, 'DELETE', `/sync/connections/${conn.body.id}`)).status, 200);
   assert.equal((await api(USER.aoki, 'GET', '/sync/activities')).body.items.length, 0);
+});
+
+test('external sync supports OAuth PKCE start/callback, state replay protection, refresh, needs_reauth recovery, revoke, knownContactsOnly filtering, send error recovery, and scheduled polling', async () => {
+  let refreshCalls = 0;
+  let refreshShouldFail = false;
+  let shouldReturn401 = false;
+  let sendShouldFail = false;
+  let revokedToken: string | null = null;
+  let deltaCalls = 0;
+
+  setSyncProviderForTest({
+    google: {
+      async exchangeCode({ code, codeVerifier }) {
+        assert.equal(code, 'valid-auth-code');
+        assert.ok(codeVerifier.length >= 20);
+        return {
+          accessToken: 'oauth-access-v1',
+          refreshToken: 'oauth-refresh-v1',
+          expiresInSec: 3600,
+          accountEmail: 'aoki@rock-sync.example',
+          scopes: ['gmail.readonly', 'calendar.readonly'],
+        };
+      },
+      async refreshAccessToken({ refreshToken }) {
+        refreshCalls += 1;
+        assert.equal(refreshToken, 'oauth-refresh-v1');
+        if (refreshShouldFail) throw new Error('invalid_grant');
+        return { accessToken: 'oauth-access-v2', refreshToken: 'oauth-refresh-v1', expiresInSec: 3600 };
+      },
+      async revokeToken({ token }) {
+        revokedToken = token;
+      },
+      async fetchDelta({ accessToken }) {
+        deltaCalls += 1;
+        if (shouldReturn401 && accessToken === 'oauth-access-v1') {
+          const err: any = new Error('Unauthorized');
+          err.status = 401;
+          throw err;
+        }
+        return {
+          items: [
+            {
+              externalId: 'gmail:known-1',
+              kind: 'email',
+              subject: '既知取引先とのメール',
+              snippet: 'お見積り確認',
+              participants: ['Aoki <aoki@rock-sync.example>', 'Client <known-client@known-domain.example>'],
+              occurredAt: '2026-12-28T01:00:00Z',
+            },
+            {
+              externalId: 'gmail:unknown-1',
+              kind: 'email',
+              subject: '無関係なメルマガ',
+              snippet: '広告メール',
+              participants: ['spam@unrelated-newsletter.example', 'aoki@rock-sync.example'],
+              occurredAt: '2026-12-28T01:05:00Z',
+            },
+          ],
+          nextCursor: 'oauth-cursor-1',
+        };
+      },
+      async sendEmail() {
+        if (sendShouldFail) throw new Error('SMTP 550 temporary failure');
+        return { messageId: 'msg-recovered-1' };
+      },
+    },
+  });
+
+  // Seed one known account domain so knownContactsOnly=true (default) matches it.
+  await runWithTenant(TENANT, () => db.write((q) => q(
+    "insert into rock.account (tenant_id, name, owner_id, website) values ($1, 'Known Sync Co', $2, 'https://www.known-domain.example')",
+    [TENANT, USER.aoki],
+  )));
+
+  // 1. OAuth PKCE start & callback + replay/cross-user rejection.
+  const start = await api(USER.aoki, 'POST', '/sync/oauth/google/start', {});
+  assert.equal(start.status, 200);
+  assert.ok(start.body.authorizeUrl.includes('code_challenge_method=S256'));
+  assert.ok(start.body.state);
+
+  // Another user cannot consume aoki's state.
+  assert.equal((await api(USER.east, 'POST', '/sync/oauth/google/callback', {
+    code: 'valid-auth-code',
+    state: start.body.state,
+  })).status, 400);
+
+  const cb = await api(USER.aoki, 'POST', '/sync/oauth/google/callback', {
+    code: 'valid-auth-code',
+    state: start.body.state,
+  });
+  assert.equal(cb.status, 200);
+  assert.equal(cb.body.status, 'connected');
+  assert.equal(cb.body.hasToken, true);
+  assert.equal(cb.body.hasRefreshToken, true);
+  assert.equal(cb.body.knownContactsOnly, true);
+  assert.ok(!JSON.stringify(cb.body).includes('oauth-access-v1'));
+  assert.ok(!JSON.stringify(cb.body).includes('oauth-refresh-v1'));
+
+  // Replaying consumed state fails cleanly.
+  assert.equal((await api(USER.aoki, 'POST', '/sync/oauth/google/callback', {
+    code: 'valid-auth-code',
+    state: start.body.state,
+  })).status, 400);
+
+  // 2. Default knownContactsOnly=true imports known domain email and skips unknown newsletter.
+  const runFiltered = await api(USER.aoki, 'POST', `/sync/connections/${cb.body.id}/run`);
+  assert.equal(runFiltered.status, 200);
+  assert.equal(runFiltered.body.inserted, 1);
+  assert.equal(runFiltered.body.skippedUnknown, 1);
+
+  // 3. 401 triggers automatic refresh and single retry.
+  shouldReturn401 = true;
+  const runRefreshed = await api(USER.aoki, 'POST', `/sync/connections/${cb.body.id}/run`);
+  assert.equal(runRefreshed.status, 200);
+  assert.equal(refreshCalls, 1);
+  shouldReturn401 = false;
+
+  // 4. Send-email ambiguous failure sets EMAIL_SEND_UNKNOWN and returns 502 (prevents blind duplicate resend); subsequent success clears it.
+  sendShouldFail = true;
+  const sendFail = await api(USER.aoki, 'POST', '/sync/send-email', {
+    connectionId: cb.body.id,
+    to: 'known-client@known-domain.example',
+    subject: 'テスト失敗',
+    body: '本文',
+  });
+  assert.equal(sendFail.status, 502);
+  assert.equal(sendFail.body.code, 'EMAIL_SEND_UNKNOWN');
+  let list = (await api(USER.aoki, 'GET', '/sync/connections')).body.items as any[];
+  assert.equal(list[0].lastErrorCode, 'EMAIL_SEND_UNKNOWN');
+
+  sendShouldFail = false;
+  const sendOk = await api(USER.aoki, 'POST', '/sync/send-email', {
+    connectionId: cb.body.id,
+    to: 'known-client@known-domain.example',
+    subject: '再送信テスト',
+    body: '本文',
+  });
+  assert.equal(sendOk.status, 200);
+  assert.equal(sendOk.body.recorded, true);
+  list = (await api(USER.aoki, 'GET', '/sync/connections')).body.items as any[];
+  assert.equal(list[0].lastErrorCode, null);
+
+  // 5. Expiring token with failing refresh moves connection to needs_reauth.
+  await runWithTenant(TENANT, () => db.write((q) => q(
+    "update rock.external_sync_connection set token_expires_at = now() - interval '5 minutes' where id = $1 and tenant_id = $2",
+    [cb.body.id, TENANT],
+  )));
+  refreshShouldFail = true;
+  const expiredRun = await api(USER.aoki, 'POST', `/sync/connections/${cb.body.id}/run`);
+  assert.equal(expiredRun.status, 401);
+  assert.equal(expiredRun.body.code, 'TOKEN_EXPIRED_REAUTH_REQUIRED');
+  list = (await api(USER.aoki, 'GET', '/sync/connections')).body.items as any[];
+  assert.equal(list[0].status, 'needs_reauth');
+  assert.equal(list[0].enabled, false);
+
+  // 6. Re-OAuth recovers from needs_reauth, and scheduled polling syncs stale connections.
+  refreshShouldFail = false;
+  const restart = await api(USER.aoki, 'POST', '/sync/oauth/google/start', {});
+  const recovered = await api(USER.aoki, 'POST', '/sync/oauth/google/callback', {
+    code: 'valid-auth-code',
+    state: restart.body.state,
+  });
+  assert.equal(recovered.status, 200);
+  assert.equal(recovered.body.status, 'connected');
+  assert.equal(recovered.body.lastErrorCode, null);
+  await runWithTenant(TENANT, () => db.write((q) => q(
+    "update rock.external_sync_connection set last_synced_at = now() - interval '10 minutes' where id = $1 and tenant_id = $2",
+    [cb.body.id, TENANT],
+  )));
+  const beforePoll = deltaCalls;
+  const poll = await processScheduledExternalSyncs(db);
+  assert.equal(poll.synced, 1);
+  assert.equal(poll.errors, 0);
+  assert.equal(deltaCalls, beforePoll + 1);
+
+  // Verify deactivated user is skipped by scheduled polling.
+  await runWithTenant(TENANT, () => db.write((q) => q(
+    "update rock.external_sync_connection set last_synced_at = now() - interval '10 minutes' where id = $1 and tenant_id = $2",
+    [cb.body.id, TENANT],
+  )));
+  await db.write((q) => q('update rock.app_user set active = false where id = $1 and tenant_id = $2', [USER.aoki, TENANT]));
+  const skippedPoll = await processScheduledExternalSyncs(db);
+  assert.equal(skippedPoll.synced, 0);
+  await db.write((q) => q('update rock.app_user set active = true where id = $1 and tenant_id = $2', [USER.aoki, TENANT]));
+
+  // Verify rock_app has no UPDATE privilege on external_sync_oauth_state.
+  const canUpdateState = (await db.read((q) => q(
+    "select has_table_privilege('rock_app', 'rock.external_sync_oauth_state', 'UPDATE') as ok",
+  ))).rows[0]?.ok;
+  assert.equal(canUpdateState, false);
+
+  // 7. Revoke clears tokens upstream and locally.
+  const rev = await api(USER.aoki, 'POST', `/sync/connections/${cb.body.id}/revoke`, {});
+  assert.equal(rev.status, 200);
+  assert.equal(rev.body.hasToken, false);
+  assert.equal(rev.body.hasRefreshToken, false);
+  assert.equal(rev.body.enabled, false);
+  assert.equal(rev.body.status, 'disconnected');
+  assert.equal(rev.body.upstreamRevoked, true);
+  assert.equal(revokedToken, 'oauth-refresh-v1');
 });

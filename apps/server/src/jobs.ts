@@ -9,6 +9,7 @@ import { recordWorkerSuccess } from './ops-metrics.ts';
 import { deliverWebhookDeliveries } from './modules/webhooks.ts';
 import { deliverExternalNotifications } from './external-notifications.ts';
 import { processContractRenewalAlerts } from './modules/contracts.ts';
+import { processScheduledExternalSyncs } from './modules/external-sync.ts';
 import { dispatchOutbox } from './outbox.ts';
 
 export type NotificationJobHandler = (db: Db, limit: number) => Promise<unknown>;
@@ -34,6 +35,7 @@ export type StartJobRunnerOptions = {
   supervise?: boolean;
   scheduleTicks?: boolean;
   renewalIntervalMs?: number;
+  syncIntervalMs?: number;
   stopTimeoutMs?: number;
 };
 
@@ -129,10 +131,17 @@ export async function startJobRunner(db: Db, options: StartJobRunnerOptions = {}
     return { ok: res.errors === 0, tenants: res.tenants, transitioned: res.transitioned, alertsSent: res.alertsSent, errors: res.errors };
   });
 
+  await boss.work('rock.sync.poll', { batchSize: 1 }, async () => {
+    const res = await processScheduledExternalSyncs(db);
+    return { ok: res.errors === 0, tenants: res.tenants, synced: res.synced, reauthRequired: res.reauthRequired, errors: res.errors };
+  });
+
   let timer: NodeJS.Timeout | null = null;
   if (options.scheduleTicks !== false) {
     const renewalIntervalMs = Math.max(60_000, options.renewalIntervalMs ?? 3_600_000);
+    const syncIntervalMs = Math.max(60_000, options.syncIntervalMs ?? 300_000);
     let lastRenewalTickMs = 0;
+    let lastSyncTickMs = 0;
     const tick = () => {
       void boss.send('rock.outbox.dispatch', { limit: outboxLimit }, { singletonKey: 'rock.outbox.dispatch' }).catch((e) => {
         logServerError(newErrorId(), 'pgboss.tick_outbox', e);
@@ -142,6 +151,12 @@ export async function startJobRunner(db: Db, options: StartJobRunnerOptions = {}
         lastRenewalTickMs = now;
         void boss.send('rock.renewal.check', {}, { singletonKey: 'rock.renewal.check' }).catch((e) => {
           logServerError(newErrorId(), 'pgboss.tick_renewal', e);
+        });
+      }
+      if (now - lastSyncTickMs >= syncIntervalMs) {
+        lastSyncTickMs = now;
+        void boss.send('rock.sync.poll', {}, { singletonKey: 'rock.sync.poll' }).catch((e) => {
+          logServerError(newErrorId(), 'pgboss.tick_sync', e);
         });
       }
     };

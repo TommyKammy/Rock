@@ -50,6 +50,12 @@ const PUBLIC_5XX_MESSAGE_BY_CODE: Record<string, string> = {
   AI_GATEWAY_TIMEOUT: 'AIプロバイダー／ゲートウェイへの接続がタイムアウトしました。',
   AUDIT_WRITE_FAILED: '監査ログを記録できないため、処理を中止しました。',
   MONITOR_NOT_CONFIGURED: '監視エンドポイントの設定が不足しています。',
+  SYNC_OAUTH_NOT_CONFIGURED: 'OAuth クライアント設定が不足しているため連携を開始できません。',
+  EMAIL_SEND_FAILED: '外部メール送信に失敗しました。接続状態を確認のうえ再試行してください。',
+  EMAIL_SEND_UNKNOWN: 'メール送信の結果を確認できませんでした。重複送信を避けるため送信済みフォルダーを確認してください。',
+  SYNC_REFRESH_TRANSIENT: 'トークンの一時的な更新エラーが発生しました。時間をおいて再試行してください。',
+  SYNC_ENCRYPTION_KEY_MISSING: '同期トークン暗号化キーが設定されていません。',
+  SYNC_TOKEN_DECRYPT_FAILED: '保存された同期トークンを復号できませんでした。暗号化キーを確認してください。',
 };
 
 export function defaultErrorCode(status: number): string {

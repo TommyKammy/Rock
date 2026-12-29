@@ -1,4 +1,4 @@
-import { Archive, ArrowRightLeft, Bot, Copy, Download, FileSpreadsheet, FileUp, KeyRound, Layers, Link2, LockKeyhole, Mail, Package, Pencil, RefreshCw, Share2, ShieldAlert, ShieldCheck, SlidersHorizontal, Tags, UserPlus, Users, Webhook, Workflow, Zap, type LucideIcon } from 'lucide-react';
+import { Archive, ArrowRightLeft, Bot, Copy, Download, FileSpreadsheet, FileUp, Globe, KeyRound, Layers, Link2, LockKeyhole, Mail, Package, Pencil, RefreshCw, Share2, ShieldAlert, ShieldCheck, SlidersHorizontal, Tags, UserPlus, Users, Webhook, Workflow, Zap, type LucideIcon } from 'lucide-react';
 import { type FormEvent, useEffect, useRef, useState } from 'react';
 import type { ViewProps } from '@/App';
 import { api, currentUser, useData } from '@/lib/api';
@@ -17,6 +17,7 @@ import { PriceBooksPanel } from './PriceBooksPanel';
 import { ProductsPanel } from './ProductsPanel';
 import { ProposalControlPanel } from './ProposalControlPanel';
 import { SharingRulesPanel } from './SharingRulesPanel';
+import { WebToLeadPanel } from './WebToLeadPanel';
 
 const OBJECT_LABEL: Record<string, string> = { deal: '商談', account: '取引先', contact: '担当者', lead: 'リード' };
 const TYPE_LABEL: Record<string, string> = { text: 'テキスト', textarea: '長文', number: '数値', integer: '整数', date: '日付', boolean: 'はい/いいえ', select: '選択肢' };
@@ -51,6 +52,7 @@ const SETTINGS_GROUPS: SettingsGroup[] = [
   ] },
   { label: 'データ・連携', items: [
     { id: 'external-sync', label: 'メール・予定同期', icon: Mail },
+    { id: 'web-to-lead', label: 'Web-to-Lead フォーム', icon: Globe },
     { id: 'data', label: 'データの入出力', icon: FileSpreadsheet },
     { id: 'duplicates', label: '重複候補の統合', icon: Copy },
     { id: 'webhooks', label: 'Webhook', icon: Webhook },
@@ -71,7 +73,7 @@ export function Settings({ me, rev, changed, say }: ViewProps) {
   const canImport = Boolean(me.capabilities.Lead?.import) || Boolean(me.isManager);
   const allowed = new Set<string>(['my-tokens', 'external-sync']);
   if (me.isManager || me.isAdmin) { allowed.add('sales-process'); allowed.add('pipelines'); allowed.add('products'); allowed.add('price-books'); allowed.add('sharing-rules'); allowed.add('automation'); }
-  if (me.isAdmin) { allowed.add('ai-gateway'); allowed.add('ai-governance'); allowed.add('proposal-control'); allowed.add('custom-fields'); allowed.add('retention'); allowed.add('webhooks'); allowed.add('tokens'); allowed.add('scim'); allowed.add('users'); allowed.add('handover'); allowed.add('audit'); }
+  if (me.isAdmin) { allowed.add('ai-gateway'); allowed.add('ai-governance'); allowed.add('proposal-control'); allowed.add('custom-fields'); allowed.add('retention'); allowed.add('web-to-lead'); allowed.add('webhooks'); allowed.add('tokens'); allowed.add('scim'); allowed.add('users'); allowed.add('handover'); allowed.add('audit'); }
   if (canExport || canImport) allowed.add('data');
   if (canImport) allowed.add('duplicates');
   const groups = SETTINGS_GROUPS.map((g) => ({ ...g, items: g.items.filter((i) => allowed.has(i.id)) })).filter((g) => g.items.length > 0);
@@ -111,6 +113,7 @@ export function Settings({ me, rev, changed, say }: ViewProps) {
       case 'proposal-control': return <ProposalControlPanel />;
       case 'retention': return <RetentionPanel say={say} />;
       case 'external-sync': return <ExternalSyncPanel say={say} />;
+      case 'web-to-lead': return <WebToLeadPanel say={say} />;
       case 'data': return <DataPanel isAdmin={me.isAdmin} canExport={canExport} canImport={canImport} changed={changed} say={say} />;
       case 'duplicates': return <DuplicatePanel changed={changed} say={say} />;
       case 'webhooks': return <WebhooksPanel say={say} />;

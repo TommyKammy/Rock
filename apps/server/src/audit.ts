@@ -10,7 +10,7 @@ export type ExistenceTable =
   | 'note_document' | 'product' | 'app_user' | 'forecast_snapshot' | 'webhook_endpoint' | 'api_token';
 export type ExistenceScope = 'same_tenant' | 'other_tenant' | 'none';
 export type AuditOperation = 'read' | 'create' | 'update' | 'delete' | 'approve' | 'export' | 'auth' | 'other';
-export type UnknownCredentialKind = 'cookie' | 'dev_header' | 'mcp_bearer' | 'scim_bearer' | 'monitor_bearer';
+export type UnknownCredentialKind = 'cookie' | 'dev_header' | 'mcp_bearer' | 'scim_bearer' | 'monitor_bearer' | 'web_to_lead_token';
 
 let deniedWriteFailures = 0;
 const unknownAuthAttempts: Record<UnknownCredentialKind, number> = {
@@ -19,6 +19,7 @@ const unknownAuthAttempts: Record<UnknownCredentialKind, number> = {
   mcp_bearer: 0,
   scim_bearer: 0,
   monitor_bearer: 0,
+  web_to_lead_token: 0,
 };
 
 /** Operational counters for audit-write alerts and unrecognized-credential attempts (in-process). */

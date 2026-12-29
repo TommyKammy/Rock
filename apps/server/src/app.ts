@@ -46,6 +46,7 @@ import { mountSharing } from './modules/sharing.ts';
 import { mountSemanticReports } from './modules/semantic-reports.ts';
 import { mountAiGovernance } from './modules/ai-governance.ts';
 import { mountEgressPolicies } from './modules/egress-policies.ts';
+import { mountWebToLead } from './modules/web-to-lead.ts';
 import { mountI18n } from './i18n.ts';
 import { recordHttpLatencyMs, withHttpSpan } from './observability.ts';
 import { authMiddleware } from './request-auth.ts';
@@ -199,6 +200,7 @@ export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean }
   mountAttachments(app, db);
   mountXlsxExport(app, db);
   mountPipelines(app, db);
+  mountWebToLead(app, db);
   mountPublicApi(app, db);
   mountAutomation(app, db);
   mountExternalSync(app, db);

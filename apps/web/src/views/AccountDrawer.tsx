@@ -109,7 +109,7 @@ export function AccountDrawer({ accountId, open, onClose, onChanged, me, say }: 
         )}
       </div>
     </Modal>
-    {showDocs && a && <DocumentsDialog parentType="account" parentId={accountId} me={me} onClose={() => setShowDocs(false)} onChanged={onChanged} />}
+    {showDocs && a && <DocumentsDialog parentType="account" parentId={accountId} me={me} canWrite={a.can_edit} onClose={() => setShowDocs(false)} onChanged={onChanged} />}
     {showEdit && a && <AccountForm account={a as any} onClose={() => setShowEdit(false)} onSaved={(name) => { setShowEdit(false); setReloadKey((x) => x + 1); setNotice(`「${name}」を保存しました。`); onChanged?.(); }} />}
     {showArchive && a && <AccountArchiveDialog account={a} onClose={() => setShowArchive(false)} onArchived={() => { setShowArchive(false); say?.(`「${a.name}」をアーカイブしました。`); onClose(); onChanged?.(); }} />}
     </>

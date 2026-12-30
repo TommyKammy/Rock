@@ -144,10 +144,10 @@ export function DocumentsDialog({ parentType, parentId, initialDocId, me, canWri
       await api<DocDto>('POST', `/documents/${current.id}/archive`, { version: current.version });
       setDirty(false);
       setReloadToken((x) => x + 1);
-      archiveFocusTargetRef.current = 'list';
-      setArchiveOpen(false);
       await load();
       setNotice('議事録をアーカイブしました。');
+      archiveFocusTargetRef.current = 'list';
+      setArchiveOpen(false);
       onChanged?.();
     } catch (e) {
       const detail = (e as Error).message;

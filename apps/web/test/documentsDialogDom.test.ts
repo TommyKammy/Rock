@@ -227,3 +227,60 @@ test('DocumentsDialog archive confirmation dialog: AI draft warning, Escape/Canc
     inst.container.remove();
   }
 });
+
+test('DocumentsDialog defers list focus restore until refreshed GET completes (remaining doc and empty list)', async () => {
+  let docs = [baseDoc('doc-a', '先に消す議事録', 1), baseDoc('doc-b', '残る議事録', 1)];
+  let deferNextGet = false;
+  let resolveDeferredGet: ((v: any) => void) | null = null;
+
+  handler = (method, path, body) => {
+    if (method === 'GET' && path === '/api/deals/deal-1/documents') {
+      if (deferNextGet) {
+        deferNextGet = false;
+        return new Promise((resolve) => { resolveDeferredGet = resolve; });
+      }
+      return jsonResponse(200, docs);
+    }
+    if (method === 'POST' && path.endsWith('/archive')) {
+      const id = path.split('/')[3]!;
+      docs = docs.filter((d) => d.id !== id);
+      deferNextGet = true;
+      return jsonResponse(200, baseDoc(id, 'archived', body.version + 1));
+    }
+    return jsonResponse(404, { error: 'not found' });
+  };
+
+  const inst = await mount(DocumentsDialog, {
+    parentType: 'deal', parentId: 'deal-1', initialDocId: 'doc-a', me: makeMe(true), onClose() {},
+  });
+  try {
+    // 1. Archive doc-a while refresh GET is delayed -> modal stays open until GET resolves, then focus lands on doc-b.
+    const archiveBtn1 = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'アーカイブ') as HTMLButtonElement;
+    await act(async () => { archiveBtn1.click(); });
+    await flush(20);
+    const exec1 = [...dom.window.document.querySelectorAll('dialog[aria-label="議事録をアーカイブ"] button')].find((b) => b.textContent?.trim() === 'アーカイブする') as HTMLButtonElement;
+    await act(async () => { exec1.click(); });
+    await flush(25);
+    assert.ok(resolveDeferredGet, 'refresh GET should be in flight');
+    assert.ok(dom.window.document.querySelector('dialog[aria-label="議事録をアーカイブ"]'), 'confirm dialog stays open until refresh finishes');
+    await act(async () => { resolveDeferredGet!(jsonResponse(200, docs)); resolveDeferredGet = null; });
+    await flush(35);
+    assert.equal(dom.window.document.querySelector('dialog[aria-label="議事録をアーカイブ"]'), null, 'confirm dialog closes after refresh');
+    assert.ok(dom.window.document.activeElement?.textContent?.includes('残る議事録'), 'focus lands on remaining doc after deferred GET');
+
+    // 2. Archive final doc-b while refresh GET is delayed -> focus lands on 「新しい議事録」.
+    const archiveBtn2 = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'アーカイブ') as HTMLButtonElement;
+    await act(async () => { archiveBtn2.click(); });
+    await flush(20);
+    const exec2 = [...dom.window.document.querySelectorAll('dialog[aria-label="議事録をアーカイブ"] button')].find((b) => b.textContent?.trim() === 'アーカイブする') as HTMLButtonElement;
+    await act(async () => { exec2.click(); });
+    await flush(25);
+    assert.ok(resolveDeferredGet, 'second refresh GET should be in flight');
+    await act(async () => { resolveDeferredGet!(jsonResponse(200, docs)); resolveDeferredGet = null; });
+    await flush(35);
+    assert.ok(dom.window.document.activeElement?.textContent?.includes('新しい議事録'), 'focus lands on new-document button when list becomes empty');
+  } finally {
+    await act(async () => { inst.root.unmount(); });
+    inst.container.remove();
+  }
+});

@@ -319,7 +319,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
               onApplyingChange={setAgentDraftApplying}
               parentUnsaved={parentDirty}
               checkParentUnsaved={parentFormDirty}
-              externalBusy={proposalApplying}
+              externalBusy={proposalApplying || busy}
               onApplied={reloadAfterProposalApply}
               onChanged={changed}
               onOpenDocument={(docId) => { setInitialDocId(docId); setShowDocs(true); }}

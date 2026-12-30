@@ -166,6 +166,9 @@ export function AgentDraftPanel({
       const a = await api<{ available: boolean }>('GET', '/proposals/availability', undefined, signal);
       if (signal?.aborted) return;
       if (a.available !== true) {
+        setEditingId(null);
+        setConfirmState(null);
+        setData(null);
         setAvail(false);
         return;
       }
@@ -198,8 +201,10 @@ export function AgentDraftPanel({
       }
     } catch (e) {
       if (signal?.aborted) return;
-      // Non-owners (managers/shared users/admins/previous owners) receive 404; hide quietly.
+      // Non-owners (managers/shared users/admins/previous owners) receive 404; clear locks and hide quietly.
       if (e instanceof ApiError && e.status === 404) {
+        setEditingId(null);
+        setConfirmState(null);
         setData(null);
         setAvail(false);
         return;

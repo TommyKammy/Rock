@@ -50,7 +50,7 @@ async function mount(Component: any, props: Record<string, any>) {
 before(async () => {
   dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://127.0.0.1:8790/' });
   const w = dom.window as any;
-  for (const key of ['window', 'document', 'HTMLElement', 'Element', 'Node', 'Event', 'CustomEvent', 'MouseEvent', 'KeyboardEvent', 'DOMException', 'FormData', 'HTMLFormElement', 'HTMLInputElement', 'HTMLSelectElement', 'HTMLTextAreaElement', 'HTMLButtonElement', 'HTMLDialogElement', 'getComputedStyle', 'sessionStorage', 'localStorage', 'customElements', 'MutationObserver']) {
+  for (const key of ['window', 'document', 'HTMLElement', 'Element', 'Node', 'ShadowRoot', 'Event', 'CustomEvent', 'MouseEvent', 'KeyboardEvent', 'DOMException', 'FormData', 'HTMLFormElement', 'HTMLInputElement', 'HTMLSelectElement', 'HTMLTextAreaElement', 'HTMLButtonElement', 'HTMLDialogElement', 'getComputedStyle', 'sessionStorage', 'localStorage', 'customElements', 'MutationObserver']) {
     try { Object.defineProperty(globalThis, key, { value: w[key] ?? w, configurable: true, writable: true }); } catch { /* already provided */ }
   }
   Object.defineProperty(globalThis, 'navigator', { value: w.navigator, configurable: true });
@@ -487,6 +487,8 @@ test('Round 2 UI fixes [R2-01/R2-02/R2-03/F-10]: stage/save locked while editing
     evidenceRefs: [
       { ref: 'deal_event:501', kind: 'deal_event', id: '501', cited: true, eventKind: 'note', createdAt: '2026-12-20T00:00:00Z' },
       { ref: 'deal_event:502', kind: 'deal_event', id: '502', cited: false, eventKind: 'call', createdAt: '2026-12-21T00:00:00Z' },
+      { ref: 'deal_event:503', kind: 'deal_event', id: '503', cited: false, eventKind: 'meeting', createdAt: '2026-12-22T00:00:00Z' },
+      { ref: 'deal_event:504', kind: 'deal_event', id: '504', cited: false, eventKind: 'email', createdAt: '2026-12-23T00:00:00Z' },
     ],
     evidenceReadAt: '2026-12-30T00:00:00Z', fieldRestricted: false, premiseChanged: false,
     derivedFromId: null, humanEditedFields: [], expiresAt: '2027-01-06T00:00:00Z',
@@ -494,11 +496,14 @@ test('Round 2 UI fixes [R2-01/R2-02/R2-03/F-10]: stage/save locked while editing
   };
   let resolveRev!: (v: any) => void;
   let resolveApply!: (v: any) => void;
+  let resolvePatch!: (v: any) => void;
+  let agentDraftsStatus = 200;
   let closed = 0;
 
   handler = (method, path) => {
     if (method === 'GET' && path.startsWith('/api/custom-fields?')) return jsonResponse(200, []);
     if (method === 'GET' && path === `/api/deals/${deal.id}`) return jsonResponse(200, deal);
+    if (method === 'PATCH' && path === `/api/deals/${deal.id}`) return new Promise((res) => { resolvePatch = res; });
     if (method === 'GET' && path === '/api/deals') return jsonResponse(200, [deal]);
     if (method === 'GET' && path.startsWith('/api/contacts?')) return jsonResponse(200, []);
     if (method === 'GET' && path === '/api/pipelines') return jsonResponse(200, { items: [] });
@@ -509,16 +514,25 @@ test('Round 2 UI fixes [R2-01/R2-02/R2-03/F-10]: stage/save locked while editing
     if (method === 'GET' && path === '/api/assistant/status') return jsonResponse(200, { enabled: false });
     if (method === 'GET' && path === '/api/proposals/availability') return jsonResponse(200, { available: true, tenantEnabled: true, syntheticDeclarationValid: true, applyEnabled: true, maxProposalsPerGeneration: 2, dailyGenerationLimit: 50 });
     if (method === 'GET' && path === `/api/deals/${deal.id}/proposals`) return jsonResponse(200, { dealId: deal.id, version: deal.version, currentValues: { next_step: deal.next_step, next_step_due_date: deal.next_step_due_date }, proposals: [] });
-    if (method === 'GET' && path === `/api/deals/${deal.id}/agent-drafts`) return jsonResponse(200, { dealId: deal.id, dealName: deal.name, accountName: deal.account_name, version: deal.version, currentValues: { next_step: deal.next_step, next_step_due_date: deal.next_step_due_date }, canRevise: true, canApply: true, blockReason: null, drafts: [draftRev] });
+    if (method === 'GET' && path === `/api/deals/${deal.id}/agent-drafts`) {
+      if (agentDraftsStatus === 404) return jsonResponse(404, { error: '商談が見つかりません。' });
+      return jsonResponse(200, { dealId: deal.id, dealName: deal.name, accountName: deal.account_name, version: deal.version, currentValues: { next_step: deal.next_step, next_step_due_date: deal.next_step_due_date }, canRevise: true, canApply: true, blockReason: null, drafts: [draftRev] });
+    }
     if (method === 'GET' && path === `/api/deals/${deal.id}/timeline/context`) return jsonResponse(200, { viewerKey: 'u-1', capabilities: { commentAudiences: ['internal'], maxCommentBytes: 6000 }, scope: { tenantId: 't1', subject: { type: 'deal', id: deal.id } } });
     if (method === 'GET' && path.startsWith(`/api/deals/${deal.id}/timeline`)) {
+      const scope = { tenantId: 't1', subject: { type: 'deal', id: deal.id } };
       return jsonResponse(200, {
+        scope,
+        viewId: 'tv_round3',
+        accessVersion: 'av_round3',
         entries: [
-          { id: 'evt_501', scope: { tenantId: 't1', subject: { type: 'deal', id: deal.id } }, eventType: 'comment.created', actor: { id: 'u-1', displayName: '青木 陽' }, occurredAt: '2026-12-20T00:00:00Z', recordedAt: '2026-12-20T00:00:00Z', audience: 'internal', summary: 'メモ', contentState: 'visible', content: { kind: 'comment', body: { format: 'plain', text: '対象メモ本文' } } },
-          { id: 'evt_502', scope: { tenantId: 't1', subject: { type: 'deal', id: deal.id } }, eventType: 'rock.call', actor: { id: 'u-1', displayName: '青木 陽' }, occurredAt: '2026-12-21T00:00:00Z', recordedAt: '2026-12-21T00:00:00Z', audience: 'internal', summary: '電話', contentState: 'visible', content: { kind: 'activity', body: { format: 'plain', text: '対象電話本文' } } },
+          { schemaVersion: 1, id: 'evt_504', scope, projectionVersion: 1, family: 'activity', eventType: 'rock.email', recordedAt: '2026-12-23T00:00:00.000Z', audience: 'participants', actor: { kind: 'user', label: '青木 陽' }, summary: 'メールを記録しました', source: { name: 'rock-deal-event', eventId: '504' }, contentState: 'visible', content: { kind: 'activity', body: { format: 'plain', text: '対象メール本文' } } },
+          { schemaVersion: 1, id: 'evt_503', scope, projectionVersion: 1, family: 'activity', eventType: 'rock.meeting', recordedAt: '2026-12-22T00:00:00.000Z', audience: 'participants', actor: { kind: 'user', label: '青木 陽' }, summary: '面談を記録しました', source: { name: 'rock-deal-event', eventId: '503' }, contentState: 'visible', content: { kind: 'activity', body: { format: 'plain', text: '対象面談本文' } } },
+          { schemaVersion: 1, id: 'evt_502', scope, projectionVersion: 1, family: 'activity', eventType: 'rock.call', recordedAt: '2026-12-21T00:00:00.000Z', audience: 'participants', actor: { kind: 'user', label: '青木 陽' }, summary: '電話を記録しました', source: { name: 'rock-deal-event', eventId: '502' }, contentState: 'visible', content: { kind: 'activity', body: { format: 'plain', text: '対象電話本文' } } },
+          { schemaVersion: 1, id: 'evt_501', scope, projectionVersion: 1, family: 'comment', eventType: 'comment.created', recordedAt: '2026-12-20T00:00:00.000Z', audience: 'internal', actor: { kind: 'user', label: '青木 陽' }, summary: 'メモを追加しました', source: { name: 'rock-deal-event', eventId: '501' }, contentState: 'visible', content: { kind: 'comment', body: { format: 'plain', text: '対象メモ本文' } } },
         ],
         nextCursor: null,
-        hasMore: false,
+        capabilities: { commentAudiences: ['internal'], maxCommentBytes: 6000 },
       });
     }
     if (method === 'POST' && path === `/api/proposals/${draftRev.id}/revision`) {
@@ -535,23 +549,41 @@ test('Round 2 UI fixes [R2-01/R2-02/R2-03/F-10]: stage/save locked while editing
   try {
     await flush(80);
 
-    // F-10: findVisibleEntry works for comment.created (evt_501) and consecutive jump clears prior is-focused!
+    // F-10: real timeline-kit v1 entries (NO findVisibleEntry override) for all 4 kinds (note/call/meeting/email)
     const tlEl = dom.window.document.querySelector('timeline-kit') as any;
     assert.ok(tlEl, 'timeline-kit element must be mounted');
-    const fakeNote = dom.window.document.createElement('li');
-    const fakeCall = dom.window.document.createElement('li');
-    tlEl.findVisibleEntry = (id: string) => id === 'evt_501' ? fakeNote : id === 'evt_502' ? fakeCall : null;
-    const noteEvBtn = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.includes('メモ') && b.textContent?.includes('12/20')) as HTMLButtonElement;
-    const callEvBtn = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.includes('電話') && b.textContent?.includes('12/21')) as HTMLButtonElement;
-    assert.ok(noteEvBtn && callEvBtn);
-    await act(async () => { noteEvBtn.click(); });
-    await flush(20);
-    assert.equal(fakeNote.classList.contains('is-focused'), true, 'F-10: comment.created note row must receive is-focused');
-    assert.equal(dom.window.document.body.textContent?.includes('見つかりませんでした'), false);
-    await act(async () => { callEvBtn.click(); });
-    await flush(20);
-    assert.equal(fakeNote.classList.contains('is-focused'), false, 'F-10: consecutive jump must clear prior is-focused');
-    assert.equal(fakeCall.classList.contains('is-focused'), true, 'F-10: second target row must receive is-focused');
+    const waitRow = async (entryId: string) => {
+      for (let i = 0; i < 20; i++) {
+        const found = tlEl.findVisibleEntry(entryId) as HTMLElement | null;
+        if (found) return found;
+        await flush(15);
+      }
+      return null;
+    };
+    const noteRow = await waitRow('evt_501');
+    const callRow = await waitRow('evt_502');
+    const meetingRow = await waitRow('evt_503');
+    const emailRow = await waitRow('evt_504');
+    assert.ok(noteRow && callRow && meetingRow && emailRow, 'all 4 real timeline-kit entry rows must render and be found via findVisibleEntry');
+
+    const findEvBtn = (label: string, dateHint: string) => [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.includes(label) && b.textContent?.includes(dateHint)) as HTMLButtonElement;
+    const jumps: Array<[string, string, HTMLElement]> = [
+      ['メモ', '12/20', noteRow],
+      ['電話', '12/21', callRow],
+      ['面談', '12/22', meetingRow],
+      ['メール', '12/23', emailRow],
+    ];
+    let prevRow: HTMLElement | null = null;
+    for (const [lbl, hint, row] of jumps) {
+      const btn = findEvBtn(lbl, hint);
+      assert.ok(btn, `evidence button ${lbl} ${hint} must exist`);
+      await act(async () => { btn.click(); });
+      await flush(20);
+      assert.equal(row.classList.contains('is-focused'), true, `F-10: ${lbl} row must receive is-focused`);
+      assert.equal(dom.window.document.body.textContent?.includes('見つかりませんでした'), false);
+      if (prevRow) assert.equal(prevRow.classList.contains('is-focused'), false, 'F-10: consecutive jump must clear prior is-focused');
+      prevRow = row;
+    }
 
     // R2-01: while editing, stage buttons and deal save button are disabled
     const editBtn = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.includes('修正する')) as HTMLButtonElement;
@@ -604,6 +636,37 @@ test('Round 2 UI fixes [R2-01/R2-02/R2-03/F-10]: stage/save locked while editing
     } finally {
       await act(async () => { d2.root.unmount(); });
       d2.container.remove();
+    }
+
+    // R2-01 (404 recovery & in-flight deal update blocks edit):
+    draftRev = { ...draftRev, id: 'draft-r2-404', status: 'open', premiseChanged: false };
+    agentDraftsStatus = 200;
+    const d3 = await mount(DealDrawer, { id: deal.id, me, rev: 0, onClose() { closed += 1; }, changed() {}, say() {} });
+    try {
+      await flush(60);
+      // (a) When a deal stage PATCH is in flight, AgentDraftPanel edit/apply/reject buttons are disabled
+      const sg3 = dom.window.document.querySelector('[role="group"][aria-label="ステージ"]')!;
+      const stageBtns3 = [...sg3.querySelectorAll('button')] as HTMLButtonElement[];
+      const targetStageBtn = stageBtns3.find((b) => b.textContent?.includes('提案'))!;
+      await act(async () => { targetStageBtn.click(); });
+      await flush(20);
+      const editDuringStage = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.includes('修正する')) as HTMLButtonElement;
+      assert.equal(editDuringStage.disabled, true, 'R2-01: cannot start editing while deal stage PATCH is in flight');
+
+      // (b) Resolve stage PATCH with bumped version while next /agent-drafts returns 404 -> card hides and stage/save unlock!
+      agentDraftsStatus = 404;
+      deal.version = 3;
+      deal.stage = 'proposal';
+      resolvePatch(jsonResponse(200, deal));
+      await flush(60);
+      const stageBtnsAfter404 = [...dom.window.document.querySelector('[role="group"][aria-label="ステージ"]')!.querySelectorAll('button')] as HTMLButtonElement[];
+      const saveAfter404 = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.trim() === '変更を保存') as HTMLButtonElement;
+      assert.equal(stageBtnsAfter404.every((b) => !b.disabled), true, 'R2-01: stage buttons must unlock after 404');
+      assert.equal(saveAfter404.disabled, false, 'R2-01: save button must unlock after 404');
+      assert.equal(dom.window.document.body.textContent?.includes('AI担当者の下書き'), false, 'card hides on 404');
+    } finally {
+      await act(async () => { d3.root.unmount(); });
+      d3.container.remove();
     }
   } finally {
     try { await act(async () => { d.root.unmount(); }); } catch { /* already unmounted */ }

@@ -519,6 +519,18 @@ test('Round 2 UI fixes [R2-01/R2-02/R2-03/F-10]: stage/save locked while editing
       return jsonResponse(200, { dealId: deal.id, dealName: deal.name, accountName: deal.account_name, version: deal.version, currentValues: { next_step: deal.next_step, next_step_due_date: deal.next_step_due_date }, canRevise: true, canApply: true, blockReason: null, drafts: [draftRev] });
     }
     if (method === 'GET' && path === `/api/deals/${deal.id}/timeline/context`) return jsonResponse(200, { viewerKey: 'u-1', capabilities: { commentAudiences: ['internal'], maxCommentBytes: 6000 }, scope: { tenantId: 't1', subject: { type: 'deal', id: deal.id } } });
+    if (method === 'GET' && path.startsWith(`/api/deals/${deal.id}/timeline/events/`)) {
+      const evId = path.split('/').pop() ?? '';
+      return jsonResponse(200, {
+        entry: {
+          id: `evt_${evId}`,
+          summary: `活動 #${evId}`,
+          content: { body: { text: `活動 #${evId} 本文` } },
+          recordedAt: '2026-12-20T00:00:00.000Z',
+          actor: { label: '青木 陽' },
+        },
+      });
+    }
     if (method === 'GET' && path.startsWith(`/api/deals/${deal.id}/timeline`)) {
       const scope = { tenantId: 't1', subject: { type: 'deal', id: deal.id } };
       return jsonResponse(200, {

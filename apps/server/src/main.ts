@@ -5,6 +5,8 @@ import { type Db, openAppDb } from '@rock/db';
 import { Hono } from 'hono';
 import { createApp } from './app.ts';
 import { validateRuntimeConfig, verifyRuntimeDbRole } from './runtime-config.ts';
+import { dealSummaryTrialEnabled } from './features.ts';
+import { verifyDealSummaryStartupControl } from './modules/deal-summary.ts';
 import { startOutboxWorker } from './outbox.ts';
 import { startJobRunner } from './jobs.ts';
 import { jsonError, logServerError, newErrorId } from './error-response.ts';
@@ -26,6 +28,14 @@ try {
     console.error('Rock を起動できません（DBロール検証エラー）:\n- ' + roleErrors.join('\n- '));
     await db.close();
     process.exit(1);
+  }
+  if (dealSummaryTrialEnabled(process.env)) {
+    const trialErrors = await verifyDealSummaryStartupControl(db, process.env);
+    if (trialErrors.length) {
+      console.error('Rock を起動できません（要約試行制御行検証エラー）:\n- ' + trialErrors.join('\n- '));
+      await db.close();
+      process.exit(1);
+    }
   }
 } catch (err) {
   const errorId = newErrorId();

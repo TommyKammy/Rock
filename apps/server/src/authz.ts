@@ -526,6 +526,28 @@ export function check(ctx: Ctx, type: AccessType, action: string, row?: { id: st
   }
 }
 
+/**
+ * Evaluates an AccessKit decision strictly against the caller-provided immutable DB policy snapshot.
+ * Never reads or mutates the process-global compiledByTenant cache.
+ */
+export function checkWithPolicySnapshot(
+  ctx: Ctx,
+  policySnap: TenantPolicySnapshot,
+  type: AccessType,
+  action: string,
+  row?: { id: string; version: number; tenant_id?: string },
+): AccessDecision {
+  try {
+    const compiled = compileTenantPolicy(ctx.tenantId, policySnap.policyRevision, policySnap.accessEpoch, policySnap.overrides ?? {});
+    const r = row ? snapshot(type, ctx, row) : probe(type, ctx);
+    const principal = { ...principalOf(ctx), accessEpoch: compiled.epoch };
+    const d = authorize(compiled.compiled, { principal, resource: r, action, expectedAccessEpoch: compiled.epoch });
+    return d.outcome === 'allow' ? { allow: true, fields: [...d.fields] } : { allow: false, fields: [], reasonCode: d.reasonCode };
+  } catch {
+    return { allow: false, fields: [], reasonCode: 'ACCESSKIT_ERROR' };
+  }
+}
+
 export function allowed(ctx: Ctx, type: AccessType, action: string): boolean {
   return check(ctx, type, action).allow;
 }

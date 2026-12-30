@@ -2,8 +2,8 @@
 
 Rock が扱う業務データ・ID連携データ・派生データおよび全 DB テーブルの「正本（System of Record）」「受け取り元」「再生成可否」を一覧にした公開文書です。
 
-- **検証ベースライン**：DB 移行 `052_adr0008_stage3_deal_event_ai_draft.sql`（2026-12-30 時点）
-- **スキーマ規模**：`rock` スキーマ全 **89 テーブル**（テナント RLS 有効 **84** / 対象外 **5**）。これとは別に非同期ジョブキュー用に `pg-boss`（MIT）管理スキーマ `pgboss`（キュー 5 系統：`rock.outbox.dispatch` / `rock.webhook.deliver` / `rock.notification.send` / `rock.renewal.check` / `rock.sync.poll`）を所有者移行で作成し、実行時ロール `rock_app` には最小権限 DML/EXECUTE のみを付与します（業務正本は引き続き `rock` スキーマ）。
+- **検証ベースライン**：DB 移行 `053_adr0009_deal_summary_trial.sql`（2026-12-30 時点）
+- **スキーマ規模**：`rock` スキーマ全 **94 テーブル**（テナント RLS 有効 **89** / 対象外 **5**）。これとは別に非同期ジョブキュー用に `pg-boss`（MIT）管理スキーマ `pgboss`（キュー 5 系統：`rock.outbox.dispatch` / `rock.webhook.deliver` / `rock.notification.send` / `rock.renewal.check` / `rock.sync.poll`）を所有者移行で作成し、実行時ロール `rock_app` には最小権限 DML/EXECUTE のみを付与します（業務正本は引き続き `rock` スキーマ）。
 - **前提**：Rock は合成データ限定の実験開発アプリです。この文書はデータ所有権と設計境界の整理であり、実顧客データの投入承認や本番適合を意味しません。
 
 ---
@@ -79,7 +79,7 @@ Rock は **Better Auth を使用していません**。認証セッションは 
 
 ---
 
-## 5. 全 DB テーブル分類（全 89 テーブル）
+## 5. 全 DB テーブル分類（全 94 テーブル）
 
 分類は Issue #13 の 4 区分（**正本** / **ほかから受け取った写し** / **作り直せるもの** / **それ以外**）に従います。
 
@@ -191,6 +191,11 @@ Rock は **Better Auth を使用していません**。認証セッションは 
 | `rock.ai_worker_usage` | 有効 | AI 担当者試行の利用回数カウンタ（再登録後も保持、ADR-0008） |
 | `rock.ai_worker_context` | 有効 | AI 担当者へ返した経緯スナップショットの番号・指紋（本文は非保存・24h TTL、ADR-0008 段階2） |
 | `rock.ai_worker_idempotency` | 有効 | AI 担当者の下書き送信の冪等キー記録（トークン再発行後も維持・パージ連動削除、ADR-0008 段階2） |
+| `rock.deal_summary_trial_control` | 有効 | 合成データ専用・商談経緯要約試行の単一行制御表（段階・期限・停止・予算上限、`rock_app` は INSERT/DELETE 不可） |
+| `rock.deal_summary_trial_permit` | 有効 | 合成データ専用の非 ZDR 試行許可表（既存 `ai_approved_route` とは分離、鍵版一致・自動失効） |
+| `rock.deal_summary_manifest` | 有効 | 承認済み合成データセットの商談・議事録・活動の版とハッシュ表（送信対象限定） |
+| `rock.deal_summary_reservation` | 有効 | 要約送信の永続予約・整数ナノドル精算表（JST 帰属日・`ai_usage_ledger` 一意参照） |
+| `rock.deal_summary_verification` | 有効 | 追記専用 `audit_event` から分離した削除可能な送信対象ハッシュ検証表（終了時に `delete_after = ended_at + 30 days` を設定、PO 指示に基づき所有者ロールで削除し残存 0 件を確認・記録） |
 | `rock.schema_migration` | **対象外**（移行管理・所有者専用） | DB 移行の適用履歴・SHA-256 チェックサム |
 
 ---

@@ -11,6 +11,7 @@ import { CustomFields, type CustomDef, customFromForm } from '@/ui/CustomFields'
 import { NobitaTextInput } from '@/ui/NobitaField';
 import { ProposalPanel } from '@/ui/ProposalPanel';
 import { AgentDraftPanel } from '@/ui/AgentDraftPanel';
+import { DealSummaryPanel } from '@/ui/DealSummaryPanel';
 import { ContactRolesPanel } from '@/ui/ContactRolesPanel';
 import { DealTeamPanel } from '@/ui/DealTeamPanel';
 import { AttachmentsPanel } from '@/ui/AttachmentsPanel';
@@ -32,6 +33,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
   const [feedRev, setFeedRev] = useState(0);
   const [showDocs, setShowDocs] = useState(false);
   const [initialDocId, setInitialDocId] = useState<string | null>(null);
+  const [strictInitialDoc, setStrictInitialDoc] = useState(false);
   const [showSendEmail, setShowSendEmail] = useState(false);
   const [proposalDirty, setProposalDirty] = useState(false); // N12: unsaved paste text / human-revision editor / apply confirmation
   const [agentDraftDirty, setAgentDraftDirty] = useState(false);
@@ -330,6 +332,20 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
               }}
             />
 
+            <DealSummaryPanel
+              dealId={deal.id}
+              userId={me.user.id}
+              onOpenDocument={(docId) => {
+                setInitialDocId(docId);
+                setStrictInitialDoc(true);
+                setShowDocs(true);
+              }}
+              onFocusActivity={(eventId) => {
+                setFocusTimelineEvent({ id: eventId, nonce: Date.now() });
+                timelineSectionRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+              }}
+            />
+
             <h3 ref={timelineSectionRef} className="mt-3 border-t border-fu-line pt-4 text-sm font-medium">活動と経緯</h3>
             <div className="mt-1 pb-20 sm:pb-0"><TimelineFeed dealId={id} refreshToken={feedRev} focusEventId={focusTimelineEvent} onDraftChange={setCommentDraft} onChanged={() => changed()} /></div>
           </div>
@@ -356,7 +372,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
         )}
       </div>
     </Modal>
-    {showDocs && deal && <DocumentsDialog parentType="deal" parentId={id} initialDocId={initialDocId} me={me} onClose={() => { setShowDocs(false); setInitialDocId(null); }} onChanged={() => { changed(); setFeedRev((x) => x + 1); }} />}
+    {showDocs && deal && <DocumentsDialog parentType="deal" parentId={id} initialDocId={initialDocId} strictInitialDoc={strictInitialDoc} me={me} onClose={() => { setShowDocs(false); setInitialDocId(null); setStrictInitialDoc(false); }} onChanged={() => { changed(); setFeedRev((x) => x + 1); }} />}
     {showSendEmail && deal && <SendEmailModal dealId={deal.id} dealName={deal.name} contacts={contacts} onClose={() => setShowSendEmail(false)} onSent={() => { changed(); setFeedRev((x) => x + 1); }} say={say} />}
     </>
   );

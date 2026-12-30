@@ -53,6 +53,7 @@ import { mountCustomObjects } from './modules/custom-objects.ts';
 import { mountPageLayouts } from './modules/page-layouts.ts';
 import { mountAiWorkers } from './modules/ai-workers.ts';
 import { mountAgentV1 } from './modules/agent-v1.ts';
+import { mountDealSummary } from './modules/deal-summary.ts';
 import { mountI18n } from './i18n.ts';
 import { recordHttpLatencyMs, withHttpSpan } from './observability.ts';
 import { authMiddleware } from './request-auth.ts';
@@ -242,5 +243,6 @@ export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean }
   mountPageLayouts(app, db);
   mountAiWorkers(app, db);
   mountAgentV1(app, db);
+  mountDealSummary(app, db);
   return app;
 }

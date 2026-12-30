@@ -1,9 +1,9 @@
 // Fail-closed startup configuration checks and live runtime DB role verification.
 // Missing/unset ROCK_ENV & NODE_ENV are treated as production. Dev/test settings and weak secrets are refused.
-import type { DbCore } from '@rock/db';
+import { type DbCore, resolveAppDbConfig } from '@rock/db';
 import { validateApprovalConfig } from './approval-config.ts';
 import { resolveDataPolicy } from './data-policy.ts';
-import { aiWorkerEnabled, legacyMinutesAssistantEnabled, p03ApplyEnabled, p03ProposalsEnabled } from './features.ts';
+import { aiWorkerEnabled, dealSummaryTrialEnabled, legacyMinutesAssistantEnabled, p03ApplyEnabled, p03ProposalsEnabled } from './features.ts';
 import { isLoopbackHostname, normalizeHost } from './host-policy.ts';
 
 export type RuntimeEnv = Record<string, string | undefined>;
@@ -56,6 +56,7 @@ export const PRODUCTION_FORBIDDEN_DEV_FLAGS = [
   'ROCK_P0_3_PROPOSALS_ENABLED',
   'ROCK_P0_3_APPLY_ENABLED',
   'ROCK_AI_WORKER_ENABLED',
+  'ROCK_DEAL_SUMMARY_TRIAL_ENABLED',
   'ROCK_DRAFLOW_DISABLED',
   'ROCK_EXTERNAL_AI_ENABLED',
   'ROCK_MCP_ENABLED',
@@ -242,6 +243,71 @@ export function validateAiWorkerStartupConfig(env: RuntimeEnv = process.env, run
   return errors;
 }
 
+/**
+ * ADR-0009 §2.1 / §2.2 / §2.4: startup prerequisites when ROCK_DEAL_SUMMARY_TRIAL_ENABLED=true.
+ */
+export function validateDealSummaryTrialStartupConfig(
+  env: RuntimeEnv = process.env,
+  runtimeMode: RuntimeMode = resolveRuntimeEnv(env).mode,
+  now: Date = new Date(),
+): string[] {
+  if (!dealSummaryTrialEnabled(env)) return [];
+  const errors: string[] = [];
+  if (runtimeMode === 'production') {
+    errors.push('本番構成では ROCK_DEAL_SUMMARY_TRIAL_ENABLED=true を使用できません。');
+  }
+  const policy = resolveDataPolicy(env, now);
+  if (policy.effectiveMode !== 'synthetic-only') {
+    errors.push('ROCK_DEAL_SUMMARY_TRIAL_ENABLED=true には有効な合成データ専用宣言（ROCK_DATA_MODE=synthetic-only と承認者・用途・有効期限内の期限）が必要です。');
+  }
+  const dbName = (env.ROCK_DB ?? '').trim();
+  if (!/^rock_mvp_test_[a-z0-9_]+$/.test(dbName) || dbName === 'rock_mvp_test_g2_20261225') {
+    errors.push('ROCK_DEAL_SUMMARY_TRIAL_ENABLED=true では試行専用の ROCK_DB（rock_mvp_test_<slug> 形式・G2-local 不可）を明示してください。');
+  }
+  if (!UUID_RE.test((env.ROCK_TENANT_ID ?? '').trim())) {
+    errors.push('ROCK_DEAL_SUMMARY_TRIAL_ENABLED=true では試行テナントの ROCK_TENANT_ID（UUID）を明示してください。');
+  }
+  const encKey = (env.ROCK_AI_ENCRYPTION_KEY ?? '').trim();
+  if (encKey.length < 16) {
+    errors.push('ROCK_DEAL_SUMMARY_TRIAL_ENABLED=true では 16 文字以上の ROCK_AI_ENCRYPTION_KEY が必須です（開発用フォールバック禁止）。');
+  }
+  if ((env.ROCK_PRESIDIO_URL ?? '').trim() !== '') {
+    errors.push('ROCK_DEAL_SUMMARY_TRIAL_ENABLED=true では ROCK_PRESIDIO_URL を未設定にしてください（未承認の外部 DLP 送信禁止）。');
+  }
+  if ((env.ROCK_WEBHOOK_EGRESS_ENABLED ?? '').trim().toLowerCase() !== 'false') {
+    errors.push('ROCK_DEAL_SUMMARY_TRIAL_ENABLED=true では ROCK_WEBHOOK_EGRESS_ENABLED=false を明示してください。');
+  }
+  if ((env.ROCK_EXTERNAL_SYNC_ENABLED ?? '').trim().toLowerCase() !== 'false') {
+    errors.push('ROCK_DEAL_SUMMARY_TRIAL_ENABLED=true では ROCK_EXTERNAL_SYNC_ENABLED=false を明示してください。');
+  }
+  if ((env.ROCK_MCP_ENABLED ?? '').trim().toLowerCase() === 'true') {
+    errors.push('ROCK_DEAL_SUMMARY_TRIAL_ENABLED=true では ROCK_MCP_ENABLED=false を明示してください。');
+  }
+  if ((env.ROCK_SMTP_HOST ?? '').trim() !== '') {
+    errors.push('ROCK_DEAL_SUMMARY_TRIAL_ENABLED=true では SMTP 送信先（ROCK_SMTP_HOST）を空にしてください。');
+  }
+  if ((env.ROCK_SLACK_BOT_TOKEN ?? '').trim() !== '' || (env.ROCK_SLACK_WEBHOOK_URL ?? '').trim() !== '') {
+    errors.push('ROCK_DEAL_SUMMARY_TRIAL_ENABLED=true では Slack 送信先（ROCK_SLACK_BOT_TOKEN / ROCK_SLACK_WEBHOOK_URL）を空にしてください。');
+  }
+  const authMode = (env.ROCK_AUTH_MODE ?? '').trim().toLowerCase() || 'dev';
+  if (authMode === 'dev') {
+    errors.push(...validateDevAuthConfig(env, now));
+    // Validate the exact resolved DB configuration passed into pg.Pool (no query-string or multi-host ambiguity).
+    try {
+      const cfg = resolveAppDbConfig(dbName || 'rock_mvp_test_probe', env);
+      if (!isLoopbackHostname(cfg.host)) {
+        errors.push('ROCK_DEAL_SUMMARY_TRIAL_ENABLED=true で dev 認証を使う場合、実効 DB 接続先（ROCK_APP_URL / ROCK_ADMIN_URL）もローカル限定（127.0.0.1 / localhost / ::1）にする必要があります。');
+      }
+      if (dbName && cfg.database !== dbName) {
+        errors.push('実効 DB 名が ROCK_DB と一致しません。');
+      }
+    } catch (e) {
+      errors.push(`ROCK_DEAL_SUMMARY_TRIAL_ENABLED=true の実効 DB 接続設定を検証できませんでした: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  return errors;
+}
+
 /** Returns Japanese error messages; an empty array means the process may start. */
 export function validateRuntimeConfig(env: RuntimeEnv = process.env, now: Date = new Date()): string[] {
   const { mode: runtimeMode, errors } = resolveRuntimeEnv(env);
@@ -314,6 +380,9 @@ export function validateRuntimeConfig(env: RuntimeEnv = process.env, now: Date =
 
   // ADR-0008: AI worker trial startup prerequisites (fail-closed across every environment when enabled).
   errors.push(...validateAiWorkerStartupConfig(env, runtimeMode));
+
+  // ADR-0009: Deal summary synthetic-only trial startup prerequisites (fail-closed across every environment).
+  errors.push(...validateDealSummaryTrialStartupConfig(env, runtimeMode, now));
 
   if (runtimeMode !== 'production') {
     if (authMode === 'dev') errors.push(...validateDevAuthConfig(env, now));

@@ -590,6 +590,30 @@ export function mountTimeline(app: Hono<AppEnv>, db: Db): void {
     return c.json(status, 200, { 'cache-control': 'no-store' });
   });
 
+  app.get('/deals/:id/timeline/events/:eventId', async (c) => {
+    const dealId = requireDealId(c.req.param('id'));
+    const rawEventId = c.req.param('eventId');
+    if (!/^[0-9]{1,20}$/u.test(rawEventId)) throw new HttpError(404, '活動が見つかりません。');
+    const ctx = c.var.ctx;
+    const entry = await db.read(async (q) => {
+      const { deal, readable } = await loadReadableDeal(q, ctx, dealId);
+      const deniedKinds = Object.keys(EVENT_FIELD).filter((kind) => !readable.has(EVENT_FIELD[kind]!));
+      const row = (await q(
+        `select e.id, e.kind, e.body, e.old_value, e.new_value, e.created_at,
+                coalesce(u.name, 'システム') as actor,
+                to_char(e.created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as recorded_at
+           from rock.deal_event e
+           left join rock.app_user u on u.id = e.actor_id
+          where e.tenant_id = $1 and e.deal_id = $2 and e.id = $3::bigint
+            and not (e.kind = any($4::text[]))`,
+        [ctx.tenantId, deal.id, rawEventId, deniedKinds],
+      )).rows[0] as Record<string, any> | undefined;
+      if (!row) throw new HttpError(404, '活動が見つかりません。');
+      return toEntry(row, scopeOf(ctx, deal.id));
+    });
+    return c.json({ entry }, 200, { 'cache-control': 'no-store' });
+  });
+
   app.get('/deals/:id/timeline/submissions/:submissionId', async (c) => {
     const dealId = requireDealId(c.req.param('id'));
     const ctx = c.var.ctx;

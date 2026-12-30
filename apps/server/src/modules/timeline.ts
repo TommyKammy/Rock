@@ -89,6 +89,7 @@ const ACTIVITY_META: Record<string, { eventType: string; summary: string }> = {
   task: { eventType: 'rock.task', summary: 'タスクを完了しました' },
   quote: { eventType: 'rock.quote', summary: '見積を更新しました' },
   document: { eventType: 'rock.document', summary: '資料を更新しました' },
+  ai_draft: { eventType: 'rock.ai_draft', summary: 'AI下書きを確定しました' },
 };
 
 const KIND_TO_EVENT_TYPE: Record<string, string> = {

@@ -918,7 +918,7 @@ function AuditPanel({ rev, say }: { rev: number; say: (m: string, bad?: boolean)
                 <td className={cn(table.td, 'py-2.5 whitespace-nowrap text-xs text-fu-muted')}>{when(a.occurred_at)}</td>
                 <td className={cn(table.td, 'py-2.5 whitespace-nowrap')}>{a.auth_method === 'ai_worker' ? (a.ai_worker_name ?? a.actor_name ?? (a.actor_label || 'AI担当者')) : (a.actor_name ?? (a.actor_label || 'システム'))}</td>
                 <td className={cn(table.td, 'py-2.5 whitespace-nowrap text-xs')}>{a.auth_method === 'ai_worker' ? <><Badge tone="blue">AI担当者</Badge>{a.run_id && <span className="ml-1.5 font-mono text-[11px] text-fu-muted">{a.run_id.slice(0, 12)}</span>}{a.token_id && <span className="ml-1.5 font-mono text-[11px] text-fu-muted">{a.token_id.slice(0, 8)}</span>}</> : a.auth_method === 'api_token' ? <><Badge tone="yellow">APIトークン</Badge>{a.token_id && <span className="ml-1.5 font-mono text-[11px] text-fu-muted">{a.token_id.slice(0, 8)}</span>}</> : (a.auth_method ?? '—')}</td>
-                <td className={cn(table.td, 'py-2.5 font-mono text-xs')}>{a.action}</td>
+                <td className={cn(table.td, 'py-2.5 font-mono text-xs')}>{a.action}{a.detail?.originKind === 'agent' && <span className="ml-1.5 inline-block align-middle"><Badge tone="blue">AI下書き</Badge></span>}</td>
                 <td className={cn(table.td, 'py-2.5 text-xs text-fu-muted')}>{a.object_type}{a.object_id ? ' ' + a.object_id.slice(0, 8) : ''}</td>
                 <td className={cn(table.td, 'py-2.5')}><Badge tone={o.tone}>{o.label}</Badge></td>
                 <td className={cn(table.td, 'max-w-[300px] py-2.5 break-all font-mono text-[11px] text-fu-muted')}>{detail}</td>

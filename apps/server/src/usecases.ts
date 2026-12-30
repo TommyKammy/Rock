@@ -106,7 +106,7 @@ const EVENT_FIELD: Record<string, string> = {
   name: 'name', stage: 'stage', amount: 'amount', close_date: 'close_date', next_step: 'next_step',
   owner: 'owner_id', contact: 'primary_contact_id', lost_reason: 'lost_reason', management_note: 'management_note',
 };
-const DEAL_EVENT_KINDS = ['created', 'stage', 'amount', 'close_date', 'next_step', 'owner', 'name', 'note', 'call', 'meeting', 'email', 'task', 'contact', 'lost_reason', 'management_note', 'custom', 'quote', 'document'] as const;
+const DEAL_EVENT_KINDS = ['created', 'stage', 'amount', 'close_date', 'next_step', 'owner', 'name', 'note', 'call', 'meeting', 'email', 'task', 'contact', 'lost_reason', 'management_note', 'custom', 'quote', 'document', 'ai_draft'] as const;
 
 /** Event kinds whose payload/body are visible under the given readable Deal fields.
  *  Manager-only history such as management_note must be filtered in SQL before LIMIT everywhere deal events are exposed. */

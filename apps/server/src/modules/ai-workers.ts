@@ -110,11 +110,16 @@ function isPlainRecord(v: unknown): v is Record<string, unknown> {
  * (never uses the in-process authz.ts cache). Returns true if either `rep` or `manager` denies Deal.next_step.
  * Fails closed (throws 503) if the row cannot be read or has an invalid shape.
  */
-export async function readNextStepDeniedForTenantInTx(q: Q, tenantId: string): Promise<boolean> {
+export async function readNextStepDeniedForTenantInTx(
+  q: Q,
+  tenantId: string,
+  opts: { lock?: boolean } = {},
+): Promise<boolean> {
+  const lockSql = opts.lock === false ? '' : ' for share';
   let row: { overrides?: unknown } | undefined;
   try {
     row = (await q(
-      'select overrides from rock.access_policy_override where tenant_id = $1 for share',
+      `select overrides from rock.access_policy_override where tenant_id = $1${lockSql}`,
       [tenantId],
     )).rows[0];
   } catch (e) {

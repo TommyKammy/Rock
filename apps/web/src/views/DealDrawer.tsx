@@ -10,6 +10,7 @@ import { SendEmailModal } from '@/ui/SendEmailModal';
 import { CustomFields, type CustomDef, customFromForm } from '@/ui/CustomFields';
 import { NobitaTextInput } from '@/ui/NobitaField';
 import { ProposalPanel } from '@/ui/ProposalPanel';
+import { AgentDraftPanel } from '@/ui/AgentDraftPanel';
 import { ContactRolesPanel } from '@/ui/ContactRolesPanel';
 import { DealTeamPanel } from '@/ui/DealTeamPanel';
 import { AttachmentsPanel } from '@/ui/AttachmentsPanel';
@@ -30,8 +31,10 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
   const [contacts, setContacts] = useState<ContactRow[]>([]);
   const [feedRev, setFeedRev] = useState(0);
   const [showDocs, setShowDocs] = useState(false);
+  const [initialDocId, setInitialDocId] = useState<string | null>(null);
   const [showSendEmail, setShowSendEmail] = useState(false);
   const [proposalDirty, setProposalDirty] = useState(false); // N12: unsaved paste text / human-revision editor / apply confirmation
+  const [agentDraftDirty, setAgentDraftDirty] = useState(false);
   const [, bumpFormDirty] = useState(0); // H4: re-render so the apply button reflects unsaved form values on every input
   const [defs, setDefs] = useState<CustomDef[] | null>(null);
   const [auxReady, setAuxReady] = useState(false);
@@ -39,6 +42,14 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
   const [needsReload, setNeedsReload] = useState(false);
   const [parentDirty, setParentDirty] = useState(false);
   const [proposalApplying, setProposalApplying] = useState(false);
+  const [agentDraftApplying, setAgentDraftApplying] = useState(false);
+  const applyingAny = proposalApplying || agentDraftApplying;
+  const timelineSectionRef = useRef<HTMLHeadingElement>(null);
+  const [focusTimelineEvent, setFocusTimelineEvent] = useState<{ id: string; nonce: number } | null>(null);
+  // R2-03: clear any previously shown discard prompt once an apply starts so closing stays blocked until settled.
+  useEffect(() => {
+    if (applyingAny) setError((cur) => (cur.includes('破棄') ? '' : cur));
+  }, [applyingAny]);
   const [pipeline, setPipeline] = useState<PipelineConfig | null>(null);
   const [checklist, setChecklist] = useState<ChecklistResponse | null>(null);
   const [checklistBusy, setChecklistBusy] = useState<string | null>(null);
@@ -118,6 +129,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
   const canUpdateField = (f: string) => !me.dealUpdateFields || me.dealUpdateFields.includes(f);
   const edits = () => {
     const f = form.current; if (!f || !deal || !base) return {};
+    if (f.querySelector('fieldset')?.disabled) return {};
     const v = new FormData(f); const out: Record<string, unknown> = {};
     const put = (k: string, now: unknown, was: unknown) => { if (now !== was) out[k] = now; };
     put('name', String(v.get('name')).trim(), base.name); put('amount', Math.round(Number(v.get('amount')) * 10_000), base.amount);
@@ -139,13 +151,13 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
   // H4: the parent's unsaved predicate is also evaluated at apply click time (the DOM can change between renders).
   // Q3b: a disabled fieldset omits its controls from FormData, so do not treat an in-flight apply as unsaved edits.
   const parentFormDirty = () => {
-    if (proposalApplying) return false;
+    if (applyingAny) return false;
     return Object.keys(edits()).length > 0 || note.trim() !== '' || commentDraft;
   };
-  const unsaved = () => parentFormDirty() || proposalDirty;
+  const unsaved = () => parentFormDirty() || proposalDirty || agentDraftDirty;
   // N1: never read the DOM during render. Measure after commit (and after onInput-driven re-renders) instead.
   useLayoutEffect(() => {
-    const next = proposalApplying ? false : (Object.keys(edits()).length > 0 || note.trim() !== '' || commentDraft);
+    const next = applyingAny ? false : (Object.keys(edits()).length > 0 || note.trim() !== '' || commentDraft);
     setParentDirty((prev) => (prev === next ? prev : next));
   });
   // H3: after a successful proposal apply, refresh the deal, version, form baseline, history and board.
@@ -166,6 +178,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
   };
   const canClose = () => {
     if (proposalApplying) { setError('提案を適用しています。完了するまでお待ちください。'); return false; }
+    if (agentDraftApplying) { setError('AI下書きを確定しています。完了するまでお待ちください。'); return false; }
     if (!unsaved()) return true; setError('保存していない内容があります。保存するか、「破棄して閉じる」を押してください。'); return false;
   };
   const run = async (fn: () => Promise<DealDetail>, done: string, syncBase = true) => {
@@ -176,11 +189,13 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
   };
   const save = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault(); if (!deal || !base || !formOk(e.currentTarget)) return;
+    if (applyingAny || agentDraftDirty) { setError('AI下書きの修正または確定確認を完了してから商談を更新してください。'); return; }
     const b = edits(); if (!Object.keys(b).length) { say('変更はありません。'); return; }
     if (await run(() => api('PATCH', `/deals/${id}`, { version: base.version, ...b }), '保存しました。')) setFresh((x) => x + 1);
   };
   const setStage = (stage: Stage) => {
     if (!deal || stage === deal.stage) return;
+    if (applyingAny || agentDraftDirty) { setError('AI下書きの修正または確定確認を完了してから商談を更新してください。'); return; }
     if (stage === 'lost') {
       const typed = form.current ? String(new FormData(form.current).get('lostReason') ?? '').trim() : '';
       if (!typed && !deal.lost_reason) { setError('失注にするときは、フォームの「失注理由」を入力してから「失注」を押してください。'); return; }
@@ -206,13 +221,13 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
           <Button size="sm" onClick={() => setShowDocs(true)}><FileText className="size-3.5" />議事録</Button>
           <CloseButton onClick={() => { if (canClose()) onClose(); }} />
         </header>
-        {error && <div role="alert" className="flex items-center gap-2 bg-fu-negative-soft px-5 py-2.5 text-[13px] text-fu-negative-text"><span className="flex-1">{error}</span>{deal && (needsReload || error.includes('読み直') || error.includes('再読み込み')) && <Button size="sm" onClick={() => { setError(''); setNeedsReload(false); void load(); }}>読み直す</Button>}{deal && error.includes('破棄') && <Button size="sm" onClick={onClose}>破棄して閉じる</Button>}</div>}
+        {error && <div role="alert" className="flex items-center gap-2 bg-fu-negative-soft px-5 py-2.5 text-[13px] text-fu-negative-text"><span className="flex-1">{error}</span>{deal && (needsReload || error.includes('読み直') || error.includes('再読み込み')) && <Button size="sm" onClick={() => { setError(''); setNeedsReload(false); void load(); }}>読み直す</Button>}{deal && !applyingAny && error.includes('破棄') && <Button size="sm" onClick={() => { if (!applyingAny) onClose(); }}>破棄して閉じる</Button>}</div>}
         {deal && !auxReady && <div className="flex-1 px-5 py-4"><p role="status" className="rounded-fu-md bg-fu-sunken px-3 py-4 text-center text-xs text-fu-muted">商談の詳細を読み込んでいます…</p></div>}
         {deal && auxReady && (
           <div className="flex-1 overflow-y-auto px-5 py-4">
             {auxError && <p role="alert" className="mb-2 rounded-fu-md bg-fu-warning-soft px-3 py-2 text-xs leading-5 text-fu-warning-text">{auxError}入力内容はそのまま保存できます。</p>}
             <div role="group" aria-label="ステージ" className="grid grid-cols-3 gap-1.5 sm:grid-cols-6">{stageOptions.map((s) => (
-              <button key={s.id} type="button" disabled={busy} aria-pressed={deal.stage === s.id} onClick={() => setStage(s.id)} className={cn('h-8 rounded-full border px-1 text-xs font-medium whitespace-nowrap', deal.stage === s.id ? 'border-fu-accent/50 bg-fu-accent-soft text-fu-accent-text' : 'border-fu-line-strong bg-fu-surface text-fu-body hover:bg-fu-hover')}>{s.label}</button>
+              <button key={s.id} type="button" disabled={busy || applyingAny || agentDraftDirty} aria-pressed={deal.stage === s.id} onClick={() => setStage(s.id)} className={cn('h-8 rounded-full border px-1 text-xs font-medium whitespace-nowrap', deal.stage === s.id ? 'border-fu-accent/50 bg-fu-accent-soft text-fu-accent-text' : 'border-fu-line-strong bg-fu-surface text-fu-body hover:bg-fu-hover')}>{s.label}</button>
             ))}</div>
 
             {checklist && checklist.items.length > 0 && (
@@ -231,7 +246,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
                           type="checkbox"
                           className="size-5 shrink-0 accent-fu-accent"
                           checked={item.checked}
-                          disabled={checklistBusy === item.id || proposalApplying}
+                          disabled={checklistBusy === item.id || applyingAny || agentDraftDirty}
                           onChange={() => void toggleChecklist(item)}
                         />
                         <span className={cn('min-w-0 flex-1 leading-5', item.checked && 'text-fu-muted line-through')}>
@@ -272,12 +287,12 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
                   <Segments label="種類" value={kind} onChange={setKind} options={(Object.keys(NOTE) as (keyof typeof NOTE)[]).map((k) => { const [label, Icon] = NOTE[k]; return { id: k, label: <><Icon className="size-3.5" />{label}</> }; })} />
                 </div>
               </div>
-              <NobitaTextInput ariaLabel="活動の内容" value={note} onChange={setNote} maxLength={2000} disabled={proposalApplying} placeholder="話した内容や、分かったこと（1行メモでもOK）" minHeight="76px" />
-              <div className="mt-2 flex justify-end"><Button type="submit" disabled={busy || !note.trim()} className="min-h-[44px] px-5 sm:min-h-0 sm:px-3">記録する</Button></div>
+              <NobitaTextInput ariaLabel="活動の内容" value={note} onChange={setNote} maxLength={2000} disabled={applyingAny} placeholder="話した内容や、分かったこと（1行メモでもOK）" minHeight="76px" />
+              <div className="mt-2 flex justify-end"><Button type="submit" disabled={busy || applyingAny || agentDraftDirty || !note.trim()} className="min-h-[44px] px-5 sm:min-h-0 sm:px-3">記録する</Button></div>
             </form>
 
             <form key={fresh} ref={form} noValidate onSubmit={save} onInput={() => bumpFormDirty((x) => x + 1)} className="mt-3 grid grid-cols-2 gap-x-3 gap-y-4 border-t border-fu-line pt-4">
-              <fieldset disabled={proposalApplying} className="contents">
+              <fieldset disabled={applyingAny} className="contents">
               {canUpdateField('next_step') && <div className="col-span-2"><Field label="次の一手">{(p) => <input {...p} name="nextStep" maxLength={500} defaultValue={deal.next_step} placeholder="例：木曜に見積の前提を電話で確認" className={inputClass} />}</Field></div>}
               <div className="col-span-2"><Field label="次の一手の期限（任意・期限切れは要注意）">{(p) => <input {...p} name="nextStepDueDate" type="date" defaultValue={deal.next_step_due_date ?? ''} className={inputClass} />}</Field></div>
               <Field label="金額（万円）" error="0 以上の数字を入力してください。">{(p) => <input {...p} name="amount" type="number" required min={0} max={100_000_000} step="any" inputMode="decimal" defaultValue={deal.amount / 10_000} className={inputClass} />}</Field>
@@ -286,9 +301,9 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
               {me.isManager && <Field label="担当者">{(p) => <select {...p} name="ownerId" defaultValue={deal.owner_id} className={inputClass}>{me.team.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}</select>}</Field>}
               {canUpdateField('primary_contact_id') && <div className={me.isManager ? '' : 'col-span-2'}><Field label="主な担当者（任意）">{(p) => <select {...p} name="primaryContactId" defaultValue={deal.primary_contact_id ?? ''} className={inputClass}><option value="">未設定</option>{deal.primary_contact_id && !contacts.some((c) => c.id === deal.primary_contact_id) && <option value={deal.primary_contact_id}>現在の主担当者（候補一覧に表示されない連絡先）</option>}{contacts.map((c) => <option key={c.id} value={c.id}>{c.name}{c.title ? `（${c.title}）` : ''}</option>)}</select>}</Field></div>}
               {canUpdateField('lost_reason') && <div className={me.isManager ? '' : 'col-span-2'}><Field label="失注理由（失注のときは必須）">{(p) => <input {...p} name="lostReason" maxLength={500} defaultValue={deal.lost_reason} placeholder="例：競合が価格面で優位だった" className={inputClass} />}</Field></div>}
-              {canUpdateField('management_note') && deal.management_note !== undefined && <div className="col-span-2"><Field label="上長メモ（上長だけが読み書きできます）">{(p) => <NobitaTextInput {...p} name="managementNote" maxLength={1000} defaultValue={deal.management_note} disabled={proposalApplying} placeholder="上長向けの内部メモ" minHeight="64px" />}</Field></div>}
-              <CustomFields defs={defs} current={deal.custom} disabled={proposalApplying} />
-              <div className="col-span-2 flex justify-end"><Button type="submit" variant="primary" disabled={busy}>変更を保存</Button></div>
+              {canUpdateField('management_note') && deal.management_note !== undefined && <div className="col-span-2"><Field label="上長メモ（上長だけが読み書きできます）">{(p) => <NobitaTextInput {...p} name="managementNote" maxLength={1000} defaultValue={deal.management_note} disabled={applyingAny} placeholder="上長向けの内部メモ" minHeight="64px" />}</Field></div>}
+              <CustomFields defs={defs} current={deal.custom} disabled={applyingAny} />
+              <div className="col-span-2 flex justify-end"><Button type="submit" variant="primary" disabled={busy || applyingAny || agentDraftDirty}>変更を保存</Button></div>
               </fieldset>
             </form>
 
@@ -296,10 +311,26 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
             <DealTeamPanel dealId={deal.id} ownerId={deal.owner_id} me={me} onChanged={() => { changed(); setFeedRev((x) => x + 1); }} />
             <AttachmentsPanel objectType="deal" objectId={deal.id} />
             <MinutesAssistant deal={deal} onApplied={(d) => { setDeal(d); setBase(d); setFresh((x) => x + 1); setFeedRev((x) => x + 1); changed(); say('議事録から更新案を反映しました。'); }} />
-            <ProposalPanel dealId={deal.id} dealVersion={deal.version} dealName={deal.name} onDirtyChange={setProposalDirty} parentUnsaved={parentDirty} checkParentUnsaved={parentFormDirty} onApplyingChange={setProposalApplying} onApplied={reloadAfterProposalApply} />
+            <ProposalPanel dealId={deal.id} dealVersion={deal.version} dealName={deal.name} onDirtyChange={setProposalDirty} parentUnsaved={parentDirty} checkParentUnsaved={parentFormDirty} onApplyingChange={setProposalApplying} externalBusy={agentDraftApplying} onApplied={reloadAfterProposalApply} />
+            <AgentDraftPanel
+              dealId={deal.id}
+              dealVersion={deal.version}
+              onDirtyChange={setAgentDraftDirty}
+              onApplyingChange={setAgentDraftApplying}
+              parentUnsaved={parentDirty}
+              checkParentUnsaved={parentFormDirty}
+              externalBusy={proposalApplying || busy}
+              onApplied={reloadAfterProposalApply}
+              onChanged={changed}
+              onOpenDocument={(docId) => { setInitialDocId(docId); setShowDocs(true); }}
+              onJumpTimeline={(eventId) => {
+                timelineSectionRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+                setFocusTimelineEvent((prev) => ({ id: eventId, nonce: (prev?.nonce ?? 0) + 1 }));
+              }}
+            />
 
-            <h3 className="mt-3 border-t border-fu-line pt-4 text-sm font-medium">活動と経緯</h3>
-            <div className="mt-1 pb-20 sm:pb-0"><TimelineFeed dealId={id} refreshToken={feedRev} onDraftChange={setCommentDraft} onChanged={() => changed()} /></div>
+            <h3 ref={timelineSectionRef} className="mt-3 border-t border-fu-line pt-4 text-sm font-medium">活動と経緯</h3>
+            <div className="mt-1 pb-20 sm:pb-0"><TimelineFeed dealId={id} refreshToken={feedRev} focusEventId={focusTimelineEvent} onDraftChange={setCommentDraft} onChanged={() => changed()} /></div>
           </div>
         )}
         {deal && auxReady && (
@@ -324,7 +355,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
         )}
       </div>
     </Modal>
-    {showDocs && deal && <DocumentsDialog parentType="deal" parentId={id} me={me} onClose={() => setShowDocs(false)} onChanged={() => { changed(); setFeedRev((x) => x + 1); }} />}
+    {showDocs && deal && <DocumentsDialog parentType="deal" parentId={id} initialDocId={initialDocId} me={me} onClose={() => { setShowDocs(false); setInitialDocId(null); }} onChanged={() => { changed(); setFeedRev((x) => x + 1); }} />}
     {showSendEmail && deal && <SendEmailModal dealId={deal.id} dealName={deal.name} contacts={contacts} onClose={() => setShowSendEmail(false)} onSent={() => { changed(); setFeedRev((x) => x + 1); }} say={say} />}
     </>
   );

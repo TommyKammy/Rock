@@ -97,6 +97,7 @@ const ACTIVITY_KIND_LABEL: Record<string, string> = {
   task: 'タスク',
   quote: '見積',
   document: '議事録',
+  ai_draft: 'AI下書き確定',
   contact: '主担当者',
   lost_reason: '失注理由',
   custom: 'カスタム項目',

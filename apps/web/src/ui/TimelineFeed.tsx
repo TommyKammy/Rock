@@ -29,6 +29,8 @@ export type TimelineFeedProps = {
   refreshToken?: number;
   /** Reports whether the TimelineKit composer holds unsent text, so the host can warn before closing. */
   onDraftChange?: (hasDraft: boolean) => void;
+  /** Focus a specific deal_event entry (by numeric id) inside the timeline. */
+  focusEventId?: { id: string; nonce: number } | null;
   className?: string;
 };
 
@@ -58,7 +60,7 @@ type ContextState =
   | { phase: 'ready'; context: TimelineContextResponse }
   | { phase: 'error'; message: string };
 
-export function TimelineFeed({ dealId, onChanged, pageSize = DEFAULT_PAGE_SIZE, refreshToken, onDraftChange, className }: TimelineFeedProps) {
+export function TimelineFeed({ dealId, onChanged, pageSize = DEFAULT_PAGE_SIZE, refreshToken, onDraftChange, focusEventId, className }: TimelineFeedProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const elementRef = useRef<TimelineKitElement | null>(null);
   const onChangedRef = useRef(onChanged);
@@ -66,6 +68,9 @@ export function TimelineFeed({ dealId, onChanged, pageSize = DEFAULT_PAGE_SIZE, 
   const onDraftChangeRef = useRef(onDraftChange);
   onDraftChangeRef.current = onDraftChange;
   const [state, setState] = useState<ContextState>({ phase: 'loading' });
+  const [focusNotice, setFocusNotice] = useState('');
+  const focusedElRef = useRef<HTMLElement | null>(null);
+  const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const size = Math.min(100, Math.max(1, Number.isFinite(pageSize) ? Math.trunc(pageSize) : DEFAULT_PAGE_SIZE));
 
   // Step 1: learn the server's opaque TimelineKit scope (tenant + canonical deal id) and posting capabilities.
@@ -143,8 +148,47 @@ export function TimelineFeed({ dealId, onChanged, pageSize = DEFAULT_PAGE_SIZE, 
     if (refreshToken !== undefined) elementRef.current?.refresh();
   }, [refreshToken]);
 
+  useEffect(() => {
+    if (!focusEventId) return;
+    if (focusTimerRef.current) { clearTimeout(focusTimerRef.current); focusTimerRef.current = null; }
+    if (focusedElRef.current) { focusedElRef.current.classList.remove('is-focused'); focusedElRef.current = null; }
+    const rawId = focusEventId.id;
+    const targetEntryId = rawId.startsWith('evt_') ? rawId : `evt_${rawId}`;
+    const el = elementRef.current;
+    const root = el?.shadowRoot;
+    const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+      ? CSS.escape(targetEntryId)
+      : targetEntryId.replace(/[^a-zA-Z0-9_-]/g, '');
+    // findVisibleEntry covers ALL entry types including comment.created ('note'); fallback covers custom renderer data-entry-id.
+    const match = el?.findVisibleEntry?.(targetEntryId)
+      ?? root?.querySelector<HTMLElement>(`[data-entry-id="${escaped}"]`)
+      ?? null;
+    if (match) {
+      setFocusNotice('');
+      match.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+      match.classList.add('is-focused');
+      focusedElRef.current = match;
+      focusTimerRef.current = setTimeout(() => {
+        match.classList.remove('is-focused');
+        if (focusedElRef.current === match) focusedElRef.current = null;
+        focusTimerRef.current = null;
+      }, 2400);
+      return () => {
+        if (focusTimerRef.current) { clearTimeout(focusTimerRef.current); focusTimerRef.current = null; }
+        match.classList.remove('is-focused');
+        if (focusedElRef.current === match) focusedElRef.current = null;
+      };
+    }
+    setFocusNotice(`対象の活動（#${rawId.replace(/^evt_/, '')}）は現在の表示範囲に見つかりませんでした。「さらに読み込む」で過去の履歴を開いてください。`);
+  }, [focusEventId]);
+
   return (
     <section className={cn('rock-timeline-feed min-w-0', className)} aria-label="活動履歴">
+      {focusNotice && (
+        <p role="status" className="mb-2 rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-2 text-xs text-fu-body">
+          {focusNotice}
+        </p>
+      )}
       {state.phase === 'error' ? (
         <p role="alert" className="rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-2.5 text-[13px] leading-5 text-fu-body">{state.message}</p>
       ) : state.phase === 'loading' ? (

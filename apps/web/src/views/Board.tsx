@@ -2,12 +2,14 @@ import { ArrowRight } from 'lucide-react';
 import { type PointerEvent as ReactPointerEvent, useEffect, useMemo, useRef, useState } from 'react';
 import type { ViewProps } from '@/App';
 import { type Deal, type DealDetail, type Stage, api, useData } from '@/lib/api';
+import { useAgentDraftCounts } from '@/lib/useAgentDraftCounts';
 import { OPEN_STAGES, day, money, nextStage, stageLabel } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { Avatar, Badge, Loading, Stale } from '@/ui/kit';
 
 export function Board({ me, owner, open, rev, changed, say }: ViewProps) {
   const { data, error, reload, set } = useData<Deal[]>('/deals');
+  const agentDraftCounts = useAgentDraftCounts(rev);
   const [over, setOver] = useState<Stage | null>(null);
   useEffect(() => { if (rev) reload(); }, [rev, reload]);
   const deals = useMemo(() => (data ?? []).filter((d) => !owner || d.owner_id === owner), [data, owner]);
@@ -25,7 +27,7 @@ export function Board({ me, owner, open, rev, changed, say }: ViewProps) {
     return (
       <section key={stage} data-stage={stage} aria-label={stageLabel(stage)} className={cn('flex flex-col rounded-fu-lg bg-fu-selected/60 p-2 ring-1 ring-transparent ring-inset', over === stage && 'bg-fu-accent-soft ring-fu-accent/50', className)}>
         <header className="flex h-9 items-center gap-2 px-1.5"><h2 className="text-[13px] font-medium">{stageLabel(stage)}</h2><span className="rounded-full bg-fu-surface px-1.5 text-[11px] leading-[18px] font-medium text-fu-muted ring-1 ring-fu-line">{xs.length}</span><span className="ml-auto text-xs font-medium text-fu-muted tabular-nums">{money(xs.reduce((a, d) => a + d.amount, 0))}</span></header>
-        <ul className="mt-1 grid gap-2">{xs.map((d) => <Card key={d.id} d={d} showOwner={me.isManager} open={open} move={move} hover={setOver} />)}</ul>
+        <ul className="mt-1 grid gap-2">{xs.map((d) => <Card key={d.id} d={d} showOwner={me.isManager} draftCount={agentDraftCounts[d.id] ?? 0} open={open} move={move} hover={setOver} />)}</ul>
         {!xs.length && <p className="px-1.5 py-3 text-xs text-fu-muted">商談はありません</p>}
       </section>
     );
@@ -43,7 +45,7 @@ export function Board({ me, owner, open, rev, changed, say }: ViewProps) {
   );
 }
 
-function Card({ d, showOwner, open, move, hover }: { d: Deal; showOwner: boolean; open: (id: string) => void; move: (d: Deal, s: Stage) => void; hover: (s: Stage | null) => void }) {
+function Card({ d, showOwner, draftCount, open, move, hover }: { d: Deal; showOwner: boolean; draftCount: number; open: (id: string) => void; move: (d: Deal, s: Stage) => void; hover: (s: Stage | null) => void }) {
   const el = useRef<HTMLLIElement>(null);
   const drag = useRef<{ id: number; x: number; y: number; sx: number; sy: number; on: boolean; to: Stage | null } | null>(null);
   const dragged = useRef(false); // swallows the click that follows a drop
@@ -93,7 +95,7 @@ function Card({ d, showOwner, open, move, hover }: { d: Deal; showOwner: boolean
         <span className="flex w-full items-start gap-2"><span className="min-w-0 flex-1 text-[13px] leading-[18px] font-medium">{d.name}</span><span className={cn('text-xs leading-[18px]', d.is_overdue ? 'font-medium text-fu-warning-text' : 'text-fu-muted')}><span className="sr-only">完了予定 </span>{day(d.close_date)}{d.is_overdue && ' 超過'}</span></span>
         <span className="flex w-full items-center gap-2"><span className="min-w-0 truncate text-xs text-fu-muted">{d.account_name}</span><span className="ml-auto text-[13px] font-medium whitespace-nowrap tabular-nums">{money(d.amount)}</span></span>
         {d.next_step && <span className="line-clamp-1 text-xs text-fu-muted">次：{d.next_step}</span>}
-        {(d.is_stalled || showOwner) && <span className="mt-0.5 flex min-h-6 w-full items-center gap-1.5">{showOwner && <><Avatar id={d.owner_id} name={d.owner_name} /><span className="text-xs text-fu-muted">{d.owner_name}</span></>}{d.is_stalled && <Badge tone="red">{d.quiet_days}日顧客接点なし</Badge>}</span>}
+        {(d.is_stalled || showOwner || draftCount > 0) && <span className="mt-0.5 flex min-h-6 w-full flex-wrap items-center gap-1.5">{showOwner && <><Avatar id={d.owner_id} name={d.owner_name} /><span className="text-xs text-fu-muted">{d.owner_name}</span></>}{d.is_stalled && <Badge tone="red">{d.quiet_days}日顧客接点なし</Badge>}{draftCount > 0 && <Badge tone="blue">AI下書き {draftCount}件</Badge>}</span>}
       </button>
       {next && <button type="button" onClick={() => move(d, next)} aria-label={`「${d.name}」を${stageLabel(next)}に進める`} title={`${stageLabel(next)}に進める`} onPointerDown={(e) => e.stopPropagation()}
         className="absolute right-2 bottom-2.5 flex size-7 items-center justify-center rounded-full border border-fu-line-strong bg-fu-surface text-fu-body opacity-0 shadow-fu-card group-hover:opacity-100 hover:bg-fu-hover focus-visible:opacity-100 pointer-coarse:opacity-100"><ArrowRight className="size-3.5" /></button>}

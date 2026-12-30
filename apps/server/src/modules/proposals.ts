@@ -867,13 +867,14 @@ export async function rejectProposal(db: Db, ctx: Ctx, id: string): Promise<Reje
 
       if (rawRow.origin_kind === 'agent') {
         const deal = await lockAgentDealForOwner(q, ctx.tenantId, ctx.userId, String(rawRow.target_id));
+        // Lock order (ADR-0008 §2.6 / §2.9): deal FOR UPDATE -> access_policy_override FOR SHARE -> DB clock.
+        const nextStepRestricted = await readNextStepDeniedForTenantInTx(q, ctx.tenantId);
         if (rawRow.status !== 'open') throw new HttpError(409, 'この下書きはすでに判断済みです。', 'PROPOSAL_NOT_OPEN');
         const nowMs = await dbNowMs(q);
         if (new Date(rawRow.expires_at).getTime() <= nowMs) {
           await expireProposal(q, ctx, rawRow);
           return { ok: false as const, status: 410, error: '下書きの有効期限が切れています。', code: 'PROPOSAL_EXPIRED' };
         }
-        const nextStepRestricted = await readNextStepDeniedForTenantInTx(q, ctx.tenantId);
         const snapshot = await computeDealContextSnapshot(q, ctx.tenantId, String(deal.id));
         const evidenceEval = await evaluateAgentDraftEvidence(q, ctx, String(deal.id), rawRow);
         const premiseChanged = isAgentPremiseChanged(rawRow, snapshot);
@@ -968,6 +969,8 @@ export async function reviseProposal(db: Db, ctx: Ctx, id: string, body: unknown
           )).rows[0];
           if (!parent) throw new HttpError(404, '提案が見つかりません。');
           const deal = await lockAgentDealForOwner(q, ctx.tenantId, ctx.userId, String(parent.target_id));
+          // Lock order (ADR-0008 §2.6 / §2.9): deal FOR UPDATE -> access_policy_override FOR SHARE -> DB clock & expiry checks.
+          const nextStepRestricted = await readNextStepDeniedForTenantInTx(q, ctx.tenantId);
           const nowMs = await dbNowMs(q);
           if (trialGate.has_control === true) assertTrialGateWindow(new Date(nowMs), true);
           if (parent.status !== 'open') throw new HttpError(409, 'この下書きはすでに判断済みのため修正できません。', 'PROPOSAL_NOT_OPEN');
@@ -993,7 +996,6 @@ export async function reviseProposal(db: Db, ctx: Ctx, id: string, body: unknown
           if (!evidenceEval.visible) {
             throw new HttpError(409, '根拠を表示できないため、この下書きは修正できません。', 'EVIDENCE_UNAVAILABLE');
           }
-          const nextStepRestricted = await readNextStepDeniedForTenantInTx(q, ctx.tenantId);
           if (parent.effect_kind === 'deal.update' && nextStepRestricted) {
             throw new HttpError(409, 'この項目は閲覧が制限されているため修正できません。', 'FIELD_RESTRICTED');
           }
@@ -1011,9 +1013,17 @@ export async function reviseProposal(db: Db, ctx: Ctx, id: string, body: unknown
           const normalizedKeys = Object.keys(normalized).sort();
           if (normalizedKeys.length !== parentKeys.length || normalizedKeys.some((k, i) => k !== parentKeys[i])) throw new HttpError(422, '修正できない項目が含まれています。', 'INVALID_VALUE');
           const parentBase = parent.base_values && typeof parent.base_values === 'object' && !Array.isArray(parent.base_values) ? parent.base_values as Record<string, unknown> : {};
-          const equalToBase = parentKeys.filter((f) => Object.hasOwn(parentBase, f) && canonicalJson(normalized[f]) === canonicalJson(parentBase[f]));
-          if (equalToBase.length > 0) throw new HttpError(422, '基準値と同じ値は指定できません。変更しない項目は元の値のままにしてください。', 'INVALID_VALUE');
           const parentProposed = parent.proposed_values && typeof parent.proposed_values === 'object' && !Array.isArray(parent.proposed_values) ? parent.proposed_values as Record<string, unknown> : {};
+          const baseKeys = parentKeys.filter((f) => Object.hasOwn(parentBase, f));
+          // Allow inherited fields that already matched base_values; reject reverting a changed field to baseline or making all fields equal to baseline.
+          const revertedToBase = baseKeys.filter((f) => {
+            const matchesBase = canonicalJson(normalized[f]) === canonicalJson(parentBase[f]);
+            const parentMatchedBase = Object.hasOwn(parentProposed, f) && canonicalJson(parentProposed[f]) === canonicalJson(parentBase[f]);
+            return matchesBase && !parentMatchedBase;
+          });
+          if (revertedToBase.length > 0) throw new HttpError(422, '基準値と同じ値は指定できません。変更しない項目は元の値のままにしてください。', 'INVALID_VALUE');
+          const allEqualToBase = baseKeys.length > 0 && baseKeys.every((f) => canonicalJson(normalized[f]) === canonicalJson(parentBase[f]));
+          if (allEqualToBase) throw new HttpError(422, '基準値と同じ値は指定できません。少なくとも1項目は基準値と異なる値にしてください。', 'INVALID_VALUE');
           const changedNow = parentKeys.filter((f) => canonicalJson(normalized[f]) !== canonicalJson(parentProposed[f]));
           if (changedNow.length === 0) throw new HttpError(422, '変更された項目がありません。', 'NO_CHANGES');
 
@@ -1285,6 +1295,8 @@ export async function applyProposal(db: Db, ctx: Ctx, id: string, rawBody: unkno
 
       if (peekRow.origin_kind === 'agent') {
         const deal = await lockAgentDealForOwner(q, ctx.tenantId, ctx.userId, String(peekRow.target_id));
+        // Lock order (ADR-0008 §2.6 / §2.9): deal FOR UPDATE -> access_policy_override FOR SHARE -> DB clock & expiry checks.
+        const nextStepRestricted = await readNextStepDeniedForTenantInTx(q, ctx.tenantId);
         const postLockNowMs = await dbNowMs(q);
         if (trialGate.has_control === true) assertTrialGateWindow(new Date(postLockNowMs), true);
 
@@ -1303,7 +1315,6 @@ export async function applyProposal(db: Db, ctx: Ctx, id: string, rawBody: unkno
           assertApplyPermissions(ctx, peekRow);
           // Replays never compare fingerprints, but always re-evaluate evidence visibility so archived docs hide payload/refs.
           const replayEvidence = await evaluateAgentDraftEvidence(q, ctx, String(deal.id), peekRow);
-          const replayRestricted = await readNextStepDeniedForTenantInTx(q, ctx.tenantId);
           const replayWorkerName = await readAiWorkerName(q, ctx.tenantId, peekRow.ai_worker_id);
           const resultPayload = existingApply.result && typeof existingApply.result === 'object' && !Array.isArray(existingApply.result) ? existingApply.result as Record<string, unknown> : {};
           const safeResult: Record<string, unknown> = {
@@ -1323,7 +1334,7 @@ export async function applyProposal(db: Db, ctx: Ctx, id: string, rawBody: unkno
                 row: peekRow,
                 evidenceEval: replayEvidence,
                 premiseChanged: false,
-                nextStepRestricted: replayRestricted,
+                nextStepRestricted,
                 aiWorkerName: replayWorkerName,
                 dealName: String(deal.name ?? ''),
                 accountName: String(deal.account_name ?? ''),
@@ -1375,7 +1386,6 @@ export async function applyProposal(db: Db, ctx: Ctx, id: string, rawBody: unkno
         if (!evidenceEval.visible) {
           throw new HttpError(409, '根拠を表示できないため、この下書きは確定できません。', 'EVIDENCE_UNAVAILABLE');
         }
-        const nextStepRestricted = await readNextStepDeniedForTenantInTx(q, ctx.tenantId);
         if (peekRow.effect_kind === 'deal.update' && nextStepRestricted) {
           throw new HttpError(409, 'この項目は閲覧が制限されているため確定できません。', 'FIELD_RESTRICTED');
         }

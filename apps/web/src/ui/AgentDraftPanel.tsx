@@ -148,6 +148,7 @@ export function AgentDraftPanel({
   const headingId = useId();
   const [avail, setAvail] = useState<boolean | null>(null);
   const [data, setData] = useState<AgentDraftListResponse | null>(null);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -178,6 +179,7 @@ export function AgentDraftPanel({
       else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
     }
     const isCurrent = () => alive.current && !ac.signal.aborted && gen === loadGenRef.current;
+    setLoading(true);
     try {
       if (!isCurrent()) return;
       const a = await api<{ available: boolean }>('GET', '/proposals/availability', undefined, ac.signal);
@@ -186,6 +188,7 @@ export function AgentDraftPanel({
         setEditingId(null);
         setConfirmState(null);
         setData(null);
+        setError('');
         setAvail(false);
         return;
       }
@@ -222,6 +225,7 @@ export function AgentDraftPanel({
         setEditingId(null);
         setConfirmState(null);
         setData(null);
+        setError('');
         setAvail(false);
         return;
       }
@@ -229,6 +233,7 @@ export function AgentDraftPanel({
     } finally {
       if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
       if (loadAbortRef.current === ac) loadAbortRef.current = null;
+      if (alive.current && gen === loadGenRef.current) setLoading(false);
     }
   }, [dealId]);
 
@@ -245,6 +250,25 @@ export function AgentDraftPanel({
   useEffect(() => {
     onApplyingChange?.(busyId !== null);
   }, [busyId, onApplyingChange]);
+
+  if (!data && error) {
+    return (
+      <section aria-labelledby={headingId} className="mt-4 rounded-fu-md border border-fu-negative/30 bg-fu-surface p-3">
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <h3 id={headingId} className="flex items-center gap-1.5 text-sm font-medium text-fu-ink">
+            <Bot className="size-4 text-fu-accent-text" aria-hidden="true" />
+            AI担当者の下書き
+          </h3>
+        </div>
+        <p role="alert" className="rounded-fu-md bg-fu-negative-soft px-3 py-2 text-xs text-fu-negative-text">{error}</p>
+        <div className="mt-2">
+          <Button type="button" size="sm" disabled={loading} onClick={() => void load()}>
+            {loading ? '読み込み中…' : '再試行'}
+          </Button>
+        </div>
+      </section>
+    );
+  }
 
   if (avail !== true || !data || data.drafts.length === 0) return null;
 

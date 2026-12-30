@@ -1447,3 +1447,240 @@ test('Stage 3 [AC20-both-orders]: true overlapping lock-wait contention in BOTH 
     await env4.d.close();
   }
 });
+
+test('Stage 3 [PR53-P2-1]: revise allows keeping inherited baseline-equal field, rejects reverting/all-baseline/no-change, and reconciles cleanly', async () => {
+  const prevDb = process.env.ROCK_DB;
+  const DB5 = 'rock_mvp_test_ai_worker_stage3_pr53_p2';
+  process.env.ROCK_DB = DB5;
+  await setup(DB5, true);
+  const d = openDb(DB5);
+  try {
+    const acc = (await d.read((q) => q('select id from rock.account where tenant_id = $1 and archived_at is null order by id limit 1', [TENANT]))).rows[0].id as string;
+    await runAiWorkerInitCli(['--tenant-id', TENANT], { ROCK_DB: DB5 });
+    await runAiWorkerAdvanceStageCli(['--tenant-id', TENANT, '--to', '2', '--actor-id', USER.director, '--reason', 'pr53 p2-1'], { ROCK_DB: DB5 });
+    await runAiWorkerAdvanceStageCli(['--tenant-id', TENANT, '--to', '3', '--actor-id', USER.director, '--reason', 'pr53 p2-1'], { ROCK_DB: DB5 });
+    const dirCtx = humanCtx(USER.director, { isAdmin: true, roles: ['rep', 'manager', 'admin'] });
+    await runWithTenant(TENANT, () => updateControl(d, dirCtx, { enabled: true, reasonCode: 'PR53_P2_1' }));
+    const app5 = createApp(d);
+    const reg = await app5.request('/api/admin/ai-worker', {
+      method: 'POST',
+      headers: { 'x-rock-user': USER.director, 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'PR53Worker', sponsorUserId: USER.director, registeredExpiresAt: new Date(Date.now() + 30 * 86400_000).toISOString() }),
+    });
+    assert.equal(reg.status, 201);
+    await app5.request('/api/admin/ai-worker/assignments', {
+      method: 'PUT',
+      headers: { 'x-rock-user': USER.director, 'content-type': 'application/json' },
+      body: JSON.stringify({ salesUserIds: [USER.aoki] }),
+    });
+    const tok5 = ((await (await app5.request('/api/admin/ai-worker/token', {
+      method: 'POST',
+      headers: { 'x-rock-user': USER.director, 'content-type': 'application/json' },
+      body: JSON.stringify({ ttlDays: 14 }),
+    })).json()) as any).token as string;
+
+    const today = String((await d.read((q) => q('select current_date::text as d'))).rows[0].d);
+    const addDays = (base: string, days: number) => {
+      const dt = new Date(`${base}T00:00:00Z`);
+      dt.setUTCDate(dt.getUTCDate() + days);
+      return dt.toISOString().slice(0, 10);
+    };
+    const baseDue = addDays(today, 5);
+    const draftDue = addDays(today, 10);
+    const revisedDue = addDays(today, 12);
+
+    const dealId = (await d.write((q) => q(
+      `insert into rock.deal (tenant_id, account_id, name, stage, amount, close_date, next_step, next_step_due_date, owner_id, last_contact_at)
+       values ($1,$2,'PR53-P2-1商談','discovery',100000,current_date+30,'維持する次の一手',$3::date,$4,clock_timestamp()-interval '30 days') returning id`,
+      [TENANT, acc, baseDue, USER.aoki],
+    ))).rows[0].id as string;
+    const docId = (await d.write((q) => q(
+      `insert into rock.note_document (tenant_id, deal_id, title, doc, version, created_by, updated_by)
+       values ($1,$2,'PR53議事録',$3::jsonb,1,$4,$4) returning id`,
+      [TENANT, dealId, JSON.stringify({ id: 'd5', version: 1, title: 'PR53議事録', blocks: [{ id: 'b', type: 'paragraph', content: [{ type: 'text', text: '期限のみ変更' }] }] }), USER.aoki],
+    ))).rows[0].id as string;
+
+    const ctxRes = await app5.request(`/api/agent/v1/deals/${dealId}/context`, { headers: { authorization: `Bearer ${tok5}`, 'x-rock-run-id': 'pr53-p2-1' } });
+    assert.equal(ctxRes.status, 200);
+    const ctxBody = await ctxRes.json() as any;
+
+    // Valid draft: next_step === baseline, next_step_due_date !== baseline
+    const subRes = await app5.request('/api/agent/v1/drafts', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${tok5}`, 'x-rock-run-id': 'pr53-p2-1', 'Idempotency-Key': 'pr53-p2-1-draft', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        dealId,
+        effectKind: 'deal.update',
+        proposedValues: { next_step: '維持する次の一手', next_step_due_date: draftDue },
+        contextId: ctxBody.contextId,
+        citedRefs: [`note_document:${docId}`],
+      }),
+    });
+    assert.equal(subRes.status, 201);
+    const { draftId } = await subRes.json() as { draftId: string };
+
+    // (1) Revising only next_step_due_date while keeping next_step equal to baseline MUST succeed
+    const revOk = await app5.request(`/api/proposals/${draftId}/revision`, {
+      method: 'POST',
+      headers: { 'x-rock-user': USER.aoki, 'content-type': 'application/json' },
+      body: JSON.stringify({ proposedValues: { next_step: '維持する次の一手', next_step_due_date: revisedDue } }),
+    });
+    assert.equal(revOk.status, 201);
+    const revBody = await revOk.json() as any;
+    const revId = String(revBody.proposal.id);
+    assert.deepEqual(revBody.proposal.humanEditedFields, ['next_step_due_date']);
+    assert.equal(revBody.proposal.proposedValues.next_step, '維持する次の一手');
+    assert.equal(revBody.proposal.proposedValues.next_step_due_date, revisedDue);
+
+    // (2) All fields equal to baseline MUST be rejected with 422 INVALID_VALUE
+    const revAllBase = await app5.request(`/api/proposals/${revId}/revision`, {
+      method: 'POST',
+      headers: { 'x-rock-user': USER.aoki, 'content-type': 'application/json' },
+      body: JSON.stringify({ proposedValues: { next_step: '維持する次の一手', next_step_due_date: baseDue } }),
+    });
+    assert.equal(revAllBase.status, 422);
+    assert.equal(((await revAllBase.json()) as any).code, 'INVALID_VALUE');
+
+    // (3) No change from current draft MUST be rejected with 422 NO_CHANGES
+    const revNoChange = await app5.request(`/api/proposals/${revId}/revision`, {
+      method: 'POST',
+      headers: { 'x-rock-user': USER.aoki, 'content-type': 'application/json' },
+      body: JSON.stringify({ proposedValues: { next_step: '維持する次の一手', next_step_due_date: revisedDue } }),
+    });
+    assert.equal(revNoChange.status, 422);
+    assert.equal(((await revNoChange.json()) as any).code, 'NO_CHANGES');
+
+    // (4) Reverting a changed field back to baseline while changing the other MUST be rejected with 422 INVALID_VALUE
+    const revRevert = await app5.request(`/api/proposals/${revId}/revision`, {
+      method: 'POST',
+      headers: { 'x-rock-user': USER.aoki, 'content-type': 'application/json' },
+      body: JSON.stringify({ proposedValues: { next_step: '別の次の一手', next_step_due_date: baseDue } }),
+    });
+    assert.equal(revRevert.status, 422);
+    assert.equal(((await revRevert.json()) as any).code, 'INVALID_VALUE');
+
+    // (5) Apply revised draft and verify reconcile CLI reports 0 discrepancies
+    const appRes = await runWithTenant(TENANT, () => applyProposal(d.app!, humanCtx(USER.aoki), revId, { idempotencyKey: 'pr53-p2-1-apply' }));
+    assert.equal(appRes.ok, true);
+    assert.equal(appRes.body.status, 'applied');
+    const rec = await runProposalReconcileCli(['--tenant-id', TENANT], { ROCK_DB: DB5 });
+    assert.equal(rec.ok, true, JSON.stringify(rec));
+    assert.deepEqual(rec.discrepancies, []);
+
+    // PR #53 P2-2: policy lock wait crossing draft/trial expiry blocks BOTH applyProposal and reviseProposal
+    await d.write((q) => q(
+      `insert into rock.access_policy_override (tenant_id, overrides, policy_revision)
+       values ($1, '{}'::jsonb, 1)
+       on conflict (tenant_id) do update set overrides = '{}'::jsonb, policy_revision = rock.access_policy_override.policy_revision + 1`,
+      [TENANT],
+    ));
+    const waitBlockedOnPolicy = async (targetPid: number, label: string) => {
+      const start = Date.now();
+      while (Date.now() - start < 4000) {
+        const r = await d.read((q) => q(
+          `select pid from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid))`,
+          [targetPid],
+        ));
+        if (r.rows.length > 0) return Number(r.rows[0].pid);
+        await new Promise((res) => setTimeout(res, 15));
+      }
+      throw new Error(`timed out waiting for policy lock waiter blocked by pid ${targetPid} (${label})`);
+    };
+    const mkPolicyDraft = async (tag: string) => {
+      const dId = (await d.write((q) => q(
+        `insert into rock.deal (tenant_id, account_id, name, stage, amount, close_date, next_step, owner_id, last_contact_at)
+         values ($1,$2,$3,'discovery',100000,current_date+30,'初期',$4,clock_timestamp()-interval '30 days') returning id`,
+        [TENANT, acc, tag, USER.aoki],
+      ))).rows[0].id as string;
+      const doc = (await d.write((q) => q(
+        `insert into rock.note_document (tenant_id, deal_id, title, doc, version, created_by, updated_by)
+         values ($1,$2,'議事録',$3::jsonb,1,$4,$4) returning id`,
+        [TENANT, dId, JSON.stringify({ id: 'd', version: 1, title: '議事録', blocks: [{ id: 'b', type: 'paragraph', content: [{ type: 'text', text: '本文' }] }] }), USER.aoki],
+      ))).rows[0].id as string;
+      const c = await (await app5.request(`/api/agent/v1/deals/${dId}/context`, { headers: { authorization: `Bearer ${tok5}`, 'x-rock-run-id': 'pr53-p2-2' } })).json() as any;
+      const s = await (await app5.request('/api/agent/v1/drafts', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${tok5}`, 'x-rock-run-id': 'pr53-p2-2', 'Idempotency-Key': `pr53-${tag}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ dealId: dId, effectKind: 'deal.update', proposedValues: { next_step: `更新-${tag}` }, contextId: c.contextId, citedRefs: [`note_document:${doc}`] }),
+      })).json() as any;
+      return { dealId: dId, draftId: s.draftId as string };
+    };
+    const expireDraftSoon = async (draftId: string) => {
+      await d.write(async (q) => {
+        await q('alter table rock.ai_change_proposal disable trigger ai_change_proposal_guard_update');
+        try {
+          await q(`update rock.ai_change_proposal set expires_at = clock_timestamp() + interval '150 milliseconds' where id = $1`, [draftId]);
+        } finally {
+          await q('alter table rock.ai_change_proposal enable trigger ai_change_proposal_guard_update');
+        }
+      });
+    };
+    const runWhilePolicyLocked = async (label: string, fn: () => unknown): Promise<any> => {
+      let policyPid = 0;
+      let releasePolicy!: () => void;
+      const policyReleased = new Promise<void>((res) => { releasePolicy = res; });
+      const holderDone = d.write(async (q) => {
+        policyPid = Number((await q('select pg_backend_pid() as pid')).rows[0].pid);
+        await q('select tenant_id from rock.access_policy_override where tenant_id = $1 for update', [TENANT]);
+        await policyReleased;
+      });
+      let opProm: Promise<any> | null = null;
+      try {
+        const pid = await waitForPid(() => policyPid, label);
+        opProm = Promise.resolve().then(fn).catch((e) => e);
+        await waitBlockedOnPolicy(pid, label);
+        await new Promise((res) => setTimeout(res, 220));
+      } finally {
+        releasePolicy();
+        await Promise.allSettled([holderDone, ...(opProm ? [opProm] : [])]);
+      }
+      return await opProm!;
+    };
+
+    // (a) applyProposal crosses 7-day draft expiry while waiting on access_policy_override lock
+    const pAppExp = await mkPolicyDraft('policy-app-exp');
+    await expireDraftSoon(pAppExp.draftId);
+    const appExpRes = await runWhilePolicyLocked('apply-draft-expiry', () =>
+      runWithTenant(TENANT, () => applyProposal(d.app!, humanCtx(USER.aoki), pAppExp.draftId, { idempotencyKey: 'pol-app-exp' })));
+    assert.equal(appExpRes?.ok, false);
+    assert.equal(appExpRes?.status, 410);
+    assert.equal(appExpRes?.code, 'PROPOSAL_EXPIRED');
+    assert.equal((await d.read((q) => q('select count(*)::int as n from rock.ai_proposal_apply where proposal_id = $1', [pAppExp.draftId]))).rows[0].n, 0);
+
+    // (b) reviseProposal crosses 7-day draft expiry while waiting on access_policy_override lock
+    const pRevExp = await mkPolicyDraft('policy-rev-exp');
+    await expireDraftSoon(pRevExp.draftId);
+    const revExpRes = await runWhilePolicyLocked('revise-draft-expiry', () =>
+      runWithTenant(TENANT, () => reviseProposal(d.app!, humanCtx(USER.aoki), pRevExp.draftId, { proposedValues: { next_step: '期限後修正' } })));
+    assert.equal(revExpRes?.ok, false);
+    assert.equal(revExpRes?.status, 410);
+    assert.equal(revExpRes?.code, 'PROPOSAL_EXPIRED');
+    assert.equal((await d.read((q) => q('select count(*)::int as n from rock.ai_change_proposal where derived_from_id = $1', [pRevExp.draftId]))).rows[0].n, 0);
+
+    // (c) applyProposal & reviseProposal cross trial expiry while waiting on access_policy_override lock
+    const pAppTrial = await mkPolicyDraft('policy-app-trial');
+    const pRevTrial = await mkPolicyDraft('policy-rev-trial');
+    const origTrialExp = (await d.read((q) => q('select expires_at from rock.ai_worker_control where tenant_id = $1 and singleton = true', [TENANT]))).rows[0].expires_at;
+    try {
+      await d.write((q) => q(`update rock.ai_worker_control set expires_at = clock_timestamp() + interval '150 milliseconds' where tenant_id = $1 and singleton = true`, [TENANT]));
+      const appTrialErr = await runWhilePolicyLocked('apply-trial-expiry', () =>
+        runWithTenant(TENANT, () => applyProposal(d.app!, humanCtx(USER.aoki), pAppTrial.draftId, { idempotencyKey: 'pol-app-trial' })));
+      assert.equal(appTrialErr?.status, 409);
+      assert.equal(appTrialErr?.code, 'AI_WORKER_TRIAL_EXPIRED');
+      assert.equal((await d.read((q) => q('select count(*)::int as n from rock.ai_proposal_apply where proposal_id = $1', [pAppTrial.draftId]))).rows[0].n, 0);
+
+      await d.write((q) => q(`update rock.ai_worker_control set expires_at = clock_timestamp() + interval '150 milliseconds' where tenant_id = $1 and singleton = true`, [TENANT]));
+      const revTrialErr = await runWhilePolicyLocked('revise-trial-expiry', () =>
+        runWithTenant(TENANT, () => reviseProposal(d.app!, humanCtx(USER.aoki), pRevTrial.draftId, { proposedValues: { next_step: '試行期限後修正' } })));
+      assert.equal(revTrialErr?.status, 409);
+      assert.equal(revTrialErr?.code, 'AI_WORKER_TRIAL_EXPIRED');
+      assert.equal((await d.read((q) => q('select count(*)::int as n from rock.ai_change_proposal where derived_from_id = $1', [pRevTrial.draftId]))).rows[0].n, 0);
+    } finally {
+      await d.write((q) => q('update rock.ai_worker_control set expires_at = $2 where tenant_id = $1 and singleton = true', [TENANT, origTrialExp]));
+    }
+  } finally {
+    if (prevDb === undefined) delete process.env.ROCK_DB;
+    else process.env.ROCK_DB = prevDb;
+    await d.close();
+  }
+});

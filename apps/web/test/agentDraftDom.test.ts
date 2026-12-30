@@ -865,3 +865,151 @@ test('Round 4 UI fixes [R4-01/R4-02]: active edit/confirm locks clear on same-pa
     }
   }
 });
+
+test('PR #53 P2-3: initial load errors render alert + retry button and recover; 404 and unavailable stay hidden silently', async () => {
+  const deal = {
+    id: 'deal-p2-err', name: '初期読込検証商談', account_id: 'acc-1', account_name: '現在の取引先株式会社',
+    owner_id: 'u-1', owner_name: '青木 陽', stage: 'discovery', amount: 500000,
+    close_date: '2027-03-31', next_step: 'いまの次の一手', next_step_due_date: '2027-05-01',
+    is_next_step_overdue: false, stage_since: '2026-12-01T00:00:00Z', touched_at: '2026-12-01T00:00:00Z',
+    last_contact_at: '2026-12-01T00:00:00Z', version: 1, primary_contact_id: null,
+    lost_reason: '', management_note: undefined, custom: {}, is_open: true, is_stalled: true, is_overdue: false, quiet_days: 29, events: [],
+  };
+  const draft = {
+    id: 'draft-p2-err', dealId: deal.id, dealName: deal.name, accountName: deal.account_name,
+    effectKind: 'task.create', originKind: 'agent', status: 'open', decisionReasonCode: null,
+    aiWorkerId: 'w-1', aiWorkerName: '朝礼AI担当', baseVersion: 1, fieldNames: ['title', 'kind', 'priority'],
+    baseValues: {}, proposedValues: { title: '再試行後に表示される下書き', kind: 'todo', priority: 'normal' },
+    evidenceVisible: true,
+    evidenceRefs: [{ ref: 'deal_event:701', kind: 'deal_event', id: '701', cited: true, eventKind: 'note', createdAt: '2026-12-20T00:00:00Z' }],
+    evidenceReadAt: '2026-12-30T00:00:00Z', fieldRestricted: false, premiseChanged: false,
+    derivedFromId: null, humanEditedFields: [], expiresAt: '2027-01-06T00:00:00Z',
+    createdAt: '2026-12-30T00:00:00Z', updatedAt: '2026-12-30T00:00:00Z', payloadPurgedAt: null, isExpired: false,
+  };
+  const me = { user: { id: 'u-1', name: '青木 陽', role: '営業' }, team: [], isManager: false, isAdmin: false, stallDays: 14, capabilities: {} };
+
+  const mountWithModes = async (
+    availMode: 'ok' | 'unavailable' | '500',
+    draftsMode: 'ok' | '404' | '500' | 'throw',
+  ) => {
+    let curAvail = availMode;
+    let curDrafts = draftsMode;
+    handler = (method, path) => {
+      if (method === 'GET' && path.startsWith('/api/custom-fields?')) return jsonResponse(200, []);
+      if (method === 'GET' && path === `/api/deals/${deal.id}`) return jsonResponse(200, deal);
+      if (method === 'GET' && path === '/api/deals') return jsonResponse(200, [deal]);
+      if (method === 'GET' && path.startsWith('/api/contacts?')) return jsonResponse(200, []);
+      if (method === 'GET' && path === '/api/pipelines') return jsonResponse(200, { items: [] });
+      if (method === 'GET' && path === `/api/deals/${deal.id}/checklist`) return jsonResponse(200, { dealId: deal.id, stage: 'discovery', stageLabel: 'ヒアリング', pipelineId: null, items: [], completedCount: 0, totalCount: 0 });
+      if (method === 'GET' && path === `/api/deals/${deal.id}/contact-roles`) return jsonResponse(200, []);
+      if (method === 'GET' && path === `/api/deals/${deal.id}/team`) return jsonResponse(200, { members: [] });
+      if (method === 'GET' && path.startsWith('/api/attachments?')) return jsonResponse(200, { items: [] });
+      if (method === 'GET' && path === '/api/assistant/status') return jsonResponse(200, { enabled: false });
+      if (method === 'GET' && path === '/api/proposals/availability') {
+        if (curAvail === '500') return jsonResponse(500, { error: '一時的な障害です。' });
+        const ok = curAvail === 'ok';
+        return jsonResponse(200, { available: ok, tenantEnabled: ok, syntheticDeclarationValid: ok, applyEnabled: ok, maxProposalsPerGeneration: 2, dailyGenerationLimit: 50 });
+      }
+      if (method === 'GET' && path === `/api/deals/${deal.id}/proposals`) return jsonResponse(200, { dealId: deal.id, version: deal.version, currentValues: { next_step: deal.next_step, next_step_due_date: deal.next_step_due_date }, proposals: [] });
+      if (method === 'GET' && path === `/api/deals/${deal.id}/agent-drafts`) {
+        if (curDrafts === 'throw') throw new TypeError('network down');
+        if (curDrafts === '500') return jsonResponse(500, { error: '下書き取得に失敗しました。' });
+        if (curDrafts === '404') return jsonResponse(404, { error: '商談が見つかりません。' });
+        return jsonResponse(200, { dealId: deal.id, dealName: deal.name, accountName: deal.account_name, version: deal.version, currentValues: { next_step: deal.next_step, next_step_due_date: deal.next_step_due_date }, canRevise: true, canApply: true, blockReason: null, drafts: [draft] });
+      }
+      if (method === 'GET' && path === `/api/deals/${deal.id}/timeline/context`) return jsonResponse(200, { viewerKey: 'u-1', capabilities: { commentAudiences: ['internal'], maxCommentBytes: 6000 }, scope: { tenantId: 't1', subject: { type: 'deal', id: deal.id } } });
+      if (method === 'GET' && path.startsWith(`/api/deals/${deal.id}/timeline`)) {
+        const scope = { tenantId: 't1', subject: { type: 'deal', id: deal.id } };
+        return jsonResponse(200, { scope, viewId: 'tv_p2', accessVersion: 'av_p2', entries: [], nextCursor: null, capabilities: { commentAudiences: ['internal'], maxCommentBytes: 6000 } });
+      }
+      return jsonResponse(404, { error: 'not found' });
+    };
+    const inst = await mount(DealDrawer, { id: deal.id, me, rev: 0, onClose() {}, changed() {}, say() {} });
+    await flush(60);
+    return { inst, recover: () => { curAvail = 'ok'; curDrafts = 'ok'; } };
+  };
+
+  const agentSection = () => [...dom.window.document.querySelectorAll('section')].find((s) => s.textContent?.includes('AI担当者の下書き')) ?? null;
+
+  // (1) Initial availability 500 -> shows alert + retry button -> clicking retry recovers
+  {
+    const { inst, recover } = await mountWithModes('500', 'ok');
+    try {
+      const sec = agentSection();
+      assert.ok(sec, 'availability 500 shows panel header');
+      assert.ok(sec.querySelector('[role="alert"]')?.textContent?.includes('一時的な障害'), 'availability 500 shows alert');
+      const retryBtn = [...sec.querySelectorAll('button')].find((b) => b.textContent?.trim() === '再試行') as HTMLButtonElement;
+      assert.ok(retryBtn, 'availability 500 shows retry button');
+      recover();
+      await act(async () => { retryBtn.click(); });
+      await flush(60);
+      assert.ok(dom.window.document.body.textContent?.includes('再試行後に表示される下書き'), 'retry recovers after availability 500');
+    } finally {
+      await act(async () => { inst.root.unmount(); });
+      inst.container.remove();
+    }
+  }
+
+  // (2) Initial agent-drafts 500 -> shows alert + retry button -> clicking retry recovers
+  {
+    const { inst, recover } = await mountWithModes('ok', '500');
+    try {
+      const sec = agentSection();
+      assert.ok(sec, 'drafts 500 shows panel header');
+      assert.ok(sec.querySelector('[role="alert"]')?.textContent?.includes('下書き取得に失敗'), 'drafts 500 shows alert');
+      const retryBtn = [...sec.querySelectorAll('button')].find((b) => b.textContent?.trim() === '再試行') as HTMLButtonElement;
+      assert.ok(retryBtn, 'drafts 500 shows retry button');
+      recover();
+      await act(async () => { retryBtn.click(); });
+      await flush(60);
+      assert.ok(dom.window.document.body.textContent?.includes('再試行後に表示される下書き'), 'retry recovers after drafts 500');
+    } finally {
+      await act(async () => { inst.root.unmount(); });
+      inst.container.remove();
+    }
+  }
+
+  // (3) Initial agent-drafts network throw -> shows alert + retry button -> clicking retry recovers
+  {
+    const { inst, recover } = await mountWithModes('ok', 'throw');
+    try {
+      const sec = agentSection();
+      assert.ok(sec, 'network error shows panel header');
+      const alertText = sec.querySelector('[role="alert"]')?.textContent ?? '';
+      assert.ok(alertText.length > 0, 'network error shows alert');
+      const retryBtn = [...sec.querySelectorAll('button')].find((b) => b.textContent?.trim() === '再試行') as HTMLButtonElement;
+      assert.ok(retryBtn, 'network error shows retry button');
+      recover();
+      await act(async () => { retryBtn.click(); });
+      await flush(60);
+      assert.ok(dom.window.document.body.textContent?.includes('再試行後に表示される下書き'), 'retry recovers after network throw');
+    } finally {
+      await act(async () => { inst.root.unmount(); });
+      inst.container.remove();
+    }
+  }
+
+  // (4) Initial 404 stays silently hidden (no header, no alert, no retry button)
+  {
+    const { inst } = await mountWithModes('ok', '404');
+    try {
+      assert.equal(agentSection(), null, '404 stays hidden');
+      assert.equal(dom.window.document.body.textContent?.includes('再試行'), false, '404 shows no retry button');
+    } finally {
+      await act(async () => { inst.root.unmount(); });
+      inst.container.remove();
+    }
+  }
+
+  // (5) Initial available:false stays silently hidden (no header, no alert, no retry button)
+  {
+    const { inst } = await mountWithModes('unavailable', 'ok');
+    try {
+      assert.equal(agentSection(), null, 'available:false stays hidden');
+      assert.equal(dom.window.document.body.textContent?.includes('再試行'), false, 'available:false shows no retry button');
+    } finally {
+      await act(async () => { inst.root.unmount(); });
+      inst.container.remove();
+    }
+  }
+});

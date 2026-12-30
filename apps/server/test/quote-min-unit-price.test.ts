@@ -63,7 +63,7 @@ function normalizeDynamic(val: unknown): unknown {
         || k === 'source_quote_id' || k === 'quote_number' || k === 'contract_number' || k === 'asset_code'
         || k === 'created_at' || k === 'updated_at' || k === 'requested_at' || k === 'decided_at'
         || k === 'confirmed_at' || k === 'title' || k === 'quote_title' || k === 'description' || k === 'deal_name'
-        || k === 'product_code' || k === 'source_quote_number'
+        || k === 'product_code' || k === 'source_quote_number' || k === 'errorId'
       ) {
         out[k] = `<${k}>`;
       } else {
@@ -139,6 +139,10 @@ async function exerciseFlow(caller: string, prodId: string, qty: number, unitPri
   });
   assert.equal(updated.status, 200, JSON.stringify(updated.body));
 
+  // Unapproved draft confirmation must return identical 422 error payload before submission.
+  const preConfirmErr = await api(caller, 'POST', `/quotes/${created.body.id}/confirm`, { version: updated.body.version });
+  assert.equal(preConfirmErr.status, 422, JSON.stringify(preConfirmErr.body));
+
   const submitted = await api(caller, 'POST', `/quotes/${created.body.id}/submit`, { version: updated.body.version });
   assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
   const approvalId = submitted.body.latest_approval.id as string;
@@ -151,23 +155,30 @@ async function exerciseFlow(caller: string, prodId: string, qty: number, unitPri
   const qList = await api(caller, 'GET', `/quotes?dealId=${flowDeal.id}`);
   assert.equal(qList.status, 200);
   const qListItem = qList.body.find((x: any) => x.id === created.body.id);
+  assert.ok(qListItem, 'quote list item must exist');
   const aDetail = await api(caller, 'GET', `/approvals/${approvalId}`);
   assert.equal(aDetail.status, 200);
 
   const confirmed = await api(caller, 'POST', `/quotes/${created.body.id}/confirm`, { version: qDetail.body.version });
   assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body));
+  assert.equal(confirmed.body.status, 'confirmed');
 
   const contract = await api(caller, 'POST', '/contracts', {
     fromQuoteId: created.body.id, startDate: '2027-01-01', endDate: '2027-12-31',
   });
   assert.equal(contract.status, 201, JSON.stringify(contract.body));
   const cList = await api(caller, 'GET', '/contracts');
+  assert.equal(cList.status, 200);
   const cListItem = cList.body.find((x: any) => x.id === contract.body.id);
+  assert.ok(cListItem, 'contract list item must exist');
   const cDetail = await api(caller, 'GET', `/contracts/${contract.body.id}`);
+  assert.equal(cDetail.status, 200);
+  assert.equal(cDetail.body.status, 'active');
 
   return {
     created: created.body,
     updated: updated.body,
+    preConfirmErr: preConfirmErr.body,
     submitted: submitted.body,
     qDetail: qDetail.body,
     qListItem,
@@ -348,10 +359,10 @@ test('non-cost-reader responses match across different product costs including f
   const lowCost = await createProduct('MUP-COST-LOW', 100000, 95000, 10000);
   const highCost = await createProduct('MUP-COST-HIGH', 100000, 95000, 500000);
 
-  // Normal cost pair — rep flow and denied 403 checks
+  // Normal cost pair — rep flow and denied 403 body comparison
   const repLow = await exerciseFlow(USER.aoki, lowCost.id, 1, 90000, 'RepLow');
   const repHigh = await exerciseFlow(USER.aoki, highCost.id, 1, 90000, 'RepHigh');
-  for (const key of ['created', 'updated', 'submitted', 'qDetail', 'qListItem', 'aDetail', 'confirmed', 'contract', 'cListItem', 'cDetail'] as const) {
+  for (const key of ['created', 'updated', 'preConfirmErr', 'submitted', 'qDetail', 'qListItem', 'aDetail', 'confirmed', 'contract', 'cListItem', 'cDetail'] as const) {
     assert.deepEqual(normalizeDynamic(repLow[key]), normalizeDynamic(repHigh[key]), `rep mismatch at ${key}`);
   }
   assert.equal(repLow.qDetail.threshold_bp, 1000);
@@ -363,9 +374,11 @@ test('non-cost-reader responses match across different product costs including f
   assert.equal('source_quote_hash' in repLow.contract, false);
   assert.equal('source_quote_hash' in repLow.cDetail, false);
 
+  const repDeniedBodies = new Map<string, unknown>();
   for (const restrictedPath of ['/approvals', '/exports/quotes', '/exports/quotes/enhanced', '/export/xlsx?entity=quotes']) {
     const r = await api(USER.aoki, 'GET', restrictedPath);
     assert.equal(r.status, 403, `rep should receive 403 for ${restrictedPath}`);
+    repDeniedBodies.set(restrictedPath, normalizeDynamic(r.body));
   }
 
   // Cost-total overflow (> 1e12) pair — full rep flow (qty=501 keeps total under 50M single-step threshold while cost > 1e12)
@@ -373,25 +386,30 @@ test('non-cost-reader responses match across different product costs including f
   const normalProd = await createProduct('MUP-NORMAL-QTY', 100000, 95000, 50000);
   const repOver = await exerciseFlow(USER.aoki, overProd.id, 501, 90000, 'RepOver');
   const repNorm = await exerciseFlow(USER.aoki, normalProd.id, 501, 90000, 'RepNorm');
-  for (const key of ['created', 'updated', 'submitted', 'qDetail', 'qListItem', 'aDetail', 'confirmed', 'contract', 'cListItem', 'cDetail'] as const) {
+  for (const key of ['created', 'updated', 'preConfirmErr', 'submitted', 'qDetail', 'qListItem', 'aDetail', 'confirmed', 'contract', 'cListItem', 'cDetail'] as const) {
     assert.deepEqual(normalizeDynamic(repOver[key]), normalizeDynamic(repNorm[key]), `rep overflow mismatch at ${key}`);
   }
   assert.equal('cost_total_overflow' in repOver.qDetail, false);
   assert.equal('cost_total' in repOver.qDetail, false);
+  for (const restrictedPath of ['/approvals', '/exports/quotes', '/exports/quotes/enhanced', '/export/xlsx?entity=quotes']) {
+    const r = await api(USER.aoki, 'GET', restrictedPath);
+    assert.equal(r.status, 403, `rep should receive 403 for ${restrictedPath} after overflow quote`);
+    assert.deepEqual(normalizeDynamic(r.body), repDeniedBodies.get(restrictedPath), `rep 403 body mismatch for ${restrictedPath}`);
+  }
 
   // Cost-denied manager — normal pair and full overflow pair across all APIs + CSV + enhanced CSV + XLSX
   await setManagerCostDeny(true);
   try {
     const mgrLow = await exerciseFlow(USER.east, lowCost.id, 1, 90000, 'MgrLow');
     const mgrHigh = await exerciseFlow(USER.east, highCost.id, 1, 90000, 'MgrHigh');
-    for (const key of ['created', 'updated', 'submitted', 'qDetail', 'qListItem', 'aDetail', 'confirmed', 'contract', 'cListItem', 'cDetail'] as const) {
+    for (const key of ['created', 'updated', 'preConfirmErr', 'submitted', 'qDetail', 'qListItem', 'aDetail', 'confirmed', 'contract', 'cListItem', 'cDetail'] as const) {
       assert.deepEqual(normalizeDynamic(mgrLow[key]), normalizeDynamic(mgrHigh[key]), `denied manager mismatch at ${key}`);
     }
     await assertDeniedManagerExportsMatch(mgrLow, mgrHigh, repLow.approvalId, repHigh.approvalId);
 
     const mgrOver = await exerciseFlow(USER.east, overProd.id, 501, 90000, 'MgrOver');
     const mgrNorm = await exerciseFlow(USER.east, normalProd.id, 501, 90000, 'MgrNorm');
-    for (const key of ['created', 'updated', 'submitted', 'qDetail', 'qListItem', 'aDetail', 'confirmed', 'contract', 'cListItem', 'cDetail'] as const) {
+    for (const key of ['created', 'updated', 'preConfirmErr', 'submitted', 'qDetail', 'qListItem', 'aDetail', 'confirmed', 'contract', 'cListItem', 'cDetail'] as const) {
       assert.deepEqual(normalizeDynamic(mgrOver[key]), normalizeDynamic(mgrNorm[key]), `denied manager overflow mismatch at ${key}`);
     }
     assert.equal('cost_total_overflow' in mgrOver.created, false);
@@ -590,6 +608,28 @@ test('legacy v1/v2 quotes: cross-path shielding, withdraw recalculation, and exa
   const c1Dir = await api(USER.director, 'GET', `/contracts/${c1.body.id}`);
   assert.equal(c1Dir.body.source_quote_hash, expectedV1Hash);
 
+  const qv1WithApproval = await api(USER.aoki, 'POST', '/quotes', {
+    dealId: deal.id, title: '確定v1承認あり', lines: [{ productId: prod.id, quantity: 1, unitPrice: 100000 }],
+  });
+  const expectedV1ApprHash = sha256Json({
+    quote: {
+      quote_number: qv1WithApproval.body.quote_number, title: '確定v1承認あり', validUntil: null, notes: '', content_revision: 1,
+    },
+    lines: [[1, prod.id, prod.name, 1, 100000, 100000, 0, 100000, 0, 100000, 1000]],
+  });
+  await db.write(async (q) => {
+    await q("update rock.quote set status = 'confirmed', hash_version = 1, confirmed_by = $2, confirmed_at = now() where id = $1", [qv1WithApproval.body.id, USER.aoki]);
+    await q(
+      `insert into rock.quote_approval
+         (tenant_id, quote_id, content_revision, content_hash, policy_version, engine, status, requested_by, decided_by, decided_at)
+       values ($1, $2, 1, $3, 'rock-discount-v1:legacy', 'host', 'approved', $4, $5, now())`,
+      [TENANT, qv1WithApproval.body.id, expectedV1ApprHash, USER.aoki, USER.east],
+    );
+  });
+  const c1WithAppr = await api(USER.aoki, 'POST', '/contracts', { fromQuoteId: qv1WithApproval.body.id, startDate: '2027-01-01', endDate: '2027-12-31' });
+  assert.equal(c1WithAppr.status, 201);
+  assert.equal((await api(USER.director, 'GET', `/contracts/${c1WithAppr.body.id}`)).body.source_quote_hash, expectedV1ApprHash);
+
   const qv2NoApproval = await api(USER.aoki, 'POST', '/quotes', {
     dealId: deal.id, title: '確定v2承認なし', lines: [{ productId: prod.id, quantity: 1, unitPrice: 100000 }],
   });
@@ -740,8 +780,9 @@ test('migration 051 upgrades pre-051 database in place, respects threshold setti
       await c.query(readFileSync(new URL(file, migDir), 'utf8'));
     }
 
-    // Add a custom composite CHECK constraint referencing hash_version & subtotal to confirm it is NOT dropped.
+    // Add both a custom composite CHECK and a custom single-column CHECK on hash_version to confirm neither is dropped.
     await c.query('alter table rock.quote add constraint test_custom_composite_check check (hash_version >= 1 and subtotal >= 0)');
+    await c.query('alter table rock.quote add constraint test_custom_single_col_check check (hash_version <> 99)');
 
     const dealRow = (await c.query('select id, account_id from rock.deal where tenant_id = $1 order by id limit 1', [TENANT])).rows[0];
     const dealId = dealRow.id as string;
@@ -778,6 +819,49 @@ test('migration 051 upgrades pre-051 database in place, respects threshold setti
     const pendingRow = await insertPre051Quote('Q-MIG-PENDING', 'pending_approval', 0, 100000);
     const approvedRow = await insertPre051Quote('Q-MIG-APPROVED', 'approved', 0, 100000);
     const confirmedRow = await insertPre051Quote('Q-MIG-CONFIRMED', 'confirmed', 0, 100000);
+
+    // Insert pre-051 confirmed v1 (with/without approval) and v2 (with approval) quotes to verify post-migration contract creation.
+    const insertPre051ConfirmedForContract = async (quoteNumber: string, hashVersion: 1 | 2, withApproval: boolean) => {
+      const qRow = (await c.query(
+        `insert into rock.quote
+           (tenant_id, deal_id, quote_number, title, status, subtotal, discount_total, total,
+            cost_total, gross_profit, gross_margin_bp, hash_version, requires_approval, approval_reasons,
+            confirmed_by, confirmed_at, created_by)
+         values ($1, $2, $3, $3, 'confirmed', 100000, 0, 100000, 90000, 10000, 1000, $4, false, '[]'::jsonb, $5, now(), $5)
+         returning id`,
+        [TENANT, dealId, quoteNumber, hashVersion, USER.aoki],
+      )).rows[0];
+      await c.query(
+        `insert into rock.quote_line
+           (tenant_id, quote_id, line_no, product_id, description, quantity,
+            base_list_unit_price, list_unit_price, unit_price, discount_bp,
+            gross_amount, discount_amount, net_amount, tax_rate_bp, cost_unit_price, billing_cycle)
+         values ($1, $2, 1, $3, '旧スキーマ明細', 1, 100000, 100000, 100000, 0, 100000, 0, 100000, 1000, 90000, 'one_time')`,
+        [TENANT, qRow.id, prodId],
+      );
+      const expectedHash = hashVersion === 1
+        ? sha256Json({
+          quote: { quote_number: quoteNumber, title: quoteNumber, validUntil: null, notes: '', content_revision: 1 },
+          lines: [[1, prodId, '旧スキーマ明細', 1, 100000, 100000, 0, 100000, 0, 100000, 1000]],
+        })
+        : sha256Json({
+          version: 2,
+          quote: { quote_number: quoteNumber, title: quoteNumber, validUntil: null, notes: '', content_revision: 1, tax_rounding: 'floor', price_book_id: null },
+          lines: [[1, prodId, '旧スキーマ明細', 1, 100000, null, 100000, 0, 100000, 0, 100000, 1000, 90000, 'one_time']],
+        });
+      if (withApproval) {
+        await c.query(
+          `insert into rock.quote_approval
+             (tenant_id, quote_id, content_revision, content_hash, policy_version, engine, status, requested_by, decided_by, decided_at)
+           values ($1, $2, 1, $3, $4, 'host', 'approved', $5, $6, now())`,
+          [TENANT, qRow.id, expectedHash, hashVersion === 1 ? 'rock-discount-v1:legacy' : 'rock-discount-v2:legacy', USER.aoki, USER.east],
+        );
+      }
+      return { id: qRow.id as string, expectedHash };
+    };
+    const oldV1NoAppr = await insertPre051ConfirmedForContract('Q-MIG-V1-NOAPPR', 1, false);
+    const oldV1WithAppr = await insertPre051ConfirmedForContract('Q-MIG-V1-APPR', 1, true);
+    const oldV2WithAppr = await insertPre051ConfirmedForContract('Q-MIG-V2-APPR', 2, true);
 
     const existingContractHash = 'a'.repeat(64);
     const contractRow = (await c.query(
@@ -828,8 +912,35 @@ test('migration 051 upgrades pre-051 database in place, respects threshold setti
       "select conname from pg_constraint where conrelid = 'rock.quote'::regclass and contype = 'c'",
     )).rows.map((r) => r.conname as string);
     assert.ok(constraints.includes('test_custom_composite_check'), `composite constraint dropped: ${constraints.join(', ')}`);
+    assert.ok(constraints.includes('test_custom_single_col_check'), `custom single-col constraint dropped: ${constraints.join(', ')}`);
     assert.ok(constraints.includes('quote_hash_version_check'));
     assert.ok(constraints.includes('quote_cost_total_check'));
+
+    // Spin up app against the upgraded pre-051 database and verify contract creation preserves exact v1/v2 hashes.
+    const migAppDb = openDb(migDb);
+    try {
+      const migApp = createApp(migAppDb);
+      const migApi = async (user: string, method: string, path: string, body?: unknown) => {
+        const res = await migApp.request(`/api${path}`, {
+          method,
+          headers: { 'content-type': 'application/json', 'x-rock-user': user },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        return { status: res.status, body: (await res.json()) as any };
+      };
+      for (const sample of [oldV1NoAppr, oldV1WithAppr, oldV2WithAppr]) {
+        const createdC = await migApi(USER.aoki, 'POST', '/contracts', {
+          fromQuoteId: sample.id, startDate: '2027-01-01', endDate: '2027-12-31',
+        });
+        assert.equal(createdC.status, 201, JSON.stringify(createdC.body));
+        assert.equal('source_quote_hash' in createdC.body, false);
+        const dirC = await migApi(USER.director, 'GET', `/contracts/${createdC.body.id}`);
+        assert.equal(dirC.status, 200);
+        assert.equal(dirC.body.source_quote_hash, sample.expectedHash);
+      }
+    } finally {
+      await migAppDb.close();
+    }
   } catch (e) {
     await c.query('rollback').catch(() => undefined);
     throw e;

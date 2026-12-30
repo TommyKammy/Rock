@@ -85,10 +85,13 @@ export async function migrateInTransaction(client: Client): Promise<MigrationRes
     }
   }
   const rawThresholdBp = process.env.ROCK_DISCOUNT_APPROVAL_THRESHOLD_BP;
-  if (rawThresholdBp !== undefined && rawThresholdBp.trim() !== '') {
-    const parsedThreshold = Number(rawThresholdBp.trim());
-    if (!Number.isInteger(parsedThreshold) || parsedThreshold < 0 || parsedThreshold > 10000) {
-      throw new Error('ROCK_DISCOUNT_APPROVAL_THRESHOLD_BP must be an integer between 0 and 10000.');
+  if (rawThresholdBp !== undefined) {
+    if (rawThresholdBp === '' || !/^\d+$/.test(rawThresholdBp)) {
+      throw new Error('ROCK_DISCOUNT_APPROVAL_THRESHOLD_BP must be a digits-only integer between 0 and 10000 (empty string and whitespace are not allowed).');
+    }
+    const parsedThreshold = Number(rawThresholdBp);
+    if (!Number.isSafeInteger(parsedThreshold) || parsedThreshold < 0 || parsedThreshold > 10000) {
+      throw new Error('ROCK_DISCOUNT_APPROVAL_THRESHOLD_BP must be a digits-only integer between 0 and 10000.');
     }
     await client.query("select set_config('rock.discount_approval_threshold_bp', $1, true)", [String(parsedThreshold)]);
   }

@@ -10,8 +10,8 @@ alter table rock.quote_line
   add column if not exists min_unit_price bigint
     check (min_unit_price is null or min_unit_price between 0 and 1000000000000);
 
--- Drop single-column CHECK constraints on hash_version/cost_total (plus our named checks for idempotent re-runs)
--- without touching environment-specific composite CHECK constraints.
+-- Drop the known 043 single-column CHECK constraints on hash_version/cost_total (plus our named checks for idempotent re-runs)
+-- without touching environment-specific composite or custom single-column CHECK constraints.
 do $$
 declare
   r record;
@@ -25,12 +25,20 @@ begin
         conname in ('quote_hash_version_check', 'quote_cost_total_check')
         or (
           array_length(conkey, 1) = 1
-          and conkey[1] in (
+          and conkey[1] = (
             select attnum from pg_attribute
-            where attrelid = 'rock.quote'::regclass
-              and attname in ('hash_version', 'cost_total')
-              and not attisdropped
+            where attrelid = 'rock.quote'::regclass and attname = 'hash_version' and not attisdropped
           )
+          and pg_get_constraintdef(oid) ~* 'ARRAY\[1,\s*2\]'
+        )
+        or (
+          array_length(conkey, 1) = 1
+          and conkey[1] = (
+            select attnum from pg_attribute
+            where attrelid = 'rock.quote'::regclass and attname = 'cost_total' and not attisdropped
+          )
+          and pg_get_constraintdef(oid) ~* 'cost_total\s*>=\s*0'
+          and pg_get_constraintdef(oid) ~* '1000000000000'
         )
       )
   loop

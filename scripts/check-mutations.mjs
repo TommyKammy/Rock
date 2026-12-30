@@ -140,8 +140,8 @@ const MUTATION_CASES = [
     id: 'guard_quote_withdraw_recalc',
     category: 'guard',
     file: 'apps/server/src/modules/commerce.ts',
-    target: '             hash_version = $11, approval_reasons = $12::jsonb, requires_approval = $13',
-    replacement: '             hash_version = $11, approval_reasons = approval_reasons, requires_approval = requires_approval /* MUTATION */',
+    target: '        summary.hash_version, JSON.stringify(summary.approval_reasons), summary.requires_approval,',
+    replacement: '        summary.hash_version, JSON.stringify(cur.approval_reasons ?? []), Boolean(cur.requires_approval), /* MUTATION */',
     testFile: 'test/quote-min-unit-price.test.ts',
   },
   {

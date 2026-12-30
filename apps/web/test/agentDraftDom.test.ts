@@ -673,3 +673,195 @@ test('Round 2 UI fixes [R2-01/R2-02/R2-03/F-10]: stage/save locked while editing
     d.container.remove();
   }
 });
+
+test('Round 4 UI fixes [R4-01/R4-02]: active edit/confirm locks clear on same-panel 404 and available:false; stale out-of-order refresh cannot overwrite newer state', async () => {
+  const mkDeal = (version: number, stage = 'discovery') => ({
+    id: 'deal-r4', name: 'Round4商談', account_id: 'acc-1', account_name: '現在の取引先株式会社',
+    owner_id: 'u-1', owner_name: '青木 陽', stage, amount: 500000,
+    close_date: '2027-03-31', next_step: 'いまの次の一手', next_step_due_date: '2027-05-01',
+    is_next_step_overdue: false, stage_since: '2026-12-01T00:00:00Z', touched_at: '2026-12-01T00:00:00Z',
+    last_contact_at: '2026-12-01T00:00:00Z', version, primary_contact_id: null,
+    lost_reason: '', management_note: undefined, custom: {}, is_open: true, is_stalled: true, is_overdue: false, quiet_days: 29, events: [],
+  });
+  const mkDraft = (status: string, id = 'draft-r4-1') => ({
+    id, dealId: 'deal-r4', dealName: 'Round4商談', accountName: '現在の取引先株式会社',
+    effectKind: 'task.create', originKind: 'agent', status, decisionReasonCode: null,
+    aiWorkerId: 'w-1', aiWorkerName: '朝礼AI担当', baseVersion: 1, fieldNames: ['title', 'kind', 'priority'],
+    baseValues: {}, proposedValues: { title: 'R4検証タスク', kind: 'todo', priority: 'normal' },
+    evidenceVisible: true,
+    evidenceRefs: [{ ref: 'deal_event:601', kind: 'deal_event', id: '601', cited: true, eventKind: 'note', createdAt: '2026-12-20T00:00:00Z' }],
+    evidenceReadAt: '2026-12-30T00:00:00Z', fieldRestricted: false, premiseChanged: false,
+    derivedFromId: null, humanEditedFields: [], expiresAt: '2027-01-06T00:00:00Z',
+    createdAt: '2026-12-30T00:00:00Z', updatedAt: '2026-12-30T00:00:00Z', payloadPurgedAt: null, isExpired: false,
+  });
+  const mkRuleProposal = () => ({
+    id: 'rule-r4-1', dealId: 'deal-r4', effectKind: 'task.create', status: 'open',
+    decisionReasonCode: null, baseVersion: 2, fieldNames: ['title', 'kind', 'priority'], baseValues: {},
+    proposedValues: { title: 'ルール適用で版更新', kind: 'todo', priority: 'normal' },
+    reasons: ['ルールによる提案'], hiddenFields: [], derivedFromId: null, humanEditedFields: [],
+    expiresAt: '2027-01-06T00:00:00Z', createdAt: '2026-12-30T00:00:00Z', updatedAt: '2026-12-30T00:00:00Z',
+    payloadPurgedAt: null, isExpired: false,
+  });
+
+  const me = { user: { id: 'u-1', name: '青木 陽', role: '営業' }, team: [], isManager: false, isAdmin: false, stallDays: 14, capabilities: {} };
+  const assertLocks = (locked: boolean, label: string) => {
+    const sg = dom.window.document.querySelector('[role="group"][aria-label="ステージ"]');
+    assert.ok(sg, `${label}: stage group must exist`);
+    const stageBtns = [...sg.querySelectorAll('button')] as HTMLButtonElement[];
+    assert.ok(stageBtns.length > 0 && stageBtns.every((b) => b.disabled === locked), `${label}: stage buttons disabled=${locked}`);
+    const saveBtn = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.trim() === '変更を保存') as HTMLButtonElement;
+    assert.ok(saveBtn, `${label}: save button must exist`);
+    assert.equal(saveBtn.disabled, locked, `${label}: save button disabled=${locked}`);
+  };
+
+  // R4-02: 4 same-panel cases (editing/confirming x 404/available:false) triggered via ProposalPanel apply bumping deal.version
+  const matrix: Array<{ mode: 'edit' | 'confirm'; hideWith: '404' | 'unavailable' }> = [
+    { mode: 'edit', hideWith: '404' },
+    { mode: 'confirm', hideWith: '404' },
+    { mode: 'edit', hideWith: 'unavailable' },
+    { mode: 'confirm', hideWith: 'unavailable' },
+  ];
+  for (const tc of matrix) {
+    let deal = mkDeal(2);
+    let availability = true;
+    let draftsStatus = 200;
+    const draft = mkDraft('open', `draft-r4-${tc.mode}-${tc.hideWith}`);
+    const ruleProp = mkRuleProposal();
+    let ruleApplied = false;
+    handler = (method, path) => {
+      if (method === 'GET' && path.startsWith('/api/custom-fields?')) return jsonResponse(200, []);
+      if (method === 'GET' && path === `/api/deals/${deal.id}`) return jsonResponse(200, deal);
+      if (method === 'GET' && path === '/api/deals') return jsonResponse(200, [deal]);
+      if (method === 'GET' && path.startsWith('/api/contacts?')) return jsonResponse(200, []);
+      if (method === 'GET' && path === '/api/pipelines') return jsonResponse(200, { items: [] });
+      if (method === 'GET' && path === `/api/deals/${deal.id}/checklist`) return jsonResponse(200, { dealId: deal.id, stage: 'discovery', stageLabel: 'ヒアリング', pipelineId: null, items: [], completedCount: 0, totalCount: 0 });
+      if (method === 'GET' && path === `/api/deals/${deal.id}/contact-roles`) return jsonResponse(200, []);
+      if (method === 'GET' && path === `/api/deals/${deal.id}/team`) return jsonResponse(200, { members: [] });
+      if (method === 'GET' && path.startsWith('/api/attachments?')) return jsonResponse(200, { items: [] });
+      if (method === 'GET' && path === '/api/assistant/status') return jsonResponse(200, { enabled: false });
+      if (method === 'GET' && path === '/api/proposals/availability') return jsonResponse(200, { available: availability, tenantEnabled: availability, syntheticDeclarationValid: availability, applyEnabled: availability, maxProposalsPerGeneration: 2, dailyGenerationLimit: 50 });
+      if (method === 'GET' && path === `/api/deals/${deal.id}/proposals`) return jsonResponse(200, { dealId: deal.id, version: deal.version, currentValues: { next_step: deal.next_step, next_step_due_date: deal.next_step_due_date }, proposals: [{ ...ruleProp, status: ruleApplied ? 'applied' : 'open' }] });
+      if (method === 'POST' && path === `/api/proposals/${ruleProp.id}/apply`) {
+        ruleApplied = true;
+        if (tc.hideWith === '404') draftsStatus = 404;
+        else availability = false;
+        deal = mkDeal(3);
+        return jsonResponse(200, { applied: true, status: 'applied', proposalId: ruleProp.id, effectKind: 'task.create', appliedAt: '2026-12-30T01:00:00Z', appliedBy: 'u-1', resultVersion: null, resultRef: 't-r4', result: { effectKind: 'task.create', status: 'applied', resultVersion: null, resultRef: 't-r4' }, idempotentReplay: false, proposal: { ...ruleProp, status: 'applied' } });
+      }
+      if (method === 'GET' && path === `/api/deals/${deal.id}/agent-drafts`) {
+        if (draftsStatus === 404) return jsonResponse(404, { error: '商談が見つかりません。' });
+        return jsonResponse(200, { dealId: deal.id, dealName: deal.name, accountName: deal.account_name, version: deal.version, currentValues: { next_step: deal.next_step, next_step_due_date: deal.next_step_due_date }, canRevise: true, canApply: true, blockReason: null, drafts: [draft] });
+      }
+      if (method === 'GET' && path === `/api/deals/${deal.id}/timeline/context`) return jsonResponse(200, { viewerKey: 'u-1', capabilities: { commentAudiences: ['internal'], maxCommentBytes: 6000 }, scope: { tenantId: 't1', subject: { type: 'deal', id: deal.id } } });
+      if (method === 'GET' && path.startsWith(`/api/deals/${deal.id}/timeline`)) {
+        const scope = { tenantId: 't1', subject: { type: 'deal', id: deal.id } };
+        return jsonResponse(200, { scope, viewId: 'tv_r4', accessVersion: 'av_r4', entries: [], nextCursor: null, capabilities: { commentAudiences: ['internal'], maxCommentBytes: 6000 } });
+      }
+      return jsonResponse(404, { error: 'not found' });
+    };
+
+    const inst = await mount(DealDrawer, { id: deal.id, me, rev: 0, onClose() {}, changed() {}, say() {} });
+    try {
+      await flush(60);
+      const triggerText = tc.mode === 'edit' ? '修正する' : '確定する';
+      const triggerBtn = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.includes(triggerText)) as HTMLButtonElement;
+      assert.ok(triggerBtn, `R4-02 ${tc.mode}/${tc.hideWith}: trigger button must exist`);
+      await act(async () => { triggerBtn.click(); });
+      await flush(25);
+      assertLocks(true, `R4-02 ${tc.mode}/${tc.hideWith} locked before reload`);
+
+      // Trigger reload on the SAME mounted DealDrawer/AgentDraftPanel via ProposalPanel apply (bumps deal.version 2 -> 3)
+      const ruleApplyBtn = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.trim() === '適用') as HTMLButtonElement;
+      assert.ok(ruleApplyBtn, `R4-02 ${tc.mode}/${tc.hideWith}: rule proposal apply button must exist`);
+      await act(async () => { ruleApplyBtn.click(); });
+      await flush(25);
+      const ruleConfirmBtn = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.includes('この内容で適用する')) as HTMLButtonElement;
+      assert.ok(ruleConfirmBtn, `R4-02 ${tc.mode}/${tc.hideWith}: rule proposal confirm button must exist`);
+      await act(async () => { ruleConfirmBtn.click(); });
+      await flush(80);
+      assert.equal(dom.window.document.body.textContent?.includes('AI担当者の下書き'), false, `R4-02 ${tc.mode}/${tc.hideWith}: card must hide`);
+      assertLocks(false, `R4-02 ${tc.mode}/${tc.hideWith} unlocked after hide`);
+    } finally {
+      await act(async () => { inst.root.unmount(); });
+      inst.container.remove();
+    }
+  }
+
+  // R4-01: out-of-order refresh — stage PATCH triggers stale Request A ('open', ignoring AbortSignal); reject triggers Request B ('rejected'); resolving A must NOT overwrite!
+  {
+    let deal = mkDeal(2, 'discovery');
+    let currentStatus: 'open' | 'rejected' = 'open';
+    let draftCalls = 0;
+    let resolveStaleA!: (v: any) => void;
+    let staleACreated = false;
+    handler = (method, path) => {
+      if (method === 'GET' && path.startsWith('/api/custom-fields?')) return jsonResponse(200, []);
+      if (method === 'GET' && path === `/api/deals/${deal.id}`) return jsonResponse(200, deal);
+      if (method === 'PATCH' && path === `/api/deals/${deal.id}`) {
+        deal = mkDeal(3, 'proposal');
+        return jsonResponse(200, deal);
+      }
+      if (method === 'GET' && path === '/api/deals') return jsonResponse(200, [deal]);
+      if (method === 'GET' && path.startsWith('/api/contacts?')) return jsonResponse(200, []);
+      if (method === 'GET' && path === '/api/pipelines') return jsonResponse(200, { items: [] });
+      if (method === 'GET' && path === `/api/deals/${deal.id}/checklist`) return jsonResponse(200, { dealId: deal.id, stage: deal.stage, stageLabel: '提案', pipelineId: null, items: [], completedCount: 0, totalCount: 0 });
+      if (method === 'GET' && path === `/api/deals/${deal.id}/contact-roles`) return jsonResponse(200, []);
+      if (method === 'GET' && path === `/api/deals/${deal.id}/team`) return jsonResponse(200, { members: [] });
+      if (method === 'GET' && path.startsWith('/api/attachments?')) return jsonResponse(200, { items: [] });
+      if (method === 'GET' && path === '/api/assistant/status') return jsonResponse(200, { enabled: false });
+      if (method === 'GET' && path === '/api/proposals/availability') return jsonResponse(200, { available: true, tenantEnabled: true, syntheticDeclarationValid: true, applyEnabled: true, maxProposalsPerGeneration: 2, dailyGenerationLimit: 50 });
+      if (method === 'GET' && path === `/api/deals/${deal.id}/proposals`) return jsonResponse(200, { dealId: deal.id, version: deal.version, currentValues: { next_step: deal.next_step, next_step_due_date: deal.next_step_due_date }, proposals: [] });
+      if (method === 'GET' && path === `/api/deals/${deal.id}/agent-drafts`) {
+        draftCalls += 1;
+        if (draftCalls === 2) {
+          // Request A (triggered by stage PATCH dealVersion bump): deferred and intentionally ignores AbortSignal
+          staleACreated = true;
+          return new Promise((res) => { resolveStaleA = res; });
+        }
+        return jsonResponse(200, { dealId: deal.id, dealName: deal.name, accountName: deal.account_name, version: deal.version, currentValues: { next_step: deal.next_step, next_step_due_date: deal.next_step_due_date }, canRevise: true, canApply: true, blockReason: null, drafts: [mkDraft(currentStatus, 'draft-r4-race')] });
+      }
+      if (method === 'POST' && path === '/api/proposals/draft-r4-race/reject') {
+        currentStatus = 'rejected';
+        return jsonResponse(200, { outcome: 'rejected', proposal: mkDraft('rejected', 'draft-r4-race') });
+      }
+      if (method === 'GET' && path === `/api/deals/${deal.id}/timeline/context`) return jsonResponse(200, { viewerKey: 'u-1', capabilities: { commentAudiences: ['internal'], maxCommentBytes: 6000 }, scope: { tenantId: 't1', subject: { type: 'deal', id: deal.id } } });
+      if (method === 'GET' && path.startsWith(`/api/deals/${deal.id}/timeline`)) {
+        const scope = { tenantId: 't1', subject: { type: 'deal', id: deal.id } };
+        return jsonResponse(200, { scope, viewId: 'tv_r4_race', accessVersion: 'av_r4_race', entries: [], nextCursor: null, capabilities: { commentAudiences: ['internal'], maxCommentBytes: 6000 } });
+      }
+      return jsonResponse(404, { error: 'not found' });
+    };
+
+    const inst = await mount(DealDrawer, { id: deal.id, me, rev: 0, onClose() {}, changed() {}, say() {} });
+    try {
+      await flush(60);
+      assert.ok([...dom.window.document.querySelectorAll('button')].some((b) => b.textContent?.trim() === '確定する'), 'R4-01: initially open');
+
+      // Stage PATCH bumps deal.version 2 -> 3, triggering stale Request A while busy resets to false
+      const sg = dom.window.document.querySelector('[role="group"][aria-label="ステージ"]')!;
+      const proposalStageBtn = [...sg.querySelectorAll('button')].find((b) => b.textContent?.includes('提案')) as HTMLButtonElement;
+      await act(async () => { proposalStageBtn.click(); });
+      await flush(40);
+      assert.equal(staleACreated, true, 'R4-01: stale Request A must be in flight');
+
+      // Reject draft -> triggers newer Request B which finishes first with status='rejected'
+      const rejectBtn = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.includes('却下')) as HTMLButtonElement;
+      assert.ok(rejectBtn, 'R4-01: reject button must exist');
+      await act(async () => { rejectBtn.click(); });
+      await flush(60);
+      assert.equal([...dom.window.document.querySelectorAll('button')].some((b) => b.textContent?.trim() === '確定する'), false, 'R4-01: rejected state hides confirm button');
+      assert.ok(dom.window.document.body.textContent?.includes('却下'), 'R4-01: rejected badge/notice visible');
+
+      // Now resolve stale Request A with old 'open' draft -> generation guard must ignore it!
+      await act(async () => {
+        resolveStaleA(jsonResponse(200, { dealId: deal.id, dealName: deal.name, accountName: deal.account_name, version: 2, currentValues: { next_step: deal.next_step, next_step_due_date: deal.next_step_due_date }, canRevise: true, canApply: true, blockReason: null, drafts: [mkDraft('open', 'draft-r4-race')] }));
+      });
+      await flush(50);
+      assert.equal([...dom.window.document.querySelectorAll('button')].some((b) => b.textContent?.trim() === '確定する'), false, 'R4-01: stale open response must NOT restore confirm button');
+      assert.equal([...dom.window.document.querySelectorAll('button')].some((b) => b.textContent?.includes('修正する')), false, 'R4-01: stale open response must NOT restore edit button');
+    } finally {
+      await act(async () => { inst.root.unmount(); });
+      inst.container.remove();
+    }
+  }
+});

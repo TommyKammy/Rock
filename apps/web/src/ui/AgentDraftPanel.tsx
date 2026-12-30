@@ -155,16 +155,33 @@ export function AgentDraftPanel({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
   const alive = useRef(true);
+  const loadGenRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     alive.current = true;
-    return () => { alive.current = false; };
+    return () => {
+      alive.current = false;
+      loadGenRef.current += 1;
+      loadAbortRef.current?.abort();
+    };
   }, []);
 
-  const load = useCallback(async (signal?: AbortSignal) => {
+  const load = useCallback(async (externalSignal?: AbortSignal) => {
+    loadAbortRef.current?.abort();
+    const ac = new AbortController();
+    loadAbortRef.current = ac;
+    const gen = ++loadGenRef.current;
+    const onExternalAbort = () => ac.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) ac.abort();
+      else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    const isCurrent = () => alive.current && !ac.signal.aborted && gen === loadGenRef.current;
     try {
-      const a = await api<{ available: boolean }>('GET', '/proposals/availability', undefined, signal);
-      if (signal?.aborted) return;
+      if (!isCurrent()) return;
+      const a = await api<{ available: boolean }>('GET', '/proposals/availability', undefined, ac.signal);
+      if (!isCurrent()) return;
       if (a.available !== true) {
         setEditingId(null);
         setConfirmState(null);
@@ -173,34 +190,33 @@ export function AgentDraftPanel({
         return;
       }
       setAvail(true);
-      const res = await api<AgentDraftListResponse>('GET', `/deals/${dealId}/agent-drafts`, undefined, signal);
-      if (!signal?.aborted) {
-        setData(res);
-        setError('');
-        // R2-01: if a refresh invalidated the draft currently being edited/confirmed, clear its lock so nothing gets stuck.
-        const stillOperable = (targetId: string, needRevise: boolean) => {
-          const found = res.drafts.find((x) => x.id === targetId);
-          if (!found) return false;
-          if (effectiveStatus(found) !== 'open' || !found.evidenceVisible || found.fieldRestricted || found.premiseChanged) return false;
-          return needRevise ? res.canRevise : res.canApply;
-        };
-        setEditingId((cur) => {
-          if (cur && !stillOperable(cur, true)) {
-            setNotice('商談が更新されたため、下書きの編集を解除しました。最新の状態を確認してください。');
-            return null;
-          }
-          return cur;
-        });
-        setConfirmState((cur) => {
-          if (cur && !stillOperable(cur.id, false)) {
-            setNotice('商談が更新されたため、確定確認を解除しました。最新の状態を確認してください。');
-            return null;
-          }
-          return cur;
-        });
-      }
+      const res = await api<AgentDraftListResponse>('GET', `/deals/${dealId}/agent-drafts`, undefined, ac.signal);
+      if (!isCurrent()) return;
+      setData(res);
+      setError('');
+      // R2-01: if a refresh invalidated the draft currently being edited/confirmed, clear its lock so nothing gets stuck.
+      const stillOperable = (targetId: string, needRevise: boolean) => {
+        const found = res.drafts.find((x) => x.id === targetId);
+        if (!found) return false;
+        if (effectiveStatus(found) !== 'open' || !found.evidenceVisible || found.fieldRestricted || found.premiseChanged) return false;
+        return needRevise ? res.canRevise : res.canApply;
+      };
+      setEditingId((cur) => {
+        if (cur && !stillOperable(cur, true)) {
+          setNotice('商談が更新されたため、下書きの編集を解除しました。最新の状態を確認してください。');
+          return null;
+        }
+        return cur;
+      });
+      setConfirmState((cur) => {
+        if (cur && !stillOperable(cur.id, false)) {
+          setNotice('商談が更新されたため、確定確認を解除しました。最新の状態を確認してください。');
+          return null;
+        }
+        return cur;
+      });
     } catch (e) {
-      if (signal?.aborted) return;
+      if (!isCurrent()) return;
       // Non-owners (managers/shared users/admins/previous owners) receive 404; clear locks and hide quietly.
       if (e instanceof ApiError && e.status === 404) {
         setEditingId(null);
@@ -210,6 +226,9 @@ export function AgentDraftPanel({
         return;
       }
       setError(errorText(e, 'AI担当者の下書きを読み込めませんでした。'));
+    } finally {
+      if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+      if (loadAbortRef.current === ac) loadAbortRef.current = null;
     }
   }, [dealId]);
 

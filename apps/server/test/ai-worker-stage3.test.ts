@@ -144,6 +144,17 @@ function humanCtx(userId: string, opts: { isAdmin?: boolean; roles?: ('rep' | 'm
   };
 }
 
+/** Polls until a callback reports a non-zero PostgreSQL backend PID (bounded timeout). */
+async function waitForPid(getPid: () => number, label: string, timeoutMs = 4000): Promise<number> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const pid = getPid();
+    if (pid > 0) return pid;
+    await new Promise((res) => setTimeout(res, 10));
+  }
+  throw new Error(`timed out waiting for backend pid (${label})`);
+}
+
 /** Polls pg_stat_activity until a backend is explicitly blocked by targetPid (no fixed sleeps). */
 async function waitForLockWaiter(targetPid: number, timeoutMs = 4000): Promise<number> {
   const start = Date.now();
@@ -733,13 +744,17 @@ test('Stage 3 [20, J, O, 22]: normal stop allows apply; incident stop blocks app
     await q('select id from rock.deal where id = $1 for update', [dExp]);
     await lockReleased;
   });
-  while (!holderPid) await new Promise((res) => setTimeout(res, 10));
-  const applyPromise = applyAsOwner(USER.aoki, draftExp.draftId, 'ac-j-apply');
-  await waitForLockWaiter(holderPid);
-  await new Promise((res) => setTimeout(res, 220));
-  releaseLock();
-  await holderDone;
-  const expRes = await applyPromise;
+  let applyPromise: Promise<any> | null = null;
+  try {
+    const pid = await waitForPid(() => holderPid, 'ac-j-exp-holder');
+    applyPromise = applyAsOwner(USER.aoki, draftExp.draftId, 'ac-j-apply');
+    await waitForLockWaiter(pid);
+    await new Promise((res) => setTimeout(res, 220));
+  } finally {
+    releaseLock();
+    await Promise.allSettled([holderDone, ...(applyPromise ? [applyPromise] : [])]);
+  }
+  const expRes = await applyPromise!;
   assert.equal(expRes.ok, false);
   assert.equal((expRes as any).status, 410);
   assert.equal((expRes as any).code, 'PROPOSAL_EXPIRED');
@@ -758,13 +773,17 @@ test('Stage 3 [20, J, O, 22]: normal stop allows apply; incident stop blocks app
       await q('select id from rock.deal where id = $1 for update', [dTrialExp]);
       await trialLockReleased;
     });
-    while (!thPid) await new Promise((res) => setTimeout(res, 10));
-    const trialApplyProm = applyAsOwner(USER.aoki, draftTrialExp.draftId, 'ac-j-trial-apply').catch((e) => e);
-    await waitForLockWaiter(thPid);
-    await new Promise((res) => setTimeout(res, 220));
-    releaseTrialLock();
-    await trialHolderDone;
-    const trialExpErr = await trialApplyProm;
+    let trialApplyProm: Promise<any> | null = null;
+    try {
+      const pid = await waitForPid(() => thPid, 'ac-j-trial-exp-holder');
+      trialApplyProm = applyAsOwner(USER.aoki, draftTrialExp.draftId, 'ac-j-trial-apply').catch((e) => e);
+      await waitForLockWaiter(pid);
+      await new Promise((res) => setTimeout(res, 220));
+    } finally {
+      releaseTrialLock();
+      await Promise.allSettled([trialHolderDone, ...(trialApplyProm ? [trialApplyProm] : [])]);
+    }
+    const trialExpErr = await trialApplyProm!;
     assert.equal((trialExpErr as any)?.status, 409, String(trialExpErr));
     assert.equal((trialExpErr as any)?.code, 'AI_WORKER_TRIAL_EXPIRED');
     assert.equal((await db.read((q) => q('select count(*)::int as n from rock.ai_proposal_apply where proposal_id = $1', [draftTrialExp.draftId]))).rows[0].n, 0);
@@ -1111,7 +1130,7 @@ test('Stage 3 [AC20-both-orders]: true overlapping lock-wait contention in BOTH 
         await relPromA;
         await q(tc.denySql);
       });
-      while (!pidA) await new Promise((r) => setTimeout(r, 10));
+      await waitForPid(() => pidA, `${tc.name}-A-holder`);
       const appPromA = (async () => {
         try { return await runWithTenant(TENANT, () => applyProposal(env2.d.app!, humanCtx(USER.aoki), a.draftId, { idempotencyKey: `race-A-${tc.name}` })); }
         catch (e) { return e; }
@@ -1146,7 +1165,7 @@ test('Stage 3 [AC20-both-orders]: true overlapping lock-wait contention in BOTH 
         await relPromD;
         await q('update rock.note_document set archived_at = clock_timestamp() where id = $1', [da.docId]);
       });
-      while (!pidD) await new Promise((r) => setTimeout(r, 10));
+      await waitForPid(() => pidD, 'doc-archive-A-holder');
       const appPromD = (async () => {
         try { return await runWithTenant(TENANT, () => applyProposal(env2.d.app!, humanCtx(USER.aoki), da.draftId, { idempotencyKey: 'race-doc-A' })); }
         catch (e) { return e; }
@@ -1172,11 +1191,11 @@ test('Stage 3 [AC20-both-orders]: true overlapping lock-wait contention in BOTH 
       assert.deepEqual(await env2.counts(dbItem.draftId, dbItem.dealId), { status: 'applied', apply: 1, event: 1, audit: 1, nextStep: '更新-doc-archive-B', version: 2 });
     }
 
-    // 5. task_complete — REAL POST /api/tasks/:id/complete endpoint in BOTH orders (real task->deal lock order)
+    // 5. task_complete — REAL POST /api/tasks/:id/complete endpoint in BOTH orders (real deal FOR UPDATE lock wait verified via pg_blocking_pids)
     {
       const ta = await env2.mk('task-A');
       const tIdA = (await env2.d.write((q) => q(`insert into rock.task (tenant_id, deal_id, title, kind, priority, status, assignee_id, created_by) values ($1,$2,'完了A','todo','normal','open',$3,$3) returning id`, [TENANT, ta.dealId, USER.aoki]))).rows[0].id as string;
-      const pausedCompA = track(createPausedDb(env2.d, /update rock\.task set/i));
+      const pausedCompA = track(createPausedDb(env2.d, /select d\.id from rock\.deal d[\s\S]*for update/i));
       const compAppA = createApp({ read: env2.d.read, write: env2.d.write, close: env2.d.close, app: pausedCompA.appDb } as any);
       const compPromA = compAppA.request(`/api/tasks/${tIdA}/complete`, {
         method: 'POST',
@@ -1186,15 +1205,13 @@ test('Stage 3 [AC20-both-orders]: true overlapping lock-wait contention in BOTH 
       const compPidA = await pausedCompA.locked('task-A');
       const appPromTA = runWithTenant(TENANT, () => applyProposal(env2.d.app!, humanCtx(USER.aoki), ta.draftId, { idempotencyKey: 'race-task-A' }));
       try {
-        // Real completeTask updates rock.task first; apply runs concurrently and both converge with zero partial apply.
-        pausedCompA.release();
-        const [compResA, resTA] = await Promise.all([compPromA, appPromTA]);
-        assert.equal(compResA.status, 200);
-        assert.equal(resTA.ok, true);
-        assert.ok(compPidA > 0);
+        await env2.waitBlockedBy(compPidA, 'task-A');
       } finally {
         pausedCompA.release();
       }
+      const [compResA, resTA] = await Promise.all([compPromA, appPromTA]);
+      assert.equal(compResA.status, 200);
+      assert.equal(resTA.ok, true);
       assert.deepEqual(await env2.counts(ta.draftId, ta.dealId), { status: 'applied', apply: 1, event: 1, audit: 1, nextStep: '更新-task-A', version: 2 });
       assert.equal((await env2.d.read((q) => q('select status from rock.task where id = $1', [tIdA]))).rows[0].status, 'done');
 
@@ -1209,8 +1226,7 @@ test('Stage 3 [AC20-both-orders]: true overlapping lock-wait contention in BOTH 
         body: JSON.stringify({ version: 1 }),
       });
       try {
-        assert.ok(applyPidTB > 0);
-        await new Promise((r) => setTimeout(r, 30));
+        await env2.waitBlockedBy(applyPidTB, 'task-B');
       } finally {
         pausedTB.release();
       }
@@ -1221,82 +1237,92 @@ test('Stage 3 [AC20-both-orders]: true overlapping lock-wait contention in BOTH 
       assert.equal((await env2.d.read((q) => q('select status from rock.task where id = $1', [tIdB]))).rows[0].status, 'done');
     }
 
-    // 6. bulk_handover — REAL POST /api/admin/handover endpoint in BOTH orders (real app_user->deal lock order)
+    // 6. bulk_handover — REAL POST /api/admin/handover endpoint in BOTH orders (real app_user->deal lock order + exact state matrix + 40P01 observation)
     {
-      const ha = await env2.mk('ho-A');
-      const pausedHoA = track(createPausedDb(env2.d, /from rock\.app_user\b[\s\S]*for update/i));
-      const hoAppA = createApp({ read: env2.d.read, write: env2.d.write, close: env2.d.close, app: pausedHoA.appDb } as any);
-      const hoPromA = hoAppA.request('/api/admin/handover', {
-        method: 'POST',
-        headers: { 'x-rock-user': USER.director, 'content-type': 'application/json' },
-        body: JSON.stringify({ fromUserId: USER.aoki, toUserId: USER_EXTRA_SALES, resources: ['deals'], includeClosed: false }),
-      });
-      const hoPidA = await pausedHoA.locked('ho-A');
-      const appPromHA = (async () => {
-        try { return await runWithTenant(TENANT, () => applyProposal(env2.d.app!, humanCtx(USER.aoki), ha.draftId, { idempotencyKey: 'race-ho-A' })); }
-        catch (e) { return e; }
-      })();
-      try { await env2.waitBlockedBy(hoPidA, 'ho-A'); } finally { pausedHoA.release(); }
-      const [hoResA, resHA] = await Promise.all([hoPromA, appPromHA]);
-      assert.ok([200, 500].includes(hoResA.status), `unexpected handover status ${hoResA.status}`);
-      const cHA = await env2.counts(ha.draftId, ha.dealId);
-      assert.equal(cHA.apply, cHA.event);
-      assert.equal(cHA.apply, cHA.audit);
-      if ((resHA as any)?.ok === true) {
-        assert.equal(cHA.status, 'applied');
-        assert.equal(cHA.nextStep, '更新-ho-A');
-      } else {
-        assert.ok([404, 503].includes((resHA as any)?.status), `unexpected apply err: ${String(resHA)}`);
-        assert.equal(cHA.status, 'open');
-        assert.equal(cHA.nextStep, '初期');
-      }
-      if (hoResA.status === 500) {
-        const retryHo = await env2.appR.request('/api/admin/handover', {
-          method: 'POST',
-          headers: { 'x-rock-user': USER.director, 'content-type': 'application/json' },
-          body: JSON.stringify({ fromUserId: USER.aoki, toUserId: USER_EXTRA_SALES, resources: ['deals'], includeClosed: false }),
-        });
-        assert.equal(retryHo.status, 200);
-      }
-      // Restore ownership for remaining cases on env2
-      await env2.d.write((q) => q('update rock.deal set owner_id = $2 where tenant_id = $1 and owner_id = $3', [TENANT, USER.aoki, USER_EXTRA_SALES]));
+      const capturedErrors: Array<{ errorId?: string; context?: string; code?: string }> = [];
+      const origConsoleError = console.error;
+      console.error = (...args: unknown[]) => {
+        if (args[0] === '[rock-error]' && typeof args[1] === 'string') {
+          try { capturedErrors.push(JSON.parse(args[1])); } catch { /* ignore non-JSON */ }
+        }
+        origConsoleError(...args);
+      };
+      const assertHandoverAndMatrix = async (
+        label: string,
+        hoRes: Response,
+        applyRes: any,
+        dealId: string,
+        draftId: string,
+        updatedNextStep: string,
+      ) => {
+        if (hoRes.status === 500) {
+          const errBody = await hoRes.json() as { errorId?: string };
+          assert.ok(
+            capturedErrors.some((rec) => rec.context === 'POST /api/admin/handover' && rec.code === '40P01' && rec.errorId === errBody.errorId),
+            `${label}: HTTP 500 must be an observed 40P01 deadlock matching errorId=${errBody.errorId}`,
+          );
+          const retryHo = await env2.appR.request('/api/admin/handover', {
+            method: 'POST',
+            headers: { 'x-rock-user': USER.director, 'content-type': 'application/json' },
+            body: JSON.stringify({ fromUserId: USER.aoki, toUserId: USER_EXTRA_SALES, resources: ['deals'], includeClosed: false }),
+          });
+          assert.equal(retryHo.status, 200, `${label}: handover retry after 40P01 must succeed`);
+        } else {
+          assert.equal(hoRes.status, 200, `${label}: unexpected handover status ${hoRes.status}`);
+        }
+        const ownerAfter = String((await env2.d.read((q) => q('select owner_id from rock.deal where id = $1', [dealId]))).rows[0].owner_id);
+        assert.equal(ownerAfter, USER_EXTRA_SALES, `${label}: owner must be transferred to target user`);
+        const finalCounts = await env2.counts(draftId, dealId);
+        if (applyRes?.ok === true) {
+          assert.deepEqual(finalCounts, { status: 'applied', apply: 1, event: 1, audit: 1, nextStep: updatedNextStep, version: 3 }, `${label}: apply-succeeded matrix`);
+        } else {
+          assert.ok(
+            applyRes?.status === 404 || (applyRes?.status === 503 && applyRes?.code === 'APPLY_RETRY_REQUIRED'),
+            `${label}: unexpected apply err: ${String(applyRes)} (status=${applyRes?.status}, code=${applyRes?.code})`,
+          );
+          assert.deepEqual(finalCounts, { status: 'open', apply: 0, event: 0, audit: 0, nextStep: '初期', version: 2 }, `${label}: apply-rejected matrix`);
+        }
+      };
 
-      const hb = await env2.mk('ho-B');
-      const pausedHB = track(createPausedDb(env2.d, /for update of d/i));
-      const appPromHB = (async () => {
-        try { return await runWithTenant(TENANT, () => applyProposal(pausedHB.appDb, humanCtx(USER.aoki), hb.draftId, { idempotencyKey: 'race-ho-B' })); }
-        catch (e) { return e; }
-      })();
-      const applyPidHB = await pausedHB.locked('ho-B');
-      const hoPromB = env2.appR.request('/api/admin/handover', {
-        method: 'POST',
-        headers: { 'x-rock-user': USER.director, 'content-type': 'application/json' },
-        body: JSON.stringify({ fromUserId: USER.aoki, toUserId: USER_EXTRA_SALES, resources: ['deals'], includeClosed: false }),
-      });
-      try { await env2.waitBlockedBy(applyPidHB, 'ho-B'); } finally { pausedHB.release(); }
-      const [resHB, hoResB] = await Promise.all([appPromHB, hoPromB]);
-      assert.ok([200, 500].includes(hoResB.status), `unexpected handover status ${hoResB.status}`);
-      const cHB = await env2.counts(hb.draftId, hb.dealId);
-      assert.equal(cHB.apply, cHB.event);
-      assert.equal(cHB.apply, cHB.audit);
-      if ((resHB as any)?.ok === true) {
-        assert.equal(cHB.status, 'applied');
-        assert.equal(cHB.nextStep, '更新-ho-B');
-      } else {
-        assert.ok([404, 503].includes((resHB as any)?.status), `unexpected apply err: ${String(resHB)}`);
-        assert.equal(cHB.status, 'open');
-        assert.equal(cHB.nextStep, '初期');
-      }
-      if (hoResB.status === 500) {
-        const retryHoB = await env2.appR.request('/api/admin/handover', {
+      try {
+        const ha = await env2.mk('ho-A');
+        const pausedHoA = track(createPausedDb(env2.d, /from rock\.app_user\b[\s\S]*for update/i));
+        const hoAppA = createApp({ read: env2.d.read, write: env2.d.write, close: env2.d.close, app: pausedHoA.appDb } as any);
+        const hoPromA = hoAppA.request('/api/admin/handover', {
           method: 'POST',
           headers: { 'x-rock-user': USER.director, 'content-type': 'application/json' },
           body: JSON.stringify({ fromUserId: USER.aoki, toUserId: USER_EXTRA_SALES, resources: ['deals'], includeClosed: false }),
         });
-        assert.equal(retryHoB.status, 200);
+        const hoPidA = await pausedHoA.locked('ho-A');
+        const appPromHA = (async () => {
+          try { return await runWithTenant(TENANT, () => applyProposal(env2.d.app!, humanCtx(USER.aoki), ha.draftId, { idempotencyKey: 'race-ho-A' })); }
+          catch (e) { return e; }
+        })();
+        try { await env2.waitBlockedBy(hoPidA, 'ho-A'); } finally { pausedHoA.release(); }
+        const [hoResA, resHA] = await Promise.all([hoPromA, appPromHA]);
+        await assertHandoverAndMatrix('ho-A', hoResA, resHA, ha.dealId, ha.draftId, '更新-ho-A');
+        // Restore ownership for remaining cases on env2
+        await env2.d.write((q) => q('update rock.deal set owner_id = $2 where tenant_id = $1 and owner_id = $3', [TENANT, USER.aoki, USER_EXTRA_SALES]));
+
+        const hb = await env2.mk('ho-B');
+        const pausedHB = track(createPausedDb(env2.d, /for update of d/i));
+        const appPromHB = (async () => {
+          try { return await runWithTenant(TENANT, () => applyProposal(pausedHB.appDb, humanCtx(USER.aoki), hb.draftId, { idempotencyKey: 'race-ho-B' })); }
+          catch (e) { return e; }
+        })();
+        const applyPidHB = await pausedHB.locked('ho-B');
+        const hoPromB = env2.appR.request('/api/admin/handover', {
+          method: 'POST',
+          headers: { 'x-rock-user': USER.director, 'content-type': 'application/json' },
+          body: JSON.stringify({ fromUserId: USER.aoki, toUserId: USER_EXTRA_SALES, resources: ['deals'], includeClosed: false }),
+        });
+        try { await env2.waitBlockedBy(applyPidHB, 'ho-B'); } finally { pausedHB.release(); }
+        const [resHB, hoResB] = await Promise.all([appPromHB, hoPromB]);
+        await assertHandoverAndMatrix('ho-B', hoResB, resHB, hb.dealId, hb.draftId, '更新-ho-B');
+        await env2.d.write((q) => q('update rock.deal set owner_id = $2 where tenant_id = $1 and owner_id = $3', [TENANT, USER.aoki, USER_EXTRA_SALES]));
+      } finally {
+        console.error = origConsoleError;
       }
-      assert.equal((await env2.d.read((q) => q('select owner_id from rock.deal where id = $1', [hb.dealId]))).rows[0].owner_id, USER_EXTRA_SALES);
-      await env2.d.write((q) => q('update rock.deal set owner_id = $2 where tenant_id = $1 and owner_id = $3', [TENANT, USER.aoki, USER_EXTRA_SALES]));
     }
 
     // Pre-create end-A draft BEFORE incident_stop disables agent submissions.
@@ -1326,7 +1352,7 @@ test('Stage 3 [AC20-both-orders]: true overlapping lock-wait contention in BOTH 
         await relPromEA;
         await q("update rock.ai_worker_control set ended_at = clock_timestamp(), ended_by = $2, end_reason = 'race end A' where tenant_id = $1 and singleton = true", [TENANT, USER.director]);
       });
-      while (!pidEA) await new Promise((r) => setTimeout(r, 10));
+      await waitForPid(() => pidEA, 'end-A-holder');
       const appPromEA = (async () => {
         try { return await runWithTenant(TENANT, () => applyProposal(env2.d.app!, humanCtx(USER.aoki), ea.draftId, { idempotencyKey: 'race-end-A' })); }
         catch (e) { return e; }
@@ -1375,7 +1401,7 @@ test('Stage 3 [AC20-both-orders]: true overlapping lock-wait contention in BOTH 
       await relPromIA;
       await q("update rock.ai_worker_control set stopped = true, stop_kind = 'incident', stopped_at = clock_timestamp(), stopped_by = $2, stop_reason = 'race incident A' where tenant_id = $1 and singleton = true", [TENANT, USER.director]);
     });
-    while (!pidIA) await new Promise((r) => setTimeout(r, 10));
+    await waitForPid(() => pidIA, 'incident-A-holder');
     const appPromIA = (async () => {
       try { return await runWithTenant(TENANT, () => applyProposal(env4.d.app!, humanCtx(USER.aoki), ia.draftId, { idempotencyKey: 'race-inc-A' })); }
       catch (e) { return e; }

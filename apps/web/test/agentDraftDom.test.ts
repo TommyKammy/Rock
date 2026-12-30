@@ -279,14 +279,8 @@ test('Condition P DOM: DealsTable badge -> DealDrawer -> AgentDraftPanel evidenc
     assert.ok(saveRevBtn);
     await act(async () => { saveRevBtn.click(); });
     await flush(40);
-    assert.ok(dom.window.document.body.textContent?.includes('修正後の安全なタスク'));
-
-    // 4. Confirm dialog & apply
-    const confirmOpenBtn = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.trim() === '確定する') as HTMLButtonElement;
-    assert.ok(confirmOpenBtn);
-    assert.equal(confirmOpenBtn.disabled, false, 'confirmOpenBtn should be enabled after revision save');
-    await act(async () => { confirmOpenBtn.click(); });
-    await flush(30);
+    // 4. Compare view opens automatically after saving revision (apply still requires explicit human click).
+    assert.ok(dom.window.document.querySelector('[role="region"][aria-label="確定前の最終確認"]'), 'compare view should open automatically after revision save');
     assert.ok(dom.window.document.body.textContent?.includes('下書きの値：修正後の安全なタスク'), dom.window.document.body.textContent ?? '');
     const applyBtn = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.includes('この内容で確定する')) as HTMLButtonElement;
     assert.ok(applyBtn);
@@ -456,11 +450,17 @@ test('Round 1 UI fixes [F-03/F-04/F-05/F-09/F-10/F-11]: form lock while applying
     assert.equal(applyKeys.length, 2);
     assert.equal(applyKeys[0], applyKeys[1], 'F-05: retry must reuse exact same idempotencyKey');
 
-    // F-09: rejecting the remaining task draft invokes parent changed()
+    // F-09: rejecting the remaining task draft requires inline confirmation and invokes parent changed()
     const rejectBtn = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.trim() === '却下する') as HTMLButtonElement;
     assert.ok(rejectBtn);
     const beforeChanged = changedCalls;
     await act(async () => { rejectBtn.click(); });
+    await flush(25);
+    const confirmRejectRegion = dom.window.document.querySelector('[role="region"][aria-label="却下の確認"]');
+    assert.ok(confirmRejectRegion, 'reject click should open inline confirmation');
+    const confirmRejectBtn = [...confirmRejectRegion.querySelectorAll('button')].find((b) => b.textContent?.trim() === '却下を確定する') as HTMLButtonElement;
+    assert.ok(confirmRejectBtn);
+    await act(async () => { confirmRejectBtn.click(); });
     await flush(40);
     assert.ok(changedCalls > beforeChanged, 'F-09: reject/close must invoke parent changed()');
   } finally {
@@ -1011,5 +1011,156 @@ test('PR #53 P2-3: initial load errors render alert + retry button and recover; 
       await act(async () => { inst.root.unmount(); });
       inst.container.remove();
     }
+  }
+});
+
+test('AgentDraftPanel UX improvements: inline reject confirmation (keyboard/focus), immediate close without confirmation, and auto-open compare after revision save', async () => {
+  const me = {
+    user: { id: 'u-1', name: '青木 陽', role: '営業' }, team: [], isManager: false, isAdmin: false, stallDays: 14,
+    capabilities: { Deal: { read: true, update: true }, NoteDocument: { read: true, create: true, update: true, archive: true } },
+    dealUpdateFields: ['next_step', 'next_step_due_date'],
+  };
+  const deal = {
+    id: 'deal-ux-1', name: 'UX商談', account_id: 'acc-1', account_name: '取引先UX',
+    owner_id: 'u-1', owner_name: '青木 陽', stage: 'discovery', amount: 100000,
+    close_date: '2027-03-31', next_step: '今の次の一手', next_step_due_date: '2027-01-10',
+    is_next_step_overdue: false, stage_since: '2026-12-01T00:00:00Z', touched_at: '2026-12-01T00:00:00Z',
+    last_contact_at: '2026-12-01T00:00:00Z', version: 1, primary_contact_id: null,
+    lost_reason: '', management_note: undefined, custom: {}, is_open: true, is_stalled: true, is_overdue: false, quiet_days: 20, events: [],
+  };
+  const baseDraft = {
+    id: 'draft-ux-open', dealId: deal.id, dealName: deal.name, accountName: deal.account_name,
+    effectKind: 'deal.update', originKind: 'agent', status: 'open', decisionReasonCode: null,
+    aiWorkerId: 'w-1', aiWorkerName: '朝礼AI担当', baseVersion: 1,
+    fieldNames: ['next_step'], baseValues: { next_step: '今の次の一手' },
+    proposedValues: { next_step: '提案の次の一手' },
+    evidenceVisible: true, evidenceRefs: [], evidenceReadAt: '2026-12-30T00:00:00Z',
+    fieldRestricted: false, premiseChanged: false, derivedFromId: null, humanEditedFields: [],
+    expiresAt: '2027-01-06T00:00:00Z', createdAt: '2026-12-30T00:00:00Z', updatedAt: '2026-12-30T00:00:00Z',
+    payloadPurgedAt: null, isExpired: false,
+  };
+  const closeOnlyDraft = {
+    ...baseDraft,
+    id: 'draft-ux-close-only',
+    premiseChanged: true,
+    proposedValues: { next_step: '前提変更の下書き' },
+  };
+  let drafts = [baseDraft, closeOnlyDraft];
+  const rejectCalls: string[] = [];
+  const applyCalls: Array<{ id: string; key: string }> = [];
+
+  handler = (method, path, body) => {
+    if (method === 'GET' && path.startsWith('/api/custom-fields?')) return jsonResponse(200, []);
+    if (method === 'GET' && path === `/api/deals/${deal.id}`) return jsonResponse(200, deal);
+    if (method === 'GET' && path === '/api/deals') return jsonResponse(200, [deal]);
+    if (method === 'GET' && path.startsWith('/api/contacts?')) return jsonResponse(200, []);
+    if (method === 'GET' && path === '/api/pipelines') return jsonResponse(200, { items: [] });
+    if (method === 'GET' && path === `/api/deals/${deal.id}/checklist`) return jsonResponse(200, { dealId: deal.id, stage: 'discovery', stageLabel: 'ヒアリング', pipelineId: null, items: [], completedCount: 0, totalCount: 0 });
+    if (method === 'GET' && path === `/api/deals/${deal.id}/contact-roles`) return jsonResponse(200, []);
+    if (method === 'GET' && path === `/api/deals/${deal.id}/team`) return jsonResponse(200, { members: [] });
+    if (method === 'GET' && path.startsWith('/api/attachments?')) return jsonResponse(200, { items: [] });
+    if (method === 'GET' && path === '/api/assistant/status') return jsonResponse(200, { enabled: false });
+    if (method === 'GET' && path === '/api/proposals/availability') return jsonResponse(200, { available: true, tenantEnabled: true, syntheticDeclarationValid: true, applyEnabled: true, maxProposalsPerGeneration: 2, dailyGenerationLimit: 50 });
+    if (method === 'GET' && path === `/api/deals/${deal.id}/proposals`) return jsonResponse(200, { dealId: deal.id, version: deal.version, currentValues: { next_step: deal.next_step, next_step_due_date: deal.next_step_due_date }, proposals: [] });
+    if (method === 'GET' && path === `/api/deals/${deal.id}/agent-drafts`) {
+      return jsonResponse(200, { dealId: deal.id, dealName: deal.name, accountName: deal.account_name, version: deal.version, currentValues: { next_step: deal.next_step, next_step_due_date: deal.next_step_due_date }, canRevise: true, canApply: true, blockReason: null, drafts });
+    }
+    if (method === 'POST' && path.startsWith('/api/proposals/') && path.endsWith('/revision')) {
+      const revised = { ...baseDraft, id: 'draft-ux-revised', proposedValues: body.proposedValues, derivedFromId: baseDraft.id, humanEditedFields: ['next_step'] };
+      drafts = [{ ...baseDraft, status: 'superseded' }, revised, closeOnlyDraft];
+      return jsonResponse(201, { proposal: revised, supersededProposalId: baseDraft.id });
+    }
+    if (method === 'POST' && path.startsWith('/api/proposals/') && path.endsWith('/reject')) {
+      const id = path.split('/')[3]!;
+      rejectCalls.push(id);
+      drafts = drafts.map((x) => (x.id === id ? { ...x, status: x.premiseChanged ? 'conflict' : 'rejected' } : x));
+      return jsonResponse(200, { proposal: drafts.find((x) => x.id === id), outcome: id === closeOnlyDraft.id ? 'conflict' : 'rejected' });
+    }
+    if (method === 'POST' && path.startsWith('/api/proposals/') && path.endsWith('/apply')) {
+      const id = path.split('/')[3]!;
+      applyCalls.push({ id, key: body.idempotencyKey });
+      drafts = drafts.map((x) => (x.id === id ? { ...x, status: 'applied' } : x));
+      return jsonResponse(200, { proposal: drafts.find((x) => x.id === id) });
+    }
+    if (method === 'GET' && path === `/api/deals/${deal.id}/timeline/context`) return jsonResponse(200, { viewerKey: 'u-1', capabilities: { commentAudiences: ['internal'], maxCommentBytes: 6000 }, scope: { tenantId: 't1', subject: { type: 'deal', id: deal.id } } });
+    if (method === 'GET' && path.startsWith(`/api/deals/${deal.id}/timeline`)) return jsonResponse(200, { scope: { tenantId: 't1', subject: { type: 'deal', id: deal.id } }, viewId: 'tv_ux', accessVersion: 'av_ux', entries: [], nextCursor: null, capabilities: { commentAudiences: ['internal'], maxCommentBytes: 6000 } });
+    return jsonResponse(404, { error: 'not found' });
+  };
+
+  const inst = await mount(DealDrawer, { id: deal.id, me, rev: 0, onClose() {}, changed() {}, say() {} });
+  try {
+    await flush(60);
+
+    // 1. 「閉じる」(no 14-day cooldown) skips confirmation and calls reject API immediately.
+    const closeOnlyBtn = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.trim() === '閉じる' && b.closest('li')?.textContent?.includes('前提変更の下書き')) as HTMLButtonElement;
+    assert.ok(closeOnlyBtn, 'close-only draft shows 閉じる button');
+    await act(async () => { closeOnlyBtn.click(); });
+    await flush(40);
+    assert.deepEqual(rejectCalls, ['draft-ux-close-only'], 'close-only skips confirmation');
+    assert.equal(dom.window.document.querySelector('[role="region"][aria-label="却下の確認"]'), null);
+
+    // 2. 「却下する」opens inline confirmation mentioning 14 days and new customer contact; initial focus on キャンセル.
+    const rejectBtn = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.trim() === '却下する') as HTMLButtonElement;
+    assert.ok(rejectBtn);
+    await act(async () => { rejectBtn.click(); });
+    await flush(25);
+    const rejRegion = dom.window.document.querySelector('[role="region"][aria-label="却下の確認"]') as HTMLElement;
+    assert.ok(rejRegion, 'inline reject confirmation must appear');
+    assert.ok(rejRegion.textContent?.includes('14日たつか新しい顧客接触があるまで届きません'), 'cooldown explanation must be shown');
+    assert.equal(dom.window.document.activeElement?.textContent?.trim(), 'キャンセル', 'initial focus moves to safe Cancel button');
+    assert.deepEqual(rejectCalls, ['draft-ux-close-only'], 'reject API must NOT be called before confirming');
+
+    // Escape closes inline reject confirmation and returns focus to 「却下する」.
+    await act(async () => {
+      rejRegion.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    await flush(25);
+    assert.equal(dom.window.document.querySelector('[role="region"][aria-label="却下の確認"]'), null);
+    assert.equal(dom.window.document.activeElement?.textContent?.trim(), '却下する', 'Escape restores focus to 却下する');
+
+    // Reopen and cancel with button click -> focus returns to 「却下する」.
+    const rejectBtnAgain = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.trim() === '却下する') as HTMLButtonElement;
+    await act(async () => { rejectBtnAgain.click(); });
+    await flush(25);
+    const rejCancel = [...dom.window.document.querySelectorAll('[role="region"][aria-label="却下の確認"] button')].find((b) => b.textContent?.trim() === 'キャンセル') as HTMLButtonElement;
+    await act(async () => { rejCancel.click(); });
+    await flush(25);
+    assert.equal(dom.window.document.activeElement?.textContent?.trim(), '却下する', 'Cancel restores focus to 却下する');
+
+    // 3. Revision save opens compare view automatically with saved value; Cancel/Escape shows unsaved notice and focuses 「確定する」.
+    const editBtn = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.includes('修正する')) as HTMLButtonElement;
+    await act(async () => { editBtn.click(); });
+    await flush(25);
+    const revForm = [...dom.window.document.querySelectorAll('form')].find((f) => f.textContent?.includes('AI担当者の下書きを修正')) as HTMLFormElement;
+    const saveRevBtn = [...revForm.querySelectorAll('button')].find((b) => b.textContent?.includes('修正を保存')) as HTMLButtonElement;
+    await act(async () => { saveRevBtn.click(); });
+    await flush(50);
+
+    const compareRegion = dom.window.document.querySelector('[role="region"][aria-label="確定前の最終確認"]') as HTMLElement;
+    assert.ok(compareRegion, 'compare view opens automatically after revision save');
+    assert.equal(applyCalls.length, 0, 'revision save must NOT auto-apply');
+    assert.equal(dom.window.document.activeElement?.textContent?.trim(), 'キャンセル', 'initial focus in compare view moves to Cancel');
+
+    // Escape closes compare view, displays exact notice, and focuses 「確定する」.
+    await act(async () => {
+      compareRegion.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    await flush(25);
+    assert.equal(dom.window.document.querySelector('[role="region"][aria-label="確定前の最終確認"]'), null);
+    assert.ok(dom.window.document.body.textContent?.includes('修正は保存済みです。商談にはまだ反映されていません。'), 'unsaved notice must be shown after dismissing compare view');
+    assert.equal(dom.window.document.activeElement?.textContent?.trim(), '確定する', 'Escape restores focus to 確定する');
+
+    // 4. Explicit confirm + apply calls apply API once.
+    const applyOpenBtn = dom.window.document.activeElement as HTMLButtonElement;
+    await act(async () => { applyOpenBtn.click(); });
+    await flush(25);
+    const applyExecBtn = [...dom.window.document.querySelectorAll('[role="region"][aria-label="確定前の最終確認"] button')].find((b) => b.textContent?.includes('この内容で確定する')) as HTMLButtonElement;
+    await act(async () => { applyExecBtn.click(); });
+    await flush(40);
+    assert.equal(applyCalls.length, 1);
+    assert.equal(applyCalls[0]?.id, 'draft-ux-revised');
+  } finally {
+    await act(async () => { inst.root.unmount(); });
+    inst.container.remove();
   }
 });

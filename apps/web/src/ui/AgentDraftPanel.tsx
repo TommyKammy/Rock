@@ -108,6 +108,7 @@ function errorText(e: unknown, fallback: string): string {
 type Props = {
   dealId: string;
   dealVersion: number;
+  refreshToken?: number;
   onDirtyChange?: (dirty: boolean) => void;
   onApplyingChange?: (applying: boolean) => void;
   parentUnsaved?: boolean;
@@ -135,6 +136,7 @@ const NON_RETRYABLE_AGENT_CODES = new Set([
 export function AgentDraftPanel({
   dealId,
   dealVersion,
+  refreshToken = 0,
   onDirtyChange,
   onApplyingChange,
   parentUnsaved,
@@ -152,12 +154,18 @@ export function AgentDraftPanel({
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [confirmState, setConfirmState] = useState<{ id: string; key: string } | null>(null);
+  const [confirmState, setConfirmState] = useState<{ id: string; key: string; fromRevision?: boolean } | null>(null);
+  const [rejectConfirmId, setRejectConfirmId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
   const alive = useRef(true);
   const loadGenRef = useRef(0);
   const loadAbortRef = useRef<AbortController | null>(null);
+  const rejectBtnRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const applyBtnRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const rejectCancelRef = useRef<HTMLButtonElement | null>(null);
+  const confirmCancelRef = useRef<HTMLButtonElement | null>(null);
+  const pendingFocusRef = useRef<{ kind: 'reject' | 'apply'; id: string } | null>(null);
 
   useEffect(() => {
     alive.current = true;
@@ -168,7 +176,7 @@ export function AgentDraftPanel({
     };
   }, []);
 
-  const load = useCallback(async (externalSignal?: AbortSignal) => {
+  const load = useCallback(async (externalSignal?: AbortSignal): Promise<AgentDraftListResponse | null> => {
     loadAbortRef.current?.abort();
     const ac = new AbortController();
     loadAbortRef.current = ac;
@@ -181,20 +189,21 @@ export function AgentDraftPanel({
     const isCurrent = () => alive.current && !ac.signal.aborted && gen === loadGenRef.current;
     setLoading(true);
     try {
-      if (!isCurrent()) return;
+      if (!isCurrent()) return null;
       const a = await api<{ available: boolean }>('GET', '/proposals/availability', undefined, ac.signal);
-      if (!isCurrent()) return;
+      if (!isCurrent()) return null;
       if (a.available !== true) {
         setEditingId(null);
         setConfirmState(null);
+        setRejectConfirmId(null);
         setData(null);
         setError('');
         setAvail(false);
-        return;
+        return null;
       }
       setAvail(true);
       const res = await api<AgentDraftListResponse>('GET', `/deals/${dealId}/agent-drafts`, undefined, ac.signal);
-      if (!isCurrent()) return;
+      if (!isCurrent()) return null;
       setData(res);
       setError('');
       // R2-01: if a refresh invalidated the draft currently being edited/confirmed, clear its lock so nothing gets stuck.
@@ -218,18 +227,27 @@ export function AgentDraftPanel({
         }
         return cur;
       });
+      setRejectConfirmId((cur) => {
+        if (cur && !stillOperable(cur, false)) {
+          return null;
+        }
+        return cur;
+      });
+      return res;
     } catch (e) {
-      if (!isCurrent()) return;
+      if (!isCurrent()) return null;
       // Non-owners (managers/shared users/admins/previous owners) receive 404; clear locks and hide quietly.
       if (e instanceof ApiError && e.status === 404) {
         setEditingId(null);
         setConfirmState(null);
+        setRejectConfirmId(null);
         setData(null);
         setError('');
         setAvail(false);
-        return;
+        return null;
       }
       setError(errorText(e, 'AI担当者の下書きを読み込めませんでした。'));
+      return null;
     } finally {
       if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
       if (loadAbortRef.current === ac) loadAbortRef.current = null;
@@ -241,15 +259,30 @@ export function AgentDraftPanel({
     const ac = new AbortController();
     void load(ac.signal);
     return () => ac.abort();
-  }, [load, dealVersion]);
+  }, [load, dealVersion, refreshToken]);
 
   useEffect(() => {
-    onDirtyChange?.(editingId !== null || confirmState !== null);
-  }, [editingId, confirmState, onDirtyChange]);
+    onDirtyChange?.(editingId !== null || confirmState !== null || rejectConfirmId !== null);
+  }, [editingId, confirmState, rejectConfirmId, onDirtyChange]);
 
   useEffect(() => {
     onApplyingChange?.(busyId !== null);
   }, [busyId, onApplyingChange]);
+
+  useEffect(() => {
+    if (rejectConfirmId !== null) {
+      rejectCancelRef.current?.focus();
+    } else if (confirmState !== null) {
+      confirmCancelRef.current?.focus();
+    } else if (pendingFocusRef.current) {
+      const target = pendingFocusRef.current;
+      pendingFocusRef.current = null;
+      const btn = target.kind === 'reject'
+        ? rejectBtnRefs.current.get(target.id)
+        : applyBtnRefs.current.get(target.id);
+      btn?.focus();
+    }
+  }, [rejectConfirmId, confirmState]);
 
   if (!data && error) {
     return (
@@ -273,10 +306,24 @@ export function AgentDraftPanel({
   if (avail !== true || !data || data.drafts.length === 0) return null;
 
   const isParentDirty = () => Boolean(checkParentUnsaved ? checkParentUnsaved() : parentUnsaved);
-  const hasActionLock = busyId !== null || confirmState !== null || editingId !== null || externalBusy === true;
+  const hasActionLock = busyId !== null || confirmState !== null || rejectConfirmId !== null || editingId !== null || externalBusy === true;
 
-  const rejectOrClose = async (d: AgentDraftDto) => {
+  const cancelRejectConfirm = (draftId: string) => {
+    pendingFocusRef.current = { kind: 'reject', id: draftId };
+    setRejectConfirmId(null);
+  };
+
+  const cancelApplyConfirm = (draftId: string, fromRevision?: boolean) => {
+    pendingFocusRef.current = { kind: 'apply', id: draftId };
+    setConfirmState(null);
+    if (fromRevision) {
+      setNotice('修正は保存済みです。商談にはまだ反映されていません。');
+    }
+  };
+
+  const rejectOrClose = async (d: AgentDraftDto, fromConfirm = false) => {
     if (busyId || confirmState || editingId || externalBusy) return;
+    if (!fromConfirm && rejectConfirmId !== null) return;
     setBusyId(d.id);
     setRowErrors((prev) => ({ ...prev, [d.id]: '' }));
     setNotice('');
@@ -286,13 +333,15 @@ export function AgentDraftPanel({
       if (res.outcome === 'conflict' || res.proposal.status === 'conflict') {
         setNotice('前提が変わった（または根拠・項目が表示できない）ため、却下には数えず「前提変更（クローズ）」として閉じました。');
       } else {
-        setNotice('AI担当者の下書きを却下しました（同じ種別の下書きは14日間届きません）。');
+        setNotice('AI担当者の下書きを却下しました（同じ種類の下書きは14日たつか新しい顧客接触があるまで届きません）。');
       }
       setEditingId(null);
+      setRejectConfirmId(null);
       onChanged?.();
       await load();
     } catch (e) {
       if (!alive.current) return;
+      setRejectConfirmId(null);
       setRowErrors((prev) => ({ ...prev, [d.id]: errorText(e, '下書きを閉じられませんでした。') }));
       await load();
     } finally {
@@ -368,8 +417,10 @@ export function AgentDraftPanel({
           const canClose = isOpen;
           const citedRefs = d.evidenceRefs.filter((r) => r.cited);
           const otherRefs = d.evidenceRefs.filter((r) => !r.cited);
+          const isCloseOnly = !d.evidenceVisible || d.fieldRestricted || d.premiseChanged;
           const isEditing = editingId === d.id;
           const isConfirming = confirmState?.id === d.id;
+          const isRejectConfirming = rejectConfirmId === d.id;
           const rowError = rowErrors[d.id];
           const blockedByUnsaved = Boolean(parentUnsaved);
 
@@ -471,12 +522,27 @@ export function AgentDraftPanel({
                     setBusyId(d.id);
                     setRowErrors((prev) => ({ ...prev, [d.id]: '' }));
                     try {
-                      await api('POST', `/proposals/${d.id}/revision`, { proposedValues });
+                      const res = await api<{ proposal: AgentDraftDto; supersededProposalId: string }>('POST', `/proposals/${d.id}/revision`, { proposedValues });
                       if (!alive.current) return;
                       setEditingId(null);
-                      setNotice('AI担当者の下書きを修正しました。内容を確認してから確定してください。');
                       onChanged?.();
-                      await load();
+                      const refreshed = await load();
+                      if (!alive.current) return;
+                      const revisedId = res?.proposal?.id;
+                      const revisedRow = revisedId && refreshed ? refreshed.drafts.find((x) => x.id === revisedId) : undefined;
+                      if (
+                        revisedRow &&
+                        refreshed?.canApply &&
+                        effectiveStatus(revisedRow) === 'open' &&
+                        revisedRow.evidenceVisible &&
+                        !revisedRow.fieldRestricted &&
+                        !revisedRow.premiseChanged
+                      ) {
+                        setNotice('修正を保存しました。確定前に内容を確認してください。');
+                        setConfirmState({ id: revisedRow.id, key: crypto.randomUUID(), fromRevision: true });
+                      } else if (refreshed && !revisedRow?.premiseChanged) {
+                        setNotice('AI担当者の下書きを修正しました。内容を確認してから確定してください。');
+                      }
                     } catch (err) {
                       if (!alive.current) return;
                       setRowErrors((prev) => ({ ...prev, [d.id]: errorText(err, '修正を保存できませんでした。') }));
@@ -488,8 +554,60 @@ export function AgentDraftPanel({
                 />
               )}
 
+              {isRejectConfirming && canOperate && (
+                <div
+                  role="region"
+                  aria-label="却下の確認"
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (busyId !== d.id) cancelRejectConfirm(d.id);
+                    }
+                  }}
+                  className="mt-3 rounded-fu-md border border-fu-warning/40 bg-fu-warning-soft/50 p-3"
+                >
+                  <p className="font-medium text-fu-ink">この下書きを却下しますか？</p>
+                  <p className="mt-1 text-xs leading-5 text-fu-body">
+                    却下すると、同じ種類の下書きは14日たつか新しい顧客接触があるまで届きません。
+                  </p>
+                  <div className="mt-2 flex flex-wrap justify-end gap-2">
+                    <Button
+                      ref={(el) => { if (rejectConfirmId === d.id) rejectCancelRef.current = el; }}
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={busyId === d.id}
+                      onClick={() => cancelRejectConfirm(d.id)}
+                    >
+                      キャンセル
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="primary"
+                      disabled={busyId === d.id}
+                      onClick={() => void rejectOrClose(d, true)}
+                    >
+                      {busyId === d.id ? '却下中…' : '却下を確定する'}
+                    </Button>
+                  </div>
+                </div>
+              )}
+
               {isConfirming && canOperate && (
-                <div role="region" aria-label="確定前の最終確認" className="mt-3 rounded-fu-md border border-fu-accent/40 bg-fu-accent-soft/30 p-3">
+                <div
+                  role="region"
+                  aria-label="確定前の最終確認"
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (busyId !== d.id) cancelApplyConfirm(d.id, confirmState.fromRevision);
+                    }
+                  }}
+                  className="mt-3 rounded-fu-md border border-fu-accent/40 bg-fu-accent-soft/30 p-3"
+                >
                   <p className="font-medium text-fu-ink">確定する前に、現在の値・作成時の値・下書きの値を比較してください。</p>
                   <div className="mt-2 space-y-1.5">
                     {d.fieldNames.map((f) => (
@@ -506,7 +624,16 @@ export function AgentDraftPanel({
                     ))}
                   </div>
                   <div className="mt-2 flex flex-wrap justify-end gap-2">
-                    <Button type="button" size="sm" variant="outline" disabled={busyId === d.id} onClick={() => setConfirmState(null)}>キャンセル</Button>
+                    <Button
+                      ref={(el) => { if (confirmState?.id === d.id) confirmCancelRef.current = el; }}
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={busyId === d.id}
+                      onClick={() => cancelApplyConfirm(d.id, confirmState.fromRevision)}
+                    >
+                      キャンセル
+                    </Button>
                     <Button type="button" size="sm" variant="primary" disabled={busyId === d.id || blockedByUnsaved} onClick={() => void applyDraft(d, confirmState.key)}>
                       {busyId === d.id ? '確定中…' : 'この内容で確定する'}
                     </Button>
@@ -516,19 +643,30 @@ export function AgentDraftPanel({
 
               {rowError && <p role="alert" className="mt-2 rounded-fu-md bg-fu-negative-soft px-2.5 py-1.5 text-xs text-fu-negative-text">{rowError}</p>}
 
-              {isOpen && !isEditing && !isConfirming && (
+              {isOpen && !isEditing && !isConfirming && !isRejectConfirming && (
                 <div className="mt-2.5 flex flex-wrap items-center justify-end gap-2">
                   {blockedByUnsaved && canOperate && (
                     <span className="mr-auto text-[11px] text-fu-warning-text">商談フォームの未保存変更を先に保存または破棄してください。</span>
                   )}
                   <Button
+                    ref={(el) => {
+                      if (el) rejectBtnRefs.current.set(d.id, el);
+                      else rejectBtnRefs.current.delete(d.id);
+                    }}
                     type="button"
                     size="sm"
                     variant="outline"
                     disabled={hasActionLock}
-                    onClick={() => void rejectOrClose(d)}
+                    onClick={() => {
+                      if (isCloseOnly) {
+                        void rejectOrClose(d);
+                      } else {
+                        setRowErrors((prev) => ({ ...prev, [d.id]: '' }));
+                        setRejectConfirmId(d.id);
+                      }
+                    }}
                   >
-                    {(!d.evidenceVisible || d.fieldRestricted || d.premiseChanged) ? '閉じる' : '却下する'}
+                    {isCloseOnly ? '閉じる' : '却下する'}
                   </Button>
                   {canOperate && data.canRevise && (
                     <Button
@@ -543,11 +681,15 @@ export function AgentDraftPanel({
                   )}
                   {canOperate && data.canApply && (
                     <Button
+                      ref={(el) => {
+                        if (el) applyBtnRefs.current.set(d.id, el);
+                        else applyBtnRefs.current.delete(d.id);
+                      }}
                       type="button"
                       size="sm"
                       variant="primary"
                       disabled={hasActionLock || blockedByUnsaved}
-                      onClick={() => setConfirmState({ id: d.id, key: crypto.randomUUID() })}
+                      onClick={() => setConfirmState({ id: d.id, key: crypto.randomUUID(), fromRevision: false })}
                     >
                       確定する
                     </Button>

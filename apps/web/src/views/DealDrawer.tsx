@@ -315,6 +315,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
             <AgentDraftPanel
               dealId={deal.id}
               dealVersion={deal.version}
+              refreshToken={feedRev}
               onDirtyChange={setAgentDraftDirty}
               onApplyingChange={setAgentDraftApplying}
               parentUnsaved={parentDirty}

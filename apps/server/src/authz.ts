@@ -41,15 +41,16 @@ const ROLES: Role[] = ['rep', 'manager', 'admin'];
 const SEMANTICS = 'strict/1' as const;
 const EPOCH = 'rock-access-v1';
 
-type FieldSpec = { t: 'string' | 'integer' | 'boolean' | 'enum'; values?: readonly string[]; writable?: boolean };
+type FieldSpec = { t: 'string' | 'integer' | 'boolean' | 'enum'; values?: readonly string[]; writable?: boolean; nullable?: boolean };
 
 function makeContract(name: AccessType, specs: Record<string, FieldSpec>) {
   const props: Record<string, TSchema> = {};
   for (const [key, spec] of Object.entries(specs)) {
-    const base = spec.t === 'string' ? Type.String()
+    const scalar = spec.t === 'string' ? Type.String()
       : spec.t === 'integer' ? Type.Integer({ minimum: 0, maximum: 1_000_000_000_000 })
       : spec.t === 'boolean' ? Type.Boolean()
       : Type.Union((spec.values ?? []).map((v) => Type.Literal(v)));
+    const base = spec.nullable ? Type.Union([scalar, Type.Null()]) : scalar;
     props[key] = akField(base, { sensitivity: 'INTERNAL', writable: spec.writable === true });
   }
   return defineResourceContract({
@@ -98,7 +99,7 @@ const SPECS: Record<AccessType, Record<string, FieldSpec>> = {
   },
   Product: {
     id: F('string'), code: W('string'), name: W('string'), category: W('string'), unit: W('string'),
-    unit_price: W('integer'), cost_price: W('integer'), default_tax_rate_bp: W('integer'),
+    unit_price: W('integer'), min_unit_price: W('integer', { nullable: true }), cost_price: W('integer'), default_tax_rate_bp: W('integer'),
     billing_cycle: W('enum', { values: ['one_time', 'monthly', 'annual'] }), description: W('string'), active: W('boolean'),
   },
   NoteDocument: {
@@ -179,9 +180,9 @@ const ACTIONS: Record<AccessType, Record<string, ActionSpec>> = {
     complete: { direction: 'write', fields: [] }, archive: { direction: 'write', fields: [] },
   },
   Product: {
-    read: { direction: 'read', fields: ['id', 'code', 'name', 'category', 'unit', 'unit_price', 'cost_price', 'default_tax_rate_bp', 'billing_cycle', 'description', 'active'] },
-    create: { direction: 'write', fields: ['code', 'name', 'category', 'unit', 'unit_price', 'cost_price', 'default_tax_rate_bp', 'billing_cycle', 'description', 'active'] },
-    update: { direction: 'write', fields: ['code', 'name', 'category', 'unit', 'unit_price', 'cost_price', 'default_tax_rate_bp', 'billing_cycle', 'description', 'active'] },
+    read: { direction: 'read', fields: ['id', 'code', 'name', 'category', 'unit', 'unit_price', 'min_unit_price', 'cost_price', 'default_tax_rate_bp', 'billing_cycle', 'description', 'active'] },
+    create: { direction: 'write', fields: ['code', 'name', 'category', 'unit', 'unit_price', 'min_unit_price', 'cost_price', 'default_tax_rate_bp', 'billing_cycle', 'description', 'active'] },
+    update: { direction: 'write', fields: ['code', 'name', 'category', 'unit', 'unit_price', 'min_unit_price', 'cost_price', 'default_tax_rate_bp', 'billing_cycle', 'description', 'active'] },
     archive: { direction: 'write', fields: [] },
   },
   NoteDocument: {
@@ -225,9 +226,9 @@ const LEAD_REP_WRITE = ['company_name', 'contact_name', 'title', 'email', 'phone
 const LEAD_MANAGER_WRITE = [...LEAD_REP_WRITE, 'owner_id'] as const;
 const TASK_WRITE = ['title', 'kind', 'status', 'priority', 'due_date', 'notes', 'assignee_id', 'deal_id', 'account_id', 'contact_id', 'lead_id'] as const;
 const TASK_REP_UPDATE = ['title', 'kind', 'status', 'priority', 'due_date', 'notes', 'deal_id', 'account_id', 'contact_id', 'lead_id'] as const;
-const PRODUCT_REP_READ = ['id', 'code', 'name', 'category', 'unit', 'unit_price', 'default_tax_rate_bp', 'billing_cycle', 'description', 'active'] as const;
+const PRODUCT_REP_READ = ['id', 'code', 'name', 'category', 'unit', 'unit_price', 'min_unit_price', 'default_tax_rate_bp', 'billing_cycle', 'description', 'active'] as const;
 const PRODUCT_MANAGER_READ = [...PRODUCT_REP_READ, 'cost_price'] as const;
-const PRODUCT_WRITE = ['code', 'name', 'category', 'unit', 'unit_price', 'cost_price', 'default_tax_rate_bp', 'billing_cycle', 'description', 'active'] as const;
+const PRODUCT_WRITE = ['code', 'name', 'category', 'unit', 'unit_price', 'min_unit_price', 'cost_price', 'default_tax_rate_bp', 'billing_cycle', 'description', 'active'] as const;
 const QUOTE_WRITE = ['title', 'valid_until', 'notes'] as const;
 const CONTRACT_REP_WRITE = ['title', 'status', 'start_date', 'end_date', 'auto_renew', 'renewal_notice_days', 'billing_cycle', 'notes'] as const;
 const CONTRACT_MANAGER_WRITE = [...CONTRACT_REP_WRITE, 'owner_id'] as const;

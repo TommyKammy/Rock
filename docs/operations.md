@@ -9,7 +9,7 @@ Rock を「1顧客1環境」の独立クラウド環境で限定パイロット�
 | DB 移行 | `packages/db/src/schema.sql` を v0.2 の凍結ベースライン（001）とし、以降は `packages/db/migrations/NNN_name.sql` を番号順に一度だけ適用。適用履歴と SHA-256 を `rock.schema_migration` に記録し、改変された移行を検出したら停止 |
 | 既存 DB の更新 | `pnpm db:setup` または `pnpm db:migrate` は既存データを消さずに未適用の移行だけを適用（`--reset` は従来どおり破壊的。開発専用） |
 | 実行時ロール分離 | HTTP アプリは `rock_app`（非所有者・非スーパーユーザー）で接続。`openDb()` の所有者接続は setup・移行・テスト専用で、`apps/server/src/main.ts` は `openAppDb()` のみを使う |
-| テナント RLS | Phase 0 時点の業務22表に加え、以降に追加したテナント単位の表を含め **全84表**（移行 `050` 時点、`rock` 全89表）に `tenant_isolation` ポリシーを強制。認証済みコンテキストの `tenant_id` を `AsyncLocalStorage` で伝播し、各トランザクションの先頭で `set_config('rock.tenant_id', ..., true)` を設定。コンテキストなしでは0行。クロステナント INSERT は WITH CHECK で拒否（全表の分類は [docs/data-ownership.md](data-ownership.md)） |
+| テナント RLS | Phase 0 時点の業務22表に加え、以降に追加したテナント単位の表を含め **全84表**（移行 `051` 時点、`rock` 全89表）に `tenant_isolation` ポリシーを強制。認証済みコンテキストの `tenant_id` を `AsyncLocalStorage` で伝播し、各トランザクションの先頭で `set_config('rock.tenant_id', ..., true)` を設定。コンテキストなしでは0行。クロステナント INSERT は WITH CHECK で拒否（全表の分類は [docs/data-ownership.md](data-ownership.md)） |
 | RLS の対象外 | ログイン解決に必要な `rock.tenant` / `rock.sales_role` / `rock.app_user`、環境全体1行の `rock.ai_environment_control`、移行履歴 `rock.schema_migration`（所有者専用）の5表は RLS 対象外。ディレクトリ表はアプリコード側のテナント条件と最小権限で保護する。残リスクとして明記 |
 | 監査の追記専用 | `rock_app` から `audit_event` の UPDATE/DELETE/TRUNCATE 権限を剥奪。さらに所有者を含む全ロール向けに UPDATE/DELETE/TRUNCATE を拒否するトリガーを追加。INSERT と SELECT はテナント内のみ |
 | 実行時設定ガード | `ROCK_ENV` / `NODE_ENV` が両方未設定またはどちらかが `production` の場合は本番として扱い、不明・不正な環境名は設定エラーとして起動を拒否する。本番では SSO必須・HTTPS公開URL・明示テナントID・`rock_app` 接続・強固な秘密（DB/カーソル/暗号化/OIDC/SAML/SCIM）・開発用/試作用/RLS回避設定の1つ以上の残存拒否・試験用IdPの結合試験環境（`ROCK_ENV=test` 明示）限定を検証。起動時には実行用DBロールが SUPERUSER / BYPASSRLS / CREATEROLE / 表所有者およびその一員でないことと `row_security=on` を確認し、不備があればポートを開く前に終了。仮ログイン（`ROCK_AUTH_MODE=dev`）は `development` / `test` かつ有効な合成データ専用宣言とループバック限定ホスト/URLの両方がある場合のみ許可 |
@@ -329,6 +329,7 @@ curl -fsS --max-time 10 \
 |---|---|---|---|---|
 | `ROCK_DISCOUNT_APPROVAL_THRESHOLD_BP` | `1000`（10%） | `0〜10000` の半角整数（桁区切り・単位・符号不可） | 起動エラー | `0`（全値引きを要承認にする安全側） |
 | `ROCK_TWO_STEP_APPROVAL_AMOUNT` | `50000000`（5,000万円） | `1〜1000000000000` の半角整数（桁区切り・単位・符号不可） | 起動エラー | `0`（要承認の全見積を2段階にする安全側） |
+| `ROCK_MIN_GROSS_MARGIN_BP` | 未設定（廃止） | 未設定または `0` のみ許容（商品ごとの `min_unit_price` へ移行済み） | 起動エラー | 起動時検証で非 `0`・空文字を拒否 |
 | `ROCK_APPROVAL_ENGINE` | `host` | `host` / `draflow` | 起動エラー | 既定 `host`（ただし2段階が必要な金額を `draflow` で申請した場合は `422 APPROVAL_ENGINE_TWO_STEP_UNSUPPORTED` で拒否し、1段階には落とさない） |
 | `ROCK_JOB_RUNNER` | `pgboss` | `pgboss` / `interval` | 起動エラー | 既定 `pgboss` |
 | `ROCK_PUBLIC_API_RATE_LIMIT_PER_MIN` | `60` | `1〜10000` の半角整数 | 起動エラー | 既定 `60` |
@@ -350,12 +351,12 @@ curl -fsS --max-time 10 \
 - **CSV 移行・名寄せ**：取引先 CSV 取込で上記 6 項目に対応。管理者専用の `POST /api/imports/products` を追加（`manager` / `rep` は `403`＋拒否監査）。名寄せ（`GET /api/duplicates`）は取引先の `corporate_number` および `account_code` 一致も検出します。
 - **ステージ別チェックリスト（`rock.deal_checklist_item`）**：パイプライン設定でステージごとにチェック項目を定義し、商談ドロワーから更新可能（閲覧は `READABLE_DEAL_PREDICATE`、更新は `dealForUpdate`＋`Deal.update` 権限＋監査 `deal.checklist_update`）。
 
-## 12. Step 2b 機能（価格表・原価・粗利承認・ハッシュ版管理）（移行 `043`）
+## 12. Step 2b 機能（価格表・原価・最低単価承認・ハッシュ版管理）（移行 `043` / `051`）
 
 - **価格表（`rock.price_book` / `rock.price_book_entry`）**：管理者が価格表と製品別適用単価を管理（`GET /api/price-books` は全ロール、`POST` / `PATCH` / `PUT .../entries` は管理者限定＋非管理者拒否監査）。
-- **原価・課金周期（`rock.product.cost_price` / `billing_cycle`）**：`cost_price` は Layer-1 権限（`Product.read` / `Quote` DTO）により一般営業（`rep`）へ非表示とし、`manager` / `admin` のみ閲覧可。
-- **値引き承認回避防止・粗利承認（`ROCK_MIN_GROSS_MARGIN_BP`）**：価格表を適用しても基準定価（`base_list_unit_price`）との差で値引き判定を行い、さらに粗利率が `ROCK_MIN_GROSS_MARGIN_BP`（既定 `0`、0〜10000 の半角整数、起動後破損時は `10000` に fail-closed）未満または赤字の場合に承認必須とします。
-- **ハッシュ v2・受注後の採用見積固定**：価格表・原価・課金周期を含めた `hash_version = 2` を導入し、商談が `won` の状態では採用見積の変更（`POST /api/quotes/:id/adopt`・`confirm` の `adopt: true`）を `409 DEAL_ALREADY_WON` で拒否します。
+- **原価・課金周期（`rock.product.cost_price` / `billing_cycle`）**：`cost_price` は Layer-1 権限（`Product.read` / `Quote` DTO）により一般営業（`rep`）および `cost_price` 閲覧制限付きの上長へ非表示とし、閲覧権限保持者のみ返却します。`content_hash`・`policy_version`・`source_quote_hash` も同じく `cost_price` 閲覧権限保持者のみに返却します。
+- **値引き承認回避防止・最低単価承認（`min_unit_price`、移行 `051`）**：価格表を適用しても基準定価（`base_list_unit_price`）との差で値引き判定を行い、さらに商品明細ごとに `net_amount < min_unit_price * quantity`（最低単価未設定の商品は `net_amount < gross_amount`）を満たす場合に承認理由 `below_min_price` で承認必須とします。従来の `ROCK_MIN_GROSS_MARGIN_BP` は廃止し、非 `0` 設定時は起動を停止します。原価合計が 1 兆円を超える見積も保存可能とし、`cost_total_overflow = true` として扱います（`cost_total` / `gross_profit` / `gross_margin_bp` は `null`）。
+- **ハッシュ v3・受注後の採用見積固定**：価格表・最低単価・課金周期を含めた `hash_version = 3` を導入し（既存の確定済み v1 / v2 見積は後方互換で契約化可能）、商談が `won` の状態では採用見積の変更（`POST /api/quotes/:id/adopt`・`confirm` の `adopt: true`）を `409 DEAL_ALREADY_WON` で拒否します。
 
 ## 13. Step 2c 機能（契約・導入資産・更新アラート）（移行 `044`）
 
@@ -388,7 +389,7 @@ curl -fsS --max-time 10 \
 - `docs/profile.md`：環境宣言・正本・保持期間・全入口・操作・監視指標・導入組織が決めること・全 38 項目自己評価を記録。
 - `pnpm check:arch`（`scripts/check-architecture.mjs`）：`C-01b`（他 DB 禁止）、`C-02a`（`app.ts` 入口と `docs/profile.md` 突き合わせ）、`C-02b`（画面→サーバー/DB 参照・入口直書き SQL・`eval`/`Function`・無許可 `psql`）、`C-07a`（`db.write`/`db.read` 内外部通信）を自己検査付きで検証。
 - `pnpm check:secrets`（`scripts/check-secrets.mjs`）：`C-09a` として Git 全履歴（shallow clone 拒否）・追跡ファイル・`apps/web/dist` の秘密（非ローカル DB URL 埋め込み認証情報含む）を自己検査付きで検出（テスト用ダミーのみ `security/secrets-allowlist.json` に SHA-256 と理由を登録）。
-- `pnpm check:mutations`（`scripts/check-mutations.mjs`）：`C-12d` として認可・CSRF・監査・事前開示監査・DB ロール検査・Webhook 送信ゲートの 6 箇所を 1 件ずつ破壊し、事前ベースライン合格を確認したうえで対象テストが正常な失敗（タイムアウト／実行エラーを除く）を返すことを検証。
+- `pnpm check:mutations`（`scripts/check-mutations.mjs`）：`C-12d` として認可・CSRF・監査・事前開示監査・DB ロール検査・Webhook 送信ゲート・AI 担当者ガード・最低単価承認/ハッシュ秘匿の 16 箇所を 1 件ずつ破壊し、事前ベースライン合格を確認したうえで対象テストが正常な失敗（タイムアウト／実行エラーを除く）を返すことを検証。
 - Web UI の CSP（`apps/server/src/security-headers.ts`）は `script-src 'self'`（`'unsafe-inline'`・`'unsafe-eval'` 禁止）としつつ、Nobita 議事録のリモート画像互換のため `img-src 'self' data: blob: https:` を許可（平文 `http:` の混在コンテンツは遮断）。
 - **CI・定期実行**：
   - `.github/workflows/ci.yml`：`fetch-depth: 0` で全履歴を取得し、`pnpm audit:deps`・`pnpm check:arch`・`pnpm typecheck`・`pnpm test`・`pnpm build`・`pnpm check:secrets -- --require-build` を必須実行。

@@ -9,15 +9,15 @@ import { NobitaTextInput } from '@/ui/NobitaField';
 import { ArchiveToggle, RestoreDialog } from '@/ui/ArchiveControls';
 
 type ApprovalRow = {
-  id: string; quote_id: string; content_revision: number; content_hash: string; policy_version: string;
+  id: string; quote_id: string; content_revision: number; content_hash?: string; policy_version?: string;
   engine: 'draflow' | 'host'; run_id: string | null; status: string; requested_by: string; requested_by_name?: string;
   requester_name?: string; requested_at: string; decided_by: string | null; decided_by_name?: string | null;
   decider_name?: string | null; decided_at: string | null; decision_note: string; updated_at: string;
   quote_number?: string; quote_title?: string; quote_status?: string; deal_id?: string; deal_name?: string;
   deal_owner_name?: string; price_book_id?: string | null; price_book_name?: string | null;
   subtotal?: number; discount_total?: number; total?: number;
-  cost_total?: number; gross_profit?: number; gross_margin_bp?: number | null;
-  approval_reasons?: string[]; min_gross_margin_bp?: number;
+  cost_total?: number | null; cost_total_overflow?: boolean; gross_profit?: number | null; gross_margin_bp?: number | null;
+  approval_reasons?: string[];
   tax_rounding?: 'floor' | 'round' | 'ceil'; tax_total?: number; grand_total?: number;
   effective_discount_bp?: number; threshold_bp?: number; line_count?: number; lines?: LineRow[];
   draflow_delivery?: { delivered: boolean; error?: string; outcome?: unknown } | null;
@@ -25,7 +25,7 @@ type ApprovalRow = {
 type LineRow = {
   id?: string; line_no?: number; product_id: string | null; description: string; quantity: number;
   base_list_unit_price?: number; price_book_unit_price?: number | null;
-  list_unit_price: number; unit_price: number; discount_bp: number; gross_amount: number; discount_amount: number; net_amount: number;
+  list_unit_price: number; min_unit_price?: number | null; unit_price: number; discount_bp: number; gross_amount: number; discount_amount: number; net_amount: number;
   tax_rate_bp?: number; cost_unit_price?: number; billing_cycle?: BillingCycle;
 };
 type TaxBreakdownRow = { tax_rate_bp: number; taxable_amount: number; tax_amount: number };
@@ -33,7 +33,7 @@ type QuoteRow = {
   id: string; deal_id: string; quote_number: string; title: string; status: string; valid_until: string | null; notes: string;
   price_book_id?: string | null; price_book_name?: string | null;
   subtotal: number; discount_total: number; total: number;
-  cost_total?: number; gross_profit?: number; gross_margin_bp?: number | null;
+  cost_total?: number | null; cost_total_overflow?: boolean; gross_profit?: number | null; gross_margin_bp?: number | null;
   hash_version?: number; approval_reasons?: string[];
   tax_rounding?: 'floor' | 'round' | 'ceil'; tax_total?: number; grand_total?: number; is_adopted?: boolean;
   requires_approval: boolean; content_revision: number; version: number;
@@ -42,12 +42,14 @@ type QuoteRow = {
   archived_at?: string | null; parent_deal_archived_at?: string | null;
 };
 type QuoteDetail = QuoteRow & { lines: LineRow[]; approvals: ApprovalRow[]; tax_breakdown?: TaxBreakdownRow[] };
-type Product = { id: string; code: string; name: string; category: string; unit: string; unit_price: number; cost_price?: number; default_tax_rate_bp?: number; billing_cycle?: BillingCycle; active: boolean };
+type Product = { id: string; code: string; name: string; category: string; unit: string; unit_price: number; min_unit_price?: number | null; cost_price?: number; default_tax_rate_bp?: number; billing_cycle?: BillingCycle; active: boolean };
 type DraftLine = { productId: string; description: string; quantity: string; unitPrice: string; discountPercent: string; taxRatePercent: string; billingCycle: BillingCycle };
 
 const APPROVAL_REASON_LABEL: Record<string, string> = {
   free_form_line: '自由明細',
   discount_threshold: '値引き基準超',
+  below_min_price: '最低単価を下回る',
+  approval_required: '承認が必要',
   margin_floor: '粗利率下限未満',
 };
 const BILLING_CYCLE_LABEL: Record<BillingCycle, string> = {
@@ -220,11 +222,11 @@ function QuoteDrawer({ id, me, say, onClose, onChanged, onEdit }: { id: string; 
             <div><p className="text-xs text-fu-muted">作成者 / 更新</p><p>{quote.creator_name} · {when(quote.updated_at)}</p></div>
             <div><p className="text-xs text-fu-muted">適用価格表</p><p>{quote.price_book_name ?? '標準（基準定価）'}</p></div>
             <div><p className="text-xs text-fu-muted">承認理由</p><p className="flex flex-wrap gap-1">{(quote.approval_reasons ?? []).length > 0 ? (quote.approval_reasons ?? []).map((r) => <Badge key={r} tone="yellow">{APPROVAL_REASON_LABEL[r] ?? r}</Badge>) : '承認不要'}</p></div>
-            {quote.cost_total !== undefined && (
+            {(quote.cost_total !== undefined || quote.cost_total_overflow) && (
               <div className="col-span-2 grid grid-cols-3 gap-2 rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-2 text-xs">
-                <div><p className="text-fu-muted">原価合計</p><p className="mt-0.5 font-medium tabular-nums">{money(quote.cost_total)}</p></div>
-                <div><p className="text-fu-muted">粗利額</p><p className="mt-0.5 font-medium tabular-nums">{money(quote.gross_profit ?? 0)}</p></div>
-                <div><p className="text-fu-muted">粗利率</p><p className="mt-0.5 font-medium tabular-nums">{quote.gross_margin_bp !== null && quote.gross_margin_bp !== undefined ? rateText(quote.gross_margin_bp) : '—'}</p></div>
+                <div><p className="text-fu-muted">原価合計</p><p className="mt-0.5 font-medium tabular-nums">{quote.cost_total_overflow ? '上限（1兆円）超過' : money(quote.cost_total ?? 0)}</p></div>
+                <div><p className="text-fu-muted">粗利額</p><p className="mt-0.5 font-medium tabular-nums">{quote.cost_total_overflow || quote.gross_profit === null || quote.gross_profit === undefined ? '—' : money(quote.gross_profit)}</p></div>
+                <div><p className="text-fu-muted">粗利率</p><p className="mt-0.5 font-medium tabular-nums">{quote.cost_total_overflow || quote.gross_margin_bp === null || quote.gross_margin_bp === undefined ? '—' : rateText(quote.gross_margin_bp)}</p></div>
               </div>
             )}
             <div className="col-span-2"><p className="text-xs text-fu-muted">備考</p><p className="whitespace-pre-wrap">{quote.notes || '—'}</p></div>
@@ -260,7 +262,7 @@ function QuoteDrawer({ id, me, say, onClose, onChanged, onEdit }: { id: string; 
               {['pending_approval', 'approved', 'rejected'].includes(quote.status) && <Button disabled={busy} onClick={() => void act('POST', `/quotes/${quote.id}/withdraw`, { version: quote.version }, '承認を取り下げ、下書きに戻しました。')}>取り下げて下書きに戻す</Button>}
               {canManage && a?.engine === 'draflow' && ['pending_dispatch', 'approved', 'rejected'].includes(a.status) && <Button disabled={busy} onClick={() => void act('POST', `/quotes/${quote.id}/retry-approval`, {}, 'Draflowへ再送しました。')}>Draflowへ再試行</Button>}
               {quote.status === 'cancelled' && <Button className="text-fu-negative-text" disabled={busy} onClick={() => setShowArchive(true)}>アーカイブ</Button>}
-              {quote.status === 'draft' && quote.requires_approval && <p className="basis-full text-xs text-fu-muted">値引き率が基準（{rateText(threshold)}）を超えているか、自由明細を含むため、上長の承認なしには確定できません。</p>}
+              {quote.status === 'draft' && quote.requires_approval && <p className="basis-full text-xs text-fu-muted">値引き率が基準（{rateText(threshold)}）を超えているか、最低単価を下回っているか、自由明細を含むため、上長の承認なしには確定できません。</p>}
               {quote.status === 'pending_approval' && <p className="basis-full text-xs text-fu-muted">上長の承認待ちです。承認・却下は「承認待ち・承認履歴」タブから行います。</p>}
               {quote.status === 'rejected' && <p className="basis-full text-xs text-fu-muted">却下されたため確定できません。内容を修正して下書きに戻し、再申請してください。</p>}
               {quote.status === 'cancelled' && <p className="basis-full text-xs text-fu-muted">取消済みの見積のみアーカイブできます。アーカイブ後も取消済みのまま保持され、アーカイブ済み一覧から復元できます。</p>}
@@ -272,7 +274,7 @@ function QuoteDrawer({ id, me, say, onClose, onChanged, onEdit }: { id: string; 
                 <li key={x.id} className="rounded-fu-md border border-fu-line p-3 text-[13px]">
                   <div className="flex flex-wrap items-center gap-2"><ApprovalStatusBadge status={x.status} /><Badge tone={x.engine === 'draflow' ? 'blue' : 'plain'}>{x.engine === 'draflow' ? 'Draflow' : 'ホスト'}</Badge><span className="text-fu-muted">内容版 {x.content_revision} · 申請 {x.requested_by_name ?? '—'} {when(x.requested_at)}</span></div>
                   {x.decided_at && <p className="mt-1 text-fu-body">判断 {x.decided_by_name ?? '—'} · {when(x.decided_at)}{x.decision_note ? ` — ${x.decision_note}` : ''}</p>}
-                  <details className="mt-1 text-xs text-fu-muted"><summary className="cursor-pointer">内容ハッシュ・ポリシー・実行ID</summary><p className="mt-1 break-all">hash {x.content_hash}</p><p className="break-all">policy {x.policy_version}</p><p className="break-all">run {x.run_id ?? '未登録'}</p></details>
+                  <details className="mt-1 text-xs text-fu-muted"><summary className="cursor-pointer">{x.content_hash || x.policy_version ? '内容ハッシュ・ポリシー・実行ID' : '実行ID'}</summary>{x.content_hash && <p className="mt-1 break-all">hash {x.content_hash}</p>}{x.policy_version && <p className="break-all">policy {x.policy_version}</p>}<p className="break-all">run {x.run_id ?? '未登録'}</p></details>
                 </li>
               ))}</ul>
             )}
@@ -369,7 +371,7 @@ function QuoteForm({ me, quote, onClose, onSaved }: { me: Me; quote: QuoteDetail
   return (
     <Modal wide label={quote ? '見積を編集' : '見積を作成'} onClose={onClose}>
       <form noValidate onSubmit={submit} className="flex max-h-[calc(100dvh-24px)] flex-col">
-        <div className="flex items-center justify-between border-b border-fu-line px-5 py-4"><div><h2 className="text-base font-medium">{quote ? `見積を編集 ${quote.quote_number}` : '見積を作成'}</h2><p className="mt-1 text-xs text-fu-muted">価格表を適用しても、値引き・粗利承認は常に基準定価との差および粗利率下限で判定されます。</p></div><CloseButton onClick={onClose} /></div>
+        <div className="flex items-center justify-between border-b border-fu-line px-5 py-4"><div><h2 className="text-base font-medium">{quote ? `見積を編集 ${quote.quote_number}` : '見積を作成'}</h2><p className="mt-1 text-xs text-fu-muted">価格表を適用しても、承認は基準定価との差・商品ごとの最低単価（未設定時は定価）・自由明細の有無で判定されます。</p></div><CloseButton onClick={onClose} /></div>
         <div className="grid gap-3 overflow-y-auto px-5 py-4 sm:grid-cols-2">
           {!quote && <Field label="商談" error="商談を選んでください。">{(p) => <select {...p} value={dealId} onChange={(e) => setDealId(e.target.value)} required className={inputClass}><option value="">選択してください</option>{openDeals.map((d) => <option key={d.id} value={d.id}>{d.name}（{d.account_name}）</option>)}</select>}</Field>}
           <Field label="価格表（任意）">{(p) => <select {...p} value={priceBookId} onChange={(e) => setPriceBookId(e.target.value)} className={inputClass}><option value="">標準（基準定価）</option>{quote?.price_book_id && !(priceBooks.data ?? []).some((pb) => pb.id === quote.price_book_id) && <option value={quote.price_book_id}>{quote.price_book_name ?? '現在の価格表'}（無効）</option>}{(priceBooks.data ?? []).map((pb) => <option key={pb.id} value={pb.id}>{pb.name}（{pb.code}）</option>)}</select>}</Field>
@@ -438,18 +440,18 @@ function ApprovalDrawer({ id, me, say, onClose, onChanged }: { id: string; me: M
           <div className="grid grid-cols-2 gap-3">
             <div><p className="text-xs text-fu-muted">申請者</p><p>{approval.requested_by_name ?? approval.requester_name ?? '—'} · {when(approval.requested_at)}</p></div>
             <div><p className="text-xs text-fu-muted">値引き</p><p>{money(approval.discount_total ?? 0)}（定価 {money(approval.subtotal ?? 0)} → 実売 {money(approval.total ?? 0)}）</p></div>
-            <div><p className="text-xs text-fu-muted">基準</p><p>{rateText(approval.threshold_bp ?? 1000)} 超 / 粗利率 {rateText(approval.min_gross_margin_bp ?? 0)} 未満 / 自由明細</p></div>
+            <div><p className="text-xs text-fu-muted">基準</p><p>{rateText(approval.threshold_bp ?? 1000)} 超 / 最低単価未満 / 自由明細</p></div>
             <div><p className="text-xs text-fu-muted">判断</p><p>{approval.decided_at ? `${approval.decided_by_name ?? approval.decider_name ?? '—'} · ${when(approval.decided_at)}${approval.decision_note ? ` — ${approval.decision_note}` : ''}` : '未判断'}</p></div>
-            {approval.cost_total !== undefined && (
+            {(approval.cost_total !== undefined || approval.cost_total_overflow) && (
               <div className="col-span-2 grid grid-cols-3 gap-2 rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-2 text-xs">
-                <div><p className="text-fu-muted">原価合計</p><p className="mt-0.5 font-medium tabular-nums">{money(approval.cost_total)}</p></div>
-                <div><p className="text-fu-muted">粗利額</p><p className="mt-0.5 font-medium tabular-nums">{money(approval.gross_profit ?? 0)}</p></div>
-                <div><p className="text-fu-muted">粗利率</p><p className="mt-0.5 font-medium tabular-nums">{approval.gross_margin_bp !== null && approval.gross_margin_bp !== undefined ? rateText(approval.gross_margin_bp) : '—'}</p></div>
+                <div><p className="text-fu-muted">原価合計</p><p className="mt-0.5 font-medium tabular-nums">{approval.cost_total_overflow ? '上限（1兆円）超過' : money(approval.cost_total ?? 0)}</p></div>
+                <div><p className="text-fu-muted">粗利額</p><p className="mt-0.5 font-medium tabular-nums">{approval.cost_total_overflow || approval.gross_profit === null || approval.gross_profit === undefined ? '—' : money(approval.gross_profit)}</p></div>
+                <div><p className="text-fu-muted">粗利率</p><p className="mt-0.5 font-medium tabular-nums">{approval.cost_total_overflow || approval.gross_margin_bp === null || approval.gross_margin_bp === undefined ? '—' : rateText(approval.gross_margin_bp)}</p></div>
               </div>
             )}
           </div>
           <section><h3 className="mb-2 text-sm font-medium">見積内容（内容版 {approval.content_revision}）</h3><LinesTable lines={approval.lines ?? []} /><div className="mt-2 text-right text-[13px] tabular-nums"><span className="text-fu-muted">定価合計 {money(approval.subtotal ?? 0)} · 値引き合計 −{money(approval.discount_total ?? 0)} · 税抜 {money(approval.total ?? 0)} · 税（{TAX_ROUNDING_LABEL[approval.tax_rounding ?? 'floor']}）{money(approval.tax_total ?? 0)} · </span><span className="font-medium">税込合計 {money(approval.grand_total ?? approval.total ?? 0)}</span></div></section>
-          <details className="text-xs text-fu-muted"><summary className="cursor-pointer">内容ハッシュ・ポリシー・実行ID</summary><p className="mt-1 break-all">hash {approval.content_hash}</p><p className="break-all">policy {approval.policy_version}</p><p className="break-all">run {approval.run_id ?? '未登録'}</p></details>
+          <details className="text-xs text-fu-muted"><summary className="cursor-pointer">{approval.content_hash || approval.policy_version ? '内容ハッシュ・ポリシー・実行ID' : '実行ID'}</summary>{approval.content_hash && <p className="mt-1 break-all">hash {approval.content_hash}</p>}{approval.policy_version && <p className="break-all">policy {approval.policy_version}</p>}<p className="break-all">run {approval.run_id ?? '未登録'}</p></details>
           {own && <p className="rounded-fu-md border border-fu-warning/25 bg-fu-warning-soft px-3 py-2 text-[13px] text-fu-warning-text">自分の申請のため、承認・却下はできません。別の上長が判断します。</p>}
           {approval.status === 'pending_dispatch' && <p className="rounded-fu-md border border-fu-warning/25 bg-fu-warning-soft px-3 py-2 text-[13px] text-fu-warning-text">Draflowへの登録待ちです。登録が終わるまで承認・却下はできません（上長は一覧の見積詳細から再試行できます）。</p>}
           {approval.status === 'pending' && (me.isManager || me.isAdmin) && !own && (

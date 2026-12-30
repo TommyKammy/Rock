@@ -120,6 +120,22 @@ const MUTATION_CASES = [
     replacement: '    if (false) await recordPreDisclosureAuditInTx(q, workerActor(gctx.principal), { /* MUTATION */',
     testFile: 'test/ai-worker-stage2.test.ts',
   },
+  {
+    id: 'guard_quote_min_unit_price',
+    category: 'guard',
+    file: 'apps/server/src/modules/commerce.ts',
+    target: "  if (belowMinPrice) reasons.push('below_min_price');",
+    replacement: "  if (false && belowMinPrice) reasons.push('below_min_price'); /* MUTATION */",
+    testFile: 'test/quote-min-unit-price.test.ts',
+  },
+  {
+    id: 'authz_quote_hash_hide_non_cost_reader',
+    category: 'authz',
+    file: 'apps/server/src/modules/commerce.ts',
+    target: '  if (canSeeCost) {\n    dto.content_hash = row.content_hash;\n    dto.policy_version = row.policy_version;\n  }',
+    replacement: '  if (true || canSeeCost) {\n    dto.content_hash = row.content_hash;\n    dto.policy_version = row.policy_version;\n  } /* MUTATION */',
+    testFile: 'test/quote-min-unit-price.test.ts',
+  },
 ];
 
 function runCli() {

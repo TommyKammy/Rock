@@ -4,7 +4,7 @@ import { openDb } from '@rock/db';
 import { USER } from '@rock/db/seed';
 import { setup } from '@rock/db/setup';
 import { createApp } from '../src/app.ts';
-import { minGrossMarginBp, validateApprovalConfig } from '../src/approval-config.ts';
+import { validateApprovalConfig } from '../src/approval-config.ts';
 import { quoteContentHash } from '../src/modules/commerce.ts';
 
 const DB = 'rock_mvp_test_step2b';
@@ -41,29 +41,33 @@ test('product cost_price and billing_cycle CRUD and Layer-1 cost visibility RBAC
     code: 'PB-TEST-01',
     name: '月額ライセンス製品',
     unitPrice: 100000,
+    minUnitPrice: 80000,
     costPrice: 60000,
     defaultTaxRate: 10,
     billingCycle: 'monthly',
   });
   assert.equal(created.status, 201);
   assert.equal(created.body.cost_price, 60000);
+  assert.equal(created.body.min_unit_price, 80000);
   assert.equal(created.body.billing_cycle, 'monthly');
 
   // Manager and rep cannot create/update products
   assert.equal((await api(USER.east, 'PATCH', `/products/${created.body.id}`, { version: created.body.version, costPrice: 1000 })).status, 403);
   assert.equal((await api(USER.aoki, 'PATCH', `/products/${created.body.id}`, { version: created.body.version, costPrice: 1000 })).status, 403);
 
-  // Rep cannot see cost_price on product list or detail
+  // Rep cannot see cost_price on product list or detail, but can see min_unit_price
   const repList = await api(USER.aoki, 'GET', '/products');
   assert.equal(repList.status, 200);
   const repItem = repList.body.find((p: any) => p.id === created.body.id);
   assert.ok(repItem);
   assert.equal('cost_price' in repItem, false);
+  assert.equal(repItem.min_unit_price, 80000);
   assert.equal(repItem.billing_cycle, 'monthly');
 
   const repDetail = await api(USER.aoki, 'GET', `/products/${created.body.id}`);
   assert.equal(repDetail.status, 200);
   assert.equal('cost_price' in repDetail.body, false);
+  assert.equal(repDetail.body.min_unit_price, 80000);
 
   // Manager and admin CAN see cost_price
   const mgrDetail = await api(USER.east, 'GET', `/products/${created.body.id}`);
@@ -79,11 +83,12 @@ test('price book CRUD is admin-only with denied audit, and cheaper price book CA
   assert.equal(deniedAudits.status, 200);
   assert.ok(deniedAudits.body.length >= 2);
 
-  // Create product with base list price ¥100,000, cost ¥50,000
+  // Create product with base list price ¥100,000, minUnitPrice ¥80,000, cost ¥50,000
   const prod = await api(USER.director, 'POST', '/products', {
     code: 'PB-ANTI-BYPASS',
     name: '値引き回避検証製品',
     unitPrice: 100000,
+    minUnitPrice: 80000,
     costPrice: 50000,
     defaultTaxRate: 10,
     billingCycle: 'annual',
@@ -117,19 +122,22 @@ test('price book CRUD is admin-only with denied audit, and cheaper price book CA
     lines: [{ productId: prod.body.id, quantity: 1 }],
   });
   assert.equal(quote.status, 201);
-  assert.equal(quote.body.hash_version, 2);
+  assert.equal(quote.body.hash_version, 3);
   assert.equal(quote.body.subtotal, 100000);
   assert.equal(quote.body.total, 75000);
   assert.equal(quote.body.discount_total, 25000);
   assert.equal(quote.body.requires_approval, true);
   assert.ok(quote.body.approval_reasons.includes('discount_threshold'));
+  assert.ok(quote.body.approval_reasons.includes('below_min_price'));
   assert.equal(quote.body.lines[0].base_list_unit_price, 100000);
   assert.equal(quote.body.lines[0].price_book_unit_price, 75000);
+  assert.equal(quote.body.lines[0].min_unit_price, 80000);
   assert.equal(quote.body.lines[0].unit_price, 75000);
   assert.equal(quote.body.lines[0].billing_cycle, 'annual');
 
   // Cost/margin fields omitted for rep
   assert.equal('cost_total' in quote.body, false);
+  assert.equal('cost_total_overflow' in quote.body, false);
   assert.equal('gross_profit' in quote.body, false);
   assert.equal('gross_margin_bp' in quote.body, false);
   assert.equal('cost_unit_price' in quote.body.lines[0], false);
@@ -142,53 +150,62 @@ test('price book CRUD is admin-only with denied audit, and cheaper price book CA
   const mgrQuote = await api(USER.east, 'GET', `/quotes/${quote.body.id}`);
   assert.equal(mgrQuote.status, 200);
   assert.equal(mgrQuote.body.cost_total, 50000);
+  assert.equal(mgrQuote.body.cost_total_overflow, false);
   assert.equal(mgrQuote.body.gross_profit, 25000);
   assert.equal(mgrQuote.body.gross_margin_bp, 3333);
   assert.equal(mgrQuote.body.lines[0].cost_unit_price, 50000);
 });
 
-test('gross-margin approval triggers on margin floor and negative profit', async () => {
+test('minimum unit price approval triggers below min_unit_price and below list price when unset', async () => {
   const prod = await api(USER.director, 'POST', '/products', {
-    code: 'MARGIN-TEST',
-    name: '粗利承認検証製品',
+    code: 'MIN-PRICE-TEST',
+    name: '最低単価承認検証製品',
     unitPrice: 100000,
+    minUnitPrice: 95000,
     costPrice: 85000,
     defaultTaxRate: 10,
   });
   assert.equal(prod.status, 201);
   const deal = (await api(USER.aoki, 'GET', '/deals')).body.find((d: any) => d.is_open);
 
-  // Selling at ¥95,000 (5% discount < 10% threshold), margin = 10,000 / 95,000 ≈ 10.52% < 20% floor
-  process.env.ROCK_MIN_GROSS_MARGIN_BP = '2000';
-  const lowMargin = await api(USER.aoki, 'POST', '/quotes', {
+  const belowMin = await api(USER.aoki, 'POST', '/quotes', {
     dealId: deal.id,
-    title: '粗利率下限割れ見積',
+    title: '最低単価割れ見積',
+    lines: [{ productId: prod.body.id, quantity: 1, unitPrice: 94999 }],
+  });
+  assert.equal(belowMin.status, 201);
+  assert.equal(belowMin.body.requires_approval, true);
+  assert.deepEqual(belowMin.body.approval_reasons, ['below_min_price']);
+
+  const atMin = await api(USER.aoki, 'POST', '/quotes', {
+    dealId: deal.id,
+    title: '最低単価同額見積',
     lines: [{ productId: prod.body.id, quantity: 1, unitPrice: 95000 }],
   });
-  assert.equal(lowMargin.status, 201);
-  assert.equal(lowMargin.body.requires_approval, true);
-  assert.deepEqual(lowMargin.body.approval_reasons, ['margin_floor']);
+  assert.equal(atMin.status, 201);
+  assert.equal(atMin.body.requires_approval, false);
+  assert.deepEqual(atMin.body.approval_reasons, []);
 
-  // Restore default 0% floor: negative gross profit (sold ¥80,000 vs cost ¥85,000? use discount > 10% OR check cost ¥95,000 sold ¥91,000)
-  delete process.env.ROCK_MIN_GROSS_MARGIN_BP;
-  const prodHighCost = await api(USER.director, 'POST', '/products', {
-    code: 'NEG-MARGIN',
-    name: '赤字検証製品',
+  const prodUnset = await api(USER.director, 'POST', '/products', {
+    code: 'MIN-PRICE-UNSET',
+    name: '最低単価未設定製品',
     unitPrice: 100000,
-    costPrice: 95000,
+    costPrice: 50000,
     defaultTaxRate: 10,
   });
-  const negMargin = await api(USER.aoki, 'POST', '/quotes', {
+  assert.equal(prodUnset.status, 201);
+  assert.equal(prodUnset.body.min_unit_price, null);
+  const belowList = await api(USER.aoki, 'POST', '/quotes', {
     dealId: deal.id,
-    title: '赤字見積（値引9%・粗利-4000円）',
-    lines: [{ productId: prodHighCost.body.id, quantity: 1, unitPrice: 91000 }],
+    title: '未設定商品の定価割れ見積',
+    lines: [{ productId: prodUnset.body.id, quantity: 1, unitPrice: 99999 }],
   });
-  assert.equal(negMargin.status, 201);
-  assert.equal(negMargin.body.requires_approval, true);
-  assert.deepEqual(negMargin.body.approval_reasons, ['margin_floor']);
+  assert.equal(belowList.status, 201);
+  assert.equal(belowList.body.requires_approval, true);
+  assert.deepEqual(belowList.body.approval_reasons, ['below_min_price']);
 });
 
-test('hash v2 reacts to price_book_id, cost_unit_price, and billing_cycle changes', () => {
+test('hash v3 reacts to price_book_id, min_unit_price, and billing_cycle while ignoring cost_unit_price; v2 remains intact', () => {
   const baseLine = {
     line_no: 1,
     product_id: '00000000-0000-4000-8000-000000000001',
@@ -197,6 +214,7 @@ test('hash v2 reacts to price_book_id, cost_unit_price, and billing_cycle change
     base_list_unit_price: 100000,
     price_book_unit_price: null,
     list_unit_price: 100000,
+    min_unit_price: 80000,
     unit_price: 100000,
     discount_bp: 0,
     gross_amount: 100000,
@@ -206,14 +224,20 @@ test('hash v2 reacts to price_book_id, cost_unit_price, and billing_cycle change
     cost_unit_price: 50000,
     billing_cycle: 'one_time' as const,
   };
-  const hBase = quoteContentHash({ quote_number: 'Q-1', title: 'T', valid_until: null, notes: '', content_revision: 1, hash_version: 2, price_book_id: null }, [baseLine]);
-  const hPb = quoteContentHash({ quote_number: 'Q-1', title: 'T', valid_until: null, notes: '', content_revision: 1, hash_version: 2, price_book_id: '00000000-0000-4000-8000-000000000099' }, [baseLine]);
-  const hCost = quoteContentHash({ quote_number: 'Q-1', title: 'T', valid_until: null, notes: '', content_revision: 1, hash_version: 2, price_book_id: null }, [{ ...baseLine, cost_unit_price: 55000 }]);
-  const hCycle = quoteContentHash({ quote_number: 'Q-1', title: 'T', valid_until: null, notes: '', content_revision: 1, hash_version: 2, price_book_id: null }, [{ ...baseLine, billing_cycle: 'annual' }]);
+  const hV3Base = quoteContentHash({ quote_number: 'Q-1', title: 'T', valid_until: null, notes: '', content_revision: 1, hash_version: 3, price_book_id: null }, [baseLine]);
+  const hV3Pb = quoteContentHash({ quote_number: 'Q-1', title: 'T', valid_until: null, notes: '', content_revision: 1, hash_version: 3, price_book_id: '00000000-0000-4000-8000-000000000099' }, [baseLine]);
+  const hV3Min = quoteContentHash({ quote_number: 'Q-1', title: 'T', valid_until: null, notes: '', content_revision: 1, hash_version: 3, price_book_id: null }, [{ ...baseLine, min_unit_price: 85000 }]);
+  const hV3Cost = quoteContentHash({ quote_number: 'Q-1', title: 'T', valid_until: null, notes: '', content_revision: 1, hash_version: 3, price_book_id: null }, [{ ...baseLine, cost_unit_price: 99999 }]);
+  const hV3Cycle = quoteContentHash({ quote_number: 'Q-1', title: 'T', valid_until: null, notes: '', content_revision: 1, hash_version: 3, price_book_id: null }, [{ ...baseLine, billing_cycle: 'annual' }]);
 
-  assert.notEqual(hBase, hPb);
-  assert.notEqual(hBase, hCost);
-  assert.notEqual(hBase, hCycle);
+  assert.notEqual(hV3Base, hV3Pb);
+  assert.notEqual(hV3Base, hV3Min);
+  assert.notEqual(hV3Base, hV3Cycle);
+  assert.equal(hV3Base, hV3Cost);
+
+  const hV2Base = quoteContentHash({ quote_number: 'Q-1', title: 'T', valid_until: null, notes: '', content_revision: 1, hash_version: 2, price_book_id: null }, [baseLine]);
+  const hV2Cost = quoteContentHash({ quote_number: 'Q-1', title: 'T', valid_until: null, notes: '', content_revision: 1, hash_version: 2, price_book_id: null }, [{ ...baseLine, cost_unit_price: 55000 }]);
+  assert.notEqual(hV2Base, hV2Cost);
 });
 
 test('won deal locks adopted quote against adopt and confirm(adopt=true)', async () => {
@@ -221,6 +245,7 @@ test('won deal locks adopted quote against adopt and confirm(adopt=true)', async
     code: 'WON-LOCK-P',
     name: '受注固定テスト製品',
     unitPrice: 100000,
+    minUnitPrice: 80000,
     costPrice: 40000,
     defaultTaxRate: 10,
   });
@@ -265,23 +290,21 @@ test('won deal locks adopted quote against adopt and confirm(adopt=true)', async
   assert.equal(confirmNonAdopted.body.is_adopted, false);
 });
 
-test('validateApprovalConfig rejects invalid ROCK_MIN_GROSS_MARGIN_BP and minGrossMarginBp fails closed to 10000', () => {
-  for (const bad of ['', '-1', '20%', '10.5', '10001', ' 2000 ']) {
+test('validateApprovalConfig rejects deprecated non-zero ROCK_MIN_GROSS_MARGIN_BP', () => {
+  for (const bad of ['', '-1', '20%', '10.5', '2000', '10001', ' 2000 ']) {
     const errors = validateApprovalConfig({ ROCK_MIN_GROSS_MARGIN_BP: bad });
-    assert.ok(errors.length > 0, `expected error for ${JSON.stringify(bad)}`);
-    assert.equal(minGrossMarginBp({ ROCK_MIN_GROSS_MARGIN_BP: bad }), 10000);
+    assert.ok(errors.some((e) => e.includes('ROCK_MIN_GROSS_MARGIN_BP') && e.includes('廃止')), `expected error for ${JSON.stringify(bad)}`);
   }
-  assert.deepEqual(validateApprovalConfig({ ROCK_MIN_GROSS_MARGIN_BP: '2000' }), []);
-  assert.equal(minGrossMarginBp({ ROCK_MIN_GROSS_MARGIN_BP: '2000' }), 2000);
-  assert.equal(minGrossMarginBp({}), 0);
+  assert.deepEqual(validateApprovalConfig({ ROCK_MIN_GROSS_MARGIN_BP: '0' }), []);
+  assert.deepEqual(validateApprovalConfig({}), []);
 });
 
 test('price book entry_count, entry replacement deletion, inactive default normalization, and bigint gross_margin_bp', async () => {
   const prodA = await api(USER.director, 'POST', '/products', {
-    code: 'REG-PB-A', name: '回帰検証製品A', unitPrice: 100000, costPrice: 300000, defaultTaxRate: 10,
+    code: 'REG-PB-A', name: '回帰検証製品A', unitPrice: 100000, minUnitPrice: 90000, costPrice: 300000, defaultTaxRate: 10,
   });
   const prodB = await api(USER.director, 'POST', '/products', {
-    code: 'REG-PB-B', name: '回帰検証製品B', unitPrice: 50000, costPrice: 10000, defaultTaxRate: 10,
+    code: 'REG-PB-B', name: '回帰検証製品B', unitPrice: 50000, minUnitPrice: 40000, costPrice: 10000, defaultTaxRate: 10,
   });
   assert.equal(prodA.status, 201);
   assert.equal(prodB.status, 201);
@@ -352,16 +375,16 @@ test('price book entry_count, entry replacement deletion, inactive default norma
   const reloadPb1 = await api(USER.director, 'GET', `/price-books/${pb1.body.id}`);
   assert.equal(reloadPb1.body.is_default, false);
 
-  // Extreme loss-making quote outside 32-bit int range persists as bigint and triggers margin_floor
+  // Extreme loss-making quote outside 32-bit int range persists as bigint and triggers below_min_price
   const deal = (await api(USER.aoki, 'GET', '/deals')).body.find((d: any) => d.is_open);
   assert.ok(deal);
   const extremeLoss = await api(USER.aoki, 'POST', '/quotes', {
     dealId: deal.id,
-    title: '大幅赤字見積（int32範囲外粗利率）',
+    title: '大幅値引き見積（int32範囲外粗利率）',
     lines: [{ productId: prodA.body.id, quantity: 1, unitPrice: 1 }],
   });
   assert.equal(extremeLoss.status, 201);
-  assert.ok(extremeLoss.body.approval_reasons.includes('margin_floor'));
+  assert.ok(extremeLoss.body.approval_reasons.includes('below_min_price'));
   const mgrExtreme = await api(USER.east, 'GET', `/quotes/${extremeLoss.body.id}`);
   assert.equal(mgrExtreme.status, 200);
   assert.equal(mgrExtreme.body.gross_margin_bp, -2999990000);

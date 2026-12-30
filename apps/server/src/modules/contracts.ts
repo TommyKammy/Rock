@@ -20,7 +20,7 @@ import { assertAllowed, validatePatch } from '../authz.ts';
 import { logServerError, newErrorId } from '../error-response.ts';
 import { readJson, requireId } from '../http.ts';
 import { amount, bad, bool, day, integer, isUuid, oneOf, only, optionalDay, optionalUuid, text, uuid } from '../validation.ts';
-import { quoteContentHash, type BillingCycle, type TaxRounding } from './commerce.ts';
+import { canReadProductCost, quoteContentHash, type BillingCycle, type TaxRounding } from './commerce.ts';
 import { createNotification } from './notifications.ts';
 
 type Row = Record<string, any> & { id: string; version: number; tenant_id: string };
@@ -69,8 +69,8 @@ const ASSET_COLS = `ia.id, ia.tenant_id, ia.asset_code, ia.account_id, ia.contra
   ia.name, ia.serial_number, ia.quantity, ia.status, ia.installed_at, ia.warranty_end_date, ia.owner_id, ia.notes,
   ia.version, ia.created_by, ia.created_at, ia.updated_at, ia.archived_at`;
 
-function contractDto(row: Row): Dto {
-  return {
+function contractDto(row: Row, canSeeCost = false): Dto {
+  const dto: Dto = {
     id: row.id,
     contract_number: row.contract_number,
     account_id: row.account_id,
@@ -80,7 +80,6 @@ function contractDto(row: Row): Dto {
     source_quote_id: row.source_quote_id ?? null,
     source_quote_number: row.source_quote_number ?? null,
     source_quote_revision: row.source_quote_revision === null || row.source_quote_revision === undefined ? null : Number(row.source_quote_revision),
-    source_quote_hash: row.source_quote_hash ?? null,
     title: row.title,
     status: row.status,
     start_date: dateText(row.start_date),
@@ -98,6 +97,8 @@ function contractDto(row: Row): Dto {
     updated_at: row.updated_at,
     archived_at: row.archived_at ?? null,
   };
+  if (canSeeCost) dto.source_quote_hash = row.source_quote_hash ?? null;
+  return dto;
 }
 
 function contractLineDto(row: Row): Dto {
@@ -174,34 +175,10 @@ async function readContractDetail(q: Q, ctx: Ctx, id: string): Promise<Dto> {
      order by ia.created_at desc, ia.id desc`,
     [ctx.tenantId, ctx.userId, id],
   )).rows.map(assetDto);
-  const base = contractDto(row);
+  const canSeeCost = canReadProductCost(ctx);
+  const base = contractDto(row, canSeeCost);
   return {
-    id: base.id,
-    contract_number: base.contract_number,
-    account_id: base.account_id,
-    account_name: base.account_name,
-    deal_id: base.deal_id,
-    deal_name: base.deal_name,
-    source_quote_id: base.source_quote_id,
-    source_quote_number: base.source_quote_number,
-    source_quote_revision: base.source_quote_revision,
-    source_quote_hash: base.source_quote_hash,
-    title: base.title,
-    status: base.status,
-    start_date: base.start_date,
-    end_date: base.end_date,
-    auto_renew: base.auto_renew,
-    renewal_notice_days: base.renewal_notice_days,
-    billing_cycle: base.billing_cycle,
-    total_amount: base.total_amount,
-    owner_id: base.owner_id,
-    owner_name: base.owner_name,
-    notes: base.notes,
-    version: base.version,
-    created_by: base.created_by,
-    created_at: base.created_at,
-    updated_at: base.updated_at,
-    archived_at: base.archived_at,
+    ...base,
     lines,
     assets,
   };
@@ -384,7 +361,8 @@ async function listContracts(db: Db, ctx: Ctx, query: Record<string, string | un
        order by c.end_date asc, c.created_at desc, c.id desc`,
       params,
     )).rows;
-    return rows.map(contractDto);
+    const canSeeCost = canReadProductCost(ctx);
+    return rows.map((r) => contractDto(r, canSeeCost));
   });
 }
 
@@ -448,7 +426,7 @@ async function createContract(db: Db, ctx: Ctx, body: unknown): Promise<Dto> {
 
       const qLines = (await q(
         `select line_no, product_id, description, quantity, base_list_unit_price, price_book_unit_price,
-           list_unit_price, unit_price, discount_bp, gross_amount, discount_amount, net_amount, tax_rate_bp, cost_unit_price, billing_cycle
+           list_unit_price, min_unit_price, unit_price, discount_bp, gross_amount, discount_amount, net_amount, tax_rate_bp, cost_unit_price, billing_cycle
          from rock.quote_line where tenant_id = $1 and quote_id = $2 order by line_no`,
         [ctx.tenantId, sourceQuoteId],
       )).rows;
@@ -493,6 +471,7 @@ async function createContract(db: Db, ctx: Ctx, body: unknown): Promise<Dto> {
             base_list_unit_price: Number(l.base_list_unit_price ?? l.list_unit_price),
             price_book_unit_price: l.price_book_unit_price === null || l.price_book_unit_price === undefined ? null : Number(l.price_book_unit_price),
             list_unit_price: Number(l.list_unit_price),
+            min_unit_price: l.min_unit_price === null || l.min_unit_price === undefined ? null : Number(l.min_unit_price),
             unit_price: Number(l.unit_price),
             discount_bp: Number(l.discount_bp),
             gross_amount: Number(l.gross_amount),

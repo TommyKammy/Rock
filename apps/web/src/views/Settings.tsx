@@ -217,7 +217,7 @@ function DataPanel({ isAdmin, canExport, canImport, changed, say }: { isAdmin: b
     accounts: 'ヘッダー: 取引先名/name（必須）, 業種/industry, 顧客コード/accountCode, 法人番号/corporateNumber（13桁）, 顧客区分/customerType（prospect/customer/partner/vendor/other）, 取引ステータス/accountStatus（active/inactive/suspended）, 請求先住所/billingAddress, 支払条件/paymentTerms, Webサイト/website, 電話番号/phone, 所在地/address, 説明/description, 担当者メール/ownerEmail。同名・同コード・同法人番号の既存取引先はスキップします。',
     contacts: 'ヘッダー: 取引先名/accountName または 取引先ID/accountId, 氏名/name（必須）, 役職/title, 部署/department, メールアドレス/email, 電話番号/phone, 携帯電話/mobile, 主担当/isPrimary, 担当者メール/ownerEmail。取引先は先に取り込んでください。同一取引先でメール（なければ氏名）が重複する行はスキップします。',
     deals: 'ヘッダー: 商談名/name（必須）, 取引先名/accountName または accountId, ステージ/stage（英語IDまたは日本語名）, 金額/amount（円・整数）, 完了予定日/closeDate（YYYY-MM-DD）, 次の一手/nextStep, 次の一手の期限/nextStepDueDate, 失注理由/lostReason, 担当者メール/ownerEmail。同一取引先の同名商談はスキップ。失注は失注理由が必須です。',
-    products: 'ヘッダー: 商品コード/code（必須）, 商品名/name（必須）, カテゴリ/category, 単位/unit, 定価/unitPrice（円・整数）, 既定税率/defaultTaxRate（0/8/10）, 説明/description, 有効/active。管理者のみ取込可。既存の商品コードと重複する行はスキップします。',
+    products: 'ヘッダー: 商品コード/code（必須）, 商品名/name（必須）, カテゴリ/category, 単位/unit, 定価/unitPrice（円・整数）, 最低単価/minUnitPrice（円・整数・空欄可）, 既定税率/defaultTaxRate（0/8/10）, 説明/description, 有効/active。管理者のみ取込可。既存の商品コードと重複する行はスキップします。',
   };
   const download = async (resource: string, label: string) => {
     setBusy('export:' + resource); setError('');

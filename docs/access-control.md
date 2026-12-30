@@ -288,7 +288,7 @@ ADR-0002 の完全形（二層認可の責務分界、不変ポリシー revisio
 ## 10. 検証（再現手順と結果）
 
 ```bash
-cd /Users/jp.infra/Dev/Rock/apps/server
+cd apps/server
 ROCK_DB=rock_mvp_test_accesspolicy node --test --test-concurrency=1 --test-reporter=spec test/access-policy.test.ts
 # 12 tests / 12 pass / 0 fail
 ```
@@ -328,7 +328,7 @@ UI は本タスクの対象外（`apps/web` は変更していない）。
 
 ## 外部LLM等へのデータ送出との関係（ADR-0006、2026-12-24制定）
 
-2026-12-24のPO判断Bにより、外部LLM等へのデータ送出ポリシー（ADR-0006、Obsidian Vaultの `Dev/Rock/adr/ADR-0006_External_LLM_Data_Transmission.md`）を制定した。認可の観点では、AIによる外部送出を既存の二層認可＋テナントRLSの延長として扱わず、次の統制を追加で要求する。各統制の実装・検証・受入状況は次のとおり（**実データでの外部 AI 送信は人間による受入完了まで禁止**）。
+2026-12-24のPO判断Bにより、外部LLM等へのデータ送出ポリシー（ADR-0006、非公開の設計記録）を制定した。認可の観点では、AIによる外部送出を既存の二層認可＋テナントRLSの延長として扱わず、次の統制を追加で要求する。各統制の実装・検証・受入状況は次のとおり（**実データでの外部 AI 送信は人間による受入完了まで禁止**）。
 
 | 統制項目 | 実装状況（`039` / Step 0 時点） | 機械検証 | 人間による受入 |
 |---|---|---|---|

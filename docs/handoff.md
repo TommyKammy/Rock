@@ -1,6 +1,6 @@
 # Rock 開発引き継ぎ・実装履歴（2026-12-27 時点・Step 0）
 
-別の開発者・AIエージェントがRockの開発を引き継ぐための入口です。**実装の現況はこの文書と [docs/g2-readiness.md](g2-readiness.md)、仕様の正本は各機能のdocs/ADR** を参照してください。Vault（Obsidian）側の入口は `00_START_HERE.md`、時系列の詳細は `01_実装履歴.md`、次期計画は `04_次期開発計画_Step1-4_SURF連携方針.md` です。
+別の開発者・AIエージェントがRockの開発を引き継ぐための入口です。**実装の現況はこの文書と [docs/g2-readiness.md](g2-readiness.md)、仕様の正本は各機能のdocs/ADR** を参照してください。非公開の設計記録側にも入口ノート・時系列の実装履歴・次期計画があります。
 
 ## 0. いまのスナップショット
 
@@ -22,13 +22,13 @@
 2. この文書 — 現況、安全境界、直近の変更、残課題
 3. [docs/g2-readiness.md](g2-readiness.md) — G1/G2の受入条件、G2-localの位置づけ・実測記録・未実施事項
 4. 作業対象に応じた正本
-   - AIアシスタント／ゲートウェイ／外部送信: [docs/oss-integration.md](oss-integration.md) 第27〜32章、[docs/operations.md](operations.md) 第2章、Vault `ADR-0006_External_LLM_Data_Transmission.md`
-   - 保存済み提案・人間確定（P0-3）: [docs/proposal-stage1.md](proposal-stage1.md)、Vault `ADR-0007_Saved_Proposals_and_Human_Confirmation.md`・`ADR-0007_PO判断事項.md`
+   - AIアシスタント／ゲートウェイ／外部送信: [docs/oss-integration.md](oss-integration.md) 第27〜32章、[docs/operations.md](operations.md) 第2章、非公開の設計記録（ADR-0006）
+   - 保存済み提案・人間確定（P0-3）: [docs/proposal-stage1.md](proposal-stage1.md)、非公開の設計記録・PO判断記録（ADR-0007）
    - 認証・権限: [docs/access-control.md](access-control.md)、[docs/identity.md](identity.md)
    - データ正本・全テーブル分類: [docs/data-ownership.md](data-ownership.md)
    - 運用・バックアップ・環境変数: [docs/operations.md](operations.md)
    - 評価・試作: [docs/f1-evaluation.md](f1-evaluation.md)、[docs/first-sprint-prototypes.md](first-sprint-prototypes.md)
-5. Vaultの `00_START_HERE.md`（索引・未解決事項・秘密情報の扱い）と `01_実装履歴.md`
+5. 非公開の設計記録（索引・未解決事項・秘密情報の扱い・時系列履歴）
 
 ## 2. 実装済みの機能（現時点で何ができるか）
 
@@ -36,7 +36,7 @@
 
 - 商談・取引先・担当者・リード・タスク・活動履歴・議事録（Nobita）・見積（CPQ-lite）・値引き承認（Draflow）・予測／分析レビュー／ダッシュボード
 - 二層認可（AccessKit）、テナントRLS、監査の追記専用化、版付き移行、outbox/通知、CSV入出力、重複統合、Webhook、SCIM、APIトークン、バックアップ/復元手順
-- 詳細と既知の制約は README と各docsを正本とする。古いVaultノート（`archive/` や計画書）は作成時点の記録であり、現況はこの文書を優先する。
+- 詳細と既知の制約は README と各docsを正本とする。古い非公開の計画書・アーカイブは作成時点の記録であり、現況はこの文書を優先する。
 
 ### 2.2 AIゲートウェイ・AIアシスタント
 
@@ -69,7 +69,7 @@
 - 監査：成功時 `ai_policy.external_ai_enabled` / `ai_policy.external_ai_disabled`、拒否時 `ai_policy.external_ai_update`（denied）。
 - ローカルG2での有効化後の注意：AIアシスタントのステータスが `not_configured` の場合は、AIゲートウェイ画面でプロバイダー接続・モデル・Effortを選んでアシスタントを有効化する。OpenCode Go等の実プロバイダーへ送信する前に、合成データ専用DBであることを確認する。
 
-## 4. 直近の実装履歴（詳細は Vault `01_実装履歴.md`）
+## 4. 直近の実装履歴（詳細は非公開の実装履歴を参照）
 
 | 日付 | コミット | 内容 | テスト件数 | CI run |
 |---|---|---|---|---:|
@@ -93,12 +93,12 @@
   - **L5（H1・M1）**：`applyProposal` の静的検証で `deal.update` の `base_values` キー集合完全一致と `next_step_due_date` の厳密 `isRealDay` 検証、`task.create` の `base_values` 空オブジェクト強制を過去日期限判定より前に実施。
   - **外部AI送信WebUIトグル（H2・M2・M3・M3-R・M6・L2・N1）**：`setExternalAiEnabled` / `setEmergencyStop` のトランザクション先頭で `INSERT ... ON CONFLICT DO NOTHING`＋`FOR UPDATE` により行を確保・ロック。ロック取得後に宣言有効性を最新時刻で再確認（`N1`）し、`runtime_stopped` 中の有効化PUTを409 `EMERGENCY_STOPPED`＋拒否監査、初回並行更新の `previousOverride` を厳密化。`readAiPolicyStatus` に `policyStoreAvailable` と `externalAiSource: 'unavailable'` を追加し、WebUIではDB障害応答（HTTP 200）で切替・停止解除を抑止し、**再取得時のHTTP/通信エラー時**は「状態未確認（再取得失敗）」として旧宣言情報・旧成功通知・操作ボタンを非表示化（`M3-R`）。確認ダイアログに全テナント共通の影響を明示。`PUT /api/ai-gateway/external-ai` は公開エラーコード（`NOT_ADMIN` / `INVALID_VALUE` / `EXTERNAL_AI_NOT_ALLOWED` / `EMERGENCY_STOPPED`）を返却。
   - **テスト追加（M4-R・M5・M3-R・N1・N2・N3・L3-R）**：実ハンドラ（`applyProposal` / `rejectProposal` / `reviseProposal` / `purgeProposals`）と `pg_blocking_pids` 待機確認（`try/finally` で解放・回収を保証）による適用vs却下/修正版/期限切れパージ両勝敗順・未期限切れパージ並行の副作用/対象ID別監査（`revised` は子IDおよび `derivedFromId`）検証、担当替え後スナップショット比較と `task.create` 担当替え検証、DB障害単体テスト、空テーブル未コミットINSERTに対する `pg_blocking_pids` 待機2件確認付き初回並行更新・ロック待ち中宣言失効409・未宣言/期限切れ/緊急停止中・SSO/Origin/CSRF検証、テスト独立化（`N2`）、`aiPolicyPanelDom.test.ts`（jsdom実DOM5件：再取得HTTP500時の旧宣言/通知/ボタン非表示と復旧を含む）。
-- **レビュー**：Codex（`gpt-6.3-astra` / `medium`）初回レビュー・再レビュー1〜3回目の記録をVault `adr/reviews/` に保存。本修正の再確認はpush/PR前。
+- **レビュー**：Codex（`gpt-6.3-astra` / `medium`）初回レビュー・再レビュー1〜3回目の記録を非公開のレビュー記録へ保存。本修正の再確認はpush/PR前。
 
 ## 5. 開発・検証コマンド
 
 ```bash
-cd /Users/jp.infra/Dev/Rock
+cd <repo-root>
 pnpm typecheck
 pnpm test          # DB + Web + server、フル（数分）。serverはDB共有のため --test-concurrency=1 で実行される
 pnpm build
@@ -132,7 +132,7 @@ curl -sS -m 5 http://127.0.0.1:8790/api/healthz
 - 文書・監査に秘密情報（APIキー、セッションCookie、パスワード、OIDCクライアントシークレット等）を書かない。テストやデモ用の固定モック値と実シークレットを混同しない。
 - 外部送信はデフォルト拒否。`resolveDataPolicy` / `evaluateExternalAiGate` / `mcpGateForPolicy` のfail-closed（未宣言・期限切れ・実データ拒否、緊急停止優先、監査失敗時停止）を緩めない。実データで外部AIを有効にする変更はADR-0006の受入条件とPO・法務確認なしに行わない。
 - G2-localでの動作確認を「正式G2開始」「指名完了」「訓練完了」「A7完了」「実データ検証済み」と記録しない（D44/D45）。正式G2の前提は未実施のまま。
-- 公開リポジトリのIssue・PR・コミットに、Vaultの非公開引き継ぎ書にある内部詳細（該当箇所・再現方法・設定名）を転記しない。
+- 公開リポジトリのIssue・PR・コミットに、非公開の設計・引き継ぎ記録にある内部詳細（該当箇所・再現方法・設定名）を転記しない。
 
 ## 7. 残課題・次のアクション
 
@@ -142,7 +142,7 @@ curl -sS -m 5 http://127.0.0.1:8790/api/healthz
 - **Phase A〜D（PR #21）**：`main` `5929ccd` でマージ完了（`pg-boss`・既定 `host` 承認・見積PDF/消費税・外部通知・保存ビュー・関係者ロール/階層・S3添付・Excel・マルチパイプライン・Public API v1・`cel-js` 自動化［Issue #26 で `@marcbachmann/cel-js` へ置換］・Google/M365同期・商談チーム/共有ルール・セマンティック分析・AIガバナンス基盤・OTel/Pino/i18n）。
 - **Composable Core Standard v1.0 フェーズ A（ブランチ `feat/ccs-v1-phase-a`）**：[docs/profile.md](profile.md) 作成、CSP ヘッダー（`script-src 'self'`）・厳密 `Origin` 必須化（`X-Rock-CSRF` フォールバック廃止）・Entra ID `tid+oid` 安定識別子・全スキーマ DB ロール検証・ワーカー最終成功時刻、`pnpm audit:deps`（未来日拒否＋ライセンス自動検査）・`pnpm check:arch`・`pnpm check:secrets`（全履歴）・`pnpm check:mutations` を追加。
 - **Step 0（本ブランチ `feat/step0-foundation-hardening`）**：Claude Opus 5.6 独立レビュー（`APPROVE_WITH_CHANGES`）を踏まえ、SQL 可視性共通述語一本化＋`visible_users` 禁止ガード＋OpenFGA 撤去、自動化スコープ/可視性再判定/無効作成者停止/`deal_event`+監査、`/api/ai-assistant` の D3 ガバナンス統合（`endpoint_origin` 照合・`management_note` 無条件除外・失注理由/活動本文の既定除外+オプトイン+DLP・`real` モード Presidio fail-closed）、外部送信ポリシー 5 系統分離（`rock.egress_channel_policy`）、正本ドキュメント同期＋整合性自動テストを実施。
-- **次期工程（Step 1a → 2a → 1b → 2b → 2c → 3a → 3b［SURF 疎結合連携・合意後］→ 4a → 4b）**：Vault `04_次期開発計画_Step1-4_SURF連携方針.md` を参照。
+- **次期工程（Step 1a → 2a → 1b → 2b → 2c → 3a → 3b［SURF 疎結合連携・合意後］→ 4a → 4b）**：非公開の次期開発計画を参照。
 
 ### 7.2 組織・運用（コードだけでは完了しない）
 
@@ -154,6 +154,6 @@ curl -sS -m 5 http://127.0.0.1:8790/api/healthz
 
 1. 実装・修正をしたら、関連する `docs/*.md` と `README.md` の件数・履歴を更新する。
 2. 実装コミットをpushし、GitHub Actionsの成功を確認する。docsのみのコミットもCIを確認する。
-3. Vaultの `00_START_HERE.md` のスナップショット、`01_実装履歴.md`、必要ならADR/PO記録を更新する（コミットID・CI run・テスト件数・未実施事項を最新化）。
-4. 古いVaultノートは削除せず `archive/` に保管し、現況は `00_START_HERE.md` から辿れるようにする。ADR・PO判断・クローズしたセキュリティ判断を書き換えて履歴を消さない。
+3. 非公開の設計記録・スナップショット・実装履歴・必要ならADR/PO記録を更新する（コミットID・CI run・テスト件数・未実施事項を最新化）。
+4. 古い非公開ノートは削除せず保管し、現況を索引から辿れるようにする。ADR・PO判断・クローズしたセキュリティ判断を書き換えて履歴を消さない。
 5. 秘密情報が混入していないか `git diff` と文書を確認してからコミットする。

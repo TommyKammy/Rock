@@ -230,7 +230,7 @@ Phase 1 のうち組織・通知・目標・レビュー/分析を追加し、Ph
 - 業種テンプレート・実績ベース確率：利用実績・終了案件の蓄積後。
 - 保存ビュー・一括編集・CSV出力のカスタム項目/日本語見出し/BOM、SCIM enterprise属性・グループロール連携。
 
-**現在地**：Phase 1 は一部完了（組織管理・通知・目標・検索・既存先再利用）、Phase 2・3 は一部先行実装（定型レポート・案件レビュー・予測ブリッジ・次の一手期限）。「Phase 1〜3完了」ではない。詳細は Vault の `Phase1-3_Progress_2026-12-23.md` と Opus レビュー記録を参照。
+**現在地**：Phase 1 は一部完了（組織管理・通知・目標・検索・既存先再利用）、Phase 2・3 は一部先行実装（定型レポート・案件レビュー・予測ブリッジ・次の一手期限）。「Phase 1〜3完了」ではない。詳細は非公開の進捗・レビュー記録を参照。
 
 ## 10. 追加実装（2026-12-23 第2ラウンド、P1-D・P2-A）
 
@@ -323,7 +323,7 @@ Phase 1 のうち組織・通知・目標・レビュー/分析を追加し、Ph
 
 ## 16. 第2波 Claude Opus 5.6 High Effort レビューと修正（2026-12-23 第7ラウンド）
 
-対象: `c3dbc27`〜`b5a6ded`（CSV移行/統合、営業プロセス設定、Webhook、保持・匿名化、APIトークン/MCP、議事録アシスタント、SCIMロール同期）。全文は Vault の `Claude_Review_Round2_2026-12-23.md`。
+対象: `c3dbc27`〜`b5a6ded`（CSV移行/統合、営業プロセス設定、Webhook、保持・匿名化、APIトークン/MCP、議事録アシスタント、SCIMロール同期）。全文は非公開のレビュー記録を参照。
 
 **判定（レビュー時点）**：P0なし。実顧客パイロットはP1修正まで不可。合成データでの社内検証は可。
 
@@ -576,7 +576,7 @@ Phase 1 のうち組織・通知・目標・レビュー/分析を追加し、Ph
 
 ## 26. 設定・管理ページの再構成（Prood管理画面参考）（2026-12-23）
 
-### 参考にした点（Prood `/Users/jp.infra/Dev/Prood`）
+### 参考にした点（Prood）
 - `apps/web/src/settings-panel.ts` と `apps/web/src/styles-views.css` の設定スタック構成を参考にした。
   - 左側にスコープ別のグループ化ナビゲーション（営業設定／データ・連携／組織・監査）を置き、選択中のカテゴリだけを右側に表示する。
   - 選択中のナビ項目はアクセント色の淡い背景＋アクセント文字色＋太字で示す（左端の強調ラインは使用しない）。
@@ -1066,7 +1066,7 @@ RockのAIゲートウェイ画面から、ChatGPT（OpenAI API）・OpenCode API
 
 ## 30. 外部LLM等へのデータ送出ポリシー（ADR-0006、2026-12-24）
 
-PO判断B（方針改訂）を採用し、Obsidian Vaultの `Dev/Rock/adr/ADR-0006_External_LLM_Data_Transmission.md` を正本として制定しました。Claude Opus 5.6のレビュー（v1・v2 REQUEST_CHANGES → v3 APPROVE、非ブロッキングP2 5件を反映）を経ています。本章は実装者向けの要約です。
+PO判断B（方針改訂）を採用し、非公開の設計記録（ADR-0006）を正本として制定しました。Claude Opus 5.6のレビュー（v1・v2 REQUEST_CHANGES → v3 APPROVE、非ブロッキングP2 5件を反映）を経ています。本章は実装者向けの要約です。
 
 ### 30.1 方針の要点
 
@@ -1101,9 +1101,9 @@ PO判断B（方針改訂）を採用し、Obsidian Vaultの `Dev/Rock/adr/ADR-00
 
 ### 30.4 関連文書
 
-- ADR-0006（Vault）：`Dev/Rock/adr/ADR-0006_External_LLM_Data_Transmission.md`
+- ADR-0006（非公開の設計記録）
 - リポジトリ：[README.md](../README.md)、[SECURITY.md](../SECURITY.md)、[docs/operations.md](operations.md)、[docs/access-control.md](access-control.md)
-- Vault：`Project_Profile.md`、`Architecture_Plan.md`、`Salesforce_AI_Features_Rock_Proposal_2026-12-24.md`
+- 非公開の設計・提案記録（プロファイル、アーキテクチャ計画、Salesforce AI機能分析提案）
 
 ## 31. 第1スプリント先行実装（P0-2ルール版試作・F2本文取得・F1評価基盤、2026-12-24）
 
@@ -1113,7 +1113,7 @@ MVP 30分見極めは2026-12-24のPO追加決定により実施しない方針�
 - **F2 認可付き本文取得**：`GET /api/retrieval/deals/:id/context`。テナントRLS・行可視性・AccessKit action/項目権限・Purpose allow-listの下で、非アーカイブ議事録（`doc` と簡易 `plain_text`）と活動メモ（`note`/`call`/`meeting`/`email`）だけを返す。上長メモ・`contact`/`custom` 履歴・アーカイブ済み・可視範囲外は除外。LLM未接続・読取り専用。`ROCK_F2_RETRIEVAL_ENABLED=true` のときだけ有効（既定OFF）。
 - **F1 評価基盤**：`apps/server/src/evaluation/f1.ts` と `pnpm eval:f1`。合成商談24件・期待事実48件・攻撃文カナリア4件・日本語検索クエリ48件の評価セット、引用ID実在率100%・ラベル付き裏付け率95%以上・権限外0件・攻撃文0件などの評価器、参照ベースライン（評価器の校正専用でモデル結果ではない）、P1-1向け検索評価アダプター。
 - **AI-03回帰**：外部AI・MCPが既定OFFの環境でも、通常の商談閲覧・更新・週次レビューが継続することを統合テストで確認。
-- **ADR-0007（accepted v3.10）**：保存済み提案と人間の確定の境界、初期許可フィールド（次の一手・その期限、計測後のタスク作成案）、版CAS・再認可・二重適用防止・原子的適用・監査・保持・計測・停止条件をVaultに記録し、POがD1〜D45を決定済み。2026-12-25のWP1〜WP7で適用API・適用UI・調査/突合/パージCLIまで実装済み（既定OFF。詳細は [docs/proposal-stage1.md](proposal-stage1.md)）。
+- **ADR-0007（accepted v3.10）**：保存済み提案と人間の確定の境界、初期許可フィールド（次の一手・その期限、計測後のタスク作成案）、版CAS・再認可・二重適用防止・原子的適用・監査・保持・計測・停止条件を非公開の設計記録に記録し、POがD1〜D45を決定済み。2026-12-25のWP1〜WP7で適用API・適用UI・調査/突合/パージCLIまで実装済み（既定OFF。詳細は [docs/proposal-stage1.md](proposal-stage1.md)）。
 
 ## 32. 管理者向け外部AI送信のWebUIトグル（2026-12-27）
 

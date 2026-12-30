@@ -14,7 +14,7 @@ Rock を「1顧客1環境」の独立クラウド環境で限定パイロット�
 | 監査の追記専用 | `rock_app` から `audit_event` の UPDATE/DELETE/TRUNCATE 権限を剥奪。さらに所有者を含む全ロール向けに UPDATE/DELETE/TRUNCATE を拒否するトリガーを追加。INSERT と SELECT はテナント内のみ |
 | 実行時設定ガード | `ROCK_ENV` / `NODE_ENV` が両方未設定またはどちらかが `production` の場合は本番として扱い、不明・不正な環境名は設定エラーとして起動を拒否する。本番では SSO必須・HTTPS公開URL・明示テナントID・`rock_app` 接続・強固な秘密（DB/カーソル/暗号化/OIDC/SAML/SCIM）・開発用/試作用/RLS回避設定の1つ以上の残存拒否・試験用IdPの結合試験環境（`ROCK_ENV=test` 明示）限定を検証。起動時には実行用DBロールが SUPERUSER / BYPASSRLS / CREATEROLE / 表所有者およびその一員でないことと `row_security=on` を確認し、不備があればポートを開く前に終了。仮ログイン（`ROCK_AUTH_MODE=dev`）は `development` / `test` かつ有効な合成データ専用宣言とループバック限定ホスト/URLの両方がある場合のみ許可 |
 | ヘルスチェック・監視/通知 | `GET /api/healthz`（認証不要、DB へ `select 1`、テナントデータは返さない）、`GET /api/ops/monitor`（`ROCK_MONITOR_TOKEN` Bearer 必須、集計値のみ）、および別プロセス実行の外部監視 CLI（`pnpm monitor`）で停止・エラー増加・配送滞留を検知・通知（詳細は第6章） |
-| バックアップ/復元 | [scripts/backup.sh](</Users/jp.infra/Dev/Rock/scripts/backup.sh>) と [scripts/restore.sh](</Users/jp.infra/Dev/Rock/scripts/restore.sh>)。SHA-256 検証、復元後の移行適用・件数確認、既存DBの上書き保護あり |
+| バックアップ/復元 | [scripts/backup.sh](../scripts/backup.sh) と [scripts/restore.sh](../scripts/restore.sh)。SHA-256 検証、復元後の移行適用・件数確認、既存DBの上書き保護あり |
 
 ## 2. 本番（限定パイロット）設定
 
@@ -57,7 +57,7 @@ Rock を「1顧客1環境」の独立クラウド環境で限定パイロット�
 | `ROCK_AI_ASSISTANT_TIMEOUT_MS` | 任意。Rock内AIアシスタントの1回のモデル呼び出しタイムアウトを固定する上書き（ミリ秒、1,000〜300,000）。未設定時はEffort別の既定値（auto/minimal/low 60,000、medium 90,000、high 180,000、xhigh 240,000、max 300,000）。通常は変更不要 |
 | `ROCK_AI_ASSISTANT_TOTAL_TIMEOUT_MS` | 任意。1回のAIアシスタント質問に対する全体の制限時間（ミリ秒、1,000〜900,000、既定360,000）。残り時間は各モデル呼び出しのタイムアウトに反映され、不足した場合は追加のモデル呼び出しを行わず504を返す。通常は変更不要 |
 | `ROCK_AI_PROVIDER_TIMEOUT_MS` | 任意。AIプロバイダー接続の登録・更新・再確認時のモデル一覧取得タイムアウト（ミリ秒、1,000〜60,000、既定15,000）。チャット呼び出しは Effort別の既定値または `ROCK_AI_ASSISTANT_TIMEOUT_MS` を使用 |
-| `ROCK_OIDC_*` または `ROCK_SAML_*` | いずれか一方以上。設定項目は [docs/identity.md](</Users/jp.infra/Dev/Rock/docs/identity.md>) を参照 |
+| `ROCK_OIDC_*` または `ROCK_SAML_*` | いずれか一方以上。設定項目は [docs/identity.md](identity.md) を参照 |
 | `ROCK_HOST` / `PORT` | 例: `0.0.0.0` / `8790`。TLS終端プロキシの背後に置き、DBポートは公開しない |
 | `ROCK_JOB_RUNNER` | 任意・既定 `pg-boss`（MIT、`pgboss` スキーマを所有者移行で作成し、実行時は `rock_app` で `migrate: false` 接続）。`interval` を指定すると従来のインプロセス定期ポーリングへフォールバック |
 | `ROCK_SMTP_HOST` / `ROCK_SMTP_FROM` | 任意（メール通知を有効にする場合は両方必須）。Nodemailer の SMTP ホストと差出人アドレス。未設定時は `SMTP_NOT_CONFIGURED` で `skipped`（fail-closed） |
@@ -176,7 +176,7 @@ ROCK_RESTORE_FORCE=1 ./scripts/restore.sh .local/backups/rock_mvp-YYYYMMDDTHHMMS
 
 ### 外部LLM等へのデータ送出（ADR-0006、2026-12-24制定）
 
-- 2026-12-24のPO判断B（方針改訂）により、Obsidian Vaultの `Dev/Rock/adr/ADR-0006_External_LLM_Data_Transmission.md` を正本として制定した。外部LLM（AIゲートウェイ、LiteLLM経由の外部プロバイダー、外部埋め込み等）、MCP／APIトークン経由の外部クライアント、AIサービス宛てWebhookへのデータ送出は**デフォルト拒否**とし、承認済みルート・Purpose・データ区分・テナント有効化・DLP・送信前監査・上限・緊急停止を条件とする。
+- 2026-12-24のPO判断B（方針改訂）により、非公開の設計記録（ADR-0006）を正本として制定した。外部LLM（AIゲートウェイ、LiteLLM経由の外部プロバイダー、外部埋め込み等）、MCP／APIトークン経由の外部クライアント、AIサービス宛てWebhookへのデータ送出は**デフォルト拒否**とし、承認済みルート・Purpose・データ区分・テナント有効化・DLP・送信前監査・上限・緊急停止を条件とする。
 - **実データ投入前の必須条件（外部LLMを使わない場合も必要）**：Rock内の環境単位外部送信スイッチ（実データ環境は既定OFF、未宣言環境は実データ扱い、起動時・投入時に検証）と、実データ環境でのMCPトークン発行・`/api/mcp`無効化を実装・検証する。加えて登録済みWebhookの宛先を棚卸しし、AIサービス宛てがないことを確認する。
 - **実データで外部LLMを使う前の受入条件**：承認済みルート台帳（契約主体・組織／プロジェクト・キー識別子・上流・URL・モデル・リージョン・保持条件）、経路の `local / external / unknown` 判定（unknownは外部扱い）、Purpose別allow-list、local-only（上長メモ本体・履歴、`contact`／`custom`／`management_note`履歴、Contact／Lead等）の除外、段階1の構造化allow-list、DLP、送信前監査（書けなければ送らない）、Rock内で完結する緊急停止、ユーザー別・テナント別の回数／トークン上限、会話履歴の束縛。段階1はP-AI-01・構造化項目・承認済み直接ルート1本に限定し、自由記述・要約・下書きは段階2の評価・残余リスク承認後。
 - **実装済み（Issue #1/#2、2026-12-24／Issue #12、2026-12-27）**：環境データモードの判定（未宣言・不正・期限切れは実データ扱い）、合成データ専用宣言（承認者・用途・有効期限）、環境単位の外部送信スイッチ（既定OFF。管理者限定WebUIトグルとDB永続化、環境変数は未設定時の既定値）、Rock DBに永続化する環境単位の緊急停止・再開と監査、AIモデル呼び出し前のゲート（LiteLLM経由・プロバイダー直結・実行中ループの次呼び出し前）、実データ環境・スイッチOFF・緊急停止中のMCPトークン発行および `/api/mcp` の拒否と拒否監査、およびMCPの成功した `tools/call` 返却前（応答を求めない通知を含む）とAIアシスタント送信前（初回・ツール結果再送信・再実行・接続先切替の各回、Chat Completions・Responses API 両経路）の fail-closed 事前監査（操作者・対象［累積・今回分・集計/明細件数を分離］・目的［MCPは定義済みツール名または `unknown`、AIは `initial_prompt` / `tool_results`］・送信先［任意のヘッダー全文・トークン名・プロバイダーラベル・上流応答モデル名は記録せず］の4項目を短い独立トランザクションで確定し、書けなければ返却・送信せず `503 AUDIT_WRITE_FAILED` を返す）を実装した。

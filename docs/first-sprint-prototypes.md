@@ -54,7 +54,7 @@ POの先行着手判断（Salesforce AI機能提案ノート 4.1の記録）に�
 
 ## 4. ADR-0007 と P0-3段階1（保存済み提案。後にWP1〜WP7で適用API/UI/CLIまで実装済み）
 
-[ADR-0007 保存済み提案と人間の確定](</Users/jp.infra/Library/Mobile Documents/com~apple~CloudDocs/ObsidianVault/Dev/Rock/adr/ADR-0007_Saved_Proposals_and_Human_Confirmation.md>) はClaude Opus 5.6のレビューとPO判断事項への追加判断を反映し、2026-12-24に **v3・accepted** となり、2026-12-25にD1〜D45と実装状況を反映して **v3.10** になりました。PO判断は [ADR-0007 PO判断事項（決定記録）](</Users/jp.infra/Library/Mobile Documents/com~apple~CloudDocs/ObsidianVault/Dev/Rock/adr/ADR-0007_PO判断事項.md>) に記録済みです。
+ADR-0007（保存済み提案と人間の確定、非公開の設計記録）はClaude Opus 5.6のレビューとPO判断事項への追加判断を反映し、2026-12-24に **v3・accepted** となり、2026-12-25にD1〜D45と実装状況を反映して **v3.10** になりました。PO判断は非公開のPO判断記録（ADR-0007）に記録済みです。
 
 同日、ADR-0007 v3の**段階1**（保存済み提案のDB・決定的ルール生成・プレビュー・却下・再生成・人間修正版・テナント制御・管理者パージ）を実装し、2026-12-25までに**WP1〜WP7まで実装済み**です（既定OFF）。有効化は `ROCK_P0_3_PROPOSALS_ENABLED=true`（既定OFF）と管理者の `PUT /api/proposal-control`、適用にはさらに `ROCK_P0_3_APPLY_ENABLED=true`（既定OFF）・対話型SSO・厳密なOriginが必要です。D1〜D45をPOが記録し、生成ルールv2/v3、F1〜F7、WP1旧議事録アシスタント停止、WP2追補、WP3（020移行・停止2区分・事故台帳・最小管理画面・ロック順序）、WP4（適用入口）、WP5（原子的適用API・冪等性・CAS・D5・D32・D13）、WP6（D26/D34調査CLI・突合CLI・パージCLI N4/N8）、WP7（明示適用UI・R9/R10/N12）を実装しました。**Opus 5.6の3回のレビュー指摘（H1〜H4・M1〜M11・L1〜L6、N1〜N8・L2、Q1〜Q7）を修正し、回帰テストを追加済み**です。**2026-12-25、PO指示D44・D45によりローカル合成データ専用のG2-localのみ開始・実測**しました（自然人指名・模擬誤適用訓練・A7確認は未実施のままスキップ）。**正式なG2・実データ・本番・2bは未承認・未開始**で、合成データ限定・LLM/外部送信なしのゲートは緩和していません（MVP 30分見極めは2026-12-24 PO追加決定により実施しない方針）。詳細は [docs/proposal-stage1.md](proposal-stage1.md)・[docs/g2-readiness.md](g2-readiness.md) を参照してください。
 

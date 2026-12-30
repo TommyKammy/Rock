@@ -1124,20 +1124,27 @@ test('Stage 3 [AC20-both-orders]: true overlapping lock-wait contention in BOTH 
       // Order A: state change acquires FOR UPDATE first, apply waits (pg_blocking_pids), state change commits deny -> apply gets 409 and 0/0/0 + unchanged business row
       const a = await env2.mk(`${tc.name}-A`);
       let pidA = 0; let relA!: () => void; const relPromA = new Promise<void>((r) => { relA = r; });
+      env2.registerRelease(relA);
       const holdA = env2.d.write(async (q) => {
         pidA = Number((await q('select pg_backend_pid() as pid')).rows[0].pid);
         await q(tc.lockSql);
         await relPromA;
         await q(tc.denySql);
       });
-      await waitForPid(() => pidA, `${tc.name}-A-holder`);
-      const appPromA = (async () => {
-        try { return await runWithTenant(TENANT, () => applyProposal(env2.d.app!, humanCtx(USER.aoki), a.draftId, { idempotencyKey: `race-A-${tc.name}` })); }
-        catch (e) { return e; }
-      })();
-      try { await env2.waitBlockedBy(pidA, `${tc.name}-A`); } finally { relA(); }
+      let appPromA: Promise<any> | null = null;
+      try {
+        await waitForPid(() => pidA, `${tc.name}-A-holder`);
+        appPromA = (async () => {
+          try { return await runWithTenant(TENANT, () => applyProposal(env2.d.app!, humanCtx(USER.aoki), a.draftId, { idempotencyKey: `race-A-${tc.name}` })); }
+          catch (e) { return e; }
+        })();
+        await env2.waitBlockedBy(pidA, `${tc.name}-A`);
+      } finally {
+        relA();
+        await Promise.allSettled([holdA, ...(appPromA ? [appPromA] : [])]);
+      }
       await holdA;
-      const resA = await appPromA;
+      const resA = await appPromA!;
       assert.equal((resA as any)?.status, 409, `${tc.name} Order A expected 409, got ${String(resA)}`);
       assert.deepEqual(await env2.counts(a.draftId, a.dealId), { status: 'open', apply: 0, event: 0, audit: 0, nextStep: '初期', version: 1 });
       await env2.d.write((q) => q(tc.resetSql));
@@ -1159,20 +1166,27 @@ test('Stage 3 [AC20-both-orders]: true overlapping lock-wait contention in BOTH 
     {
       const da = await env2.mk('doc-archive-A');
       let pidD = 0; let relD!: () => void; const relPromD = new Promise<void>((r) => { relD = r; });
+      env2.registerRelease(relD);
       const holdD = env2.d.write(async (q) => {
         pidD = Number((await q('select pg_backend_pid() as pid')).rows[0].pid);
         await q('select id from rock.deal where id = $1 for update', [da.dealId]);
         await relPromD;
         await q('update rock.note_document set archived_at = clock_timestamp() where id = $1', [da.docId]);
       });
-      await waitForPid(() => pidD, 'doc-archive-A-holder');
-      const appPromD = (async () => {
-        try { return await runWithTenant(TENANT, () => applyProposal(env2.d.app!, humanCtx(USER.aoki), da.draftId, { idempotencyKey: 'race-doc-A' })); }
-        catch (e) { return e; }
-      })();
-      try { await env2.waitBlockedBy(pidD, 'doc-archive-A'); } finally { relD(); }
+      let appPromD: Promise<any> | null = null;
+      try {
+        await waitForPid(() => pidD, 'doc-archive-A-holder');
+        appPromD = (async () => {
+          try { return await runWithTenant(TENANT, () => applyProposal(env2.d.app!, humanCtx(USER.aoki), da.draftId, { idempotencyKey: 'race-doc-A' })); }
+          catch (e) { return e; }
+        })();
+        await env2.waitBlockedBy(pidD, 'doc-archive-A');
+      } finally {
+        relD();
+        await Promise.allSettled([holdD, ...(appPromD ? [appPromD] : [])]);
+      }
       await holdD;
-      const resD = await appPromD;
+      const resD = await appPromD!;
       assert.equal((resD as any)?.status, 409);
       assert.equal((resD as any)?.code, 'EVIDENCE_UNAVAILABLE');
       assert.deepEqual(await env2.counts(da.draftId, da.dealId), { status: 'open', apply: 0, event: 0, audit: 0, nextStep: '初期', version: 1 });
@@ -1346,20 +1360,27 @@ test('Stage 3 [AC20-both-orders]: true overlapping lock-wait contention in BOTH 
     // 8. trial_end — Order A on DB2 (end holds FOR UPDATE, commits, apply waiting gets 409 AI_WORKER_TRIAL_ENDED & 0/0/0 + unchanged business row)
     {
       let pidEA = 0; let relEA!: () => void; const relPromEA = new Promise<void>((r) => { relEA = r; });
+      env2.registerRelease(relEA);
       const holdEA = env2.d.write(async (q) => {
         pidEA = Number((await q('select pg_backend_pid() as pid')).rows[0].pid);
         await q('select singleton from rock.ai_worker_control where tenant_id = $1 and singleton = true for update', [TENANT]);
         await relPromEA;
         await q("update rock.ai_worker_control set ended_at = clock_timestamp(), ended_by = $2, end_reason = 'race end A' where tenant_id = $1 and singleton = true", [TENANT, USER.director]);
       });
-      await waitForPid(() => pidEA, 'end-A-holder');
-      const appPromEA = (async () => {
-        try { return await runWithTenant(TENANT, () => applyProposal(env2.d.app!, humanCtx(USER.aoki), ea.draftId, { idempotencyKey: 'race-end-A' })); }
-        catch (e) { return e; }
-      })();
-      try { await env2.waitBlockedBy(pidEA, 'end-A'); } finally { relEA(); }
+      let appPromEA: Promise<any> | null = null;
+      try {
+        await waitForPid(() => pidEA, 'end-A-holder');
+        appPromEA = (async () => {
+          try { return await runWithTenant(TENANT, () => applyProposal(env2.d.app!, humanCtx(USER.aoki), ea.draftId, { idempotencyKey: 'race-end-A' })); }
+          catch (e) { return e; }
+        })();
+        await env2.waitBlockedBy(pidEA, 'end-A');
+      } finally {
+        relEA();
+        await Promise.allSettled([holdEA, ...(appPromEA ? [appPromEA] : [])]);
+      }
       await holdEA;
-      const resEA = await appPromEA;
+      const resEA = await appPromEA!;
       assert.equal((resEA as any)?.status, 409);
       assert.equal((resEA as any)?.code, 'AI_WORKER_TRIAL_ENDED');
       assert.deepEqual(await env2.counts(ea.draftId, ea.dealId), { status: 'open', apply: 0, event: 0, audit: 0, nextStep: '初期', version: 1 });
@@ -1395,20 +1416,27 @@ test('Stage 3 [AC20-both-orders]: true overlapping lock-wait contention in BOTH 
   try {
     const ia = await env4.mk('incident-A');
     let pidIA = 0; let relIA!: () => void; const relPromIA = new Promise<void>((r) => { relIA = r; });
+    env4.registerRelease(relIA);
     const holdIA = env4.d.write(async (q) => {
       pidIA = Number((await q('select pg_backend_pid() as pid')).rows[0].pid);
       await q('select singleton from rock.ai_worker_control where tenant_id = $1 and singleton = true for update', [TENANT]);
       await relPromIA;
       await q("update rock.ai_worker_control set stopped = true, stop_kind = 'incident', stopped_at = clock_timestamp(), stopped_by = $2, stop_reason = 'race incident A' where tenant_id = $1 and singleton = true", [TENANT, USER.director]);
     });
-    await waitForPid(() => pidIA, 'incident-A-holder');
-    const appPromIA = (async () => {
-      try { return await runWithTenant(TENANT, () => applyProposal(env4.d.app!, humanCtx(USER.aoki), ia.draftId, { idempotencyKey: 'race-inc-A' })); }
-      catch (e) { return e; }
-    })();
-    try { await env4.waitBlockedBy(pidIA, 'incident-A'); } finally { relIA(); }
+    let appPromIA: Promise<any> | null = null;
+    try {
+      await waitForPid(() => pidIA, 'incident-A-holder');
+      appPromIA = (async () => {
+        try { return await runWithTenant(TENANT, () => applyProposal(env4.d.app!, humanCtx(USER.aoki), ia.draftId, { idempotencyKey: 'race-inc-A' })); }
+        catch (e) { return e; }
+      })();
+      await env4.waitBlockedBy(pidIA, 'incident-A');
+    } finally {
+      relIA();
+      await Promise.allSettled([holdIA, ...(appPromIA ? [appPromIA] : [])]);
+    }
     await holdIA;
-    const resIA = await appPromIA;
+    const resIA = await appPromIA!;
     assert.equal((resIA as any)?.status, 409);
     assert.equal((resIA as any)?.code, 'AI_WORKER_INCIDENT_STOPPED');
     assert.deepEqual(await env4.counts(ia.draftId, ia.dealId), { status: 'open', apply: 0, event: 0, audit: 0, nextStep: '初期', version: 1 });

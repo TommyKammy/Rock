@@ -12,7 +12,7 @@ import { assertAllowed, check, validatePatch } from '../authz.ts';
 import { bad, bool, integer, isUuid, oneOf, only, optionalDay, text, uuid } from '../validation.ts';
 import { readJson, requireId } from '../http.ts';
 import { logServerError, newErrorId } from '../error-response.ts';
-import { discountThresholdBp, minGrossMarginBp, twoStepApprovalAmount } from '../approval-config.ts';
+import { discountThresholdBp, twoStepApprovalAmount } from '../approval-config.ts';
 import {
   approvalEngine, deliverDraflowDecision, executeDraflowDelivery, startDraflowApproval,
   type ApprovalEngine, type ApprovalRow,
@@ -86,7 +86,7 @@ const MAX_MONEY = 1_000_000_000_000n;
 const cloneValue = <T,>(v: T): T => structuredClone(v);
 
 export type BillingCycle = 'one_time' | 'monthly' | 'annual';
-export type ApprovalReason = 'free_form_line' | 'discount_threshold' | 'margin_floor';
+export type ApprovalReason = 'free_form_line' | 'discount_threshold' | 'below_min_price' | 'approval_required';
 const BILLING_CYCLES = ['one_time', 'monthly', 'annual'] as const;
 
 function parseBillingCycle(raw: unknown, label = '課金周期'): BillingCycle {
@@ -94,7 +94,7 @@ function parseBillingCycle(raw: unknown, label = '課金周期'): BillingCycle {
   return oneOf(raw, BILLING_CYCLES, label);
 }
 
-function canReadProductCost(ctx: Ctx): boolean {
+export function canReadProductCost(ctx: Ctx): boolean {
   return check(ctx, 'Product', 'read').fields.includes('cost_price');
 }
 
@@ -103,15 +103,26 @@ function isManagerOrAdmin(ctx: Ctx): boolean {
   return roles.includes('manager') || roles.includes('admin');
 }
 
-/** Policy identity includes the discount threshold, margin floor, and decision formula so any policy change invalidates old approvals. */
-export function discountPolicyVersion(thresholdBp = discountThresholdBp(), marginFloorBp = minGrossMarginBp()): string {
-  return `rock-discount-v2:threshold_bp=${thresholdBp};min_margin_bp=${marginFloorBp};rule=(free_form_line||discount_total*10000>subtotal*${thresholdBp}||gross_margin_below_floor)`;
+function formatApprovalReasons(raw: unknown, canSeeCost: boolean): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    const r = String(item);
+    const mapped = !canSeeCost && r === 'margin_floor' ? 'approval_required' : r;
+    if (!out.includes(mapped)) out.push(mapped);
+  }
+  return out;
+}
+
+/** Policy identity includes the discount threshold and line-level minimum unit price rule so any policy change invalidates old approvals. */
+export function discountPolicyVersion(thresholdBp = discountThresholdBp()): string {
+  return `rock-discount-v3:threshold_bp=${thresholdBp};rule=(free_form_line||discount_total*10000>subtotal*${thresholdBp}||below_min_price)`;
 }
 
 type PricedLine = {
   line_no: number; product_id: string | null; description: string; quantity: number;
   base_list_unit_price: number; price_book_unit_price: number | null;
-  list_unit_price: number; unit_price: number; discount_bp: number;
+  list_unit_price: number; min_unit_price: number | null; unit_price: number; discount_bp: number;
   gross_amount: number; discount_amount: number; net_amount: number; tax_rate_bp: number;
   cost_unit_price: number; billing_cycle: BillingCycle;
 };
@@ -121,25 +132,48 @@ type QuoteFields = {
   price_book_id?: string | null; hash_version?: number;
 };
 
-/** SHA-256 of the canonical quote header + ordered lines. v2 includes price book, base list, cost, and billing cycle. */
+/** SHA-256 of the canonical quote header + ordered lines. v3 replaces cost_unit_price with min_unit_price; v1/v2 remain for legacy confirmed quotes. */
 export function quoteContentHash(
   fields: QuoteFields,
-  lines: Array<Omit<PricedLine, 'tax_rate_bp' | 'base_list_unit_price' | 'price_book_unit_price' | 'cost_unit_price' | 'billing_cycle'> & {
+  lines: Array<Omit<PricedLine, 'tax_rate_bp' | 'base_list_unit_price' | 'price_book_unit_price' | 'min_unit_price' | 'cost_unit_price' | 'billing_cycle'> & {
     tax_rate_bp?: number;
     base_list_unit_price?: number;
     price_book_unit_price?: number | null;
+    min_unit_price?: number | null;
     cost_unit_price?: number;
     billing_cycle?: BillingCycle;
   }>,
 ): string {
   const ordered = [...lines].sort((a, b) => a.line_no - b.line_no);
   const taxRounding = fields.tax_rounding ?? 'floor';
+  if (fields.hash_version === 3) {
+    const payload = {
+      version: 3,
+      quote: {
+        quote_number: fields.quote_number, title: fields.title, validUntil: fields.valid_until ?? null,
+        notes: fields.notes, content_revision: fields.content_revision,
+        tax_rounding: taxRounding,
+        price_book_id: fields.price_book_id ?? null,
+      },
+      lines: ordered.map((l) => [
+        l.line_no, l.product_id, l.description, l.quantity,
+        l.base_list_unit_price ?? l.list_unit_price,
+        l.price_book_unit_price ?? null,
+        l.min_unit_price ?? null,
+        l.unit_price, l.discount_bp, l.gross_amount, l.discount_amount, l.net_amount,
+        l.tax_rate_bp ?? 0, l.billing_cycle ?? 'one_time',
+      ]),
+    };
+    return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+  }
   const useV2 = fields.hash_version === 2
-    || Boolean(fields.price_book_id)
-    || ordered.some((l) => (l.cost_unit_price ?? 0) > 0
-      || (l.price_book_unit_price ?? null) !== null
-      || (l.billing_cycle ?? 'one_time') !== 'one_time'
-      || (l.base_list_unit_price !== undefined && l.base_list_unit_price !== l.list_unit_price));
+    || (fields.hash_version === undefined && (
+      Boolean(fields.price_book_id)
+      || ordered.some((l) => (l.cost_unit_price ?? 0) > 0
+        || (l.price_book_unit_price ?? null) !== null
+        || (l.billing_cycle ?? 'one_time') !== 'one_time'
+        || (l.base_list_unit_price !== undefined && l.base_list_unit_price !== l.list_unit_price))
+    ));
   if (useV2) {
     const payload = {
       version: 2,
@@ -177,17 +211,16 @@ export function quoteContentHash(
 type QuoteSummary = {
   subtotal: number; discount_total: number; total: number;
   tax_rounding: TaxRounding; tax_total: number; grand_total: number; tax_breakdown: TaxBreakdownRow[];
-  cost_total: number; gross_profit: number; gross_margin_bp: number | null;
+  cost_total: number | null; cost_total_overflow: boolean; gross_profit: number | null; gross_margin_bp: number | null;
   hash_version: number; approval_reasons: ApprovalReason[];
   requires_approval: boolean;
-  policy_version: string; content_hash: string; threshold_bp: number; min_gross_margin_bp: number;
+  policy_version: string; content_hash: string; threshold_bp: number;
 };
 
 export function summarizeQuote(
   fields: QuoteFields,
   lines: PricedLine[],
   thresholdBp = discountThresholdBp(),
-  marginFloorBp = minGrossMarginBp(),
 ): QuoteSummary {
   const taxRounding: TaxRounding = fields.tax_rounding ?? 'floor';
   let gross = 0n; let net = 0n; let discount = 0n; let cost = 0n;
@@ -197,15 +230,23 @@ export function summarizeQuote(
     discount += BigInt(l.discount_amount);
     cost += BigInt(l.cost_unit_price ?? 0) * BigInt(l.quantity);
   }
-  if (gross > MAX_MONEY || net > MAX_MONEY || discount > MAX_MONEY || cost > MAX_MONEY) {
+  if (gross > MAX_MONEY || net > MAX_MONEY || discount > MAX_MONEY) {
     throw new HttpError(422, '金額の上限（1兆円）を超えています。');
   }
-  const grossProfit = net - cost;
+  const costOverflow = cost > MAX_MONEY;
   const maxSafeBigInt = BigInt(Number.MAX_SAFE_INTEGER);
-  const rawMarginBp = net > 0n ? (grossProfit * 10000n) / net : null;
-  const grossMarginBp = rawMarginBp === null
-    ? null
-    : Number(rawMarginBp < -maxSafeBigInt ? -maxSafeBigInt : rawMarginBp > maxSafeBigInt ? maxSafeBigInt : rawMarginBp);
+  let costTotal: number | null = null;
+  let grossProfit: number | null = null;
+  let grossMarginBp: number | null = null;
+  if (!costOverflow) {
+    const gp = net - cost;
+    const rawMarginBp = net > 0n ? (gp * 10000n) / net : null;
+    costTotal = Number(cost);
+    grossProfit = Number(gp);
+    grossMarginBp = rawMarginBp === null
+      ? null
+      : Number(rawMarginBp < -maxSafeBigInt ? -maxSafeBigInt : rawMarginBp > maxSafeBigInt ? maxSafeBigInt : rawMarginBp);
+  }
   const { tax_total, tax_breakdown } = computeTaxBreakdown(lines, taxRounding);
   const grandTotalBig = net + BigInt(tax_total);
   if (grandTotalBig > MAX_MONEY) throw new HttpError(422, '税込合計の上限（1兆円）を超えています。');
@@ -213,20 +254,24 @@ export function summarizeQuote(
   const reasons: ApprovalReason[] = [];
   if (lines.some((l) => l.product_id === null)) reasons.push('free_form_line');
   if (discount * 10000n > gross * BigInt(thresholdBp)) reasons.push('discount_threshold');
-  if ((cost > 0n && net === 0n) || (net > 0n && grossProfit * 10000n < net * BigInt(marginFloorBp))) {
-    reasons.push('margin_floor');
-  }
-  const hashVersion = 2;
+  const belowMinPrice = lines.some((l) => {
+    if (l.product_id === null) return false;
+    if (l.min_unit_price !== null && l.min_unit_price !== undefined) {
+      return BigInt(l.net_amount) < BigInt(l.min_unit_price) * BigInt(l.quantity);
+    }
+    return BigInt(l.net_amount) < BigInt(l.gross_amount);
+  });
+  if (belowMinPrice) reasons.push('below_min_price');
+  const hashVersion = 3;
   return {
     subtotal: Number(gross), discount_total: Number(discount), total: Number(net),
     tax_rounding: taxRounding, tax_total, grand_total: Number(grandTotalBig), tax_breakdown,
-    cost_total: Number(cost), gross_profit: Number(grossProfit), gross_margin_bp: grossMarginBp,
+    cost_total: costTotal, cost_total_overflow: costOverflow, gross_profit: grossProfit, gross_margin_bp: grossMarginBp,
     hash_version: hashVersion, approval_reasons: reasons,
     requires_approval: reasons.length > 0,
-    policy_version: discountPolicyVersion(thresholdBp, marginFloorBp),
+    policy_version: discountPolicyVersion(thresholdBp),
     content_hash: quoteContentHash({ ...fields, tax_rounding: taxRounding, hash_version: hashVersion }, lines),
     threshold_bp: thresholdBp,
-    min_gross_margin_bp: marginFloorBp,
   };
 }
 
@@ -262,7 +307,7 @@ async function validateLines(q: Q, tenantId: string, rawLines: unknown, priceBoo
     let productId: string | null = null;
     if (raw.productId !== undefined && raw.productId !== null && raw.productId !== '') {
       productId = uuid(raw.productId, `${label}の商品`);
-      product = (await q('select id, code, name, unit_price, cost_price, default_tax_rate_bp, billing_cycle, active from rock.product where id = $1 and tenant_id = $2', [productId, tenantId])).rows[0];
+      product = (await q('select id, code, name, unit_price, min_unit_price, cost_price, default_tax_rate_bp, billing_cycle, active from rock.product where id = $1 and tenant_id = $2', [productId, tenantId])).rows[0];
       if (!product) throw bad(`${label}の商品が見つかりません。`);
       if (!product.active) throw bad(`${label}の商品はアーカイブ済みのため選択できません。`);
     }
@@ -279,11 +324,13 @@ async function validateLines(q: Q, tenantId: string, rawLines: unknown, priceBoo
     }
     let baseListUnitPrice: number;
     let priceBookUnitPrice: number | null = null;
+    let minUnitPrice: number | null = null;
     let unitPrice: number;
     let costUnitPrice = 0;
     let billingCycle: BillingCycle;
     if (product) {
       baseListUnitPrice = Number(product.unit_price);
+      minUnitPrice = product.min_unit_price === null || product.min_unit_price === undefined ? null : Number(product.min_unit_price);
       costUnitPrice = Number(product.cost_price ?? 0);
       billingCycle = (product.billing_cycle ?? 'one_time') as BillingCycle;
       if (priceBookId && priceBookEntries.has(String(product.id))) {
@@ -309,7 +356,7 @@ async function validateLines(q: Q, tenantId: string, rawLines: unknown, priceBoo
     out.push({
       line_no: i + 1, product_id: productId, description, quantity,
       base_list_unit_price: baseListUnitPrice, price_book_unit_price: priceBookUnitPrice,
-      list_unit_price: baseListUnitPrice, unit_price: unitPrice, discount_bp: discountBp,
+      list_unit_price: baseListUnitPrice, min_unit_price: minUnitPrice, unit_price: unitPrice, discount_bp: discountBp,
       gross_amount: Number(gross), discount_amount: Number(discountAmount), net_amount: Number(net),
       tax_rate_bp: taxRateBp, cost_unit_price: costUnitPrice, billing_cycle: billingCycle,
     });
@@ -323,7 +370,7 @@ function linesEqual(a: PricedLine[], b: PricedLine[]): boolean {
     const x = a[i]!; const y = b[i]!;
     if (x.product_id !== y.product_id || x.description !== y.description || x.quantity !== y.quantity
       || x.base_list_unit_price !== y.base_list_unit_price || x.price_book_unit_price !== y.price_book_unit_price
-      || x.list_unit_price !== y.list_unit_price || x.unit_price !== y.unit_price || x.discount_bp !== y.discount_bp
+      || x.list_unit_price !== y.list_unit_price || x.min_unit_price !== y.min_unit_price || x.unit_price !== y.unit_price || x.discount_bp !== y.discount_bp
       || x.gross_amount !== y.gross_amount || x.discount_amount !== y.discount_amount || x.net_amount !== y.net_amount
       || x.tax_rate_bp !== y.tax_rate_bp || x.cost_unit_price !== y.cost_unit_price || x.billing_cycle !== y.billing_cycle) return false;
   }
@@ -333,13 +380,15 @@ function linesEqual(a: PricedLine[], b: PricedLine[]): boolean {
 async function loadLines(q: Q, tenantId: string, quoteId: string): Promise<PricedLine[]> {
   const rows = (await q(
     `select line_no, product_id, description, quantity, base_list_unit_price, price_book_unit_price,
-       list_unit_price, unit_price, discount_bp, gross_amount, discount_amount, net_amount, tax_rate_bp, cost_unit_price, billing_cycle
+       list_unit_price, min_unit_price, unit_price, discount_bp, gross_amount, discount_amount, net_amount, tax_rate_bp, cost_unit_price, billing_cycle
        from rock.quote_line where quote_id = $1 and tenant_id = $2 order by line_no`, [quoteId, tenantId])).rows;
   return rows.map((r) => ({
     line_no: Number(r.line_no), product_id: r.product_id ?? null, description: String(r.description), quantity: Number(r.quantity),
     base_list_unit_price: Number(r.base_list_unit_price ?? r.list_unit_price),
     price_book_unit_price: r.price_book_unit_price === null || r.price_book_unit_price === undefined ? null : Number(r.price_book_unit_price),
-    list_unit_price: Number(r.list_unit_price), unit_price: Number(r.unit_price), discount_bp: Number(r.discount_bp),
+    list_unit_price: Number(r.list_unit_price),
+    min_unit_price: r.min_unit_price === null || r.min_unit_price === undefined ? null : Number(r.min_unit_price),
+    unit_price: Number(r.unit_price), discount_bp: Number(r.discount_bp),
     gross_amount: Number(r.gross_amount), discount_amount: Number(r.discount_amount), net_amount: Number(r.net_amount),
     tax_rate_bp: Number(r.tax_rate_bp ?? 0), cost_unit_price: Number(r.cost_unit_price ?? 0),
     billing_cycle: (r.billing_cycle ?? 'one_time') as BillingCycle,
@@ -350,12 +399,12 @@ async function insertLines(q: Q, tenantId: string, quoteId: string, lines: Price
   for (const l of lines) {
     await q(
       `insert into rock.quote_line (tenant_id, quote_id, line_no, product_id, description, quantity,
-         base_list_unit_price, price_book_unit_price, list_unit_price, unit_price, discount_bp,
+         base_list_unit_price, price_book_unit_price, list_unit_price, min_unit_price, unit_price, discount_bp,
          gross_amount, discount_amount, net_amount, tax_rate_bp, cost_unit_price, billing_cycle)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
       [
         tenantId, quoteId, l.line_no, l.product_id, l.description, l.quantity,
-        l.base_list_unit_price, l.price_book_unit_price, l.list_unit_price, l.unit_price, l.discount_bp,
+        l.base_list_unit_price, l.price_book_unit_price, l.list_unit_price, l.min_unit_price, l.unit_price, l.discount_bp,
         l.gross_amount, l.discount_amount, l.net_amount, l.tax_rate_bp, l.cost_unit_price, l.billing_cycle,
       ],
     );
@@ -376,11 +425,11 @@ async function quoteForUpdate(q: Q, ctx: Ctx, id: string): Promise<Row> {
   return r.rows[0];
 }
 
-const QUOTE_LINE_COLUMNS = 'id, line_no, product_id, description, quantity, base_list_unit_price, price_book_unit_price, list_unit_price, unit_price, discount_bp, discount_amount, gross_amount, net_amount, tax_rate_bp, cost_unit_price, billing_cycle';
+const QUOTE_LINE_COLUMNS = 'id, line_no, product_id, description, quantity, base_list_unit_price, price_book_unit_price, list_unit_price, min_unit_price, unit_price, discount_bp, discount_amount, gross_amount, net_amount, tax_rate_bp, cost_unit_price, billing_cycle';
 const QUOTE_SELECT_COLS = `q.id, q.deal_id, q.quote_number, q.title, q.status, q.valid_until, q.notes,
   q.price_book_id, (select pb.name from rock.price_book pb where pb.id = q.price_book_id and pb.tenant_id = q.tenant_id) as price_book_name,
   q.subtotal, q.discount_total, q.total, q.tax_rounding, q.tax_total, q.grand_total, q.is_adopted,
-  q.cost_total, q.gross_profit, q.gross_margin_bp, q.hash_version, q.approval_reasons,
+  q.cost_total, q.cost_total_overflow, q.gross_profit, q.gross_margin_bp, q.hash_version, q.approval_reasons,
   q.requires_approval, q.content_revision, q.version,
   q.confirmed_by, q.confirmed_at, q.created_by, q.created_at, q.updated_at, q.archived_at`;
 const APPROVAL_SELECT_COLS = `a.id, a.quote_id, a.content_revision, a.content_hash, a.policy_version, a.engine, a.run_id,
@@ -393,6 +442,7 @@ function quoteLineDto(row: Row, canSeeCost = false): Dto {
     base_list_unit_price: Number(row.base_list_unit_price ?? row.list_unit_price),
     price_book_unit_price: row.price_book_unit_price === null || row.price_book_unit_price === undefined ? null : Number(row.price_book_unit_price),
     list_unit_price: Number(row.list_unit_price),
+    min_unit_price: row.min_unit_price === null || row.min_unit_price === undefined ? null : Number(row.min_unit_price),
     unit_price: Number(row.unit_price), discount_bp: Number(row.discount_bp), discount_amount: Number(row.discount_amount),
     gross_amount: Number(row.gross_amount), net_amount: Number(row.net_amount),
     tax_rate_bp: Number(row.tax_rate_bp ?? 0),
@@ -402,15 +452,20 @@ function quoteLineDto(row: Row, canSeeCost = false): Dto {
   return dto;
 }
 
-function quoteApprovalSummaryDto(row: Row): Dto {
-  return {
+function quoteApprovalSummaryDto(row: Row, canSeeCost = false): Dto {
+  const dto: Dto = {
     id: row.id, quote_id: row.quote_id, content_revision: Number(row.content_revision),
-    content_hash: row.content_hash, policy_version: row.policy_version, engine: row.engine, run_id: row.run_id ?? null,
+    engine: row.engine, run_id: row.run_id ?? null,
     status: row.status, step_no: Number(row.step_no ?? 1), total_steps: Number(row.total_steps ?? 1),
     requested_by: row.requested_by, requested_by_name: row.requested_by_name ?? null,
     requested_at: row.requested_at, decided_by: row.decided_by ?? null, decided_by_name: row.decided_by_name ?? null,
     decided_at: row.decided_at ?? null, decision_note: row.decision_note ?? '', updated_at: row.updated_at,
   };
+  if (canSeeCost) {
+    dto.content_hash = row.content_hash;
+    dto.policy_version = row.policy_version;
+  }
+  return dto;
 }
 
 function quoteBaseDto(row: Row, canSeeCost = false): Dto {
@@ -424,16 +479,19 @@ function quoteBaseDto(row: Row, canSeeCost = false): Dto {
     grand_total: Number(row.grand_total ?? row.total ?? 0),
     is_adopted: Boolean(row.is_adopted),
     hash_version: Number(row.hash_version ?? 1),
-    approval_reasons: Array.isArray(row.approval_reasons) ? row.approval_reasons : [],
-    requires_approval: Boolean(row.requires_approval), content_revision: Number(row.content_revision),
+    approval_reasons: formatApprovalReasons(row.approval_reasons, canSeeCost),
+    requires_approval: Boolean(row.requires_approval), threshold_bp: discountThresholdBp(),
+    content_revision: Number(row.content_revision),
     version: Number(row.version), confirmed_by: row.confirmed_by ?? null, confirmed_at: row.confirmed_at ?? null,
     created_by: row.created_by, created_at: row.created_at, updated_at: row.updated_at, archived_at: row.archived_at ?? null,
     deal_name: row.deal_name, deal_owner_id: row.deal_owner_id, owner_name: row.owner_name, creator_name: row.creator_name,
   };
   if (canSeeCost) {
-    dto.cost_total = Number(row.cost_total ?? 0);
-    dto.gross_profit = Number(row.gross_profit ?? 0);
-    dto.gross_margin_bp = row.gross_margin_bp === null || row.gross_margin_bp === undefined ? null : Number(row.gross_margin_bp);
+    const overflow = Boolean(row.cost_total_overflow);
+    dto.cost_total_overflow = overflow;
+    dto.cost_total = overflow || row.cost_total === null || row.cost_total === undefined ? null : Number(row.cost_total);
+    dto.gross_profit = overflow || row.gross_profit === null || row.gross_profit === undefined ? null : Number(row.gross_profit);
+    dto.gross_margin_bp = overflow || row.gross_margin_bp === null || row.gross_margin_bp === undefined ? null : Number(row.gross_margin_bp);
   }
   return dto;
 }
@@ -457,7 +515,7 @@ async function readQuote(q: Q, ctx: Ctx, id: string): Promise<Dto> {
        left join rock.app_user du on du.id = a.decided_by
       where a.quote_id = $1 and a.tenant_id = $2 order by a.requested_at desc, a.id desc`,
     [id, ctx.tenantId],
-  )).rows.map(quoteApprovalSummaryDto);
+  )).rows.map((r) => quoteApprovalSummaryDto(r, canSeeCost));
   const taxRounding = (row.tax_rounding ?? 'floor') as TaxRounding;
   const { tax_breakdown } = computeTaxBreakdown(
     lines.map((l) => ({ net_amount: Number(l.net_amount), tax_rate_bp: Number(l.tax_rate_bp ?? 0) })),
@@ -478,12 +536,39 @@ async function readQuote(q: Q, ctx: Ctx, id: string): Promise<Dto> {
 
 // ---- products ----
 
-const PRODUCT_COLUMNS = 'id, code, name, category, unit, unit_price, cost_price, default_tax_rate_bp, billing_cycle, description, active, version, created_at, updated_at';
+const PRODUCT_COLUMNS = 'id, code, name, category, unit, unit_price, min_unit_price, cost_price, default_tax_rate_bp, billing_cycle, description, active, version, created_at, updated_at';
+
+export type ProductPriceWarning = { code: string; message: string };
+
+function buildProductPriceWarnings(row: Row): ProductPriceWarning[] {
+  const warnings: ProductPriceWarning[] = [];
+  const unitPrice = Number(row.unit_price);
+  const costPrice = Number(row.cost_price ?? 0);
+  const minUnitPrice = row.min_unit_price === null || row.min_unit_price === undefined ? null : Number(row.min_unit_price);
+  if (minUnitPrice !== null && minUnitPrice < costPrice) {
+    warnings.push({ code: 'MIN_PRICE_BELOW_COST', message: '最低単価が原価を下回っています。承認なしで赤字見積になる可能性があります。' });
+  }
+  // costPrice === 0 and minUnitPrice === 0 (e.g. free/sample items) intentionally skip the equals-cost warning.
+  if (minUnitPrice !== null && costPrice > 0 && minUnitPrice === costPrice) {
+    warnings.push({ code: 'MIN_PRICE_EQUALS_COST', message: '最低単価が原価と同額です。原価と別の値に設定することを推奨します。' });
+  }
+  if (minUnitPrice === null && unitPrice < costPrice) {
+    warnings.push({ code: 'LIST_PRICE_BELOW_COST_WITH_UNSET_MIN', message: '最低単価が未設定で定価が原価を下回っています。定価販売時に承認なしで赤字になる可能性があります。' });
+  }
+  return warnings;
+}
+
+function optionalMoney(v: unknown, label: string): number | null {
+  if (v === null || v === '') return null;
+  return money(v, label);
+}
 
 function productDto(row: Row, ctx: Ctx): Dto {
   const dto: Dto = {
     id: row.id, code: row.code, name: row.name, category: row.category, unit: row.unit,
-    unit_price: Number(row.unit_price), default_tax_rate_bp: Number(row.default_tax_rate_bp ?? 0),
+    unit_price: Number(row.unit_price),
+    min_unit_price: row.min_unit_price === null || row.min_unit_price === undefined ? null : Number(row.min_unit_price),
+    default_tax_rate_bp: Number(row.default_tax_rate_bp ?? 0),
     billing_cycle: (row.billing_cycle ?? 'one_time') as BillingCycle,
     description: row.description, active: Boolean(row.active),
     version: Number(row.version), created_at: row.created_at, updated_at: row.updated_at,
@@ -508,6 +593,12 @@ async function listProducts(db: Db, ctx: Ctx, query: Record<string, string | und
       else throw bad('active は true / false / all のいずれかを指定してください。');
     }
     if (activeMode !== 'all') { params.push(activeMode === 'true'); where.push(`active = $${params.length}`); }
+    if (query.minUnitPrice !== undefined && query.minUnitPrice !== '') {
+      const m = query.minUnitPrice.toLowerCase();
+      if (m === 'unset') where.push('min_unit_price is null');
+      else if (m === 'set') where.push('min_unit_price is not null');
+      else if (m !== 'all') throw bad('minUnitPrice は all / set / unset のいずれかを指定してください。');
+    }
     if (query.category) { params.push(String(query.category)); where.push(`category = $${params.length}`); }
     const search = (query.search ?? query.q ?? '').trim();
     if (search) {
@@ -528,13 +619,14 @@ async function getProduct(db: Db, ctx: Ctx, id: string): Promise<Dto> {
 
 export async function createProduct(db: Db, ctx: Ctx, body: unknown): Promise<Dto> {
   return writeWithDeniedAudit(db, ctx, { action: 'product.create', objectType: 'product' }, async (q) => {
-    const b = only(body, ['code', 'name', 'category', 'unit', 'unitPrice', 'costPrice', 'defaultTaxRate', 'billingCycle', 'description', 'active']);
+    const b = only(body, ['code', 'name', 'category', 'unit', 'unitPrice', 'minUnitPrice', 'costPrice', 'defaultTaxRate', 'billingCycle', 'description', 'active']);
     assertAllowed(ctx, 'Product', 'create');
     const code = text(b.code, '商品コード', PRODUCT_LIMITS.code);
     const name = text(b.name, '商品名', PRODUCT_LIMITS.name);
     const category = text(b.category ?? '', 'カテゴリ', PRODUCT_LIMITS.category, false);
     const unit = text(b.unit ?? '式', '単位', PRODUCT_LIMITS.unit, false) || '式';
     const unitPrice = money(b.unitPrice, '定価');
+    const minUnitPrice = b.minUnitPrice === undefined ? null : optionalMoney(b.minUnitPrice, '最低単価');
     const costPrice = b.costPrice === undefined ? 0 : money(b.costPrice, '原価');
     const defaultTaxRateBp = parseTaxRateBp(b.defaultTaxRate, '既定消費税率');
     const billingCycle = parseBillingCycle(b.billingCycle);
@@ -543,20 +635,25 @@ export async function createProduct(db: Db, ctx: Ctx, body: unknown): Promise<Dt
     const exists = await q('select 1 from rock.product where tenant_id = $1 and code = $2', [ctx.tenantId, code]);
     if (exists.rowCount) throw new HttpError(409, '同じ商品コードが既に登録されています。');
     const row = (await q(
-      `insert into rock.product (tenant_id, code, name, category, unit, unit_price, cost_price, default_tax_rate_bp, billing_cycle, description, active)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+      `insert into rock.product (tenant_id, code, name, category, unit, unit_price, min_unit_price, cost_price, default_tax_rate_bp, billing_cycle, description, active)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
        on conflict (tenant_id, code) do nothing returning ${PRODUCT_COLUMNS}`,
-      [ctx.tenantId, code, name, category, unit, unitPrice, costPrice, defaultTaxRateBp, billingCycle, description, active],
+      [ctx.tenantId, code, name, category, unit, unitPrice, minUnitPrice, costPrice, defaultTaxRateBp, billingCycle, description, active],
     )).rows[0];
     if (!row) throw new HttpError(409, '同じ商品コードが既に登録されています。');
     await recordAudit(q, ctx, { action: 'product.create', objectType: 'product', objectId: row.id, detail: {} });
-    return productDto(row, ctx);
+    const dto = productDto(row, ctx);
+    if (canReadProductCost(ctx)) {
+      const warnings = buildProductPriceWarnings(row);
+      if (warnings.length > 0) dto.warnings = warnings;
+    }
+    return dto;
   });
 }
 
 export async function updateProduct(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Dto> {
   return writeWithDeniedAudit(db, ctx, { action: 'product.update', objectType: 'product', objectId: id }, async (q) => {
-    const b = only(body, ['version', 'code', 'name', 'category', 'unit', 'unitPrice', 'costPrice', 'defaultTaxRate', 'billingCycle', 'description', 'active']);
+    const b = only(body, ['version', 'code', 'name', 'category', 'unit', 'unitPrice', 'minUnitPrice', 'costPrice', 'defaultTaxRate', 'billingCycle', 'description', 'active']);
     const cur = (await q(`select * from rock.product where id = $1 and tenant_id = $2 for update`, [id, ctx.tenantId])).rows[0];
     if (!cur) throw new HttpError(404, '商品が見つかりません。');
     if (b.version !== cur.version) throw new HttpError(409, 'ほかの人が先に更新しました。最新の内容を読み直してください。');
@@ -566,6 +663,7 @@ export async function updateProduct(db: Db, ctx: Ctx, id: string, body: unknown)
     if (b.category !== undefined) raw.category = text(b.category, 'カテゴリ', PRODUCT_LIMITS.category, false);
     if (b.unit !== undefined) raw.unit = text(b.unit, '単位', PRODUCT_LIMITS.unit, false) || '式';
     if (b.unitPrice !== undefined) raw.unit_price = money(b.unitPrice, '定価');
+    if (b.minUnitPrice !== undefined) raw.min_unit_price = optionalMoney(b.minUnitPrice, '最低単価');
     if (b.costPrice !== undefined) raw.cost_price = money(b.costPrice, '原価');
     if (b.defaultTaxRate !== undefined) raw.default_tax_rate_bp = parseTaxRateBp(b.defaultTaxRate, '既定消費税率');
     if (b.billingCycle !== undefined) raw.billing_cycle = parseBillingCycle(b.billingCycle);
@@ -574,7 +672,8 @@ export async function updateProduct(db: Db, ctx: Ctx, id: string, body: unknown)
     if (Object.keys(raw).length === 0) { assertAllowed(ctx, 'Product', 'update', cur); return productDto(cur, ctx); }
     const checked = validatePatch(ctx, 'Product', cur, raw);
     const next: Row = { ...cur, ...checked };
-    const changed = Object.keys(checked).filter((k) => next[k] !== cur[k]);
+    const normMin = (v: unknown) => (v === null || v === undefined ? null : Number(v));
+    const changed = Object.keys(checked).filter((k) => (k === 'min_unit_price' ? normMin(next[k]) !== normMin(cur[k]) : next[k] !== cur[k]));
     if (changed.length === 0) return productDto(cur, ctx);
     if (changed.includes('code')) {
       const dup = await q('select 1 from rock.product where tenant_id = $1 and code = $2 and id <> $3', [ctx.tenantId, next.code, id]);
@@ -582,12 +681,17 @@ export async function updateProduct(db: Db, ctx: Ctx, id: string, body: unknown)
     }
     try {
       const updated = (await q(
-        `update rock.product set code=$2, name=$3, category=$4, unit=$5, unit_price=$6, cost_price=$7, default_tax_rate_bp=$8, billing_cycle=$9, description=$10, active=$11,
+        `update rock.product set code=$2, name=$3, category=$4, unit=$5, unit_price=$6, min_unit_price=$7, cost_price=$8, default_tax_rate_bp=$9, billing_cycle=$10, description=$11, active=$12,
            version = version + 1, updated_at = now() where id = $1 returning ${PRODUCT_COLUMNS}`,
-        [id, next.code, next.name, next.category, next.unit, Number(next.unit_price), Number(next.cost_price ?? 0), Number(next.default_tax_rate_bp ?? 0), String(next.billing_cycle ?? 'one_time'), next.description, Boolean(next.active)],
+        [id, next.code, next.name, next.category, next.unit, Number(next.unit_price), normMin(next.min_unit_price), Number(next.cost_price ?? 0), Number(next.default_tax_rate_bp ?? 0), String(next.billing_cycle ?? 'one_time'), next.description, Boolean(next.active)],
       )).rows[0];
       await recordAudit(q, ctx, { action: 'product.update', objectType: 'product', objectId: id, detail: { fields: changed } });
-      return productDto(updated, ctx);
+      const dto = productDto(updated, ctx);
+      if (canReadProductCost(ctx)) {
+        const warnings = buildProductPriceWarnings(updated);
+        if (warnings.length > 0) dto.warnings = warnings;
+      }
+      return dto;
     } catch (e) {
       if ((e as { code?: string }).code === '23505') throw new HttpError(409, '同じ商品コードが既に登録されています。');
       throw e;
@@ -849,7 +953,7 @@ export async function listQuotes(db: Db, ctx: Ctx, query: Record<string, string 
       ...quoteBaseDto(r, canSeeCost),
       linesCount: Number(r.linesCount),
       lines_count: Number(r.linesCount),
-      latest_approval: r.latest_approval ? quoteApprovalSummaryDto(r.latest_approval) : null,
+      latest_approval: r.latest_approval ? quoteApprovalSummaryDto(r.latest_approval, canSeeCost) : null,
       ...(archived ? { archived_at: r.archived_at, parent_deal_archived_at: r.parent_deal_archived_at ?? null } : {}),
     }));
   });
@@ -889,14 +993,14 @@ export async function createQuote(db: Db, ctx: Ctx, body: unknown): Promise<Dto>
       const inserted = await q(
         `insert into rock.quote (tenant_id, deal_id, price_book_id, quote_number, title, status, valid_until, notes,
            subtotal, discount_total, total, tax_rounding, tax_total, grand_total,
-           cost_total, gross_profit, gross_margin_bp, hash_version, approval_reasons,
+           cost_total, cost_total_overflow, gross_profit, gross_margin_bp, hash_version, approval_reasons,
            requires_approval, content_revision, version, created_by)
-         values ($1,$2,$3,$4,$5,'draft',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,$19,1,1,$20)
+         values ($1,$2,$3,$4,$5,'draft',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19::jsonb,$20,1,1,$21)
          on conflict (tenant_id, quote_number) do nothing returning id`,
         [
           ctx.tenantId, dealId, priceBookId, quoteNumber, title, validUntil, notes,
           totals.subtotal, totals.discount_total, totals.total, totals.tax_rounding, totals.tax_total, totals.grand_total,
-          totals.cost_total, totals.gross_profit, totals.gross_margin_bp, totals.hash_version, JSON.stringify(totals.approval_reasons),
+          totals.cost_total, totals.cost_total_overflow, totals.gross_profit, totals.gross_margin_bp, totals.hash_version, JSON.stringify(totals.approval_reasons),
           totals.requires_approval, ctx.userId,
         ],
       );
@@ -971,12 +1075,12 @@ export async function updateQuote(db: Db, ctx: Ctx, id: string, body: unknown): 
     await q(
       `update rock.quote set title=$2, valid_until=$3, notes=$4, price_book_id=$5,
          subtotal=$6, discount_total=$7, total=$8, tax_rounding=$9, tax_total=$10, grand_total=$11,
-         cost_total=$12, gross_profit=$13, gross_margin_bp=$14, hash_version=$15, approval_reasons=$16::jsonb,
-         requires_approval=$17, content_revision=$18, status='draft', version=version+1, updated_at=now() where id=$1`,
+         cost_total=$12, cost_total_overflow=$13, gross_profit=$14, gross_margin_bp=$15, hash_version=$16, approval_reasons=$17::jsonb,
+         requires_approval=$18, content_revision=$19, status='draft', version=version+1, updated_at=now() where id=$1`,
       [
         id, nextTitle, nextValidUntil, nextNotes, nextPriceBookId,
         summary.subtotal, summary.discount_total, summary.total, summary.tax_rounding, summary.tax_total, summary.grand_total,
-        summary.cost_total, summary.gross_profit, summary.gross_margin_bp, summary.hash_version, JSON.stringify(summary.approval_reasons),
+        summary.cost_total, summary.cost_total_overflow, summary.gross_profit, summary.gross_margin_bp, summary.hash_version, JSON.stringify(summary.approval_reasons),
         summary.requires_approval, nextRevision,
       ],
     );
@@ -1028,10 +1132,10 @@ export async function submitQuote(db: Db, ctx: Ctx, id: string, body: unknown): 
     }
     const updated = (await q(
       `update rock.quote set status = 'pending_approval', version = version + 1, updated_at = now(),
-         subtotal = $2, discount_total = $3, total = $4, cost_total = $5, gross_profit = $6, gross_margin_bp = $7,
-         hash_version = $8, approval_reasons = $9::jsonb, requires_approval = true where id = $1
+         subtotal = $2, discount_total = $3, total = $4, cost_total = $5, cost_total_overflow = $6, gross_profit = $7, gross_margin_bp = $8,
+         hash_version = $9, approval_reasons = $10::jsonb, requires_approval = true where id = $1
        returning id, deal_id, quote_number, title, status, valid_until, notes, subtotal, discount_total, total, requires_approval, content_revision, version`,
-      [id, summary.subtotal, summary.discount_total, summary.total, summary.cost_total, summary.gross_profit, summary.gross_margin_bp, summary.hash_version, JSON.stringify(summary.approval_reasons)],
+      [id, summary.subtotal, summary.discount_total, summary.total, summary.cost_total, summary.cost_total_overflow, summary.gross_profit, summary.gross_margin_bp, summary.hash_version, JSON.stringify(summary.approval_reasons)],
     )).rows[0];
     const approvalStatus = engine === 'host' ? 'pending' : 'pending_dispatch';
     const totalSteps = requiredSteps;
@@ -1227,7 +1331,24 @@ export async function withdrawQuote(db: Db, ctx: Ctx, id: string, body: unknown)
         if (a.run_id) deliveryIds.push(deliveryId);
       }
     }
-    await q("update rock.quote set status = 'draft', version = version + 1, updated_at = now() where id = $1", [id]);
+    const lines = await loadLines(q, ctx.tenantId, id);
+    const summary = summarizeQuote(
+      { quote_number: cur.quote_number, title: cur.title, valid_until: cur.valid_until, notes: cur.notes, content_revision: Number(cur.content_revision), tax_rounding: (cur.tax_rounding ?? 'floor') as TaxRounding, price_book_id: cur.price_book_id ?? null },
+      lines,
+    );
+    await q(
+      `update rock.quote
+         set status = 'draft', version = version + 1, updated_at = now(),
+             subtotal = $2, discount_total = $3, total = $4, tax_total = $5, grand_total = $6,
+             cost_total = $7, cost_total_overflow = $8, gross_profit = $9, gross_margin_bp = $10,
+             hash_version = $11, approval_reasons = $12::jsonb, requires_approval = $13
+       where id = $1`,
+      [
+        id, summary.subtotal, summary.discount_total, summary.total, summary.tax_total, summary.grand_total,
+        summary.cost_total, summary.cost_total_overflow, summary.gross_profit, summary.gross_margin_bp,
+        summary.hash_version, JSON.stringify(summary.approval_reasons), summary.requires_approval,
+      ],
+    );
     await recordAudit(q, ctx, { action: 'quote.approval_withdrawn', objectType: 'quote', objectId: id, detail: { approvalIds } });
     await emitEvent(q, ctx, { type: 'quote.approval_withdrawn', aggregateType: 'quote', aggregateId: id, payload: { approvalIds } });
     return { detail: await readQuote(q, ctx, id), deliveryIds };
@@ -1324,7 +1445,7 @@ export async function confirmQuote(db: Db, ctx: Ctx, id: string, body: unknown):
     const summary = summarizeQuote({ quote_number: cur.quote_number, title: cur.title, valid_until: cur.valid_until, notes: cur.notes, content_revision: Number(cur.content_revision), tax_rounding: (cur.tax_rounding ?? 'floor') as TaxRounding, price_book_id: cur.price_book_id ?? null }, lines);
     let approvalId: string | null = null;
     if (cur.status === 'draft') {
-      if (summary.requires_approval) throw new HttpError(422, 'この見積には値引き・粗利承認が必要です。先に承認を申請してください。');
+      if (summary.requires_approval) throw new HttpError(422, 'この見積には承認が必要です。先に承認を申請してください。');
     } else if (cur.status === 'approved') {
       const latest = (await q(`select ${APPROVAL_SELECT_COLS} from rock.quote_approval a where a.quote_id = $1 and a.tenant_id = $2 order by a.requested_at desc, a.id desc limit 1`, [id, ctx.tenantId])).rows[0] as ApprovalRow | undefined;
       if (!latest || latest.status !== 'approved' || Number(latest.content_revision) !== Number(cur.content_revision)
@@ -1360,12 +1481,12 @@ export async function confirmQuote(db: Db, ctx: Ctx, id: string, body: unknown):
     const updated = (await q(
       `update rock.quote set status = 'confirmed', confirmed_by = $2, confirmed_at = now(), version = version + 1, updated_at = now(),
          subtotal = $3, discount_total = $4, total = $5, tax_total = $6, grand_total = $7,
-         cost_total = $8, gross_profit = $9, gross_margin_bp = $10, hash_version = $11, approval_reasons = $12::jsonb,
-         is_adopted = $13, requires_approval = $14 where id = $1
+         cost_total = $8, cost_total_overflow = $9, gross_profit = $10, gross_margin_bp = $11, hash_version = $12, approval_reasons = $13::jsonb,
+         is_adopted = $14, requires_approval = $15 where id = $1
        returning id, deal_id, quote_number, status, total, version`,
       [
         id, ctx.userId, summary.subtotal, summary.discount_total, summary.total, summary.tax_total, summary.grand_total,
-        summary.cost_total, summary.gross_profit, summary.gross_margin_bp, summary.hash_version, JSON.stringify(summary.approval_reasons),
+        summary.cost_total, summary.cost_total_overflow, summary.gross_profit, summary.gross_margin_bp, summary.hash_version, JSON.stringify(summary.approval_reasons),
         shouldAdopt, summary.requires_approval,
       ],
     )).rows[0];
@@ -1428,7 +1549,7 @@ function approvalDto(row: Row, canSeeCost = false): Dto {
   const subtotal = Number(row.subtotal ?? 0); const discount = Number(row.discount_total ?? 0);
   const dto: Dto = {
     id: row.id, quote_id: row.quote_id, content_revision: Number(row.content_revision),
-    content_hash: row.content_hash, policy_version: row.policy_version, engine: row.engine, run_id: row.run_id ?? null,
+    engine: row.engine, run_id: row.run_id ?? null,
     status: row.status, step_no: Number(row.step_no ?? 1), total_steps: Number(row.total_steps ?? 1),
     requested_by: row.requested_by, requester_name: row.requester_name ?? null,
     requested_at: row.requested_at, decided_by: row.decided_by ?? null, decider_name: row.decider_name ?? null,
@@ -1440,19 +1561,22 @@ function approvalDto(row: Row, canSeeCost = false): Dto {
     tax_total: Number(row.tax_total ?? 0),
     grand_total: Number(row.grand_total ?? row.total ?? 0),
     hash_version: Number(row.hash_version ?? 1),
-    approval_reasons: Array.isArray(row.approval_reasons) ? row.approval_reasons : [],
+    approval_reasons: formatApprovalReasons(row.approval_reasons, canSeeCost),
     requires_approval: Boolean(row.requires_approval), valid_until: row.valid_until ?? null,
     deal_id: row.deal_id, quote_content_revision: Number(row.quote_content_revision), quote_version: Number(row.quote_version),
     deal_name: row.deal_name, deal_owner_id: row.deal_owner_id, deal_stage: row.deal_stage, deal_owner_name: row.deal_owner_name,
     line_count: Number(row.line_count ?? 0),
     effective_discount_bp: subtotal > 0 ? Math.round((discount * 10000) / subtotal) : 0,
     threshold_bp: discountThresholdBp(),
-    min_gross_margin_bp: minGrossMarginBp(),
   };
   if (canSeeCost) {
-    dto.cost_total = Number(row.cost_total ?? 0);
-    dto.gross_profit = Number(row.gross_profit ?? 0);
-    dto.gross_margin_bp = row.gross_margin_bp === null || row.gross_margin_bp === undefined ? null : Number(row.gross_margin_bp);
+    const overflow = Boolean(row.cost_total_overflow);
+    dto.content_hash = row.content_hash;
+    dto.policy_version = row.policy_version;
+    dto.cost_total_overflow = overflow;
+    dto.cost_total = overflow || row.cost_total === null || row.cost_total === undefined ? null : Number(row.cost_total);
+    dto.gross_profit = overflow || row.gross_profit === null || row.gross_profit === undefined ? null : Number(row.gross_profit);
+    dto.gross_margin_bp = overflow || row.gross_margin_bp === null || row.gross_margin_bp === undefined ? null : Number(row.gross_margin_bp);
   }
   return dto;
 }
@@ -1460,7 +1584,7 @@ function approvalDto(row: Row, canSeeCost = false): Dto {
 const APPROVAL_JOIN_SELECT = `${APPROVAL_SELECT_COLS}, ru.name as requester_name, du.name as decider_name,
   q.quote_number, q.title as quote_title, q.status as quote_status, q.subtotal, q.discount_total, q.total,
   q.price_book_id, (select pb.name from rock.price_book pb where pb.id = q.price_book_id and pb.tenant_id = q.tenant_id) as price_book_name,
-  q.cost_total, q.gross_profit, q.gross_margin_bp, q.hash_version, q.approval_reasons,
+  q.cost_total, q.cost_total_overflow, q.gross_profit, q.gross_margin_bp, q.hash_version, q.approval_reasons,
   q.tax_rounding, q.tax_total, q.grand_total,
   q.requires_approval, q.valid_until, q.deal_id, q.content_revision as quote_content_revision, q.version as quote_version,
   d.name as deal_name, d.owner_id as deal_owner_id, d.stage as deal_stage, ou.name as deal_owner_name,

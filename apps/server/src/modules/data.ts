@@ -182,11 +182,12 @@ const PRODUCT_COLS: ColumnDef[] = [
   { key: 'category', label: 'カテゴリ' },
   { key: 'unit', label: '単位' },
   { key: 'unitPrice', label: '定価', aliases: ['unit_price'] },
+  { key: 'minUnitPrice', label: '最低単価', aliases: ['min_unit_price'] },
   { key: 'defaultTaxRate', label: '既定税率', aliases: ['default_tax_rate', '税率'] },
   { key: 'description', label: '説明' },
   { key: 'active', label: '有効' },
 ];
-type ProductValue = { code: string; name: string; category: string; unit: string; unitPrice: number; defaultTaxRateBp: number; description: string; active: boolean };
+type ProductValue = { code: string; name: string; category: string; unit: string; unitPrice: number; minUnitPrice: number | null; defaultTaxRateBp: number; description: string; active: boolean };
 function validateProduct(fields: string[], columns: ColumnDef[]): ProductValue {
   checkRecord(fields, columns);
   const f = fieldMap(fields, columns);
@@ -201,6 +202,14 @@ function validateProduct(fields: string[], columns: ColumnDef[]): ProductValue {
   if (!/^\d+$/.test(priceRaw)) fail('定価は0以上の整数で入力してください。');
   const unitPrice = Number(priceRaw);
   if (!Number.isSafeInteger(unitPrice) || unitPrice < 0 || unitPrice > 1e12) fail('定価は0〜1兆円の整数で入力してください。');
+  const minRaw = (f.minUnitPrice ?? '').trim().replaceAll(',', '');
+  let minUnitPrice: number | null = null;
+  if (minRaw !== '') {
+    if (!/^\d+$/.test(minRaw)) fail('最低単価は0以上の整数で入力してください。');
+    const parsed = Number(minRaw);
+    if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 1e12) fail('最低単価は0〜1兆円の整数で入力してください。');
+    minUnitPrice = parsed;
+  }
   const taxRaw = (f.defaultTaxRate ?? '').trim().replace('%', '');
   let defaultTaxRateBp = 0;
   if (taxRaw !== '') {
@@ -214,6 +223,7 @@ function validateProduct(fields: string[], columns: ColumnDef[]): ProductValue {
     category: lim('category', 'カテゴリ', 40),
     unit: lim('unit', '単位', 20) || '式',
     unitPrice,
+    minUnitPrice,
     defaultTaxRateBp,
     description: lim('description', '説明', 1000),
     active,
@@ -349,11 +359,11 @@ const IMPORTERS: Record<string, Importer> = {
     insertBatch: async (q, ctx, values: ProductValue[]) => {
       if (values.length === 0) return;
       await q(
-        `insert into rock.product (tenant_id, code, name, category, unit, unit_price, default_tax_rate_bp, description, active)
-         select $1::uuid, u.code, u.name, u.category, u.unit, u.unit_price, u.default_tax_rate_bp, u.description, u.active
+        `insert into rock.product (tenant_id, code, name, category, unit, unit_price, min_unit_price, default_tax_rate_bp, description, active)
+         select $1::uuid, u.code, u.name, u.category, u.unit, u.unit_price, u.min_unit_price, u.default_tax_rate_bp, u.description, u.active
          from unnest(
-           $2::text[], $3::text[], $4::text[], $5::text[], $6::bigint[], $7::int[], $8::text[], $9::boolean[]
-         ) as u(code, name, category, unit, unit_price, default_tax_rate_bp, description, active)
+           $2::text[], $3::text[], $4::text[], $5::text[], $6::bigint[], $7::bigint[], $8::int[], $9::text[], $10::boolean[]
+         ) as u(code, name, category, unit, unit_price, min_unit_price, default_tax_rate_bp, description, active)
          on conflict (tenant_id, code) do nothing`,
         [
           ctx.tenantId,
@@ -362,6 +372,7 @@ const IMPORTERS: Record<string, Importer> = {
           values.map((v) => v.category),
           values.map((v) => v.unit),
           values.map((v) => String(v.unitPrice)),
+          values.map((v) => (v.minUnitPrice === null ? null : String(v.minUnitPrice))),
           values.map((v) => v.defaultTaxRateBp),
           values.map((v) => v.description),
           values.map((v) => v.active),

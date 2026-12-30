@@ -12,7 +12,13 @@ delete process.env.ROCK_DRAFLOW_DISABLED;
 const DB = 'rock_mvp_test_commerce';
 let db: ReturnType<typeof openDb>;
 let app: ReturnType<typeof createApp>;
-before(async () => { await setup(DB, true); db = openDb(DB); app = createApp(db); });
+before(async () => {
+  await setup(DB, true);
+  db = openDb(DB);
+  // Set min_unit_price at 85% of list price on seeded demo products so discount-threshold cases exercise threshold_bp=1000 independently.
+  await db.write((q) => q('update rock.product set min_unit_price = floor(unit_price * 0.85)'));
+  app = createApp(db);
+});
 after(async () => { await db.close(); });
 
 async function call(user: string | null, method: string, path: string, body?: unknown): Promise<{ status: number; body: any }> {
@@ -127,7 +133,7 @@ test('quotes: snapshot pricing, server-side totals, threshold detection, validat
     [l2.line_no, l2.product_id, l2.description, l2.quantity, l2.list_unit_price, l2.unit_price, l2.discount_bp, l2.gross_amount, l2.discount_amount, l2.net_amount],
     [2, ins.id, ins.name, 1, 1200000, 1000000, 0, 1200000, 200000, 1000000],
   );
-  assert.deepEqual(Object.keys(l1).sort(), ['base_list_unit_price', 'billing_cycle', 'description', 'discount_amount', 'discount_bp', 'gross_amount', 'id', 'line_no', 'list_unit_price', 'net_amount', 'price_book_unit_price', 'product_id', 'quantity', 'tax_rate_bp', 'unit_price'].sort());
+  assert.deepEqual(Object.keys(l1).sort(), ['base_list_unit_price', 'billing_cycle', 'description', 'discount_amount', 'discount_bp', 'gross_amount', 'id', 'line_no', 'list_unit_price', 'min_unit_price', 'net_amount', 'price_book_unit_price', 'product_id', 'quantity', 'tax_rate_bp', 'unit_price'].sort());
 
   // Explicit discount percent uses bp with two decimals.
   const pctQuote = await ok(USER.aoki, 'POST', '/quotes', {
@@ -292,10 +298,12 @@ test('approval (host engine): submit, self/other-team denials, manager approve, 
   const approval = submitted.latest_approval;
   assert.ok(approval);
   assert.deepEqual([approval.status, approval.engine, approval.run_id, approval.content_revision, approval.requested_by], ['pending', 'host', null, 1, USER.aoki]);
-  assert.equal(approval.content_hash, submitted.content_hash ?? approval.content_hash);
-  assert.match(approval.content_hash, hashRe);
-  assert.match(approval.policy_version, /1000/);
-  assert.match(approval.policy_version, /discount_total\*10000>subtotal/);
+  assert.equal('content_hash' in approval, false);
+  assert.equal('policy_version' in approval, false);
+  const mgrApproval = await ok(USER.east, 'GET', `/approvals/${approval.id}`);
+  assert.match(mgrApproval.content_hash, hashRe);
+  assert.match(mgrApproval.policy_version, /1000/);
+  assert.match(mgrApproval.policy_version, /discount_total\*10000>subtotal/);
   assert.equal(approval.id, submitted.latest_approval.id);
   assert.equal((await call(USER.aoki, 'PATCH', `/quotes/${quote.id}`, { version: 2, title: '承認待ち編集' })).status, 409);
   assert.equal((await call(USER.aoki, 'POST', `/quotes/${quote.id}/submit`, { version: 2 })).status, 409);

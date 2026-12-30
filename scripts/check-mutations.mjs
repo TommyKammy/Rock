@@ -120,6 +120,38 @@ const MUTATION_CASES = [
     replacement: '    if (false) await recordPreDisclosureAuditInTx(q, workerActor(gctx.principal), { /* MUTATION */',
     testFile: 'test/ai-worker-stage2.test.ts',
   },
+  {
+    id: 'guard_quote_min_unit_price',
+    category: 'guard',
+    file: 'apps/server/src/modules/commerce.ts',
+    target: "  if (belowMinPrice) reasons.push('below_min_price');",
+    replacement: "  if (false && belowMinPrice) reasons.push('below_min_price'); /* MUTATION */",
+    testFile: 'test/quote-min-unit-price.test.ts',
+  },
+  {
+    id: 'authz_quote_hash_hide_non_cost_reader',
+    category: 'authz',
+    file: 'apps/server/src/modules/commerce.ts',
+    target: '  if (canSeeCost) {\n    dto.content_hash = row.content_hash;\n    dto.policy_version = row.policy_version;\n  }',
+    replacement: '  if (true || canSeeCost) {\n    dto.content_hash = row.content_hash;\n    dto.policy_version = row.policy_version;\n  } /* MUTATION */',
+    testFile: 'test/quote-min-unit-price.test.ts',
+  },
+  {
+    id: 'guard_quote_withdraw_recalc',
+    category: 'guard',
+    file: 'apps/server/src/modules/commerce.ts',
+    target: '        summary.hash_version, JSON.stringify(summary.approval_reasons), summary.requires_approval,',
+    replacement: '        summary.hash_version, JSON.stringify(cur.approval_reasons ?? []), Boolean(cur.requires_approval), /* MUTATION */',
+    testFile: 'test/quote-min-unit-price.test.ts',
+  },
+  {
+    id: 'guard_contract_quote_hash_version',
+    category: 'guard',
+    file: 'apps/server/src/modules/commerce.ts',
+    target: '  const useV2 = fields.hash_version === 2\n    || (fields.hash_version === undefined && (',
+    replacement: '  const useV2 = fields.hash_version === 2\n    || (true && ( /* MUTATION */',
+    testFile: 'test/quote-min-unit-price.test.ts',
+  },
 ];
 
 function runCli() {

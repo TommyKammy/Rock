@@ -18,7 +18,13 @@ delete process.env.ROCK_DRAFLOW_DISABLED;
 const DB = 'rock_mvp_test_commerce_draflow';
 let db: ReturnType<typeof openDb>;
 let app: ReturnType<typeof createApp>;
-before(async () => { await setup(DB, true); db = openDb(DB); app = createApp(db); });
+before(async () => {
+  await setup(DB, true);
+  db = openDb(DB);
+  // Set min_unit_price at 85% of list price on seeded demo products so discount-threshold cases exercise threshold_bp=1000 independently.
+  await db.write((q) => q('update rock.product set min_unit_price = floor(unit_price * 0.85)'));
+  app = createApp(db);
+});
 after(async () => {
   await stopDraflowHost();
   await db.close();
@@ -99,9 +105,12 @@ test('Draflow: submit -> NodeHost bind/pending -> manager approve resumes Approv
   const approval = pendingQuote.latest_approval;
   assert.equal(approval.id, approvalId);
   assert.equal(approval.status, 'pending');
-  assert.match(approval.content_hash, hashRe);
-  assert.match(approval.policy_version, /threshold_bp=1000/);
-  assert.match(approval.policy_version, /discount_total\*10000>subtotal/);
+  assert.equal('content_hash' in approval, false);
+  assert.equal('policy_version' in approval, false);
+  const mgrApproval = await ok(USER.east, 'GET', `/approvals/${approvalId}`);
+  assert.match(mgrApproval.content_hash, hashRe);
+  assert.match(mgrApproval.policy_version, /threshold_bp=1000/);
+  assert.match(mgrApproval.policy_version, /discount_total\*10000>subtotal/);
 
   const waiting = await waitRun(USER.aoki, quote.id, approvalId, (s) => s.receipt.state === 'waiting' && s.binding?.createState === 'confirmed', 'Draflow waiting binding');
   const runId = approval.run_id;

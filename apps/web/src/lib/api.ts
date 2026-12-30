@@ -25,11 +25,13 @@ export type Account = {
   archived_at?: string | null;
 };
 export type BillingCycle = 'one_time' | 'monthly' | 'annual';
+export type ProductPriceWarning = { code: string; message: string };
 export type Product = {
   id: string; code: string; name: string; category: string; unit: string;
-  unit_price: number; cost_price?: number; default_tax_rate_bp: number; billing_cycle?: BillingCycle;
+  unit_price: number; min_unit_price: number | null; cost_price?: number; default_tax_rate_bp: number; billing_cycle?: BillingCycle;
   description: string; active: boolean;
   version: number; created_at: string; updated_at: string;
+  warnings?: ProductPriceWarning[];
 };
 export type PriceBook = {
   id: string; code: string; name: string; description: string; is_default: boolean; active: boolean;
@@ -50,7 +52,7 @@ export type Contract = {
   id: string; contract_number: string; account_id: string; account_name: string | null;
   deal_id: string | null; deal_name: string | null;
   source_quote_id: string | null; source_quote_number: string | null;
-  source_quote_revision: number | null; source_quote_hash: string | null;
+  source_quote_revision: number | null; source_quote_hash?: string | null;
   title: string; status: ContractStatus; start_date: string | null; end_date: string | null;
   auto_renew: boolean; renewal_notice_days: number; billing_cycle: BillingCycle; total_amount: number;
   owner_id: string; owner_name: string | null; notes: string; version: number;

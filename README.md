@@ -16,7 +16,7 @@
  - **タスク**：ToDo・電話・打合せ・メール。完了すると商談の活動履歴に残る。電話・打合せ・メールは顧客接点として停滞を解除し、社内 ToDo は解除しない
 - **見積（CPQ-lite）**：商品カタログ、スナップショット定価、明細、値引き率・金額のサーバー計算。基準（既定10%）を超える値引きや自由明細は上長承認が必要
 - **活動と議事録**：[TimelineKit](https://github.com/TommyKammy/TimelineKit) の活動フィード、[Nobita](https://github.com/TommyKammy/Nobita) のリッチ文書エディタによる議事録
- - **権限・監査・テナント分離**：[AccessKit](https://github.com/TommyKammy/AccessKit) による層①の機能・項目権限（部下に上長メモを見せない）と SQL の可視範囲（層②）。HTTP アプリは非所有者ロール `rock_app` で接続し、Phase 0 時点の業務22表に加え以降に追加したテナント単位の表を含め **全84表**（`rock` スキーマ全89表、移行 `050` 時点）に PostgreSQL のテナント RLS を適用（全表の分類は [docs/data-ownership.md](docs/data-ownership.md)）。監査テーブルは追記専用（権限剥奪＋トリガー）
+ - **権限・監査・テナント分離**：[AccessKit](https://github.com/TommyKammy/AccessKit) による層①の機能・項目権限（部下に上長メモを見せない）と SQL の可視範囲（層②）。HTTP アプリは非所有者ロール `rock_app` で接続し、Phase 0 時点の業務22表に加え以降に追加したテナント単位の表を含め **全84表**（`rock` スキーマ全89表、移行 `051` 時点）に PostgreSQL のテナント RLS を適用（全表の分類は [docs/data-ownership.md](docs/data-ownership.md)）。監査テーブルは追記専用（権限剥奪＋トリガー）
 - **設定・管理・検索**：Proodの管理画面を参考にしたグループ化ナビゲーション（営業設定／AI・モデル／データ・連携／組織・監査）で、営業プロセス、カスタム項目、データ保持、AIゲートウェイ（LiteLLM／ローカル互換API）、CSV入出力、重複統合、Webhook、APIトークン、SCIMロール同期、利用者・ロール、担当の一括移管、監査ログを1カテゴリずつ表示。横断検索（ヘッダーの「検索」から商談・取引先・担当者・リードを検索）
  - **組織管理・通知・予実・分析**：管理者による利用者追加・編集・ロール変更（最後の管理者保護、セッション失効）と担当の一括移管。承認依頼/結果・タスク割当/期限・移管の通知センターと再試行付き outbox ワーカー。月別目標と着地見込み（予測画面）、次の一手の期限と超過表示。分析・レビュー画面（週次案件レビュー、受注率・失注理由・滞留・活動の定型レポート、予測ブリッジ。EChartsグラフの選択と、GridStack.jsによるウィジェットのドラッグ・リサイズ・ユーザー別レイアウト保存に対応）
 - **ID 連携**：OIDC（Authorization Code + PKCE）、SAML（SP-initiated）、SCIM 2.0 Users / Groups（[mock-idp](https://github.com/ssojet/mock-idp) で検証）
@@ -55,7 +55,7 @@ node apps/server/src/main.ts
 - `ROCK_APPROVAL_ENGINE=host`（既定）：組み込みの承認エンジン（新規申請の既定。`rock.quote_approval` が常に正本）。
 - `ROCK_APPROVAL_ENGINE=draflow`（オプトイン）：[Draflow](https://github.com/TommyKammy/Draflow) v0.1.0 の NodeHost をプロセス内で実行。台帳は `ROCK_DRAFLOW_LEDGER`（既定 `.local/draflow/ledger.sqlite`）。Draflow が停止しても見積は削除されず、`pending_dispatch` として再試行できます。
 - 既存の承認申請は保存済みの `engine` に従って判断・取消・再配送・確定します。管理者限定の `GET /api/approvals/engine-status` で未完了 Draflow 申請・未配送件数を確認できます。
-- 値引き閾値：`ROCK_DISCOUNT_APPROVAL_THRESHOLD_BP`（既定 `1000` = 10%）。承認の正本は常に Rock の `quote_approval` で、確定時に内容ハッシュ・版・ポリシー版を再検証します。
+- 値引き閾値：`ROCK_DISCOUNT_APPROVAL_THRESHOLD_BP`（既定 `1000` = 10%）。これに加え、商品ごとの最低単価（`min_unit_price`、未設定時は基準定価）を下回る明細と自由明細は承認必須です。承認の正本は常に Rock の `quote_approval`（ハッシュ v3）で、確定時に内容ハッシュ・版・ポリシー版を再検証します。
 
 ### AIゲートウェイ（プロバイダー接続／LiteLLM／ローカル互換API）
 

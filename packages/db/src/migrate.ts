@@ -84,6 +84,17 @@ export async function migrateInTransaction(client: Client): Promise<MigrationRes
       throw new Error(`Migration checksum mismatch for ${migration.version}; released migrations must not be edited.`);
     }
   }
+  const rawThresholdBp = process.env.ROCK_DISCOUNT_APPROVAL_THRESHOLD_BP;
+  if (rawThresholdBp !== undefined) {
+    if (rawThresholdBp === '' || !/^\d+$/.test(rawThresholdBp)) {
+      throw new Error('ROCK_DISCOUNT_APPROVAL_THRESHOLD_BP must be a digits-only integer between 0 and 10000 (empty string and whitespace are not allowed).');
+    }
+    const parsedThreshold = Number(rawThresholdBp);
+    if (!Number.isSafeInteger(parsedThreshold) || parsedThreshold < 0 || parsedThreshold > 10000) {
+      throw new Error('ROCK_DISCOUNT_APPROVAL_THRESHOLD_BP must be a digits-only integer between 0 and 10000.');
+    }
+    await client.query("select set_config('rock.discount_approval_threshold_bp', $1, true)", [String(parsedThreshold)]);
+  }
   const newlyApplied: string[] = [];
   for (const migration of migrations) {
     if (applied.has(migration.version)) continue;

@@ -1,6 +1,6 @@
 import { Package } from 'lucide-react';
 import { type FormEvent, useId, useState } from 'react';
-import { type BillingCycle, type Product, api, useData } from '@/lib/api';
+import { type BillingCycle, type Product, type ProductPriceWarning, api, useData } from '@/lib/api';
 import { money } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { Badge, Button, Empty, Loading, Stale, inputClass, selectClass, table } from '@/ui/kit';
@@ -12,6 +12,7 @@ type DraftProduct = {
   category: string;
   unit: string;
   unitPrice: string;
+  minUnitPrice: string;
   costPrice: string;
   defaultTaxRate: '0' | '8' | '10';
   billingCycle: BillingCycle;
@@ -25,6 +26,7 @@ const EMPTY_DRAFT: DraftProduct = {
   category: '',
   unit: '式',
   unitPrice: '0',
+  minUnitPrice: '',
   costPrice: '0',
   defaultTaxRate: '10',
   billingCycle: 'one_time',
@@ -55,9 +57,11 @@ export function ProductsPanel({ isAdmin, changed, say }: { isAdmin: boolean; cha
   const { data, error, reload } = useData<Product[]>('/products?active=all');
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
+  const [minPriceFilter, setMinPriceFilter] = useState<'all' | 'unset' | 'set'>('all');
   const [editing, setEditing] = useState<Product | null>(null);
   const [draft, setDraft] = useState<DraftProduct>(EMPTY_DRAFT);
   const [formError, setFormError] = useState('');
+  const [saveWarnings, setSaveWarnings] = useState<ProductPriceWarning[]>([]);
   const [busy, setBusy] = useState(false);
 
   const reset = () => {
@@ -74,6 +78,7 @@ export function ProductsPanel({ isAdmin, changed, say }: { isAdmin: boolean; cha
       category: p.category,
       unit: p.unit,
       unitPrice: String(p.unit_price),
+      minUnitPrice: p.min_unit_price === null || p.min_unit_price === undefined ? '' : String(p.min_unit_price),
       costPrice: String(p.cost_price ?? 0),
       defaultTaxRate: bpToTaxRate(p.default_tax_rate_bp),
       billingCycle: p.billing_cycle ?? 'one_time',
@@ -81,6 +86,7 @@ export function ProductsPanel({ isAdmin, changed, say }: { isAdmin: boolean; cha
       active: p.active,
     });
     setFormError('');
+    setSaveWarnings([]);
   };
 
   const submit = async (e: FormEvent) => {
@@ -89,6 +95,16 @@ export function ProductsPanel({ isAdmin, changed, say }: { isAdmin: boolean; cha
     const name = draft.name.trim();
     const unitPrice = Number(draft.unitPrice);
     const costPrice = Number(draft.costPrice);
+    const minPriceTrimmed = draft.minUnitPrice.trim();
+    let minUnitPrice: number | null = null;
+    if (minPriceTrimmed !== '') {
+      const parsedMin = Number(minPriceTrimmed);
+      if (!Number.isInteger(parsedMin) || parsedMin < 0 || parsedMin > 1_000_000_000_000) {
+        setFormError('最低単価は0〜1兆円の整数（空欄で未設定）で入力してください。');
+        return;
+      }
+      minUnitPrice = parsedMin;
+    }
     if (!code || !name) {
       setFormError('商品コードと商品名を入力してください。');
       return;
@@ -103,6 +119,7 @@ export function ProductsPanel({ isAdmin, changed, say }: { isAdmin: boolean; cha
     }
     setBusy(true);
     setFormError('');
+    setSaveWarnings([]);
     try {
       const payload = {
         code,
@@ -110,19 +127,22 @@ export function ProductsPanel({ isAdmin, changed, say }: { isAdmin: boolean; cha
         category: draft.category.trim(),
         unit: draft.unit.trim() || '式',
         unitPrice,
+        minUnitPrice,
         costPrice,
         defaultTaxRate: Number(draft.defaultTaxRate),
         billingCycle: draft.billingCycle,
         description: draft.description.trim(),
         active: draft.active,
       };
+      let saved: Product;
       if (editing) {
-        await api('PATCH', `/products/${editing.id}`, { ...payload, version: editing.version });
+        saved = await api<Product>('PATCH', `/products/${editing.id}`, { ...payload, version: editing.version });
         say(`製品「${name}」を更新しました。`);
       } else {
-        await api('POST', '/products', payload);
+        saved = await api<Product>('POST', '/products', payload);
         say(`製品「${name}」を登録しました。`);
       }
+      setSaveWarnings(saved.warnings ?? []);
       reset();
       reload();
       changed();
@@ -163,6 +183,8 @@ export function ProductsPanel({ isAdmin, changed, say }: { isAdmin: boolean; cha
   const rows = (data ?? []).filter((p) => {
     if (statusFilter === 'active' && !p.active) return false;
     if (statusFilter === 'inactive' && p.active) return false;
+    if (minPriceFilter === 'unset' && p.min_unit_price !== null && p.min_unit_price !== undefined) return false;
+    if (minPriceFilter === 'set' && (p.min_unit_price === null || p.min_unit_price === undefined)) return false;
     if (!q) return true;
     return `${p.code} ${p.name} ${p.category} ${p.description}`.toLowerCase().includes(q);
   });
@@ -180,6 +202,13 @@ export function ProductsPanel({ isAdmin, changed, say }: { isAdmin: boolean; cha
           <p className="mb-4 rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-2 text-xs text-fu-muted">
             製品マスタの追加・編集・アーカイブは部長（管理者）のみ実行できます。現在は閲覧モードです。
           </p>
+        )}
+        {saveWarnings.length > 0 && (
+          <div role="status" className="mb-4 rounded-fu-md border border-fu-warning/30 bg-fu-warning-soft px-3 py-2 text-xs text-fu-warning-text">
+            <ul className="list-disc space-y-0.5 pl-4">
+              {saveWarnings.map((w) => <li key={w.code}>{w.message}</li>)}
+            </ul>
+          </div>
         )}
         {formError && !isAdmin && (
           <p role="alert" className="mb-4 rounded-fu-md bg-fu-negative-soft px-3 py-2 text-xs text-fu-negative-text">{formError}</p>
@@ -216,6 +245,10 @@ export function ProductsPanel({ isAdmin, changed, say }: { isAdmin: boolean; cha
               <label className="text-xs text-fu-muted">
                 定価（円・税抜）
                 <input type="number" required min={0} max={1_000_000_000_000} step={1} value={draft.unitPrice} onChange={(e) => setDraft((d) => ({ ...d, unitPrice: e.target.value }))} className={cn(inputClass, 'mt-1 w-full tabular-nums')} />
+              </label>
+              <label className="text-xs text-fu-muted">
+                最低単価（円・空欄で未設定）
+                <input type="number" min={0} max={1_000_000_000_000} step={1} value={draft.minUnitPrice} onChange={(e) => setDraft((d) => ({ ...d, minUnitPrice: e.target.value }))} placeholder="未設定" className={cn(inputClass, 'mt-1 w-full tabular-nums')} />
               </label>
               <label className="text-xs text-fu-muted">
                 原価（円・営業非表示）
@@ -271,6 +304,16 @@ export function ProductsPanel({ isAdmin, changed, say }: { isAdmin: boolean; cha
               className={cn(inputClass, 'w-56')}
             />
             <select
+              aria-label="最低単価で絞り込み"
+              value={minPriceFilter}
+              onChange={(e) => setMinPriceFilter(e.target.value as 'all' | 'unset' | 'set')}
+              className={selectClass}
+            >
+              <option value="all">最低単価：すべて</option>
+              <option value="unset">最低単価：未設定のみ</option>
+              <option value="set">最低単価：設定済みのみ</option>
+            </select>
+            <select
               aria-label="状態で絞り込み"
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value as 'all' | 'active' | 'inactive')}
@@ -297,6 +340,7 @@ export function ProductsPanel({ isAdmin, changed, say }: { isAdmin: boolean; cha
                   <th scope="col" className={table.th}>商品名・説明</th>
                   <th scope="col" className={table.th}>カテゴリ</th>
                   <th scope="col" className={cn(table.th, 'text-right')}>定価（税抜）</th>
+                  <th scope="col" className={cn(table.th, 'text-right')}>最低単価</th>
                   <th scope="col" className={cn(table.th, 'text-right')}>原価</th>
                   <th scope="col" className={table.th}>課金周期</th>
                   <th scope="col" className={cn(table.th, 'text-right')}>既定税率</th>
@@ -315,6 +359,9 @@ export function ProductsPanel({ isAdmin, changed, say }: { isAdmin: boolean; cha
                     <td className={cn(table.td, 'whitespace-nowrap text-xs text-fu-body')}>{p.category || '—'}</td>
                     <td className={cn(table.td, 'text-right tabular-nums whitespace-nowrap')}>
                       {money(p.unit_price)}<span className="ml-1 text-xs text-fu-muted">/ {p.unit}</span>
+                    </td>
+                    <td className={cn(table.td, 'text-right tabular-nums whitespace-nowrap text-xs')}>
+                      {p.min_unit_price !== null && p.min_unit_price !== undefined ? `¥${p.min_unit_price.toLocaleString('ja-JP')}` : <span className="text-fu-muted">未設定</span>}
                     </td>
                     <td className={cn(table.td, 'text-right tabular-nums whitespace-nowrap text-xs text-fu-body')}>
                       {p.cost_price !== undefined ? money(p.cost_price) : '—'}

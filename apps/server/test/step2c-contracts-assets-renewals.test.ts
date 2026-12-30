@@ -77,7 +77,10 @@ test('create contract from confirmed quote snapshots lines/hash and optionally c
   assert.equal(contract.status, 201);
   assert.equal(contract.body.source_quote_id, draftQuote.body.id);
   assert.equal(contract.body.source_quote_revision, confirmed.body.content_revision);
-  assert.ok(contract.body.source_quote_hash);
+  assert.equal('source_quote_hash' in contract.body, false);
+  const mgrContract = await api(USER.east, 'GET', `/contracts/${contract.body.id}`);
+  assert.equal(mgrContract.status, 200);
+  assert.ok(mgrContract.body.source_quote_hash);
   assert.equal(contract.body.total_amount, 240000);
   assert.equal(contract.body.billing_cycle, 'annual');
   assert.equal(contract.body.lines.length, 1);

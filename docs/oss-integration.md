@@ -46,12 +46,12 @@ Rock は「営業担当者が商談を更新するだけで、マネージャー
 ### 1.4 Draflow：値引き承認
 
 - 商品 `GET/POST/PATCH /api/products`（作成・変更・アーカイブは admin のみ、version CAS、code 重複 409）と、見積 `GET/POST/PATCH /api/quotes`、`submit` / `confirm` / `withdraw` / `cancel` / `retry-approval`、承認 `GET /api/approvals`・`GET /api/approvals/:id`・`POST /api/approvals/:id/decide`。
-- 値引き判定：閾値は `ROCK_DISCOUNT_APPROVAL_THRESHOLD_BP`（既定 1,000bp = 10%）。`discount_total × 10000 > subtotal × threshold_bp` で要承認。カタログ定価を下回る `unitPrice` はその差額を値引きとして合算し、閾値を超えた場合に要承認です（価格を下げて承認を回避できないよう、定価は明細に `list_unit_price` としてスナップショット保存）。商品を選ばない自由明細は値引き率に関係なく常に要承認です。
+- 値引き・最低単価判定：閾値は `ROCK_DISCOUNT_APPROVAL_THRESHOLD_BP`（既定 1,000bp = 10%）。`discount_total × 10000 > subtotal × threshold_bp` で要承認です。さらに商品明細ごとに最低単価（`min_unit_price`、未設定の場合は基準定価）を下回ると `below_min_price` で要承認となります（カタログ定価を下回る `unitPrice` はその差額を値引きとして合算し、定価は明細に `list_unit_price` としてスナップショット保存）。商品を選ばない自由明細は値引き率に関係なく常に要承認です。
 - 金額はサーバーで BigInt 計算し、`quotes` / `quote_lines` の合計上限 CHECK（10^12）と API 検証の両方で守ります。クライアントから `subtotal` 等を送っても 422 です。
 - 状態：`draft → pending_approval → approved | rejected`、`approved → confirmed`、`draft/rejected/pending_approval/approved → canceled` など。`pending_approval` と `approved` の内容は編集禁止で、変更したい場合は取り下げて下書きに戻します。
 - 承認レコード `quote_approval` は `content_revision`・`content_hash`・`policy_version`・`engine`・`run_id`・`status` を持ち、未完了の申請は見積ごとに最大 1 件（部分一意インデックス）。申請者の自己承認・別チームの上長による承認は 403。判断時は通知や Draflow の表示を信用せず、Rock の DB のハッシュ・ポリシー版・可視性を再検証します。
 - Draflow は `@draflow/core` / `human-task` / `nodes` / `runtime` / `storage` / `host-command` と非公開 NodeHost ビルドを `vendor/draflow` に固定。既定の台帳は SQLite（`ROCK_DRAFLOW_LEDGER`、既定 `.local/draflow/ledger.sqlite`）、`recordRef = rock-quote-approval:<approvalId>`。`host` は新規申請の既定エンジン（`ROCK_APPROVAL_ENGINE=draflow` でオプトイン）で起動時に固定し、障害時も自動で切り替えません。既存の申請は保存済みの `engine`（`draflow` / `host`）に従って判断・取消・再配送・確定します。Draflow 停止時の `pending_dispatch` は `draflow` 選択時の申請に適用されます。テナント全体の移行前確認（未完了 Draflow 申請・未配送件数と `readyForHostOnly`）は管理者限定の `GET /api/approvals/engine-status` で取得できます。
-- Draflow が停止・未起動のときの申請は `pending_dispatch` として残り、確定はできません。管理者は `retry-approval` で再送できます。閾値未満の見積は Draflow 停止中でも通常確定できます。
+- Draflow が停止・未起動のときの申請は `pending_dispatch` として残り、確定はできません。管理者は `retry-approval` で再送できます。承認理由が発生しない見積（値引き率が閾値以下・最低単価以上・自由明細なし）は Draflow 停止中でも通常確定できます。
 - 承認後、申請者（または権限ある利用者）が `confirm` すると、再計算した内容ハッシュ・版・ポリシー版・承認状態を検証したうえで見積を `confirmed` にし、同じトランザクションで商談の金額を確定額へ同期し、`deal_event(kind='quote')` を記録します。確定は何度送っても同じ結果です。
 - 本番の複数インスタンス運用では Draflow の PostgreSQL 共有台帳を推奨します（現実装の既定は SQLite）。
 

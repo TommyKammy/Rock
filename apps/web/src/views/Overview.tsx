@@ -2,12 +2,14 @@ import { AlarmClock, Calendar, CalendarCheck, type LucideIcon, TrendingUp, Troph
 import { useEffect } from 'react';
 import type { ViewProps } from '@/App';
 import { type Deal, type Overview as Data, useData } from '@/lib/api';
+import { useAgentDraftCounts } from '@/lib/useAgentDraftCounts';
 import { OPEN_STAGES, ago, change, day, money, stageLabel } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { Avatar, Badge, Card, Empty, Loading, Meter, Stale, Tile, cardClass } from '@/ui/kit';
 
 export function Overview({ me, open, go, setOwner, rev }: ViewProps) {
   const { data, error, reload } = useData<Data>('/overview');
+  const agentDraftCounts = useAgentDraftCounts(rev);
   useEffect(() => { if (rev) reload(); }, [rev, reload]);
   if (!data) return <Loading error={error} />;
   const { kpi } = data;
@@ -27,7 +29,7 @@ export function Overview({ me, open, go, setOwner, rev }: ViewProps) {
           <StageBars data={data} />
           <Moves data={data} open={open} />
         </div>
-        <Attention deals={data.attention} total={kpi} me={me} open={open} />
+        <Attention deals={data.attention} total={kpi} me={me} draftCounts={agentDraftCounts} open={open} />
       </div>
     </>
   );
@@ -99,7 +101,7 @@ function StageBars({ data }: { data: Data }) {
 
 const rowClass = 'flex w-full gap-3 rounded-fu-md px-2 py-3 text-left hover:bg-fu-sunken focus-visible:-outline-offset-2';
 
-function Attention({ deals, total, me, open }: { deals: Deal[]; total: Data['kpi']; me: ViewProps['me']; open: (id: string) => void }) {
+function Attention({ deals, total, me, draftCounts, open }: { deals: Deal[]; total: Data['kpi']; me: ViewProps['me']; draftCounts: Record<string, number>; open: (id: string) => void }) {
   return (
     <Card title="確認したい商談" note={`${me.stallDays}日以上動きがない、または完了予定日を過ぎた商談。長く止まっている順`}>
       {!deals.length && <Empty>止まっている商談はありません。</Empty>}
@@ -108,7 +110,7 @@ function Attention({ deals, total, me, open }: { deals: Deal[]; total: Data['kpi
           <button type="button" onClick={() => open(d.id)} className={cn(rowClass, 'items-start')}>
             <Tile icon={d.is_stalled ? AlarmClock : Calendar} tone={d.is_stalled ? 'red' : 'yellow'} />
             <span className="min-w-0 flex-1">
-              <span className="flex items-start justify-between gap-2 text-[13px] leading-[18px] font-medium"><span className="min-w-0">{d.account_name}・{d.name}</span><span className="shrink-0 tabular-nums">{money(d.amount)}</span></span>
+              <span className="flex items-start justify-between gap-2 text-[13px] leading-[18px] font-medium"><span className="flex min-w-0 flex-wrap items-center gap-1.5"><span>{d.account_name}・{d.name}</span>{(draftCounts[d.id] ?? 0) > 0 && <Badge tone="blue">AI下書き {draftCounts[d.id]}件</Badge>}</span><span className="shrink-0 tabular-nums">{money(d.amount)}</span></span>
               <span className="mt-1 block text-xs text-fu-muted">{d.owner_name}・{stageLabel(d.stage)}・完了予定 <span className={d.is_overdue ? 'text-fu-warning-text' : ''}>{day(d.close_date)}{d.is_overdue && '（超過）'}</span></span>
               <span className="mt-2 flex items-center gap-2.5"><Meter value={Math.min(1, d.quiet_days / 30)} tone={d.is_stalled ? 'red' : 'yellow'} /><span className={cn('text-xs font-medium', d.is_stalled ? 'text-fu-negative-text' : 'text-fu-muted')}>{d.quiet_days ? `${d.quiet_days}日顧客接点なし` : '今日更新'}</span></span>
               <span className="mt-1.5 block truncate text-xs text-fu-muted">{d.next_step ? `次の一手：${d.next_step}` : '次の一手が未記入'}</span>

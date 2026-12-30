@@ -4,6 +4,7 @@ import { type LegacyColumnDef, getCoreRowModel, useLegacyTable } from '@tanstack
 import { QueryBuilder, type Field, type RuleGroupType } from 'react-querybuilder';
 import type { ViewProps } from '@/App';
 import { api, type Deal } from '@/lib/api';
+import { useAgentDraftCounts } from '@/lib/useAgentDraftCounts';
 import { ago, day, money, stageLabel } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { Badge, Button, Empty, Loading, SearchBox, Segments, Stale, cardClass, inputClass, selectClass, table } from '@/ui/kit';
@@ -49,6 +50,7 @@ const BASE_FIELDS: Field[] = [
 ];
 
 export function DealsTable({ owner, open, rev, me }: ViewProps) {
+  const agentDraftCounts = useAgentDraftCounts(rev);
   const [tab, setTab] = useState('open');
   const [text, setText] = useState('');
   const [sortIdx, setSortIdx] = useState(0);
@@ -179,9 +181,13 @@ export function DealsTable({ owner, open, rev, me }: ViewProps) {
       header: '商談',
       cell: ({ row }) => {
         const d = row.original;
+        const draftCount = agentDraftCounts[d.id] ?? 0;
         return (
           <div>
-            <button type="button" className="text-left font-medium underline-offset-4 hover:underline" onClick={(e) => { e.stopPropagation(); open(d.id); }}>{d.name}</button>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button type="button" className="text-left font-medium underline-offset-4 hover:underline" onClick={(e) => { e.stopPropagation(); open(d.id); }}>{d.name}</button>
+              {draftCount > 0 && <Badge tone="blue">AI下書き {draftCount}件</Badge>}
+            </div>
             <p className="mt-0.5 text-xs text-fu-muted">{d.account_name}</p>
           </div>
         );
@@ -217,7 +223,7 @@ export function DealsTable({ owner, open, rev, me }: ViewProps) {
       header: '次の一手',
       cell: ({ row }) => <span className="block max-w-60 truncate text-fu-muted">{row.original.next_step || '未記入'}</span>,
     },
-  ], [allVisibleSelected, selectedIds, toggleAll, toggleRow, open, openOwner]);
+  ], [allVisibleSelected, selectedIds, toggleAll, toggleRow, open, openOwner, agentDraftCounts]);
 
   const reactTable = useLegacyTable({
     data: rows,

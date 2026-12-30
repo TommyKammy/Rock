@@ -19,6 +19,20 @@ import {
   PROPOSAL_RULE_SET, PROPOSAL_UNJUDGED_RETENTION_DAYS, TASK_KINDS, TASK_PRIORITIES, buildEvidence, buildGenerator,
   canonicalJson, generateRuleCandidates, isRealDay, normalizeComparableText, normalizeText, reasonLabels, sha256Hex, validateProposalValues,
 } from '../proposal-rules.ts';
+import {
+  AGENT_PREMISE_CHANGED_MESSAGE,
+  type AgentDraftDto,
+  computeDealContextSnapshot,
+  evaluateAgentDraftEvidence,
+  isAgentPremiseChanged,
+  loadAgentDraftMeta,
+  lockAgentDealForOwner,
+  readAiWorkerName,
+  toAgentDraftDto,
+  validateAgentEvidence,
+  validateAgentGenerator,
+} from '../agent-drafts.ts';
+import { readNextStepDeniedForTenantInTx } from './ai-workers.ts';
 
 const OPEN_STAGES = ['contact', 'discovery', 'proposal', 'negotiation'];
 const TERMINAL_STATUSES = ['applied', 'rejected', 'expired', 'conflict'];
@@ -115,11 +129,11 @@ async function lockOwnedProposal(q: Q, ctx: Ctx, id: string, opts: { requireWrit
 }
 
 const PROPOSAL_SELECT_COLS = `p.id, p.tenant_id, p.target_type, p.target_id, p.effect_kind, p.base_version,
-  p.base_values, p.proposed_values, p.evidence, p.field_names, p.generator, p.origin_kind,
+  p.base_values, p.proposed_values, p.evidence, p.field_names, p.generator, p.origin_kind, p.ai_worker_id,
   p.derived_from_id, p.human_edited_fields, p.status, p.decision_reason_code, p.decided_by, p.decided_at,
   p.applied_at, p.applied_by, p.expires_at, p.payload_purged_at, p.retention_until, p.created_by, p.created_at, p.updated_at`;
 const PROPOSAL_RETURN_COLS = `id, tenant_id, target_type, target_id, effect_kind, base_version,
-  base_values, proposed_values, evidence, field_names, generator, origin_kind,
+  base_values, proposed_values, evidence, field_names, generator, origin_kind, ai_worker_id,
   derived_from_id, human_edited_fields, status, decision_reason_code, decided_by, decided_at,
   applied_at, applied_by, expires_at, payload_purged_at, retention_until, created_by, created_at, updated_at`;
 const APPLY_SELECT_COLS = `proposal_id, applied_by, applied_at, base_version, result_version, result_ref, result, idempotency_key`;
@@ -344,12 +358,137 @@ export async function listDealProposals(db: Db, ctx: Ctx, dealId: string) {
   });
 }
 
-export async function getProposal(db: Db, ctx: Ctx, id: string): Promise<ProposalDto> {
+export async function getProposal(db: Db, ctx: Ctx, id: string): Promise<ProposalDto | AgentDraftDto> {
   if (!isUuid(id)) throw new HttpError(404, '提案が見つかりません。');
   return db.read(async (q) => {
-    const row = await readOwnedProposal(q, ctx, id);
-    if (!row) throw new HttpError(404, '提案が見つかりません。');
-    return dto(row, dealReadableFieldSet(ctx), await dbNowMs(q));
+    const ruleRow = await readOwnedProposal(q, ctx, id);
+    if (ruleRow) return dto(ruleRow, dealReadableFieldSet(ctx), await dbNowMs(q));
+    const agentRow = (await q(
+      `select ${PROPOSAL_SELECT_COLS}, d.owner_id as deal_owner_id, d.name as deal_name, a.name as account_name
+         from rock.ai_change_proposal p
+         join rock.deal d on d.id = p.target_id and d.tenant_id = p.tenant_id
+         join rock.account a on a.id = d.account_id and a.tenant_id = d.tenant_id
+        where p.id = $2 and p.tenant_id = $1 and p.origin_kind = 'agent'
+          and d.owner_id = $3 and d.archived_at is null`,
+      [ctx.tenantId, id, ctx.userId],
+    )).rows[0];
+    if (!agentRow) throw new HttpError(404, '提案が見つかりません。');
+    const nowMs = await dbNowMs(q);
+    const nextStepRestricted = await readNextStepDeniedForTenantInTx(q, ctx.tenantId, { lock: false });
+    const snapshot = await computeDealContextSnapshot(q, ctx.tenantId, String(agentRow.target_id));
+    const evidenceEval = await evaluateAgentDraftEvidence(q, ctx, String(agentRow.target_id), agentRow);
+    const aiWorkerName = await readAiWorkerName(q, ctx.tenantId, agentRow.ai_worker_id);
+    return toAgentDraftDto({
+      row: agentRow,
+      evidenceEval,
+      premiseChanged: isAgentPremiseChanged(agentRow, snapshot),
+      nextStepRestricted,
+      aiWorkerName,
+      dealName: String(agentRow.deal_name ?? ''),
+      accountName: String(agentRow.account_name ?? ''),
+      nowMs,
+    });
+  });
+}
+
+export async function listAgentDraftCounts(db: Db, ctx: Ctx): Promise<{ enabled: boolean; counts: Record<string, number> }> {
+  if (!p03ProposalsEnabled()) return { enabled: false, counts: {} };
+  return db.read(async (q) => {
+    const rows = (await q(
+      `select p.target_id, count(*)::int as cnt
+         from rock.ai_change_proposal p
+         join rock.deal d on d.id = p.target_id and d.tenant_id = p.tenant_id
+        where p.tenant_id = $1 and p.origin_kind = 'agent' and p.status = 'open'
+          and p.expires_at > clock_timestamp()
+          and d.owner_id = $2 and d.archived_at is null
+        group by p.target_id`,
+      [ctx.tenantId, ctx.userId],
+    )).rows;
+    const counts: Record<string, number> = {};
+    for (const r of rows) counts[String(r.target_id)] = Number(r.cnt);
+    return { enabled: true, counts };
+  });
+}
+
+export async function listDealAgentDrafts(db: Db, ctx: Ctx, dealId: string) {
+  if (!isUuid(dealId)) throw new HttpError(404, '商談が見つかりません。');
+  return db.read(async (q) => {
+    const deal = (await q(
+      `select d.id, d.name, d.version, d.stage, d.owner_id, d.next_step,
+              d.next_step_due_date::text as next_step_due_date, a.name as account_name
+         from rock.deal d
+         join rock.account a on a.id = d.account_id and a.tenant_id = d.tenant_id
+        where d.tenant_id = $1 and d.id = $2::uuid and d.archived_at is null and d.owner_id = $3`,
+      [ctx.tenantId, dealId, ctx.userId],
+    )).rows[0];
+    if (!deal) throw new HttpError(404, '商談が見つかりません。');
+    const nowMs = await dbNowMs(q);
+    const nextStepRestricted = await readNextStepDeniedForTenantInTx(q, ctx.tenantId, { lock: false });
+    const rows = (await q(
+      `select ${PROPOSAL_SELECT_COLS}
+         from rock.ai_change_proposal p
+        where p.tenant_id = $1 and p.target_id = $2::uuid and p.origin_kind = 'agent'
+        order by p.created_at desc, p.id desc limit 50`,
+      [ctx.tenantId, dealId],
+    )).rows;
+    const snapshot = rows.length > 0 ? await computeDealContextSnapshot(q, ctx.tenantId, dealId) : null;
+    const workerIds = [...new Set(rows.map((r) => String(r.ai_worker_id ?? '')).filter(Boolean))];
+    const workerNames = new Map<string, string>();
+    if (workerIds.length > 0) {
+      const ws = (await q('select id, name from rock.ai_worker where tenant_id = $1 and id = any($2::uuid[])', [ctx.tenantId, workerIds])).rows;
+      for (const w of ws) workerNames.set(String(w.id), String(w.name));
+    }
+    const drafts: AgentDraftDto[] = [];
+    for (const r of rows) {
+      const evidenceEval = await evaluateAgentDraftEvidence(q, ctx, dealId, r);
+      drafts.push(toAgentDraftDto({
+        row: r,
+        evidenceEval,
+        premiseChanged: isAgentPremiseChanged(r, snapshot),
+        nextStepRestricted,
+        aiWorkerName: workerNames.get(String(r.ai_worker_id ?? '')) ?? 'AI担当者',
+        dealName: String(deal.name ?? ''),
+        accountName: String(deal.account_name ?? ''),
+        nowMs,
+      }));
+    }
+    // Non-locking read of trial control state for UI action availability (server always re-checks under lock).
+    const ctlRow = (await q('select enabled from rock.ai_proposal_control where tenant_id = $1', [ctx.tenantId])).rows[0];
+    const workerCtl = (await q(
+      'select stage, expires_at, stopped, stop_kind, ended_at from rock.ai_worker_control where tenant_id = $1 and singleton = true',
+      [ctx.tenantId],
+    )).rows[0];
+    const envControl = await readRuntimeControlInTx(q, 'none');
+    const envPolicy = resolveDataPolicy(process.env, new Date(nowMs));
+    const extAiOn = envControl.externalAiOverride === true || (envControl.externalAiOverride !== false && envPolicy.externalAiEnvEnabled);
+    let blockReason: string | null = null;
+    if (!aiWorkerEnabled()) blockReason = 'AI_WORKER_TRIAL_FLAG_OFF';
+    else if (!ctlRow?.enabled) blockReason = 'PROPOSALS_TENANT_DISABLED';
+    else if (!envControl.exists) blockReason = 'ENV_CONTROL_MISSING';
+    else if (envControl.runtimeStopped || envPolicy.effectiveMode !== 'synthetic-only' || extAiOn || envPolicy.mcpEnvEnabled) blockReason = 'AI_WORKER_TRIAL_ENV_BLOCKED';
+    else if (!workerCtl) blockReason = 'AI_WORKER_TRIAL_NOT_INITIALIZED';
+    else {
+      if (workerCtl.ended_at) blockReason = 'AI_WORKER_TRIAL_ENDED';
+      else if (workerCtl.stopped && workerCtl.stop_kind === 'incident') blockReason = 'AI_WORKER_INCIDENT_STOPPED';
+      else if (workerCtl.stage !== '3') blockReason = 'AI_WORKER_TRIAL_STAGE_BLOCKED';
+      else if (new Date(workerCtl.expires_at).getTime() <= nowMs) blockReason = 'AI_WORKER_TRIAL_EXPIRED';
+    }
+    const dealReadFields = dealReadableFieldSet(ctx);
+    const showNextStep = dealReadFields.has('next_step') && !nextStepRestricted;
+    return {
+      dealId,
+      dealName: String(deal.name ?? ''),
+      accountName: String(deal.account_name ?? ''),
+      version: Number(deal.version),
+      currentValues: showNextStep
+        ? { next_step: deal.next_step ?? '', next_step_due_date: deal.next_step_due_date ?? null }
+        : {},
+      ...(showNextStep ? {} : { hiddenCurrentFields: [...DEAL_NEXT_STEP_FIELDS] }),
+      canRevise: blockReason === null,
+      canApply: blockReason === null && p03ApplyEnabled(),
+      blockReason,
+      drafts,
+    };
   });
 }
 
@@ -605,30 +744,187 @@ export async function generateProposals(db: Db, ctx: Ctx, dealId: string, body: 
   });
 }
 
-type Rejection = { ok: true; proposal: ProposalDto } | { ok: false; status: number; error: string; code: string };
-export async function rejectProposal(db: Db, ctx: Ctx, id: string): Promise<Rejection> {
-  if (!isUuid(id)) throw new HttpError(404, '提案が見つかりません。');
-  return db.write(async (q) => {
-    const row = await lockOwnedProposal(q, ctx, id);
-    if (row.status !== 'open') throw new HttpError(409, 'この提案はすでに判断済みです。', 'PROPOSAL_NOT_OPEN');
-    const nowMs = await dbNowMs(q);
-    if (new Date(row.expires_at).getTime() <= nowMs) {
-      await expireProposal(q, ctx, row);
-      return { ok: false, status: 410, error: '提案の有効期限が切れています。', code: 'PROPOSAL_EXPIRED' };
-    }
-    const updated = (await q(
-      `update rock.ai_change_proposal
-          set status = 'rejected', decision_reason_code = 'HUMAN_REJECTED', decided_by = $3, decided_at = clock_timestamp(), updated_at = clock_timestamp(),
-              retention_until = clock_timestamp() + make_interval(days => $4::int)
-        where tenant_id = $1 and id = $2 and status = 'open' returning ${PROPOSAL_RETURN_COLS}`,
-      [ctx.tenantId, id, ctx.userId, PROPOSAL_UNJUDGED_RETENTION_DAYS],
-    )).rows[0];
-    await auditProposalState(q, ctx, updated, 'ai_proposal.rejected', 'rejected', { decisionReasonCode: 'HUMAN_REJECTED' });
-    return { ok: true, proposal: dto(updated, dealReadableFieldSet(ctx), nowMs) };
-  });
+const RETRYABLE_PG_CODES = new Set(['40001', '40P01', '55P03', '57014']);
+
+type TrialGateRow = {
+  has_control?: boolean;
+  stage?: string | null;
+  expires_at?: string | Date | null;
+  stopped?: boolean | null;
+  stop_kind?: string | null;
+  ended_at?: string | Date | null;
+  db_now?: string | Date | null;
+};
+
+function rethrowAsRetryableIfConflict(e: unknown): never {
+  if (e instanceof HttpError) throw e;
+  const dbCode = e && typeof e === 'object' ? String((e as { code?: string }).code ?? '') : '';
+  if (RETRYABLE_PG_CODES.has(dbCode)) {
+    throw new HttpError(503, '他の操作と競合したため処理を完了できませんでした。状態は変更されていません。少し待ってから再試行してください。', 'APPLY_RETRY_REQUIRED');
+  }
+  throw e;
 }
 
-type Revision = { ok: true; proposal: ProposalDto; supersededProposalId: string } | { ok: false; status: number; error: string; code: string };
+async function lockTrialControlsForProposal(
+  q: Q,
+  tenantId: string,
+  opts: { requireProposalControl: boolean },
+): Promise<{
+  envControl: Awaited<ReturnType<typeof readRuntimeControlInTx>> | null;
+  trialGate: TrialGateRow;
+  assertTrialGateWindow: (evalNow: Date, isAgent: boolean) => void;
+}> {
+  let hasTrialControl = false;
+  try {
+    const hc = (await q('select rock.ai_worker_has_control() as e')).rows[0];
+    if (!hc) {
+      throw new HttpError(503, 'AI担当者試行の制御状態を確認できないため、処理を中止しました。', 'AI_WORKER_TRIAL_CHECK_FAILED');
+    }
+    hasTrialControl = hc.e === true;
+  } catch (e) {
+    if (e instanceof HttpError) throw e;
+    const pgCode = e && typeof e === 'object' ? String((e as { code?: string }).code ?? '') : '';
+    if (RETRYABLE_PG_CODES.has(pgCode)) throw e;
+    throw new HttpError(503, 'AI担当者試行の制御状態を確認できないため、処理を中止しました。', 'AI_WORKER_TRIAL_CHECK_FAILED');
+  }
+  // Lock order on trial DBs (ADR-0008 §2.10): ai_environment_control -> ai_proposal_control -> ai_worker_control -> proposal -> deal.
+  const envControl = hasTrialControl ? await readRuntimeControlInTx(q, 'share') : null;
+  if (opts.requireProposalControl) {
+    const ctl = (await q('select enabled from rock.ai_proposal_control where tenant_id = $1 for share', [tenantId])).rows[0];
+    if (!ctl?.enabled) throw new HttpError(409, '提案機能はこのテナントでは停止中です。', 'PROPOSALS_TENANT_DISABLED');
+  }
+  let trialGate: TrialGateRow | undefined;
+  try {
+    trialGate = (await q('select has_control, stage, expires_at, stopped, stop_kind, ended_at, db_now from rock.ai_worker_trial_gate_status()')).rows[0];
+  } catch (e) {
+    const pgCode = e && typeof e === 'object' ? String((e as { code?: string }).code ?? '') : '';
+    if (RETRYABLE_PG_CODES.has(pgCode)) throw e;
+    throw new HttpError(503, 'AI担当者試行の制御状態を確認できないため、処理を中止しました。', 'AI_WORKER_TRIAL_CHECK_FAILED');
+  }
+  if (!trialGate) {
+    throw new HttpError(503, 'AI担当者試行の制御状態を確認できないため、処理を中止しました。', 'AI_WORKER_TRIAL_CHECK_FAILED');
+  }
+  if (trialGate.has_control === true && !envControl) {
+    throw new HttpError(503, '他の操作と競合したため処理を完了できませんでした。少し待ってから再試行してください。', 'APPLY_RETRY_REQUIRED');
+  }
+  const assertTrialGateWindow = (evalNow: Date, isAgent: boolean): void => {
+    if (trialGate?.has_control !== true) return;
+    if (!aiWorkerEnabled()) {
+      throw new HttpError(409, 'AI担当者試行の制御行があるDBでは、フラグOFFで処理できません。', 'AI_WORKER_TRIAL_FLAG_OFF');
+    }
+    if (!envControl || !envControl.exists) {
+      throw new HttpError(503, '環境制御行（ai_environment_control）が存在しないため処理できません。', 'ENV_CONTROL_MISSING');
+    }
+    if (trialGate.ended_at !== null && trialGate.ended_at !== undefined) {
+      throw new HttpError(409, '終了済みのAI担当者試行DBでは処理できません。', 'AI_WORKER_TRIAL_ENDED');
+    }
+    if (isAgent && trialGate.stopped === true && trialGate.stop_kind === 'incident') {
+      throw new HttpError(409, 'AI担当者が事故停止中のため、この下書きは修正・確定できません。', 'AI_WORKER_INCIDENT_STOPPED');
+    }
+    if (trialGate.stage !== '3') {
+      throw new HttpError(409, 'AI担当者試行DBでは段階3の間だけ処理できます。', 'AI_WORKER_TRIAL_STAGE_BLOCKED');
+    }
+    const expiresMs = trialGate.expires_at instanceof Date
+      ? trialGate.expires_at.getTime()
+      : (trialGate.expires_at ? Date.parse(String(trialGate.expires_at)) : NaN);
+    if (!Number.isFinite(expiresMs) || expiresMs <= evalNow.getTime()) {
+      throw new HttpError(409, 'AI担当者試行の有効期限が切れているため処理できません。', 'AI_WORKER_TRIAL_EXPIRED');
+    }
+    const envPolicy = resolveDataPolicy(process.env, evalNow);
+    const externalAiEffective = envControl.externalAiOverride === true || envControl.externalAiOverride === false
+      ? envControl.externalAiOverride
+      : envPolicy.externalAiEnvEnabled;
+    if (envControl.runtimeStopped || envPolicy.effectiveMode !== 'synthetic-only' || externalAiEffective || envPolicy.mcpEnvEnabled) {
+      throw new HttpError(409, 'AI担当者試行の環境条件（合成データ宣言・緊急停止解除・外部AI/MCP無効）を満たさないため処理できません。', 'AI_WORKER_TRIAL_ENV_BLOCKED');
+    }
+  };
+  return { envControl, trialGate, assertTrialGateWindow };
+}
+
+type Rejection = { ok: true; proposal: ProposalDto | AgentDraftDto; outcome?: 'rejected' | 'conflict' } | { ok: false; status: number; error: string; code: string };
+export async function rejectProposal(db: Db, ctx: Ctx, id: string): Promise<Rejection> {
+  if (!isUuid(id)) throw new HttpError(404, '提案が見つかりません。');
+  try {
+    return await db.write(async (q) => {
+      // Lock the proposal row first (no control-row checks on reject so stopped trials can still close drafts).
+      const rawRow = (await q(
+        `select ${PROPOSAL_SELECT_COLS} from rock.ai_change_proposal p
+          where p.tenant_id = $1 and p.id = $2::uuid
+          for update of p`,
+        [ctx.tenantId, id],
+      )).rows[0];
+      if (!rawRow) throw new HttpError(404, '提案が見つかりません。');
+
+      if (rawRow.origin_kind === 'agent') {
+        const deal = await lockAgentDealForOwner(q, ctx.tenantId, ctx.userId, String(rawRow.target_id));
+        if (rawRow.status !== 'open') throw new HttpError(409, 'この下書きはすでに判断済みです。', 'PROPOSAL_NOT_OPEN');
+        const nowMs = await dbNowMs(q);
+        if (new Date(rawRow.expires_at).getTime() <= nowMs) {
+          await expireProposal(q, ctx, rawRow);
+          return { ok: false as const, status: 410, error: '下書きの有効期限が切れています。', code: 'PROPOSAL_EXPIRED' };
+        }
+        const nextStepRestricted = await readNextStepDeniedForTenantInTx(q, ctx.tenantId);
+        const snapshot = await computeDealContextSnapshot(q, ctx.tenantId, String(deal.id));
+        const evidenceEval = await evaluateAgentDraftEvidence(q, ctx, String(deal.id), rawRow);
+        const premiseChanged = isAgentPremiseChanged(rawRow, snapshot);
+        const fieldRestricted = rawRow.effect_kind === 'deal.update' && nextStepRestricted;
+        const closeAsConflict = !evidenceEval.visible || premiseChanged || fieldRestricted;
+        const targetStatus = closeAsConflict ? 'conflict' : 'rejected';
+        const updated = (await q(
+          `update rock.ai_change_proposal
+              set status = $3, decision_reason_code = $4, decided_by = $5, decided_at = clock_timestamp(), updated_at = clock_timestamp(),
+                  retention_until = clock_timestamp() + make_interval(days => $6::int)
+            where tenant_id = $1 and id = $2 and status = 'open' returning ${PROPOSAL_RETURN_COLS}`,
+          [ctx.tenantId, id, targetStatus, closeAsConflict ? null : 'HUMAN_REJECTED', ctx.userId, PROPOSAL_UNJUDGED_RETENTION_DAYS],
+        )).rows[0];
+        await auditProposalState(
+          q, ctx, updated,
+          closeAsConflict ? 'ai_proposal.conflict' : 'ai_proposal.rejected',
+          targetStatus,
+          closeAsConflict
+            ? { originKind: 'agent', reason: !evidenceEval.visible ? 'EVIDENCE_UNAVAILABLE' : fieldRestricted ? 'FIELD_RESTRICTED' : 'PREMISE_CHANGED' }
+            : { originKind: 'agent', decisionReasonCode: 'HUMAN_REJECTED' },
+        );
+        const aiWorkerName = await readAiWorkerName(q, ctx.tenantId, updated.ai_worker_id);
+        return {
+          ok: true as const,
+          outcome: targetStatus,
+          proposal: toAgentDraftDto({
+            row: updated,
+            evidenceEval,
+            premiseChanged,
+            nextStepRestricted,
+            aiWorkerName,
+            dealName: String(deal.name ?? ''),
+            accountName: String(deal.account_name ?? ''),
+            nowMs,
+          }),
+        };
+      }
+
+      const row = await lockOwnedProposal(q, ctx, id);
+      if (row.status !== 'open') throw new HttpError(409, 'この提案はすでに判断済みです。', 'PROPOSAL_NOT_OPEN');
+      const nowMs = await dbNowMs(q);
+      if (new Date(row.expires_at).getTime() <= nowMs) {
+        await expireProposal(q, ctx, row);
+        return { ok: false as const, status: 410, error: '提案の有効期限が切れています。', code: 'PROPOSAL_EXPIRED' };
+      }
+      const updated = (await q(
+        `update rock.ai_change_proposal
+            set status = 'rejected', decision_reason_code = 'HUMAN_REJECTED', decided_by = $3, decided_at = clock_timestamp(), updated_at = clock_timestamp(),
+                retention_until = clock_timestamp() + make_interval(days => $4::int)
+          where tenant_id = $1 and id = $2 and status = 'open' returning ${PROPOSAL_RETURN_COLS}`,
+        [ctx.tenantId, id, ctx.userId, PROPOSAL_UNJUDGED_RETENTION_DAYS],
+      )).rows[0];
+      await auditProposalState(q, ctx, updated, 'ai_proposal.rejected', 'rejected', { decisionReasonCode: 'HUMAN_REJECTED' });
+      return { ok: true as const, outcome: 'rejected' as const, proposal: dto(updated, dealReadableFieldSet(ctx), nowMs) };
+    });
+  } catch (e) {
+    rethrowAsRetryableIfConflict(e);
+  }
+}
+
+type Revision = { ok: true; proposal: ProposalDto | AgentDraftDto; supersededProposalId: string } | { ok: false; status: number; error: string; code: string };
 export async function reviseProposal(db: Db, ctx: Ctx, id: string, body: unknown): Promise<Revision> {
   if (!isUuid(id)) throw new HttpError(404, '提案が見つかりません。');
   const b = only(body, ['proposedValues']);
@@ -636,68 +932,184 @@ export async function reviseProposal(db: Db, ctx: Ctx, id: string, body: unknown
   return auditProposalDenial(db, ctx, { action: 'ai_proposal.revise', objectType: 'ai_proposal', objectId: id }, async () => {
     // N11: revision also requires a valid synthetic-only declaration on every request.
     assertSyntheticProposalEnvironment();
-    return db.write(async (q) => {
-    // WP3 lock order: control row FOR SHARE -> proposal row FOR UPDATE (same order as generation/apply).
-    // A missing/invisible proposal stays 404 even while the tenant control is stopped.
-    const visibleParent = await readOwnedProposal(q, ctx, id);
-    if (!visibleParent) throw new HttpError(404, '提案が見つかりません。');
-    const ctl = (await q('select enabled from rock.ai_proposal_control where tenant_id = $1 for share', [ctx.tenantId])).rows[0];
-    if (!ctl?.enabled) throw new HttpError(409, '提案機能はこのテナントでは停止中です。', 'PROPOSALS_TENANT_DISABLED');
-    const parent = await lockOwnedProposal(q, ctx, id);
-    if (parent.status !== 'open') throw new HttpError(409, 'この提案はすでに判断済みのため修正できません。', 'PROPOSAL_NOT_OPEN');
-    const nowMs = await dbNowMs(q);
-    if (new Date(parent.expires_at).getTime() <= nowMs) {
-      await expireProposal(q, ctx, parent);
-      return { ok: false, status: 410, error: '提案の有効期限が切れています。', code: 'PROPOSAL_EXPIRED' };
+    try {
+      return await db.write(async (q) => {
+        // Peek origin_kind first without altering rule behavior.
+        const peek = (await q(
+          `select p.origin_kind, p.target_id, d.owner_id, d.archived_at
+             from rock.ai_change_proposal p
+             join rock.deal d on d.id = p.target_id and d.tenant_id = p.tenant_id
+            where p.tenant_id = $1 and p.id = $2::uuid`,
+          [ctx.tenantId, id],
+        )).rows[0];
+        if (!peek) throw new HttpError(404, '提案が見つかりません。');
+
+        if (peek.origin_kind === 'agent') {
+          if (peek.archived_at || String(peek.owner_id) !== ctx.userId) {
+            throw new HttpError(404, '提案が見つかりません。');
+          }
+          // Lock order (ADR-0008 §2.10): env -> proposal_control -> worker_control -> proposal -> deal -> policy_override.
+          const { trialGate, assertTrialGateWindow } = await lockTrialControlsForProposal(q, ctx.tenantId, { requireProposalControl: true });
+          const parent = (await q(
+            `select ${PROPOSAL_SELECT_COLS} from rock.ai_change_proposal p
+              where p.tenant_id = $1 and p.id = $2::uuid and p.origin_kind = 'agent'
+              for update of p`,
+            [ctx.tenantId, id],
+          )).rows[0];
+          if (!parent) throw new HttpError(404, '提案が見つかりません。');
+          const deal = await lockAgentDealForOwner(q, ctx.tenantId, ctx.userId, String(parent.target_id));
+          const nowMs = await dbNowMs(q);
+          if (trialGate.has_control === true) assertTrialGateWindow(new Date(nowMs), true);
+          if (parent.status !== 'open') throw new HttpError(409, 'この下書きはすでに判断済みのため修正できません。', 'PROPOSAL_NOT_OPEN');
+          if (new Date(parent.expires_at).getTime() <= nowMs) {
+            await expireProposal(q, ctx, parent);
+            return { ok: false as const, status: 410, error: '下書きの有効期限が切れています。', code: 'PROPOSAL_EXPIRED' };
+          }
+          if (!OPEN_STAGES.includes(String(deal.stage))) throw new HttpError(409, '進行中の商談だけを対象にできます。', 'DEAL_NOT_OPEN');
+          if (parent.effect_kind === 'deal.update') {
+            const d = check(ctx, 'Deal', 'update', { id: deal.id, version: Number(deal.version), tenant_id: ctx.tenantId });
+            if (!d.allow || !d.fields.includes('next_step')) throw new HttpError(403, '下書きを修正する権限がありません。', 'NO_GRANT');
+          } else {
+            const t = check(ctx, 'Task', 'create');
+            if (!t.allow || !['title', 'kind', 'priority', 'due_date', 'assignee_id', 'deal_id'].every((f) => t.fields.includes(f))) throw new HttpError(403, '下書きを修正する権限がありません。', 'NO_GRANT');
+          }
+          if (!validateAgentGenerator(parent.generator).ok) {
+            throw new HttpError(422, '下書きの生成元情報を検証できませんでした。', 'INVALID_VALUE');
+          }
+          if (!validateAgentEvidence(parent.evidence).ok) {
+            throw new HttpError(422, '下書きの根拠を検証できませんでした。', 'INVALID_EVIDENCE');
+          }
+          const evidenceEval = await evaluateAgentDraftEvidence(q, ctx, String(deal.id), parent);
+          if (!evidenceEval.visible) {
+            throw new HttpError(409, '根拠を表示できないため、この下書きは修正できません。', 'EVIDENCE_UNAVAILABLE');
+          }
+          const nextStepRestricted = await readNextStepDeniedForTenantInTx(q, ctx.tenantId);
+          if (parent.effect_kind === 'deal.update' && nextStepRestricted) {
+            throw new HttpError(409, 'この項目は閲覧が制限されているため修正できません。', 'FIELD_RESTRICTED');
+          }
+          const snapshot = await computeDealContextSnapshot(q, ctx.tenantId, String(deal.id));
+          if (isAgentPremiseChanged(parent, snapshot)) {
+            throw new HttpError(409, AGENT_PREMISE_CHANGED_MESSAGE, 'PREMISE_CHANGED');
+          }
+
+          const today = (await q('select current_date::text as d')).rows[0].d as string;
+          const submitted = b.proposedValues as Record<string, unknown>;
+          const parentKeys = [...(parent.field_names ?? [])].map(String).sort();
+          const submittedKeys = Object.keys(submitted).sort();
+          if (submittedKeys.length !== parentKeys.length || submittedKeys.some((k, i) => k !== parentKeys[i])) throw new HttpError(422, '修正版では元の下書き項目を増減できません。', 'INVALID_VALUE');
+          const normalized = validateProposalValues(parent.effect_kind, submitted, today);
+          const normalizedKeys = Object.keys(normalized).sort();
+          if (normalizedKeys.length !== parentKeys.length || normalizedKeys.some((k, i) => k !== parentKeys[i])) throw new HttpError(422, '修正できない項目が含まれています。', 'INVALID_VALUE');
+          const parentBase = parent.base_values && typeof parent.base_values === 'object' && !Array.isArray(parent.base_values) ? parent.base_values as Record<string, unknown> : {};
+          const equalToBase = parentKeys.filter((f) => Object.hasOwn(parentBase, f) && canonicalJson(normalized[f]) === canonicalJson(parentBase[f]));
+          if (equalToBase.length > 0) throw new HttpError(422, '基準値と同じ値は指定できません。変更しない項目は元の値のままにしてください。', 'INVALID_VALUE');
+          const parentProposed = parent.proposed_values && typeof parent.proposed_values === 'object' && !Array.isArray(parent.proposed_values) ? parent.proposed_values as Record<string, unknown> : {};
+          const changedNow = parentKeys.filter((f) => canonicalJson(normalized[f]) !== canonicalJson(parentProposed[f]));
+          if (changedNow.length === 0) throw new HttpError(422, '変更された項目がありません。', 'NO_CHANGES');
+
+          const previouslyEdited = new Set([...(parent.human_edited_fields ?? [])].map(String));
+          const humanEditedFields = [...(parent.field_names ?? [])].map(String).filter((f) => previouslyEdited.has(f) || changedNow.includes(f));
+          const superseded = (await q(
+            `update rock.ai_change_proposal
+                set status = 'superseded', decided_by = $3, decided_at = clock_timestamp(), updated_at = clock_timestamp()
+              where tenant_id = $1 and id = $2 and status = 'open' returning ${PROPOSAL_RETURN_COLS}`,
+            [ctx.tenantId, parent.id, ctx.userId],
+          )).rows[0];
+          await auditProposalState(q, ctx, superseded, 'ai_proposal.superseded', 'superseded', { originKind: 'agent' });
+          // Copy evidence, generator, ai_worker_id, and expires_at verbatim in SQL (no extra keys, microsecond precision preserved).
+          const inserted = (await q(
+            `insert into rock.ai_change_proposal
+              (tenant_id, target_type, target_id, effect_kind, base_version, base_values, proposed_values,
+               evidence, field_names, generator, origin_kind, ai_worker_id, derived_from_id, human_edited_fields, status, expires_at, created_by)
+             select p.tenant_id, p.target_type, p.target_id, p.effect_kind, p.base_version, p.base_values, $3::jsonb,
+                    p.evidence, p.field_names, p.generator, p.origin_kind, p.ai_worker_id, p.id, $4::text[], 'open', p.expires_at, $5
+               from rock.ai_change_proposal p
+              where p.tenant_id = $1 and p.id = $2
+             returning ${PROPOSAL_RETURN_COLS}`,
+            [ctx.tenantId, String(parent.id), JSON.stringify(normalized), humanEditedFields, ctx.userId],
+          )).rows[0];
+          await recordAudit(q, ctx, {
+            action: 'ai_proposal.revised', objectType: 'ai_proposal', objectId: String(inserted.id),
+            detail: { effectKind: parent.effect_kind, fields: parent.field_names, originKind: 'agent', result: 'revised', derivedFromId: String(parent.id), humanEditedFields },
+          });
+          const aiWorkerName = await readAiWorkerName(q, ctx.tenantId, inserted.ai_worker_id);
+          return {
+            ok: true as const,
+            supersededProposalId: String(parent.id),
+            proposal: toAgentDraftDto({
+              row: inserted,
+              evidenceEval,
+              premiseChanged: false,
+              nextStepRestricted,
+              aiWorkerName,
+              dealName: String(deal.name ?? ''),
+              accountName: String(deal.account_name ?? ''),
+              nowMs,
+            }),
+          };
+        }
+
+        // WP3 lock order for rule proposals: control row FOR SHARE -> proposal row FOR UPDATE.
+        const visibleParent = await readOwnedProposal(q, ctx, id);
+        if (!visibleParent) throw new HttpError(404, '提案が見つかりません。');
+        const ctl = (await q('select enabled from rock.ai_proposal_control where tenant_id = $1 for share', [ctx.tenantId])).rows[0];
+        if (!ctl?.enabled) throw new HttpError(409, '提案機能はこのテナントでは停止中です。', 'PROPOSALS_TENANT_DISABLED');
+        const parent = await lockOwnedProposal(q, ctx, id);
+        if (parent.status !== 'open') throw new HttpError(409, 'この提案はすでに判断済みのため修正できません。', 'PROPOSAL_NOT_OPEN');
+        const nowMs = await dbNowMs(q);
+        if (new Date(parent.expires_at).getTime() <= nowMs) {
+          await expireProposal(q, ctx, parent);
+          return { ok: false as const, status: 410, error: '提案の有効期限が切れています。', code: 'PROPOSAL_EXPIRED' };
+        }
+        const deal = await visibleDeal(q, ctx, parent.target_id, { requireOpen: true });
+        const today = (await q('select current_date::text as d')).rows[0].d as string;
+        if (parent.effect_kind === 'deal.update') {
+          const d = check(ctx, 'Deal', 'update', { id: deal.id, version: Number(deal.version), tenant_id: ctx.tenantId });
+          if (!d.allow || !d.fields.includes('next_step')) throw new HttpError(403, '提案を修正する権限がありません。', 'NO_GRANT');
+        } else {
+          const t = check(ctx, 'Task', 'create');
+          if (!t.allow || !['title', 'kind', 'priority', 'due_date', 'assignee_id', 'deal_id'].every((f) => t.fields.includes(f))) throw new HttpError(403, '提案を修正する権限がありません。', 'NO_GRANT');
+        }
+        const submitted = b.proposedValues as Record<string, unknown>;
+        const parentKeys = [...(parent.field_names ?? [])].map(String).sort();
+        const submittedKeys = Object.keys(submitted).sort();
+        if (submittedKeys.length !== parentKeys.length || submittedKeys.some((k, i) => k !== parentKeys[i])) throw new HttpError(422, '修正版では元の提案項目を増減できません。', 'INVALID_VALUE');
+        const normalized = validateProposalValues(parent.effect_kind, submitted, today);
+        const normalizedKeys = Object.keys(normalized).sort();
+        if (normalizedKeys.length !== parentKeys.length || normalizedKeys.some((k, i) => k !== parentKeys[i])) throw new HttpError(422, '修正できない提案項目が含まれています。', 'INVALID_VALUE');
+        const parentBase = parent.base_values && typeof parent.base_values === 'object' && !Array.isArray(parent.base_values) ? parent.base_values as Record<string, unknown> : {};
+        const equalToBase = parentKeys.filter((f) => Object.hasOwn(parentBase, f) && canonicalJson(normalized[f]) === canonicalJson(parentBase[f]));
+        if (equalToBase.length > 0) throw new HttpError(422, '基準値と同じ値は提案できません。変更しない項目は元の提案値のままにしてください。', 'INVALID_VALUE');
+        const parentProposed = parent.proposed_values && typeof parent.proposed_values === 'object' && !Array.isArray(parent.proposed_values) ? parent.proposed_values as Record<string, unknown> : {};
+        const changedNow = parentKeys.filter((f) => canonicalJson(normalized[f]) !== canonicalJson(parentProposed[f]));
+        if (changedNow.length === 0) throw new HttpError(422, '変更された項目がありません。', 'NO_CHANGES');
+        const previouslyEdited = new Set([...(parent.human_edited_fields ?? [])].map(String));
+        const humanEditedFields = [...(parent.field_names ?? [])].map(String).filter((f) => previouslyEdited.has(f) || changedNow.includes(f));
+        const inheritedEvidence = { ...(parent.evidence ?? {}), inheritedFromProposalId: String(parent.id), originalEvidenceDigest: sha256Hex(canonicalJson(parent.evidence ?? {})), basis: 'original_proposal_evidence' };
+        const superseded = (await q(
+          `update rock.ai_change_proposal set status = 'superseded', decided_by = $3, decided_at = clock_timestamp(), updated_at = clock_timestamp()
+           where tenant_id = $1 and id = $2 and status = 'open' returning ${PROPOSAL_RETURN_COLS}`,
+          [ctx.tenantId, parent.id, ctx.userId],
+        )).rows[0];
+        await auditProposalState(q, ctx, superseded, 'ai_proposal.superseded', 'superseded');
+        const inserted = (await q(
+          `insert into rock.ai_change_proposal
+            (tenant_id, target_type, target_id, effect_kind, base_version, base_values, proposed_values, evidence, field_names, generator, origin_kind, derived_from_id, human_edited_fields, status, expires_at, created_by)
+           select $1, 'deal', $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::text[], $9::jsonb, 'rule', p.id, $11::text[], 'open', p.expires_at, $12
+             from rock.ai_change_proposal p
+            where p.tenant_id = $1 and p.id = $10
+           returning ${PROPOSAL_RETURN_COLS}`,
+          [ctx.tenantId, parent.target_id, parent.effect_kind, Number(parent.base_version), JSON.stringify(parent.base_values), JSON.stringify(normalized), JSON.stringify(inheritedEvidence), parent.field_names, JSON.stringify(parent.generator), String(parent.id), humanEditedFields, ctx.userId],
+        )).rows[0];
+        await recordAudit(q, ctx, {
+          action: 'ai_proposal.revised', objectType: 'ai_proposal', objectId: String(inserted.id),
+          detail: { effectKind: parent.effect_kind, fields: parent.field_names, originKind: 'rule', result: 'revised', derivedFromId: String(parent.id), humanEditedFields },
+        });
+        return { ok: true as const, proposal: dto(inserted, dealReadableFieldSet(ctx), nowMs), supersededProposalId: String(parent.id) };
+      });
+    } catch (e) {
+      rethrowAsRetryableIfConflict(e);
     }
-    const deal = await visibleDeal(q, ctx, parent.target_id, { requireOpen: true });
-    const today = (await q('select current_date::text as d')).rows[0].d as string;
-    if (parent.effect_kind === 'deal.update') {
-      const d = check(ctx, 'Deal', 'update', { id: deal.id, version: Number(deal.version), tenant_id: ctx.tenantId });
-      if (!d.allow || !d.fields.includes('next_step')) throw new HttpError(403, '提案を修正する権限がありません。', 'NO_GRANT');
-    } else {
-      const t = check(ctx, 'Task', 'create');
-      if (!t.allow || !['title', 'kind', 'priority', 'due_date', 'assignee_id', 'deal_id'].every((f) => t.fields.includes(f))) throw new HttpError(403, '提案を修正する権限がありません。', 'NO_GRANT');
-    }
-    const submitted = b.proposedValues as Record<string, unknown>;
-    const parentKeys = [...(parent.field_names ?? [])].map(String).sort();
-    const submittedKeys = Object.keys(submitted).sort();
-    if (submittedKeys.length !== parentKeys.length || submittedKeys.some((k, i) => k !== parentKeys[i])) throw new HttpError(422, '修正版では元の提案項目を増減できません。', 'INVALID_VALUE');
-    const normalized = validateProposalValues(parent.effect_kind, submitted, today);
-    const normalizedKeys = Object.keys(normalized).sort();
-    if (normalizedKeys.length !== parentKeys.length || normalizedKeys.some((k, i) => k !== parentKeys[i])) throw new HttpError(422, '修正できない提案項目が含まれています。', 'INVALID_VALUE');
-    // F4: no human revision field may equal the base value; otherwise applying it would write a no-op change.
-    const parentBase = parent.base_values && typeof parent.base_values === 'object' && !Array.isArray(parent.base_values) ? parent.base_values as Record<string, unknown> : {};
-    const equalToBase = parentKeys.filter((f) => Object.hasOwn(parentBase, f) && canonicalJson(normalized[f]) === canonicalJson(parentBase[f]));
-    if (equalToBase.length > 0) throw new HttpError(422, '基準値と同じ値は提案できません。変更しない項目は元の提案値のままにしてください。', 'INVALID_VALUE');
-    const parentProposed = parent.proposed_values && typeof parent.proposed_values === 'object' && !Array.isArray(parent.proposed_values) ? parent.proposed_values as Record<string, unknown> : {};
-    const changedNow = parentKeys.filter((f) => canonicalJson(normalized[f]) !== canonicalJson(parentProposed[f]));
-    if (changedNow.length === 0) throw new HttpError(422, '変更された項目がありません。', 'NO_CHANGES');
-    // F3: humanEditedFields is cumulative across the human-revision lineage, never only the immediate parent diff.
-    const previouslyEdited = new Set([...(parent.human_edited_fields ?? [])].map(String));
-    const humanEditedFields = [...(parent.field_names ?? [])].map(String).filter((f) => previouslyEdited.has(f) || changedNow.includes(f));
-    const inheritedEvidence = { ...(parent.evidence ?? {}), inheritedFromProposalId: String(parent.id), originalEvidenceDigest: sha256Hex(canonicalJson(parent.evidence ?? {})), basis: 'original_proposal_evidence' };
-    const superseded = (await q(
-      `update rock.ai_change_proposal set status = 'superseded', decided_by = $3, decided_at = clock_timestamp(), updated_at = clock_timestamp()
-       where tenant_id = $1 and id = $2 and status = 'open' returning ${PROPOSAL_RETURN_COLS}`,
-      [ctx.tenantId, parent.id, ctx.userId],
-    )).rows[0];
-    await auditProposalState(q, ctx, superseded, 'ai_proposal.superseded', 'superseded');
-    const inserted = (await q(
-      `insert into rock.ai_change_proposal
-        (tenant_id, target_type, target_id, effect_kind, base_version, base_values, proposed_values, evidence, field_names, generator, origin_kind, derived_from_id, human_edited_fields, status, expires_at, created_by)
-       select $1, 'deal', $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::text[], $9::jsonb, 'rule', p.id, $11::text[], 'open', p.expires_at, $12
-         from rock.ai_change_proposal p
-        where p.tenant_id = $1 and p.id = $10
-       returning ${PROPOSAL_RETURN_COLS}`,
-      [ctx.tenantId, parent.target_id, parent.effect_kind, Number(parent.base_version), JSON.stringify(parent.base_values), JSON.stringify(normalized), JSON.stringify(inheritedEvidence), parent.field_names, JSON.stringify(parent.generator), String(parent.id), humanEditedFields, ctx.userId],
-    )).rows[0];
-    await recordAudit(q, ctx, {
-      action: 'ai_proposal.revised', objectType: 'ai_proposal', objectId: String(inserted.id),
-      detail: { effectKind: parent.effect_kind, fields: parent.field_names, originKind: 'rule', result: 'revised', derivedFromId: String(parent.id), humanEditedFields },
-    });
-    return { ok: true, proposal: dto(inserted, dealReadableFieldSet(ctx), nowMs), supersededProposalId: String(parent.id) };
-    });
   });
 }
 
@@ -851,85 +1263,234 @@ export async function applyProposal(db: Db, ctx: Ctx, id: string, rawBody: unkno
     if (!idempotencyKey || idempotencyKey.length > 200) throw new HttpError(422, '冪等キーは1〜200文字で指定してください。', 'INVALID_VALUE');
 
     const outcome = await db.write(async (q) => {
-      // Non-locking cross-tenant check (ADR-0008 P2-03): non-trial DBs must NOT lock ai_environment_control.
-      let hasTrialControl = false;
-      try {
-        const hc = (await q('select rock.ai_worker_has_control() as e')).rows[0];
-        if (!hc) {
-          throw new HttpError(503, 'AI担当者試行の制御状態を確認できないため、適用を中止しました。', 'AI_WORKER_TRIAL_CHECK_FAILED');
+      const { trialGate, assertTrialGateWindow } = await lockTrialControlsForProposal(q, ctx.tenantId, { requireProposalControl: true });
+      // Lock the proposal row FOR UPDATE before branching strictly on origin_kind.
+      const peekRow = (await q(
+        `select ${PROPOSAL_SELECT_COLS} from rock.ai_change_proposal p
+          where p.id = $2 and p.tenant_id = $1
+          for update of p`,
+        [ctx.tenantId, idLower],
+      )).rows[0];
+      if (!peekRow) throw new HttpError(404, '提案が見つかりません。');
+
+      if (peekRow.origin_kind === 'agent') {
+        const deal = await lockAgentDealForOwner(q, ctx.tenantId, ctx.userId, String(peekRow.target_id));
+        const postLockNowMs = await dbNowMs(q);
+        if (trialGate.has_control === true) assertTrialGateWindow(new Date(postLockNowMs), true);
+
+        const existingApply = (await q(
+          `select ${APPLY_SELECT_COLS} from rock.ai_proposal_apply where tenant_id = $1 and idempotency_key = $2`,
+          [ctx.tenantId, idempotencyKey],
+        )).rows[0];
+        if (existingApply) {
+          if (String(existingApply.proposal_id).toLowerCase() !== idLower) {
+            throw new HttpError(409, 'この冪等キーは別の提案の適用に使用されています。', 'IDEMPOTENCY_KEY_CONFLICT');
+          }
+          // Replay is only returned to the original applier who is still the current deal owner (ADR-0008 §2.8).
+          if (String(existingApply.applied_by) !== ctx.userId) {
+            throw new HttpError(404, '提案が見つかりません。');
+          }
+          assertApplyPermissions(ctx, peekRow);
+          // Replays never compare fingerprints, but always re-evaluate evidence visibility so archived docs hide payload/refs.
+          const replayEvidence = await evaluateAgentDraftEvidence(q, ctx, String(deal.id), peekRow);
+          const replayRestricted = await readNextStepDeniedForTenantInTx(q, ctx.tenantId);
+          const replayWorkerName = await readAiWorkerName(q, ctx.tenantId, peekRow.ai_worker_id);
+          const resultPayload = existingApply.result && typeof existingApply.result === 'object' && !Array.isArray(existingApply.result) ? existingApply.result as Record<string, unknown> : {};
+          const safeResult: Record<string, unknown> = {
+            effectKind: typeof resultPayload.effectKind === 'string' ? resultPayload.effectKind : String(peekRow.effect_kind),
+            status: typeof resultPayload.status === 'string' ? resultPayload.status : 'applied',
+            resultVersion: resultPayload.resultVersion === null || resultPayload.resultVersion === undefined ? null : Number(resultPayload.resultVersion),
+            resultRef: resultPayload.resultRef === null || resultPayload.resultRef === undefined ? null : String(resultPayload.resultRef),
+          };
+          return {
+            ok: true as const,
+            body: {
+              applied: true, status: 'applied', proposalId: String(peekRow.id), effectKind: peekRow.effect_kind,
+              appliedAt: iso(existingApply.applied_at), appliedBy: String(existingApply.applied_by),
+              resultVersion: existingApply.result_version === null || existingApply.result_version === undefined ? null : Number(existingApply.result_version),
+              resultRef: existingApply.result_ref ?? null, result: safeResult, idempotentReplay: true,
+              proposal: toAgentDraftDto({
+                row: peekRow,
+                evidenceEval: replayEvidence,
+                premiseChanged: false,
+                nextStepRestricted: replayRestricted,
+                aiWorkerName: replayWorkerName,
+                dealName: String(deal.name ?? ''),
+                accountName: String(deal.account_name ?? ''),
+                nowMs: postLockNowMs,
+              }),
+            },
+          };
         }
-        hasTrialControl = hc.e === true;
-      } catch (e) {
-        if (e instanceof HttpError) throw e;
-        const pgCode = e && typeof e === 'object' ? String((e as { code?: string }).code ?? '') : '';
-        if (['40001', '40P01', '55P03', '57014'].includes(pgCode)) throw e;
-        throw new HttpError(503, 'AI担当者試行の制御状態を確認できないため、適用を中止しました。', 'AI_WORKER_TRIAL_CHECK_FAILED');
+
+        if (peekRow.status === 'applied') throw new HttpError(409, 'この下書きはすでに適用済みです。別の冪等キーでの再適用はできません。', 'PROPOSAL_ALREADY_APPLIED');
+        if (peekRow.status !== 'open') throw new HttpError(409, 'この下書きはすでに判断済みのため適用できません。', 'PROPOSAL_NOT_OPEN');
+        // Re-check 7-day draft expiry using DB clock AFTER locking the deal.
+        if (new Date(peekRow.expires_at).getTime() <= postLockNowMs) {
+          await expireProposal(q, ctx, peekRow);
+          return { ok: false as const, status: 410, error: '下書きの有効期限が切れています。', code: 'PROPOSAL_EXPIRED' };
+        }
+        assertApplyPermissions(ctx, peekRow);
+        if (!validateAgentGenerator(peekRow.generator).ok) {
+          throw new HttpError(422, '下書きの生成元情報を検証できませんでした。', 'INVALID_VALUE');
+        }
+        if (!validateAgentEvidence(peekRow.evidence).ok) {
+          throw new HttpError(422, '下書きの根拠を検証できませんでした。', 'INVALID_EVIDENCE');
+        }
+        const today = String((await q('select current_date::text as d')).rows[0].d);
+        const normalized = validateProposalValues(peekRow.effect_kind, peekRow.proposed_values, today, { allowPastDates: true });
+        const normalizedKeys = Object.keys(normalized).sort();
+        const declaredKeys = [...(peekRow.field_names ?? [])].map(String).sort();
+        if (normalizedKeys.length !== declaredKeys.length || normalizedKeys.some((k, i) => k !== declaredKeys[i])) {
+          throw new HttpError(422, '下書きの項目が保存時の内容と一致しません。', 'INVALID_VALUE');
+        }
+        const base = peekRow.base_values && typeof peekRow.base_values === 'object' && !Array.isArray(peekRow.base_values) ? peekRow.base_values as Record<string, unknown> : null;
+        if (!base) throw new HttpError(422, '下書きの基準値を検証できませんでした。', 'INVALID_VALUE');
+        if (peekRow.effect_kind === 'deal.update') {
+          const baseKeys = Object.keys(base).sort();
+          if (baseKeys.length !== declaredKeys.length || baseKeys.some((k, i) => k !== declaredKeys[i])) {
+            throw new HttpError(422, '下書きの基準値と対象項目が一致しません。', 'INVALID_VALUE');
+          }
+          for (const field of declaredKeys) {
+            if (field === 'next_step' && typeof base.next_step !== 'string') throw new HttpError(422, '下書きの基準値の型が正しくありません。', 'INVALID_VALUE');
+            if (field === 'next_step_due_date' && base.next_step_due_date !== null && (typeof base.next_step_due_date !== 'string' || !isRealDay(base.next_step_due_date))) {
+              throw new HttpError(422, '下書きの基準値の型が正しくありません。', 'INVALID_VALUE');
+            }
+          }
+        } else if (Object.keys(base).length !== 0) {
+          throw new HttpError(422, '下書きの基準値が正しくありません。', 'INVALID_VALUE');
+        }
+
+        const evidenceEval = await evaluateAgentDraftEvidence(q, ctx, String(deal.id), peekRow);
+        if (!evidenceEval.visible) {
+          throw new HttpError(409, '根拠を表示できないため、この下書きは確定できません。', 'EVIDENCE_UNAVAILABLE');
+        }
+        const nextStepRestricted = await readNextStepDeniedForTenantInTx(q, ctx.tenantId);
+        if (peekRow.effect_kind === 'deal.update' && nextStepRestricted) {
+          throw new HttpError(409, 'この項目は閲覧が制限されているため確定できません。', 'FIELD_RESTRICTED');
+        }
+
+        const markAgentConflict = async (reason: string): Promise<ApplyResult> => {
+          const updated = (await q(
+            `update rock.ai_change_proposal
+                set status = 'conflict', decided_by = $3, decided_at = clock_timestamp(), updated_at = clock_timestamp(),
+                    retention_until = clock_timestamp() + make_interval(days => $4::int)
+              where tenant_id = $1 and id = $2 and status = 'open' returning ${PROPOSAL_RETURN_COLS}`,
+            [ctx.tenantId, peekRow.id, ctx.userId, PROPOSAL_UNJUDGED_RETENTION_DAYS],
+          )).rows[0];
+          if (!updated) throw new Error('agent draft conflict transition failed');
+          await auditProposalState(q, ctx, updated, 'ai_proposal.conflict', 'conflict', { originKind: 'agent', reason });
+          return { ok: false, status: 409, error: AGENT_PREMISE_CHANGED_MESSAGE, code: 'conflict' };
+        };
+
+        const due = peekRow.effect_kind === 'deal.update' ? normalized.next_step_due_date : normalized.due_date;
+        if (typeof due === 'string' && due < today) return await markAgentConflict('PAST_DUE_DATE');
+        if (!OPEN_STAGES.includes(String(deal.stage))) return await markAgentConflict('DEAL_NOT_OPEN');
+        const snapshot = await computeDealContextSnapshot(q, ctx.tenantId, String(deal.id));
+        if (isAgentPremiseChanged(peekRow, snapshot)) return await markAgentConflict('PREMISE_CHANGED');
+
+        if (peekRow.effect_kind === 'deal.update') {
+          if (Number(deal.version) !== Number(peekRow.base_version)) return await markAgentConflict('STALE_DEAL_VERSION');
+          for (const field of declaredKeys) {
+            if (field === 'next_step') {
+              if (normalizeComparableText(String(deal.next_step ?? '')) !== normalizeComparableText(String(base.next_step ?? ''))) return await markAgentConflict('BASE_VALUE_CHANGED');
+            } else if (field === 'next_step_due_date') {
+              if (applyDateText(deal.next_step_due_date) !== applyDateText(base.next_step_due_date)) return await markAgentConflict('BASE_VALUE_CHANGED');
+            } else {
+              throw new HttpError(422, '下書きの項目が保存時の内容と一致しません。', 'INVALID_VALUE');
+            }
+          }
+        } else {
+          const existingTasks = (await q(
+            `select title from rock.task where tenant_id = $1 and deal_id = $2 and assignee_id = $3 and status = 'open' and archived_at is null`,
+            [ctx.tenantId, peekRow.target_id, ctx.userId],
+          )).rows;
+          const wanted = normalizeComparableText(String(normalized.title));
+          if (existingTasks.some((t: any) => normalizeComparableText(String(t.title ?? '')) === wanted)) return await markAgentConflict('DUPLICATE_TASK');
+        }
+
+        let resultVersion: number | null = null;
+        let resultRef: string | null = null;
+        if (peekRow.effect_kind === 'deal.update') {
+          const patch: Record<string, unknown> = { version: Number(peekRow.base_version) };
+          if (Object.hasOwn(normalized, 'next_step')) patch.nextStep = normalized.next_step;
+          if (Object.hasOwn(normalized, 'next_step_due_date')) patch.nextStepDueDate = normalized.next_step_due_date;
+          try {
+            const updatedDeal = await updateDealInTx(q, ctx, String(deal.id), patch) as Record<string, any>;
+            resultVersion = Number(updatedDeal.version);
+          } catch (e) {
+            if (e instanceof HttpError && e.code === 'STALE_DEAL_VERSION') return await markAgentConflict('STALE_DEAL_VERSION');
+            throw normalizeApplyInternalError(e);
+          }
+        } else {
+          const taskPayload: Record<string, unknown> = { title: normalized.title, kind: normalized.kind ?? 'todo', priority: normalized.priority ?? 'normal', assigneeId: ctx.userId, dealId: peekRow.target_id };
+          if (Object.hasOwn(normalized, 'due_date')) taskPayload.dueDate = normalized.due_date;
+          try {
+            const createdTask = await createTaskInTx(q, ctx, taskPayload);
+            resultRef = String(createdTask.id);
+          } catch (e) {
+            throw normalizeApplyInternalError(e);
+          }
+        }
+
+        const humanEditedFields = [...(peekRow.human_edited_fields ?? [])].map(String);
+        const eventBody = humanEditedFields.length > 0 ? 'AI下書きを確定（担当者による修正あり）' : 'AI下書きを確定（修正なし）';
+        // Dedicated 'ai_draft' event recorded in the same tx with created_at = now() (matches applied_at).
+        // Contains no draft values or evidence text.
+        await q(
+          `insert into rock.deal_event (tenant_id, deal_id, actor_id, kind, body, created_at)
+           values ($1, $2::uuid, $3::uuid, 'ai_draft', $4, now())`,
+          [ctx.tenantId, String(deal.id), ctx.userId, eventBody],
+        );
+
+        const resultPayload: Record<string, unknown> = { effectKind: peekRow.effect_kind, status: 'applied', resultVersion, resultRef };
+        const applyRow = (await q(
+          `insert into rock.ai_proposal_apply
+             (tenant_id, proposal_id, applied_by, applied_at, base_version, result_version, result_ref, result, idempotency_key, human_edited_fields, stale_evidence_applied)
+           values ($1, $2, $3, now(), $4, $5, $6, $7::jsonb, $8, $9::text[], false)
+           returning ${APPLY_SELECT_COLS}`,
+          [ctx.tenantId, peekRow.id, ctx.userId, Number(peekRow.base_version), resultVersion, resultRef, JSON.stringify(resultPayload), idempotencyKey, humanEditedFields],
+        )).rows[0];
+        const appliedRow = (await q(
+          `update rock.ai_change_proposal
+              set status = 'applied', decided_by = $3, decided_at = clock_timestamp(), applied_at = now(), applied_by = $3, updated_at = clock_timestamp(),
+                  retention_until = now() + make_interval(days => $4::int)
+            where tenant_id = $1 and id = $2 and status = 'open' returning ${PROPOSAL_RETURN_COLS}`,
+          [ctx.tenantId, peekRow.id, ctx.userId, PROPOSAL_APPLIED_RETENTION_DAYS],
+        )).rows[0];
+        if (!appliedRow) throw new Error('agent draft applied transition failed');
+        await auditProposalState(q, ctx, appliedRow, 'ai_proposal.applied', 'applied', {
+          originKind: 'agent', humanEditedFields, resultVersion, resultRef,
+        });
+        const aiWorkerName = await readAiWorkerName(q, ctx.tenantId, appliedRow.ai_worker_id);
+        return {
+          ok: true as const,
+          body: {
+            applied: true, status: 'applied', proposalId: String(appliedRow.id), effectKind: appliedRow.effect_kind,
+            appliedAt: iso(applyRow.applied_at), appliedBy: String(applyRow.applied_by),
+            resultVersion: applyRow.result_version === null || applyRow.result_version === undefined ? null : Number(applyRow.result_version),
+            resultRef: applyRow.result_ref ?? null, result: resultPayload, idempotentReplay: false,
+            proposal: toAgentDraftDto({
+              row: appliedRow,
+              evidenceEval,
+              premiseChanged: false,
+              nextStepRestricted,
+              aiWorkerName,
+              dealName: String(deal.name ?? ''),
+              accountName: String(deal.account_name ?? ''),
+              nowMs: postLockNowMs,
+            }),
+          },
+        };
       }
-      // Lock order on trial DBs (ADR-0008 §2.10): ai_environment_control -> ai_proposal_control -> ai_worker_control -> proposal -> deal.
-      const envControl = hasTrialControl ? await readRuntimeControlInTx(q, 'share') : null;
-      // 1. Control row FOR SHARE (same order as generation FOR UPDATE and revision SHARE). D30 stop check precedes idempotent replay.
-      const ctl = (await q('select enabled from rock.ai_proposal_control where tenant_id = $1 for share', [ctx.tenantId])).rows[0];
-      if (!ctl?.enabled) throw new HttpError(409, '提案機能はこのテナントでは停止中です。', 'PROPOSALS_TENANT_DISABLED');
-      // ADR-0008 §2.1 / §2.10: When a singleton ai_worker_control row exists in this DB (visible cross-tenant via SECURITY DEFINER),
-      // ALL applies (including rule proposals and idempotent replays) require flag ON, stage='3', unexpired, not ended,
-      // and valid synthetic-only / emergency-stop-off / external-AI-off / MCP-off conditions.
-      // Expiry and synthetic-only declaration are re-evaluated using DB clock_timestamp() AFTER all required locks.
-      let trialGate: {
-        has_control?: boolean;
-        stage?: string | null;
-        expires_at?: string | Date | null;
-        ended_at?: string | Date | null;
-        db_now?: string | Date | null;
-      } | undefined;
-      try {
-        trialGate = (await q('select has_control, stage, expires_at, ended_at, db_now from rock.ai_worker_trial_gate_status()')).rows[0];
-      } catch (e) {
-        const pgCode = e && typeof e === 'object' ? String((e as { code?: string }).code ?? '') : '';
-        if (['40001', '40P01', '55P03', '57014'].includes(pgCode)) throw e;
-        throw new HttpError(503, 'AI担当者試行の制御状態を確認できないため、適用を中止しました。', 'AI_WORKER_TRIAL_CHECK_FAILED');
-      }
-      if (!trialGate) {
-        throw new HttpError(503, 'AI担当者試行の制御状態を確認できないため、適用を中止しました。', 'AI_WORKER_TRIAL_CHECK_FAILED');
-      }
-      // If a trial control row was created concurrently after the non-locking peek, fail retryably so the retry locks envControl first.
-      if (trialGate.has_control === true && !envControl) {
-        throw new HttpError(503, '他の操作と競合したため適用を完了できませんでした。少し待ってから再試行してください。', 'APPLY_RETRY_REQUIRED');
-      }
-      const assertTrialGateWindow = (evalNow: Date): void => {
-        if (trialGate?.has_control !== true) return;
-        if (!aiWorkerEnabled()) {
-          throw new HttpError(409, 'AI担当者試行の制御行があるDBでは、フラグOFFで適用できません。', 'AI_WORKER_TRIAL_FLAG_OFF');
-        }
-        if (!envControl || !envControl.exists) {
-          throw new HttpError(503, '環境制御行（ai_environment_control）が存在しないため適用できません。', 'ENV_CONTROL_MISSING');
-        }
-        if (trialGate.ended_at !== null && trialGate.ended_at !== undefined) {
-          throw new HttpError(409, '終了済みのAI担当者試行DBでは適用できません。', 'AI_WORKER_TRIAL_ENDED');
-        }
-        if (trialGate.stage !== '3') {
-          throw new HttpError(409, 'AI担当者試行DBでは段階3の間だけ適用できます。', 'AI_WORKER_TRIAL_STAGE_BLOCKED');
-        }
-        const expiresMs = trialGate.expires_at instanceof Date
-          ? trialGate.expires_at.getTime()
-          : (trialGate.expires_at ? Date.parse(String(trialGate.expires_at)) : NaN);
-        if (!Number.isFinite(expiresMs) || expiresMs <= evalNow.getTime()) {
-          throw new HttpError(409, 'AI担当者試行の有効期限が切れているため適用できません。', 'AI_WORKER_TRIAL_EXPIRED');
-        }
-        const envPolicy = resolveDataPolicy(process.env, evalNow);
-        const externalAiEffective = envControl.externalAiOverride === true || envControl.externalAiOverride === false
-          ? envControl.externalAiOverride
-          : envPolicy.externalAiEnvEnabled;
-        if (envControl.runtimeStopped || envPolicy.effectiveMode !== 'synthetic-only' || externalAiEffective || envPolicy.mcpEnvEnabled) {
-          throw new HttpError(409, 'AI担当者試行の環境条件（合成データ宣言・緊急停止解除・外部AI/MCP無効）を満たさないため適用できません。', 'AI_WORKER_TRIAL_ENV_BLOCKED');
-        }
-      };
+
       if (trialGate.has_control === true) {
         const gateNow = trialGate.db_now instanceof Date
           ? trialGate.db_now
           : (trialGate.db_now ? new Date(String(trialGate.db_now)) : new Date());
-        assertTrialGateWindow(gateNow);
+        assertTrialGateWindow(gateNow, false);
       }
-      // 2. Proposal row FOR UPDATE, creator-only and target-deal write-visibility/archived check.
+      // 2. Proposal row FOR UPDATE, creator-only and target-deal write-visibility/archived check (rule only).
       const row = await lockOwnedProposal(q, ctx, idLower, { requireWritable: true });
       const nowMs = await dbNowMs(q);
       // 3. Idempotency: existing key on the same proposal is a replay; same key on another proposal is a conflict.
@@ -938,7 +1499,7 @@ export async function applyProposal(db: Db, ctx: Ctx, id: string, rawBody: unkno
         if (String(existingApply.proposal_id).toLowerCase() !== idLower) throw new HttpError(409, 'この冪等キーは別の提案の適用に使用されています。', 'IDEMPOTENCY_KEY_CONFLICT');
         // Re-read DB clock AFTER existingApply lookup on trial DBs (ADR-0008 R2-01 / P2-03).
         const replayNowMs = trialGate.has_control === true ? await dbNowMs(q) : nowMs;
-        if (trialGate.has_control === true) assertTrialGateWindow(new Date(replayNowMs));
+        if (trialGate.has_control === true) assertTrialGateWindow(new Date(replayNowMs), false);
         assertApplyPermissions(ctx, row);
         const resultPayload = existingApply.result && typeof existingApply.result === 'object' && !Array.isArray(existingApply.result) ? existingApply.result as Record<string, unknown> : {};
         return { ok: true as const, body: applyResponse(row, existingApply, resultPayload, true, dealReadableFieldSet(ctx), replayNowMs) };
@@ -998,7 +1559,7 @@ export async function applyProposal(db: Db, ctx: Ctx, id: string, rawBody: unkno
       // AFTER acquiring every lock on trial DBs (non-trial DBs skip extra clock round-trip).
       if (trialGate.has_control === true) {
         const postDealNowMs = await dbNowMs(q);
-        assertTrialGateWindow(new Date(postDealNowMs));
+        assertTrialGateWindow(new Date(postDealNowMs), false);
       }
       if (!OPEN_STAGES.includes(String(deal.stage))) return await markApplyConflict(q, ctx, row);
       if (row.effect_kind === 'deal.update') {
@@ -1115,8 +1676,10 @@ export function mountProposals(app: Hono<AppEnv>, db: Db): void {
 
   // Availability is intentionally available even when the deploy flag is off, so the UI can stay hidden without errors.
   app.get('/proposals/availability', proposalRoute(async (c) => c.json(await availability(db, c.var.ctx))));
+  app.get('/agent-drafts/counts', proposalRoute(async (c) => c.json(await listAgentDraftCounts(db, c.var.ctx))));
 
   app.get('/deals/:id/proposals', gated(async (c) => c.json(await listDealProposals(db, c.var.ctx, requireId(c.req.param('id') ?? '', '商談が見つかりません。')))));
+  app.get('/deals/:id/agent-drafts', gated(async (c) => c.json(await listDealAgentDrafts(db, c.var.ctx, requireId(c.req.param('id') ?? '', '商談が見つかりません。')))));
   app.post('/deals/:id/proposals/conflicts', gated(async (c) => c.json(await previewProposalConflicts(db, c.var.ctx, requireId(c.req.param('id') ?? '', '商談が見つかりません。'), await readJson(c)))));
   app.post('/deals/:id/proposals', gated(async (c) => c.json(await generateProposals(db, c.var.ctx, requireId(c.req.param('id') ?? '', '商談が見つかりません。'), await readJson(c)), 201)));
 
@@ -1143,7 +1706,7 @@ export function mountProposals(app: Hono<AppEnv>, db: Db): void {
     only(await readOptionalJson(c), []);
     const r = await rejectProposal(db, c.var.ctx, requireId(c.req.param('id') ?? '', '提案が見つかりません。'));
     if (!r.ok) return jsonError(c, r.status, r.error, r.code);
-    return c.json({ proposal: r.proposal });
+    return c.json({ proposal: r.proposal, ...(r.outcome ? { outcome: r.outcome } : {}) });
   }));
   app.post('/proposals/:id/revision', gated(async (c) => {
     const r = await reviseProposal(db, c.var.ctx, requireId(c.req.param('id') ?? '', '提案が見つかりません。'), await readJson(c));

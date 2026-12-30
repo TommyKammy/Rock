@@ -4,6 +4,8 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openAppDb, runWithTenant } from '@rock/db';
 import { recordAudit } from './audit.ts';
+import { DEAL_CONTEXT_ACTIVITY_KINDS } from './deal-context-snapshot.ts';
+import { validateAgentEvidence } from './agent-drafts.ts';
 import { isRealDay } from './proposal-rules.ts';
 import { isUuid } from './validation.ts';
 
@@ -18,6 +20,11 @@ export type InvestigationResult = {
   createdTaskId: string | null;
   historyEvents: { id: number; kind: string }[];
   auditEventIds: number[];
+  aiWorkerId?: string | null;
+  aiWorkerName?: string | null;
+  generator?: Record<string, unknown> | null;
+  evidenceRefs?: Array<{ ref: string; kind: string; id: string; cited: boolean; version?: number }> | null;
+  evidenceVisible?: boolean | null;
 };
 
 const ISO_ZONE_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
@@ -104,16 +111,50 @@ export async function runProposalInvestigationCli(args = process.argv.slice(2), 
       const dealValues = (await dbx.read((q) => q('select next_step, next_step_due_date from rock.deal where tenant_id=$1 and id=$2', [a.tenantId, row.target_id]))).rows[0] ?? null;
       const currentValues = dealValues ? { next_step: String(dealValues.next_step ?? ''), next_step_due_date: dealValues.next_step_due_date === null || dealValues.next_step_due_date === undefined ? null : String(dealValues.next_step_due_date) } : null;
       const createdTaskId = applyRecord?.result_ref ? String(applyRecord.result_ref) : null;
-      // Related history: only IDs and kinds of the next_step events produced by this apply (actor/time match the apply ledger).
+      // Related history: only IDs/kinds of next_step for rule proposals; add ai_draft for agent drafts (actor/time match the apply ledger).
+      const historyKinds = row.origin_kind === 'agent' ? ['next_step', 'ai_draft'] : ['next_step'];
       const historyEvents = applyRecord ? (await dbx.read((q) => q(
-        "select id, kind from rock.deal_event e where e.tenant_id=$1 and e.deal_id=$2 and e.actor_id=(select applied_by from rock.ai_proposal_apply where tenant_id=$1 and proposal_id=$3) and e.created_at=(select applied_at from rock.ai_proposal_apply where tenant_id=$1 and proposal_id=$3) and e.kind='next_step' order by e.id asc",
-        [a.tenantId, row.target_id, a.targetId],
+        "select id, kind from rock.deal_event e where e.tenant_id=$1 and e.deal_id=$2 and e.actor_id=(select applied_by from rock.ai_proposal_apply where tenant_id=$1 and proposal_id=$3) and e.created_at=(select applied_at from rock.ai_proposal_apply where tenant_id=$1 and proposal_id=$3) and e.kind = any($4::text[]) order by e.id asc",
+        [a.tenantId, row.target_id, a.targetId, historyKinds],
       ))).rows.map((e: any) => ({ id: Number(e.id), kind: String(e.kind) })) : [];
       const auditEventIds = (await dbx.read((q) => q("select id from rock.audit_event where tenant_id=$1 and object_type='ai_proposal' and object_id=$2 order by id asc", [a.tenantId, a.targetId]))).rows.map((e: any) => Number(e.id));
+
+      let agentMeta: Partial<Pick<InvestigationResult, 'aiWorkerId' | 'aiWorkerName' | 'generator' | 'evidenceRefs' | 'evidenceVisible'>> = {};
+      if (row.origin_kind === 'agent') {
+        const metaRow = (await dbx.read((q) => q(
+          'select ai_worker_id, generator, evidence from rock.ai_change_proposal where tenant_id=$1 and id=$2',
+          [a.tenantId, a.targetId],
+        ))).rows[0];
+        const aiWorkerId = metaRow?.ai_worker_id ? String(metaRow.ai_worker_id) : null;
+        const workerRow = aiWorkerId ? (await dbx.read((q) => q('select name from rock.ai_worker where tenant_id=$1 and id=$2::uuid', [a.tenantId, aiWorkerId]))).rows[0] : null;
+        const parsedEv = validateAgentEvidence(metaRow?.evidence);
+        let evidenceVisible = false;
+        let evidenceRefs: Array<{ ref: string; kind: string; id: string; cited: boolean; version?: number }> = [];
+        if (parsedEv.ok && !row.payload_purged_at) {
+          const citedSet = new Set(parsedEv.value.citedRefs);
+          const docIds = parsedEv.value.returnedRefs.filter((r) => r.ref.startsWith('note_document:')).map((r) => String(r.id));
+          const actIds = parsedEv.value.returnedRefs.filter((r) => r.ref.startsWith('deal_event:')).map((r) => Number(r.id));
+          const liveDocs = docIds.length > 0 ? new Set((await dbx.read((q) => q('select id from rock.note_document where tenant_id=$1 and deal_id=$2::uuid and id=any($3::uuid[]) and archived_at is null', [a.tenantId, row.target_id, docIds]))).rows.map((r: any) => String(r.id).toLowerCase())) : new Set<string>();
+          const liveActs = actIds.length > 0 ? new Set((await dbx.read((q) => q('select id from rock.deal_event where tenant_id=$1 and deal_id=$2::uuid and id=any($3::bigint[]) and kind=any($4::text[])', [a.tenantId, row.target_id, actIds, [...DEAL_CONTEXT_ACTIVITY_KINDS]]))).rows.map((r: any) => Number(r.id))) : new Set<number>();
+          evidenceVisible = parsedEv.value.returnedRefs.every((r) => r.ref.startsWith('note_document:') ? liveDocs.has(String(r.id).toLowerCase()) : liveActs.has(Number(r.id)));
+          evidenceRefs = parsedEv.value.returnedRefs.map((r) => r.ref.startsWith('note_document:')
+            ? { ref: r.ref, kind: 'note_document', id: String(r.id), cited: citedSet.has(r.ref), version: 'version' in r ? r.version : undefined }
+            : { ref: r.ref, kind: 'deal_event', id: String(r.id), cited: citedSet.has(r.ref) });
+        }
+        agentMeta = {
+          aiWorkerId,
+          aiWorkerName: workerRow?.name ? String(workerRow.name) : null,
+          generator: metaRow?.generator && typeof metaRow.generator === 'object' && !Array.isArray(metaRow.generator) ? metaRow.generator as Record<string, unknown> : null,
+          evidenceRefs,
+          evidenceVisible,
+        };
+      }
+
       return {
         db: dbName, tenantId: a.tenantId, requestedBy: a.requestedBy, approvalRef: a.approvalRef, targetId: a.targetId, expiresAt, viewedAt,
         viewingAuditId: viewingAudit ? Number(viewingAudit.id) : null, auditAction: 'ai_proposal.investigation_viewed' as const,
         proposal: row as Record<string, unknown>, applyRecord: applyRecord as Record<string, unknown> | null, currentValues, createdTaskId, historyEvents, auditEventIds,
+        ...agentMeta,
       };
     });
   } finally { await db.close(); }

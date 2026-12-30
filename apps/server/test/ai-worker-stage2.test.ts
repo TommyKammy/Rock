@@ -1419,22 +1419,27 @@ test('Stage 2 [E]: human-revised agent row is isolated from rule list, generate,
   assert.equal(stRes.status, 200);
   assert.deepEqual(stRes.body, { draftId: rootId, status: 'superseded', reasonCode: 'HUMAN_REVISED' });
 
-  // Human rule endpoints CANNOT see, revise, reject, or apply the human-revised agent row!
+  // Human rule list/generate/regenerate MUST NOT mix with or collide with the human-revised agent row (Stage 3 opens owner-only access on /proposals/:id).
   const listRule = await api(USER.director, 'GET', `/deals/${isoDeal}/proposals`);
   assert.equal(listRule.status, 200);
   assert.equal(listRule.body.proposals.length, 0);
-  assert.equal((await api(USER.director, 'GET', `/proposals/${revId}`)).status, 404);
-  assert.equal((await api(USER.director, 'POST', `/proposals/${revId}/revision`, { proposedValues: { next_step: 'x' } })).status, 404);
-  assert.equal((await api(USER.director, 'POST', `/proposals/${revId}/reject`, {})).status, 404);
+  // Non-owner cannot see, revise, reject, or apply the human-revised agent row (404).
+  assert.equal((await api(USER.aoki, 'GET', `/proposals/${revId}`)).status, 404);
+  assert.equal((await api(USER.aoki, 'POST', `/proposals/${revId}/revision`, { proposedValues: { next_step: 'x' } })).status, 404);
+  assert.equal((await api(USER.aoki, 'POST', `/proposals/${revId}/reject`, {})).status, 404);
 
-  // Same user can generate a rule proposal on the same deal/effect_kind without colliding with the human-revised agent row.
+  // Same user can generate and regenerate a rule proposal on the same deal/effect_kind without colliding with the human-revised agent row.
   const genRule = await api(USER.director, 'POST', `/deals/${isoDeal}/proposals`, { text: '次回: ルール提案テスト' });
   assert.equal(genRule.status, 201);
   assert.equal(genRule.body.openProposals.length, 1);
   assert.equal(genRule.body.openProposals[0].originKind, 'rule');
+  const regenRule = await api(USER.director, 'POST', `/deals/${isoDeal}/proposals`, { text: '次回: ルール提案再生成テスト' });
+  assert.equal(regenRule.status, 201);
+  assert.equal(regenRule.body.openProposals.length, 1);
+  assert.equal(regenRule.body.openProposals[0].originKind, 'rule');
   assert.equal((await db.read((q) => q('select status from rock.ai_change_proposal where id = $1', [revId]))).rows[0].status, 'open');
 
-  // Verify applyProposal rejects the human-revised agent row in stage 2 (gate); stage 3 404 check runs in the final test.
+  // Verify applyProposal rejects the human-revised agent row in stage 2 (gate); stage 3 isolation check runs in the final test.
   const dirCtx: Ctx = { tenantId: TENANT, userId: USER.director, isAdmin: true, roles: ['rep', 'manager', 'admin'], authMethod: 'oidc' };
   await assert.rejects(
     async () => { await runWithTenant(TENANT, () => applyProposal(db.app!, dirCtx, revId, { idempotencyKey: 'rule-cannot-apply-agent-s2' })); },
@@ -1950,13 +1955,17 @@ test('Stage 2 [A, E]: advance 2 -> 3 isolates agent row from rule apply (404); a
   assert.equal(adv3.fromStage, '2');
   assert.equal(adv3.toStage, '3');
 
-  // Even in stage 3 (when rule apply gate is open), applyProposal cannot see/apply the human-revised agent row (404).
+  // Even in stage 3 (when apply gate is open), a non-owner cannot apply the human-revised agent row (404),
+  // and it stays absent from rule proposal listings.
   assert.ok(humanRevisedAgentIdForStage3);
-  const dirCtx: Ctx = { tenantId: TENANT, userId: USER.director, isAdmin: true, roles: ['rep', 'manager', 'admin'], authMethod: 'oidc' };
+  const nonOwnerCtx: Ctx = { tenantId: TENANT, userId: USER.aoki, isAdmin: false, roles: ['rep'], authMethod: 'oidc' };
   await assert.rejects(
-    async () => { await runWithTenant(TENANT, () => applyProposal(db.app!, dirCtx, humanRevisedAgentIdForStage3, { idempotencyKey: 'rule-cannot-apply-agent-s3' })); },
+    async () => { await runWithTenant(TENANT, () => applyProposal(db.app!, nonOwnerCtx, humanRevisedAgentIdForStage3, { idempotencyKey: 'non-owner-cannot-apply-agent-s3' })); },
     (e: any) => e?.status === 404,
   );
+  const ruleListS3 = await api(USER.director, 'GET', `/deals/${(await db.read((q) => q('select target_id from rock.ai_change_proposal where id = $1', [humanRevisedAgentIdForStage3]))).rows[0].target_id}/proposals`);
+  assert.equal(ruleListS3.status, 200);
+  assert.equal(ruleListS3.body.proposals.every((p: any) => p.originKind === 'rule' && p.id !== humanRevisedAgentIdForStage3), true);
   // /api/agent/v1 still accepts stage 3.
   assert.equal((await agent('GET', '/deals')).status, 200);
 

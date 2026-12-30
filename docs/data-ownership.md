@@ -2,7 +2,7 @@
 
 Rock が扱う業務データ・ID連携データ・派生データおよび全 DB テーブルの「正本（System of Record）」「受け取り元」「再生成可否」を一覧にした公開文書です。
 
-- **検証ベースライン**：DB 移行 `051_product_min_unit_price_approval.sql`（2026-12-30 時点）
+- **検証ベースライン**：DB 移行 `052_adr0008_stage3_deal_event_ai_draft.sql`（2026-12-30 時点）
 - **スキーマ規模**：`rock` スキーマ全 **89 テーブル**（テナント RLS 有効 **84** / 対象外 **5**）。これとは別に非同期ジョブキュー用に `pg-boss`（MIT）管理スキーマ `pgboss`（キュー 5 系統：`rock.outbox.dispatch` / `rock.webhook.deliver` / `rock.notification.send` / `rock.renewal.check` / `rock.sync.poll`）を所有者移行で作成し、実行時ロール `rock_app` には最小権限 DML/EXECUTE のみを付与します（業務正本は引き続き `rock` スキーマ）。
 - **前提**：Rock は合成データ限定の実験開発アプリです。この文書はデータ所有権と設計境界の整理であり、実顧客データの投入承認や本番適合を意味しません。
 

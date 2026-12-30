@@ -10,6 +10,7 @@ import { SendEmailModal } from '@/ui/SendEmailModal';
 import { CustomFields, type CustomDef, customFromForm } from '@/ui/CustomFields';
 import { NobitaTextInput } from '@/ui/NobitaField';
 import { ProposalPanel } from '@/ui/ProposalPanel';
+import { AgentDraftPanel } from '@/ui/AgentDraftPanel';
 import { ContactRolesPanel } from '@/ui/ContactRolesPanel';
 import { DealTeamPanel } from '@/ui/DealTeamPanel';
 import { AttachmentsPanel } from '@/ui/AttachmentsPanel';
@@ -30,8 +31,10 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
   const [contacts, setContacts] = useState<ContactRow[]>([]);
   const [feedRev, setFeedRev] = useState(0);
   const [showDocs, setShowDocs] = useState(false);
+  const [initialDocId, setInitialDocId] = useState<string | null>(null);
   const [showSendEmail, setShowSendEmail] = useState(false);
   const [proposalDirty, setProposalDirty] = useState(false); // N12: unsaved paste text / human-revision editor / apply confirmation
+  const [agentDraftDirty, setAgentDraftDirty] = useState(false);
   const [, bumpFormDirty] = useState(0); // H4: re-render so the apply button reflects unsaved form values on every input
   const [defs, setDefs] = useState<CustomDef[] | null>(null);
   const [auxReady, setAuxReady] = useState(false);
@@ -39,6 +42,9 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
   const [needsReload, setNeedsReload] = useState(false);
   const [parentDirty, setParentDirty] = useState(false);
   const [proposalApplying, setProposalApplying] = useState(false);
+  const [agentDraftApplying, setAgentDraftApplying] = useState(false);
+  const applyingAny = proposalApplying || agentDraftApplying;
+  const timelineSectionRef = useRef<HTMLHeadingElement>(null);
   const [pipeline, setPipeline] = useState<PipelineConfig | null>(null);
   const [checklist, setChecklist] = useState<ChecklistResponse | null>(null);
   const [checklistBusy, setChecklistBusy] = useState<string | null>(null);
@@ -139,13 +145,13 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
   // H4: the parent's unsaved predicate is also evaluated at apply click time (the DOM can change between renders).
   // Q3b: a disabled fieldset omits its controls from FormData, so do not treat an in-flight apply as unsaved edits.
   const parentFormDirty = () => {
-    if (proposalApplying) return false;
+    if (applyingAny) return false;
     return Object.keys(edits()).length > 0 || note.trim() !== '' || commentDraft;
   };
-  const unsaved = () => parentFormDirty() || proposalDirty;
+  const unsaved = () => parentFormDirty() || proposalDirty || agentDraftDirty;
   // N1: never read the DOM during render. Measure after commit (and after onInput-driven re-renders) instead.
   useLayoutEffect(() => {
-    const next = proposalApplying ? false : (Object.keys(edits()).length > 0 || note.trim() !== '' || commentDraft);
+    const next = applyingAny ? false : (Object.keys(edits()).length > 0 || note.trim() !== '' || commentDraft);
     setParentDirty((prev) => (prev === next ? prev : next));
   });
   // H3: after a successful proposal apply, refresh the deal, version, form baseline, history and board.
@@ -166,6 +172,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
   };
   const canClose = () => {
     if (proposalApplying) { setError('提案を適用しています。完了するまでお待ちください。'); return false; }
+    if (agentDraftApplying) { setError('AI下書きを確定しています。完了するまでお待ちください。'); return false; }
     if (!unsaved()) return true; setError('保存していない内容があります。保存するか、「破棄して閉じる」を押してください。'); return false;
   };
   const run = async (fn: () => Promise<DealDetail>, done: string, syncBase = true) => {
@@ -297,8 +304,19 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
             <AttachmentsPanel objectType="deal" objectId={deal.id} />
             <MinutesAssistant deal={deal} onApplied={(d) => { setDeal(d); setBase(d); setFresh((x) => x + 1); setFeedRev((x) => x + 1); changed(); say('議事録から更新案を反映しました。'); }} />
             <ProposalPanel dealId={deal.id} dealVersion={deal.version} dealName={deal.name} onDirtyChange={setProposalDirty} parentUnsaved={parentDirty} checkParentUnsaved={parentFormDirty} onApplyingChange={setProposalApplying} onApplied={reloadAfterProposalApply} />
+            <AgentDraftPanel
+              dealId={deal.id}
+              dealVersion={deal.version}
+              onDirtyChange={setAgentDraftDirty}
+              onApplyingChange={setAgentDraftApplying}
+              parentUnsaved={parentDirty}
+              checkParentUnsaved={parentFormDirty}
+              onApplied={reloadAfterProposalApply}
+              onOpenDocument={(docId) => { setInitialDocId(docId); setShowDocs(true); }}
+              onJumpTimeline={() => timelineSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+            />
 
-            <h3 className="mt-3 border-t border-fu-line pt-4 text-sm font-medium">活動と経緯</h3>
+            <h3 ref={timelineSectionRef} className="mt-3 border-t border-fu-line pt-4 text-sm font-medium">活動と経緯</h3>
             <div className="mt-1 pb-20 sm:pb-0"><TimelineFeed dealId={id} refreshToken={feedRev} onDraftChange={setCommentDraft} onChanged={() => changed()} /></div>
           </div>
         )}
@@ -324,7 +342,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
         )}
       </div>
     </Modal>
-    {showDocs && deal && <DocumentsDialog parentType="deal" parentId={id} me={me} onClose={() => setShowDocs(false)} onChanged={() => { changed(); setFeedRev((x) => x + 1); }} />}
+    {showDocs && deal && <DocumentsDialog parentType="deal" parentId={id} initialDocId={initialDocId} me={me} onClose={() => { setShowDocs(false); setInitialDocId(null); }} onChanged={() => { changed(); setFeedRev((x) => x + 1); }} />}
     {showSendEmail && deal && <SendEmailModal dealId={deal.id} dealName={deal.name} contacts={contacts} onClose={() => setShowSendEmail(false)} onSent={() => { changed(); setFeedRev((x) => x + 1); }} say={say} />}
     </>
   );

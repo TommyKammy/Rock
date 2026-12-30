@@ -10,7 +10,7 @@
 | CI（直近 `main`） | `main` `5929ccd` push CI run **`52118334663`** 成功（PR #21 最終ヘッド `ad63516` run `52117450263` 成功） |
 | テスト | **全436件合格**（`packages/db` 12・`apps/web` 37［jsdom実DOMテスト15件含む］・`apps/server` 387、fail 0、skip 0。Step 0 ローカル実測） |
 | 静的検証 | `pnpm typecheck`・`pnpm build`・`git diff --check` |
-| DB移行 | 最新は **`packages/db/migrations/051_product_min_unit_price_approval.sql`**（次は `052`）、`rock` スキーマ **全89テーブル（RLS有効 84 / 対象外 5）**＋`pgboss`。移行 `051` で商品ごとの最低単価（`min_unit_price`）による明細単位承認判定・ハッシュ v3・`cost_total_overflow`・`canReadProductCost` DTO 絞り込みを追加 |
+| DB移行 | 最新は **`packages/db/migrations/052_adr0008_stage3_deal_event_ai_draft.sql`**（次は `053`）、`rock` スキーマ **全89テーブル（RLS有効 84 / 対象外 5）**＋`pgboss`。移行 `052` で `rock.deal_event.kind` に `'ai_draft'` を追加し、AI下書き確定の履歴を指紋対象外の専用種別として記録 |
 | Open Issue | **0件**（標準試行指摘 Issues #3〜#13 すべて完了・クローズ済み） |
 | 位置づけ | 合成データ専用の実験開発。**G2-localは正式G2・2a Exit・実データ利用の承認ではない** |
 

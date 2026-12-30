@@ -14,6 +14,7 @@ type DocDto = {
 type Props = {
   parentType: 'deal' | 'account';
   parentId: string;
+  initialDocId?: string | null;
   me?: Me;
   onClose: () => void;
   onChanged?: () => void;
@@ -23,10 +24,10 @@ const newDoc = (title: string): Record<string, unknown> => ({ id: crypto.randomU
 const formatWhen = (iso: string) => new Intl.DateTimeFormat('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Tokyo' }).format(new Date(iso));
 
 /** Rock's host dialog for Nobita documents on a deal or an account: list, create, edit, version conflicts. */
-export function DocumentsDialog({ parentType, parentId, me, onClose, onChanged }: Props) {
+export function DocumentsDialog({ parentType, parentId, initialDocId, me, onClose, onChanged }: Props) {
   const base = parentType === 'deal' ? `/deals/${parentId}/documents` : `/accounts/${parentId}/documents`;
   const [docs, setDocs] = useState<DocDto[] | null>(null);
-  const [selected, setSelected] = useState<string | 'new' | null>(null);
+  const [selected, setSelected] = useState<string | 'new' | null>(initialDocId ?? null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [dirty, setDirty] = useState(false);
@@ -38,7 +39,7 @@ export function DocumentsDialog({ parentType, parentId, me, onClose, onChanged }
       const list = await api<DocDto[]>('GET', base);
       setDocs(list);
       setSelected((prev) => {
-        const wanted = prefer ?? prev;
+        const wanted = prefer ?? prev ?? initialDocId;
         if (wanted === 'new') return 'new';
         if (typeof wanted === 'string' && list.some((d) => d.id === wanted)) return wanted;
         return list[0]?.id ?? 'new';

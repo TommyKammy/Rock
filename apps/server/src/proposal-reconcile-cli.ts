@@ -53,7 +53,24 @@ export async function runProposalReconcileCli(args = process.argv.slice(2), env:
           appliedChecked += 1; const id = String(p.id); const a = applyByProposal.get(id);
           if (!a) { addError(id, 'APPLY_RECORD_MISSING'); continue; }
           if (String(p.applied_by ?? '') !== String(a.applied_by) || !p.applied_at || !a.applied_at || new Date(p.applied_at).getTime() !== new Date(a.applied_at).getTime()) addError(id, 'APPLIED_ACTOR_OR_TIME_MISMATCH');
-          if (String(p.created_by ?? '') !== String(a.applied_by)) addError(id, 'APPLIED_BY_NOT_CREATOR');
+          if (p.origin_kind === 'agent') {
+            if (!p.ai_worker_id) addError(id, 'AGENT_WORKER_ID_MISSING');
+            if (p.derived_from_id && String(p.created_by ?? '') !== String(a.applied_by)) {
+              addError(id, 'REVISED_APPLIED_BY_MISMATCH');
+            }
+            const draftEvents = (await q(
+              `select id from rock.deal_event e
+                where e.tenant_id=$1 and e.deal_id=$2
+                  and e.actor_id=(select applied_by from rock.ai_proposal_apply where tenant_id=$1 and proposal_id=$3)
+                  and e.created_at=(select applied_at from rock.ai_proposal_apply where tenant_id=$1 and proposal_id=$3)
+                  and e.kind='ai_draft'`,
+              [tenantId, p.target_id, id],
+            )).rows;
+            if (draftEvents.length === 0) addError(id, 'AI_DRAFT_EVENT_MISSING');
+            else if (draftEvents.length > 1) addError(id, 'AI_DRAFT_EVENT_DUPLICATE');
+          } else if (String(p.created_by ?? '') !== String(a.applied_by)) {
+            addError(id, 'APPLIED_BY_NOT_CREATOR');
+          }
           const result = a.result && typeof a.result === 'object' ? a.result : {};
           if (result.resultVersion !== (a.result_version === null || a.result_version === undefined ? null : Number(a.result_version)) || (result.resultRef ?? null) !== (a.result_ref ?? null)) addError(id, 'RESULT_RECORD_MISMATCH');
           const audit = (await q("select 1 from rock.audit_event where tenant_id=$1 and action='ai_proposal.applied' and object_type='ai_proposal' and object_id=$2 and outcome='success' limit 1", [tenantId, id])).rows[0];

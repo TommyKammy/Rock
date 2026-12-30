@@ -1,0 +1,297 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { after, before, test } from 'node:test';
+import react from '@vitejs/plugin-react';
+import { JSDOM } from 'jsdom';
+import { createServer, type ViteDevServer } from 'vite';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+let vite: ViteDevServer;
+let React: any;
+let act: any;
+let createRoot: any;
+let dom: JSDOM;
+let DealsTable: any;
+let DealDrawer: any;
+let formatMod: any;
+let StandardReportsPanel: any;
+let handler: (method: string, path: string, body: any) => any;
+
+const jsonResponse = (status: number, body: unknown) => ({
+  ok: status >= 200 && status < 300,
+  status,
+  json: async () => body,
+});
+const flush = async (ms = 25) => {
+  await act(async () => { await new Promise((r) => setTimeout(r, ms)); });
+};
+const setNativeValue = (el: any, value: string) => {
+  const proto = el instanceof dom.window.HTMLSelectElement
+    ? dom.window.HTMLSelectElement.prototype
+    : el instanceof dom.window.HTMLTextAreaElement
+      ? dom.window.HTMLTextAreaElement.prototype
+      : dom.window.HTMLInputElement.prototype;
+  Object.getOwnPropertyDescriptor(proto, 'value')!.set!.call(el, value);
+  el.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  el.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+};
+
+async function mount(Component: any, props: Record<string, any>) {
+  const container = dom.window.document.createElement('div');
+  dom.window.document.body.appendChild(container);
+  const root = createRoot(container);
+  await act(async () => { root.render(React.createElement(Component, props)); });
+  await flush(35);
+  return { root, container };
+}
+
+before(async () => {
+  dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://127.0.0.1:8790/' });
+  const w = dom.window as any;
+  for (const key of ['window', 'document', 'HTMLElement', 'Element', 'Node', 'Event', 'CustomEvent', 'MouseEvent', 'KeyboardEvent', 'DOMException', 'FormData', 'HTMLFormElement', 'HTMLInputElement', 'HTMLSelectElement', 'HTMLTextAreaElement', 'HTMLButtonElement', 'HTMLDialogElement', 'getComputedStyle', 'sessionStorage', 'localStorage', 'customElements', 'MutationObserver']) {
+    try { Object.defineProperty(globalThis, key, { value: w[key] ?? w, configurable: true, writable: true }); } catch { /* already provided */ }
+  }
+  Object.defineProperty(globalThis, 'navigator', { value: w.navigator, configurable: true });
+  (globalThis as any).requestAnimationFrame = (cb: any) => setTimeout(() => cb(Date.now()), 0);
+  (globalThis as any).cancelAnimationFrame = (id: any) => clearTimeout(id);
+  (globalThis as any).ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
+  (w as any).matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });
+  (w as any).confirm = () => true;
+  if (w.HTMLDialogElement?.prototype && !w.HTMLDialogElement.prototype.showModal) {
+    w.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+    w.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new w.Event('close')); };
+  }
+  (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+  (globalThis as any).fetch = async (input: any, init: any = {}) => {
+    const method = String(init.method ?? 'GET').toUpperCase();
+    const url = new URL(String(input), 'http://127.0.0.1:8790');
+    let body: any;
+    if (typeof init.body === 'string') { try { body = JSON.parse(init.body); } catch { body = init.body; } }
+    return handler(method, url.pathname + url.search, body);
+  };
+  React = await import('react');
+  act = React.act;
+  const rd = await import('react-dom/client');
+  createRoot = rd.createRoot;
+  vite = await createServer({
+    configFile: false,
+    root: ROOT,
+    plugins: [react()],
+    resolve: { alias: { '@': resolve(ROOT, 'src') } },
+    server: { middlewareMode: true, hmr: false, watch: null },
+    appType: 'custom',
+    logLevel: 'silent',
+  });
+  DealsTable = (await vite.ssrLoadModule('/src/views/DealsTable.tsx')).DealsTable;
+  DealDrawer = (await vite.ssrLoadModule('/src/views/DealDrawer.tsx')).DealDrawer;
+  formatMod = await vite.ssrLoadModule('/src/lib/format.ts');
+  StandardReportsPanel = (await vite.ssrLoadModule('/src/views/StandardReportsPanel.tsx')).StandardReportsPanel;
+});
+
+after(async () => {
+  await vite.close();
+  dom.window.close();
+});
+
+test('ai_draft label is non-generic in format.ts, Insights, and StandardReportsPanel', async () => {
+  assert.equal(formatMod.change('ai_draft', null, null), 'AI下書きを確定');
+  assert.equal(formatMod.change('ai_draft', null, 'AI下書きを確定（修正なし）'), 'AI下書きを確定（修正なし）');
+  assert.notEqual(formatMod.change('ai_draft', null, null), '');
+
+  handler = (method, path) => {
+    if (method === 'GET' && path.startsWith('/api/reports?')) {
+      return jsonResponse(200, {
+        range: { from: '2026-12-01', to: '2026-12-30', days: 30 },
+        conversion: { won_count: 0, won_amount: 0, lost_count: 0, lost_amount: 0, win_rate_pct: null, avg_won_amount: null, avg_cycle_days: null },
+        lossReasons: [],
+        stageAging: [],
+        activity: [{ kind: 'ai_draft', count: 3 }],
+        byOwner: [],
+      });
+    }
+    if (method === 'GET' && path.startsWith('/api/deals/review')) {
+      return jsonResponse(200, {
+        since_date: '2026-12-23', today: '2026-12-30',
+        summary: { open_count: 1, stalled_count: 0, next_step_overdue_count: 0, overdue_count: 0, with_changes_count: 1 },
+        items: [{
+          id: 'd-rev-1', name: 'レビュー商談', account_name: '取引先A', owner_id: 'u-1', owner_name: '青木 陽',
+          stage: 'discovery', amount: 100000, close_date: '2027-03-31', next_step: '確認', next_step_due_date: null,
+          last_contact_at: '2026-12-29T00:00:00Z', quiet_days: 1, is_stalled: false, is_overdue: false, is_next_step_overdue: false,
+          changes: [{ id: 1, kind: 'ai_draft', body: 'AI下書きを確定（修正なし）', old_value: null, new_value: null, created_at: '2026-12-30T00:00:00Z', actor: '青木 陽' }],
+        }],
+      });
+    }
+    if (method === 'GET' && path.startsWith('/api/deals/priority-review')) return jsonResponse(200, { enabled: false });
+    if (method === 'GET' && path.startsWith('/api/snapshots')) return jsonResponse(200, []);
+    if (method === 'GET' && path.startsWith('/api/dashboard-layout')) return jsonResponse(200, { layout: null });
+    if (method === 'GET' && path.startsWith('/api/standard-reports/catalog')) {
+      return jsonResponse(200, {
+        sources: [{ id: 'activities', label: '活動', dimensions: [{ id: 'activities.kind', label: '種別' }], measures: [{ id: 'activities.count', label: '件数' }], filterFields: [] }],
+        templates: [],
+      });
+    }
+    if (method === 'GET' && path.startsWith('/api/standard-reports/saved')) return jsonResponse(200, { items: [] });
+    if (method === 'POST' && path === '/api/standard-reports/run') {
+      return jsonResponse(200, {
+        source: 'activities',
+        dimensions: ['activities.kind'],
+        measures: ['activities.count'],
+        rows: [{ 'activities.kind': 'ai_draft', 'activities.count': 3 }],
+        totals: { 'activities.count': 3 },
+        truncated: false,
+      });
+    }
+    return jsonResponse(404, { error: 'not found' });
+  };
+
+  const me = { user: { id: 'u-1', name: '青木 陽', role: '営業' }, team: [], isManager: false, isAdmin: false, stallDays: 14, capabilities: {} };
+  // Insights imports gridstack (not SSR-compatible); verify its KIND_LABEL mapping directly alongside live StandardReportsPanel DOM.
+  const insightsSrc = readFileSync(resolve(ROOT, 'src/views/Insights.tsx'), 'utf8');
+  assert.match(insightsSrc, /const KIND_LABEL:[\s\S]*?\bai_draft:\s*'AI下書き確定'/);
+  assert.equal(insightsSrc.includes("ai_draft: '活動を記録しました'"), false);
+
+  const sr = await mount(StandardReportsPanel, { me, rev: 0, say() {} });
+  try {
+    await flush(50);
+    const srSrc = readFileSync(resolve(ROOT, 'src/views/StandardReportsPanel.tsx'), 'utf8');
+    assert.match(srSrc, /const ACTIVITY_KIND_LABEL:[\s\S]*?\bai_draft:\s*'AI下書き確定'/);
+    const runBtn = [...sr.container.querySelectorAll('button')].find((b) => b.textContent?.includes('集計を実行')) as HTMLButtonElement | undefined;
+    if (runBtn) {
+      await act(async () => { runBtn.click(); });
+      await flush(50);
+      const srText = sr.container.textContent ?? '';
+      assert.ok(srText.includes('AI下書き確定'), srText);
+      assert.equal(srText.includes('ai_draft'), false, srText);
+    }
+  } finally {
+    await act(async () => { sr.root.unmount(); });
+    sr.container.remove();
+  }
+});
+
+test('Condition P DOM: DealsTable badge -> DealDrawer -> AgentDraftPanel evidence -> revise -> 3-way compare -> apply; HTML/URL stay plain text', async () => {
+  const deal = {
+    id: 'deal-p1', name: '停滞商談P', account_id: 'acc-1', account_name: '現在の取引先株式会社',
+    owner_id: 'u-1', owner_name: '青木 陽', stage: 'discovery', amount: 500000,
+    close_date: '2027-03-31', next_step: '作成時の次の一手', next_step_due_date: null,
+    is_next_step_overdue: false, stage_since: '2026-12-01T00:00:00Z', touched_at: '2026-12-01T00:00:00Z',
+    last_contact_at: '2026-12-01T00:00:00Z', version: 1, primary_contact_id: null,
+    lost_reason: '', management_note: undefined, custom: {}, is_open: true, is_stalled: true, is_overdue: false, quiet_days: 29, events: [],
+  };
+  const xssTitle = '<img src=x onerror="window.__xss=1"> https://example.invalid/phish タスク提案';
+  let currentDraft: any = {
+    id: 'draft-1', dealId: deal.id, dealName: deal.name, accountName: deal.account_name,
+    effectKind: 'task.create', originKind: 'agent', status: 'open', decisionReasonCode: null,
+    aiWorkerId: 'w-1', aiWorkerName: '朝礼AI担当', baseVersion: 1, fieldNames: ['title', 'kind', 'priority'],
+    baseValues: {}, proposedValues: { title: xssTitle, kind: 'todo', priority: 'normal' },
+    evidenceVisible: true,
+    evidenceRefs: [{ ref: 'note_document:00000000-0000-4000-8000-000000000101', kind: 'note_document', id: '00000000-0000-4000-8000-000000000101', cited: true, version: 1, title: '前回議事録' }],
+    evidenceReadAt: '2026-12-30T00:00:00Z', fieldRestricted: false, premiseChanged: false,
+    derivedFromId: null, humanEditedFields: [], expiresAt: '2027-01-06T00:00:00Z',
+    createdAt: '2026-12-30T00:00:00Z', updatedAt: '2026-12-30T00:00:00Z', payloadPurgedAt: null, isExpired: false,
+  };
+  let applyCalled = 0;
+
+  handler = (method, path, body) => {
+    if (method === 'GET' && path === '/api/agent-drafts/counts') return jsonResponse(200, { enabled: true, counts: { [deal.id]: 1 } });
+    if (method === 'POST' && path === '/api/views/query') return jsonResponse(200, { items: [deal], total: 1, page: 1, pageSize: 25, hasMore: false });
+    if (method === 'GET' && path === '/api/deals') return jsonResponse(200, [deal]);
+    if (method === 'GET' && path.startsWith('/api/views?')) return jsonResponse(200, { items: [] });
+    if (method === 'GET' && path.startsWith('/api/custom-fields?')) return jsonResponse(200, []);
+    if (method === 'GET' && path === `/api/deals/${deal.id}`) return jsonResponse(200, deal);
+    if (method === 'GET' && path.startsWith('/api/contacts?')) return jsonResponse(200, []);
+    if (method === 'GET' && path === '/api/pipelines') return jsonResponse(200, { items: [] });
+    if (method === 'GET' && path === `/api/deals/${deal.id}/checklist`) return jsonResponse(200, { dealId: deal.id, stage: 'discovery', stageLabel: 'ヒアリング', pipelineId: null, items: [], completedCount: 0, totalCount: 0 });
+    if (method === 'GET' && path === `/api/deals/${deal.id}/contact-roles`) return jsonResponse(200, []);
+    if (method === 'GET' && path === `/api/deals/${deal.id}/team`) return jsonResponse(200, { members: [] });
+    if (method === 'GET' && path.startsWith('/api/attachments?')) return jsonResponse(200, { items: [] });
+    if (method === 'GET' && path === '/api/assistant/status') return jsonResponse(200, { enabled: false });
+    if (method === 'GET' && path === '/api/proposals/availability') return jsonResponse(200, { available: true, tenantEnabled: true, syntheticDeclarationValid: true, applyEnabled: true, maxProposalsPerGeneration: 2, dailyGenerationLimit: 50 });
+    if (method === 'GET' && path === `/api/deals/${deal.id}/proposals`) return jsonResponse(200, { dealId: deal.id, version: deal.version, currentValues: { next_step: deal.next_step, next_step_due_date: null }, proposals: [] });
+    if (method === 'GET' && path === `/api/deals/${deal.id}/agent-drafts`) return jsonResponse(200, { dealId: deal.id, dealName: deal.name, accountName: deal.account_name, version: deal.version, currentValues: { next_step: deal.next_step, next_step_due_date: null }, canRevise: true, canApply: true, blockReason: null, drafts: [currentDraft] });
+    if (method === 'GET' && path === `/api/deals/${deal.id}/timeline/context`) return jsonResponse(200, { capabilities: { commentAudiences: ['internal'], maxCommentBytes: 6000 }, scope: { tenantId: 't1', subject: { type: 'deal', id: deal.id } } });
+    if (method === 'GET' && path.startsWith(`/api/deals/${deal.id}/timeline`)) return jsonResponse(200, { entries: [], nextCursor: null, hasMore: false });
+    if (method === 'GET' && path === `/api/deals/${deal.id}/documents`) return jsonResponse(200, [{ id: '00000000-0000-4000-8000-000000000101', deal_id: deal.id, account_id: null, title: '前回議事録', doc: { id: 'd', version: 1, title: '前回議事録', blocks: [] }, version: 1, created_by: 'u-1', created_by_name: '青木 陽', updated_by: 'u-1', updated_by_name: '青木 陽', created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z' }]);
+    if (method === 'POST' && path === `/api/proposals/${currentDraft.id}/revision`) {
+      currentDraft = { ...currentDraft, id: 'draft-2', proposedValues: body.proposedValues, humanEditedFields: ['title'] };
+      return jsonResponse(201, { proposal: currentDraft, supersededProposalId: 'draft-1' });
+    }
+    if (method === 'POST' && path === `/api/proposals/${currentDraft.id}/apply`) {
+      applyCalled += 1;
+      currentDraft = { ...currentDraft, status: 'applied' };
+      return jsonResponse(200, { applied: true, status: 'applied', proposalId: currentDraft.id, effectKind: 'task.create', appliedAt: '2026-12-30T01:00:00Z', appliedBy: 'u-1', resultVersion: null, resultRef: 'task-1', result: { effectKind: 'task.create', status: 'applied', resultVersion: null, resultRef: 'task-1' }, idempotentReplay: false, proposal: currentDraft });
+    }
+    return jsonResponse(404, { error: 'not found' });
+  };
+
+  const me = { user: { id: 'u-1', name: '青木 陽', role: '営業' }, team: [], isManager: false, isAdmin: false, stallDays: 14, capabilities: {} };
+  let openedDealId = '';
+
+  // 1. DealsTable shows badge "AI下書き 1件"
+  const t = await mount(DealsTable, { me, owner: '', rev: 0, open: (id: string) => { openedDealId = id; }, go() {}, setOwner() {}, changed() {}, say() {} });
+  try {
+    assert.ok(t.container.textContent?.includes('AI下書き 1件'), t.container.textContent ?? '');
+    const dealBtn = [...t.container.querySelectorAll('button')].find((b) => b.textContent?.includes('停滞商談P')) as HTMLButtonElement;
+    assert.ok(dealBtn);
+    await act(async () => { dealBtn.click(); });
+    assert.equal(openedDealId, deal.id);
+  } finally {
+    await act(async () => { t.root.unmount(); });
+    t.container.remove();
+  }
+
+  // 2. DealDrawer mounts AgentDraftPanel; HTML/URL stay plain text (no <img>, no <a>, __xss unset)
+  const d = await mount(DealDrawer, { id: deal.id, me, rev: 0, onClose() {}, changed() {}, say() {} });
+  try {
+    await flush(50);
+    const bodyText = dom.window.document.body.textContent ?? '';
+    assert.ok(bodyText.includes('AI担当者が作成（朝礼AI担当）'), bodyText);
+    assert.ok(bodyText.includes(xssTitle), bodyText);
+    assert.equal((dom.window as any).__xss, undefined);
+    assert.equal(dom.window.document.querySelector('img[src="x"]'), null);
+    assert.equal(dom.window.document.querySelector('a[href*="example.invalid"]'), null);
+
+    // 2b. Click evidence doc button -> opens DocumentsDialog with cited doc selected
+    const evBtn = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.includes('前回議事録')) as HTMLButtonElement;
+    assert.ok(evBtn);
+    await act(async () => { evBtn.click(); });
+    await flush(40);
+    assert.ok(dom.window.document.querySelector('dialog[open]'), 'DocumentsDialog should open for cited doc');
+    const closeDocBtn = [...dom.window.document.querySelectorAll('dialog[open] button')].find((b) => b.textContent?.includes('閉じる')) as HTMLButtonElement | undefined;
+    if (closeDocBtn) {
+      await act(async () => { closeDocBtn.click(); });
+      await flush(20);
+    }
+
+    // 3. Revise draft
+    const editBtn = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.includes('修正する')) as HTMLButtonElement;
+    assert.ok(editBtn);
+    await act(async () => { editBtn.click(); });
+    await flush(20);
+    const titleInput = [...dom.window.document.querySelectorAll('input')].find((el) => (el as HTMLInputElement).value === xssTitle) as HTMLInputElement;
+    assert.ok(titleInput);
+    await act(async () => { setNativeValue(titleInput, '修正後の安全なタスク'); });
+    const saveRevBtn = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.includes('修正を保存')) as HTMLButtonElement;
+    assert.ok(saveRevBtn);
+    await act(async () => { saveRevBtn.click(); });
+    await flush(40);
+    assert.ok(dom.window.document.body.textContent?.includes('修正後の安全なタスク'));
+
+    // 4. Confirm dialog & apply
+    const confirmOpenBtn = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.trim() === '確定する') as HTMLButtonElement;
+    assert.ok(confirmOpenBtn);
+    await act(async () => { confirmOpenBtn.click(); });
+    await flush(20);
+    assert.ok(dom.window.document.body.textContent?.includes('下書きの値：修正後の安全なタスク'));
+    const applyBtn = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.includes('この内容で確定する')) as HTMLButtonElement;
+    assert.ok(applyBtn);
+    await act(async () => { applyBtn.click(); });
+    await flush(40);
+    assert.equal(applyCalled, 1);
+  } finally {
+    await act(async () => { d.root.unmount(); });
+    d.container.remove();
+  }
+});

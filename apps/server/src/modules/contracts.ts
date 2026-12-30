@@ -444,44 +444,38 @@ async function createContract(db: Db, ctx: Ctx, body: unknown): Promise<Dto> {
         });
       }
 
-      const approvalRow = (await q(
-        `select content_hash from rock.quote_approval
-         where tenant_id = $1 and quote_id = $2 and status = 'approved' and content_revision = $3
-         order by decided_at desc nulls last, id desc limit 1`,
-        [ctx.tenantId, sourceQuoteId, sourceQuoteRevision],
-      )).rows[0];
-      sourceQuoteHash = approvalRow?.content_hash
-        ? String(approvalRow.content_hash)
-        : quoteContentHash(
-          {
-            quote_number: String(qr.quote_number),
-            title: String(qr.title ?? ''),
-            valid_until: dateText(qr.valid_until),
-            notes: String(qr.notes ?? ''),
-            content_revision: sourceQuoteRevision,
-            tax_rounding: (qr.tax_rounding ?? 'floor') as TaxRounding,
-            price_book_id: qr.price_book_id ? String(qr.price_book_id) : null,
-            hash_version: Number(qr.hash_version ?? 1),
-          },
-          qLines.map((l) => ({
-            line_no: Number(l.line_no),
-            product_id: l.product_id ? String(l.product_id) : null,
-            description: String(l.description),
-            quantity: Number(l.quantity),
-            base_list_unit_price: Number(l.base_list_unit_price ?? l.list_unit_price),
-            price_book_unit_price: l.price_book_unit_price === null || l.price_book_unit_price === undefined ? null : Number(l.price_book_unit_price),
-            list_unit_price: Number(l.list_unit_price),
-            min_unit_price: l.min_unit_price === null || l.min_unit_price === undefined ? null : Number(l.min_unit_price),
-            unit_price: Number(l.unit_price),
-            discount_bp: Number(l.discount_bp),
-            gross_amount: Number(l.gross_amount),
-            discount_amount: Number(l.discount_amount),
-            net_amount: Number(l.net_amount),
-            tax_rate_bp: Number(l.tax_rate_bp ?? 0),
-            cost_unit_price: Number(l.cost_unit_price ?? 0),
-            billing_cycle: (l.billing_cycle ?? 'one_time') as BillingCycle,
-          })),
-        );
+      // Always compute the reference hash from the confirmed quote's current hash_version and saved lines
+      // so legacy approval rows from an earlier policy revision cannot be mixed into a contract.
+      sourceQuoteHash = quoteContentHash(
+        {
+          quote_number: String(qr.quote_number),
+          title: String(qr.title ?? ''),
+          valid_until: dateText(qr.valid_until),
+          notes: String(qr.notes ?? ''),
+          content_revision: sourceQuoteRevision,
+          tax_rounding: (qr.tax_rounding ?? 'floor') as TaxRounding,
+          price_book_id: qr.price_book_id ? String(qr.price_book_id) : null,
+          hash_version: Number(qr.hash_version ?? 1),
+        },
+        qLines.map((l) => ({
+          line_no: Number(l.line_no),
+          product_id: l.product_id ? String(l.product_id) : null,
+          description: String(l.description),
+          quantity: Number(l.quantity),
+          base_list_unit_price: Number(l.base_list_unit_price ?? l.list_unit_price),
+          price_book_unit_price: l.price_book_unit_price === null || l.price_book_unit_price === undefined ? null : Number(l.price_book_unit_price),
+          list_unit_price: Number(l.list_unit_price),
+          min_unit_price: l.min_unit_price === null || l.min_unit_price === undefined ? null : Number(l.min_unit_price),
+          unit_price: Number(l.unit_price),
+          discount_bp: Number(l.discount_bp),
+          gross_amount: Number(l.gross_amount),
+          discount_amount: Number(l.discount_amount),
+          net_amount: Number(l.net_amount),
+          tax_rate_bp: Number(l.tax_rate_bp ?? 0),
+          cost_unit_price: Number(l.cost_unit_price ?? 0),
+          billing_cycle: (l.billing_cycle ?? 'one_time') as BillingCycle,
+        })),
+      );
 
       const cycles = new Set(linesToInsert.map((l) => l.billingCycle));
       billingCycle = b.billingCycle !== undefined

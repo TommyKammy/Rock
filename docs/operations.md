@@ -357,6 +357,7 @@ curl -fsS --max-time 10 \
 - **原価・課金周期（`rock.product.cost_price` / `billing_cycle`）**：`cost_price` は Layer-1 権限（`Product.read` / `Quote` DTO）により一般営業（`rep`）および `cost_price` 閲覧制限付きの上長へ非表示とし、閲覧権限保持者のみ返却します。`content_hash`・`policy_version`・`source_quote_hash` も同じく `cost_price` 閲覧権限保持者のみに返却します。
 - **値引き承認回避防止・最低単価承認（`min_unit_price`、移行 `051`）**：価格表を適用しても基準定価（`base_list_unit_price`）との差で値引き判定を行い、さらに商品明細ごとに `net_amount < min_unit_price * quantity`（最低単価未設定の商品は `net_amount < gross_amount`）を満たす場合に承認理由 `below_min_price` で承認必須とします。従来の `ROCK_MIN_GROSS_MARGIN_BP` は廃止し、非 `0` 設定時は起動を停止します。原価合計が 1 兆円を超える見積も保存可能とし、`cost_total_overflow = true` として扱います（`cost_total` / `gross_profit` / `gross_margin_bp` は `null`）。
 - **ハッシュ v3・受注後の採用見積固定**：価格表・最低単価・課金周期を含めた `hash_version = 3` を導入し（既存の確定済み v1 / v2 見積は後方互換で契約化可能）、商談が `won` の状態では採用見積の変更（`POST /api/quotes/:id/adopt`・`confirm` の `adopt: true`）を `409 DEAL_ALREADY_WON` で拒否します。
+- **移行 `051` の適用前確認と移行後運用**：適用前に未確定の承認待ち・承認済み見積の件数を確認します（`select status, count(*) from rock.quote where status in ('pending_approval', 'approved') group by status;`）。移行 `051` は `draft` 見積のみを実行時の `ROCK_DISCOUNT_APPROVAL_THRESHOLD_BP`（未設定時 `1000`）で再計算し、承認待ち・承認済み・確定済みの見積および既存契約は書き換えません。移行前に作成された承認待ち・承認済み見積は取り下げ（`POST /api/quotes/:id/withdraw`）を実行すると現行規則で承認要否・理由・ハッシュ v3 が再計算され、編集なしでそのまま直接確定または再申請へ進めます。
 
 ## 13. Step 2c 機能（契約・導入資産・更新アラート）（移行 `044`）
 
@@ -389,7 +390,7 @@ curl -fsS --max-time 10 \
 - `docs/profile.md`：環境宣言・正本・保持期間・全入口・操作・監視指標・導入組織が決めること・全 38 項目自己評価を記録。
 - `pnpm check:arch`（`scripts/check-architecture.mjs`）：`C-01b`（他 DB 禁止）、`C-02a`（`app.ts` 入口と `docs/profile.md` 突き合わせ）、`C-02b`（画面→サーバー/DB 参照・入口直書き SQL・`eval`/`Function`・無許可 `psql`）、`C-07a`（`db.write`/`db.read` 内外部通信）を自己検査付きで検証。
 - `pnpm check:secrets`（`scripts/check-secrets.mjs`）：`C-09a` として Git 全履歴（shallow clone 拒否）・追跡ファイル・`apps/web/dist` の秘密（非ローカル DB URL 埋め込み認証情報含む）を自己検査付きで検出（テスト用ダミーのみ `security/secrets-allowlist.json` に SHA-256 と理由を登録）。
-- `pnpm check:mutations`（`scripts/check-mutations.mjs`）：`C-12d` として認可・CSRF・監査・事前開示監査・DB ロール検査・Webhook 送信ゲート・AI 担当者ガード・最低単価承認/ハッシュ秘匿の 16 箇所を 1 件ずつ破壊し、事前ベースライン合格を確認したうえで対象テストが正常な失敗（タイムアウト／実行エラーを除く）を返すことを検証。
+- `pnpm check:mutations`（`scripts/check-mutations.mjs`）：`C-12d` として認可・CSRF・監査・事前開示監査・DB ロール検査・Webhook 送信ゲート・AI 担当者ガード・最低単価承認/ハッシュ秘匿/取下げ再計算/契約ハッシュ版整合の 18 箇所を 1 件ずつ破壊し、事前ベースライン合格を確認したうえで対象テストが正常な失敗（タイムアウト／実行エラーを除く）を返すことを検証。
 - Web UI の CSP（`apps/server/src/security-headers.ts`）は `script-src 'self'`（`'unsafe-inline'`・`'unsafe-eval'` 禁止）としつつ、Nobita 議事録のリモート画像互換のため `img-src 'self' data: blob: https:` を許可（平文 `http:` の混在コンテンツは遮断）。
 - **CI・定期実行**：
   - `.github/workflows/ci.yml`：`fetch-depth: 0` で全履歴を取得し、`pnpm audit:deps`・`pnpm check:arch`・`pnpm typecheck`・`pnpm test`・`pnpm build`・`pnpm check:secrets -- --require-build` を必須実行。

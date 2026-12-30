@@ -361,7 +361,7 @@ export function ProductsPanel({ isAdmin, changed, say }: { isAdmin: boolean; cha
                       {money(p.unit_price)}<span className="ml-1 text-xs text-fu-muted">/ {p.unit}</span>
                     </td>
                     <td className={cn(table.td, 'text-right tabular-nums whitespace-nowrap text-xs')}>
-                      {p.min_unit_price !== null && p.min_unit_price !== undefined ? money(p.min_unit_price) : <span className="text-fu-muted">未設定</span>}
+                      {p.min_unit_price !== null && p.min_unit_price !== undefined ? `¥${p.min_unit_price.toLocaleString('ja-JP')}` : <span className="text-fu-muted">未設定</span>}
                     </td>
                     <td className={cn(table.td, 'text-right tabular-nums whitespace-nowrap text-xs text-fu-body')}>
                       {p.cost_price !== undefined ? money(p.cost_price) : '—'}

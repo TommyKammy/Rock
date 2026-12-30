@@ -10,7 +10,8 @@ alter table rock.quote_line
   add column if not exists min_unit_price bigint
     check (min_unit_price is null or min_unit_price between 0 and 1000000000000);
 
--- Drop inline CHECK constraints referencing hash_version or cost_total so we can allow hash_version = 3 and cost_total overflow.
+-- Drop single-column CHECK constraints on hash_version/cost_total (plus our named checks for idempotent re-runs)
+-- without touching environment-specific composite CHECK constraints.
 do $$
 declare
   r record;
@@ -20,7 +21,18 @@ begin
     from pg_constraint
     where conrelid = 'rock.quote'::regclass
       and contype = 'c'
-      and pg_get_constraintdef(oid) ~* '\m(hash_version|cost_total)\M'
+      and (
+        conname in ('quote_hash_version_check', 'quote_cost_total_check')
+        or (
+          array_length(conkey, 1) = 1
+          and conkey[1] in (
+            select attnum from pg_attribute
+            where attrelid = 'rock.quote'::regclass
+              and attname in ('hash_version', 'cost_total')
+              and not attisdropped
+          )
+        )
+      )
   loop
     execute format('alter table rock.quote drop constraint %I', r.conname);
   end loop;
@@ -58,7 +70,8 @@ from (
         where l.tenant_id = q2.tenant_id and l.quote_id = q2.id and l.product_id is null
       ) then '["free_form_line"]'::jsonb else '[]'::jsonb end
       ||
-      case when q2.discount_total::numeric * 10000 > q2.subtotal::numeric * 1000
+      case when q2.discount_total::numeric * 10000
+        > q2.subtotal::numeric * coalesce(nullif(current_setting('rock.discount_approval_threshold_bp', true), '')::numeric, 1000)
         then '["discount_threshold"]'::jsonb else '[]'::jsonb end
       ||
       case when exists (

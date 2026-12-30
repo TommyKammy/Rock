@@ -36,7 +36,7 @@ type QuoteRow = {
   cost_total?: number | null; cost_total_overflow?: boolean; gross_profit?: number | null; gross_margin_bp?: number | null;
   hash_version?: number; approval_reasons?: string[];
   tax_rounding?: 'floor' | 'round' | 'ceil'; tax_total?: number; grand_total?: number; is_adopted?: boolean;
-  requires_approval: boolean; content_revision: number; version: number;
+  requires_approval: boolean; threshold_bp?: number; content_revision: number; version: number;
   confirmed_by: string | null; confirmed_at: string | null; created_by: string; created_at: string; updated_at: string;
   deal_name: string; deal_stage?: string; owner_name: string; creator_name: string; linesCount: number; latest_approval: ApprovalRow | null;
   archived_at?: string | null; parent_deal_archived_at?: string | null;
@@ -157,7 +157,7 @@ function ApprovalQueue({ me, data, error, statusFilter, onFilter, onOpen }: { me
             return (
               <section key={a.id} aria-label={`承認 ${a.quote_number ?? a.id}`} className={cn(cardClass, 'flex flex-col gap-2 p-4')}>
                 <div className="flex items-start justify-between gap-2"><div className="min-w-0"><p className="text-xs text-fu-muted">{a.deal_name}{a.deal_owner_name ? ` · 担当 ${a.deal_owner_name}` : ''}</p><h3 className="truncate text-[15px] font-medium">{a.quote_number} {a.quote_title || ''}</h3></div><ApprovalStatusBadge status={a.status} /></div>
-                <div className="flex flex-wrap items-center gap-2 text-[13px]"><Badge tone="red">値引き {rateText(a.effective_discount_bp ?? 0)}</Badge><span className="text-fu-muted">基準 {rateText(a.threshold_bp ?? 1000)} 超</span><span className="font-medium tabular-nums">{money(a.total ?? 0)}</span><span className="text-xs text-fu-muted">（定価 {money(a.subtotal ?? 0)} / 値引き {money(a.discount_total ?? 0)}）</span></div>
+                <div className="flex flex-wrap items-center gap-2 text-[13px]">{(a.approval_reasons ?? []).map((r) => <Badge key={r} tone={r === 'discount_threshold' ? 'red' : 'yellow'}>{APPROVAL_REASON_LABEL[r] ?? r}</Badge>)}<Badge tone="plain">値引き {rateText(a.effective_discount_bp ?? 0)}</Badge>{(a.approval_reasons ?? []).includes('discount_threshold') && <span className="text-fu-muted">基準 {rateText(a.threshold_bp ?? 1000)} 超</span>}<span className="font-medium tabular-nums">{money(a.total ?? 0)}</span><span className="text-xs text-fu-muted">（定価 {money(a.subtotal ?? 0)} / 値引き {money(a.discount_total ?? 0)}）</span></div>
                 <p className="text-xs text-fu-muted">申請者 {a.requested_by_name ?? a.requester_name ?? '—'} · {when(a.requested_at)} · エンジン {a.engine === 'draflow' ? 'Draflow' : 'ホスト'}{a.line_count !== undefined ? ` · 明細 ${a.line_count} 行` : ''}</p>
                 {own && <p className="text-xs font-medium text-fu-warning-text">自分の申請です。承認・却下はできません。</p>}
                 <div className="mt-1 flex justify-end"><Button size="sm" onClick={() => onOpen(a.id)}>{a.status === 'pending' || a.status === 'pending_dispatch' ? (own ? '内容を見る' : '確認して判断') : '詳細を見る'}</Button></div>
@@ -205,7 +205,7 @@ function QuoteDrawer({ id, me, say, onClose, onChanged, onEdit }: { id: string; 
   };
   if (!quote) return <Modal drawer label="見積" onClose={onClose}><div className="p-5"><Loading error={error} /><div className="mt-3"><CloseButton onClick={onClose} /></div></div></Modal>;
   const a = quote.latest_approval; const bp = effectiveBp(quote.subtotal, quote.discount_total);
-  const threshold = a?.threshold_bp ?? 1000;
+  const threshold = quote.threshold_bp ?? a?.threshold_bp ?? 1000;
   const canManage = me.isManager || me.isAdmin;
   return (
     <>
@@ -434,12 +434,13 @@ function ApprovalDrawer({ id, me, say, onClose, onChanged }: { id: string; me: M
   return (
     <Modal drawer label={`承認申請 ${approval.quote_number ?? id}`} onClose={onClose}>
       <div className="flex h-full flex-col">
-        <header className="flex items-start gap-3 border-b border-fu-line px-5 py-4"><div className="min-w-0 flex-1"><p className="text-xs text-fu-muted">{approval.deal_name} · 担当 {approval.deal_owner_name ?? '—'}</p><h2 className="text-lg leading-6 font-medium tracking-[-0.02em]">{approval.quote_number} {approval.quote_title}</h2><div className="mt-2 flex flex-wrap gap-2"><ApprovalStatusBadge status={approval.status} /><Badge tone="red">値引き {rateText(bp)}</Badge><Badge tone="plain">{approval.engine === 'draflow' ? 'Draflow' : 'ホスト'}</Badge></div></div><CloseButton onClick={onClose} /></header>
+        <header className="flex items-start gap-3 border-b border-fu-line px-5 py-4"><div className="min-w-0 flex-1"><p className="text-xs text-fu-muted">{approval.deal_name} · 担当 {approval.deal_owner_name ?? '—'}</p><h2 className="text-lg leading-6 font-medium tracking-[-0.02em]">{approval.quote_number} {approval.quote_title}</h2><div className="mt-2 flex flex-wrap gap-2"><ApprovalStatusBadge status={approval.status} />{(approval.approval_reasons ?? []).map((r) => <Badge key={r} tone={r === 'discount_threshold' ? 'red' : 'yellow'}>{APPROVAL_REASON_LABEL[r] ?? r}</Badge>)}<Badge tone="plain">値引き {rateText(bp)}</Badge><Badge tone="plain">{approval.engine === 'draflow' ? 'Draflow' : 'ホスト'}</Badge></div></div><CloseButton onClick={onClose} /></header>
         {error && <div role="alert" className="bg-fu-negative-soft px-5 py-2 text-[13px] text-fu-negative-text">{error}</div>}
         <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4 text-[13px]">
           <div className="grid grid-cols-2 gap-3">
             <div><p className="text-xs text-fu-muted">申請者</p><p>{approval.requested_by_name ?? approval.requester_name ?? '—'} · {when(approval.requested_at)}</p></div>
             <div><p className="text-xs text-fu-muted">値引き</p><p>{money(approval.discount_total ?? 0)}（定価 {money(approval.subtotal ?? 0)} → 実売 {money(approval.total ?? 0)}）</p></div>
+            <div><p className="text-xs text-fu-muted">承認理由</p><p className="flex flex-wrap gap-1">{(approval.approval_reasons ?? []).length > 0 ? (approval.approval_reasons ?? []).map((r) => <Badge key={r} tone="yellow">{APPROVAL_REASON_LABEL[r] ?? r}</Badge>) : '—'}</p></div>
             <div><p className="text-xs text-fu-muted">基準</p><p>{rateText(approval.threshold_bp ?? 1000)} 超 / 最低単価未満 / 自由明細</p></div>
             <div><p className="text-xs text-fu-muted">判断</p><p>{approval.decided_at ? `${approval.decided_by_name ?? approval.decider_name ?? '—'} · ${when(approval.decided_at)}${approval.decision_note ? ` — ${approval.decision_note}` : ''}` : '未判断'}</p></div>
             {(approval.cost_total !== undefined || approval.cost_total_overflow) && (

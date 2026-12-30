@@ -136,6 +136,22 @@ const MUTATION_CASES = [
     replacement: '  if (true || canSeeCost) {\n    dto.content_hash = row.content_hash;\n    dto.policy_version = row.policy_version;\n  } /* MUTATION */',
     testFile: 'test/quote-min-unit-price.test.ts',
   },
+  {
+    id: 'guard_quote_withdraw_recalc',
+    category: 'guard',
+    file: 'apps/server/src/modules/commerce.ts',
+    target: '             hash_version = $11, approval_reasons = $12::jsonb, requires_approval = $13',
+    replacement: '             hash_version = $11, approval_reasons = approval_reasons, requires_approval = requires_approval /* MUTATION */',
+    testFile: 'test/quote-min-unit-price.test.ts',
+  },
+  {
+    id: 'guard_contract_quote_hash_version',
+    category: 'guard',
+    file: 'apps/server/src/modules/commerce.ts',
+    target: '  const useV2 = fields.hash_version === 2\n    || (fields.hash_version === undefined && (',
+    replacement: '  const useV2 = fields.hash_version === 2\n    || (true && ( /* MUTATION */',
+    testFile: 'test/quote-min-unit-price.test.ts',
+  },
 ];
 
 function runCli() {

@@ -51,7 +51,7 @@ async function mount(Component: any, props: Record<string, any>) {
 before(async () => {
   dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://127.0.0.1:8790/' });
   const w = dom.window as any;
-  for (const key of ['window', 'document', 'HTMLElement', 'Element', 'Node', 'Event', 'CustomEvent', 'MouseEvent', 'KeyboardEvent', 'DOMException', 'FormData', 'HTMLFormElement', 'HTMLInputElement', 'HTMLSelectElement', 'HTMLTextAreaElement', 'HTMLButtonElement', 'HTMLDialogElement', 'getComputedStyle', 'sessionStorage', 'localStorage', 'MutationObserver']) {
+  for (const key of ['window', 'document', 'HTMLElement', 'Element', 'Node', 'Event', 'CustomEvent', 'MouseEvent', 'KeyboardEvent', 'DOMException', 'FormData', 'HTMLFormElement', 'HTMLInputElement', 'HTMLSelectElement', 'HTMLTextAreaElement', 'HTMLButtonElement', 'HTMLDialogElement', 'getComputedStyle', 'sessionStorage', 'localStorage', 'customElements', 'MutationObserver']) {
     try {
       Object.defineProperty(globalThis, key, { value: w[key] ?? w, configurable: true, writable: true });
     } catch { /* already provided */ }
@@ -102,7 +102,7 @@ test('ProductsPanel renders min_unit_price, filters unset products, and displays
   handler = (method, path, body) => {
     if (method === 'GET' && path === '/api/products?active=all') {
       return jsonResponse(200, [
-        { id: 'p1', code: 'P-SET', name: '設定済商品', category: '標準', unit: '式', unit_price: 100000, min_unit_price: 85000, cost_price: 50000, default_tax_rate_bp: 1000, billing_cycle: 'one_time', description: '', active: true, version: 1, created_at: '2026-12-30T00:00:00Z', updated_at: '2026-12-30T00:00:00Z' },
+        { id: 'p1', code: 'P-SET', name: '設定済商品', category: '標準', unit: '式', unit_price: 100000, min_unit_price: 85001, cost_price: 50000, default_tax_rate_bp: 1000, billing_cycle: 'one_time', description: '', active: true, version: 1, created_at: '2026-12-30T00:00:00Z', updated_at: '2026-12-30T00:00:00Z' },
         { id: 'p2', code: 'P-UNSET', name: '未設定商品', category: '標準', unit: '式', unit_price: 120000, min_unit_price: null, cost_price: 50000, default_tax_rate_bp: 1000, billing_cycle: 'one_time', description: '', active: true, version: 1, created_at: '2026-12-30T00:00:00Z', updated_at: '2026-12-30T00:00:00Z' },
       ]);
     }
@@ -119,7 +119,7 @@ test('ProductsPanel renders min_unit_price, filters unset products, and displays
 
   const { root, container } = await mount(ProductsPanel, { isAdmin: true, changed() {}, say() {} });
   try {
-    assert.ok(container.textContent?.includes('8.5万円'), container.textContent ?? '');
+    assert.ok(container.textContent?.includes('¥85,001'), container.textContent ?? '');
     assert.ok(container.textContent?.includes('未設定'));
 
     // Filter to unset only
@@ -161,7 +161,7 @@ test('Quotes drawer renders below_min_price, hides absent hash/policy, and displ
     id: 'q1', deal_id: 'd1', quote_number: 'Q-2026-0100', title: 'テスト見積', status: 'pending_approval',
     valid_until: '2027-06-30', notes: '', subtotal: 100000, discount_total: 8000, total: 92000,
     tax_rounding: 'floor', tax_total: 9200, grand_total: 101200, is_adopted: false,
-    hash_version: 3, approval_reasons: ['below_min_price'], requires_approval: true,
+    hash_version: 3, approval_reasons: ['below_min_price'], requires_approval: true, threshold_bp: 500,
     content_revision: 1, version: 2, confirmed_by: null, confirmed_at: null,
     created_by: 'u1', created_at: '2026-12-30T00:00:00Z', updated_at: '2026-12-30T00:00:00Z',
     deal_name: '商談A', deal_owner_id: 'u1', owner_name: '青木', creator_name: '青木', linesCount: 1,
@@ -203,8 +203,65 @@ test('Quotes drawer renders below_min_price, hides absent hash/policy, and displ
     const text = dom.window.document.body.textContent ?? '';
     assert.ok(text.includes('最低単価を下回る'), text);
     assert.ok(text.includes('上限（1兆円）超過'), text);
+    assert.ok(text.includes('5%'), text);
+    assert.equal(text.includes('基準 10%'), false, text);
     assert.equal(text.includes('hash '), false);
     assert.equal(text.includes('policy '), false);
+  } finally {
+    await act(async () => { root.unmount(); });
+    container.remove();
+  }
+});
+
+test('Approval queue and drawer show below_min_price reason without discount threshold label', async () => {
+  const approvalItem = {
+    id: 'a2', quote_id: 'q2', content_revision: 1, engine: 'host', run_id: null, status: 'pending',
+    step_no: 1, total_steps: 1, requested_by: 'u1', requester_name: '青木',
+    requested_at: '2026-12-30T00:00:00Z', decided_by: null, decider_name: null, decided_at: null,
+    decision_note: '', updated_at: '2026-12-30T00:00:00Z',
+    quote_number: 'Q-2026-0200', quote_title: '最低単価のみ申請', quote_status: 'pending_approval',
+    deal_id: 'd1', deal_name: '商談B', deal_owner_name: '青木',
+    subtotal: 100000, discount_total: 5000, total: 95000,
+    approval_reasons: ['below_min_price'], requires_approval: true,
+    effective_discount_bp: 500, threshold_bp: 1000, line_count: 1,
+    tax_rounding: 'floor', tax_total: 9500, grand_total: 104500,
+  };
+  handler = (method, path) => {
+    if (method === 'GET' && path === '/api/quotes') return jsonResponse(200, []);
+    if (method === 'GET' && path.startsWith('/api/approvals?')) return jsonResponse(200, [approvalItem]);
+    if (method === 'GET' && path === '/api/approvals/a2') {
+      return jsonResponse(200, {
+        ...approvalItem,
+        lines: [{
+          id: 'l2', line_no: 1, product_id: 'p1', description: '商品B', quantity: 1,
+          list_unit_price: 100000, min_unit_price: 98000, unit_price: 95000, discount_bp: 0,
+          gross_amount: 100000, discount_amount: 5000, net_amount: 95000, tax_rate_bp: 1000, billing_cycle: 'one_time',
+        }],
+      });
+    }
+    return jsonResponse(404, { error: 'not found' });
+  };
+
+  const me = { user: { id: 'm1', name: '上長', role: 'manager' }, team: [], isManager: true, isAdmin: false, stallDays: 14, capabilities: {} };
+  const { root, container } = await mount(Quotes, { me, rev: 0, changed() {}, say() {} });
+  try {
+    const queueTab = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('承認待ち')) as HTMLButtonElement;
+    assert.ok(queueTab);
+    await act(async () => { queueTab.click(); });
+    await flush(35);
+
+    const queueText = container.textContent ?? '';
+    assert.ok(queueText.includes('最低単価を下回る'), queueText);
+    assert.equal(queueText.includes('基準 10% 超'), false, queueText);
+
+    const openBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('確認して判断')) as HTMLButtonElement;
+    assert.ok(openBtn);
+    await act(async () => { openBtn.click(); });
+    await flush(35);
+
+    const drawerText = dom.window.document.body.textContent ?? '';
+    assert.ok(drawerText.includes('承認理由'), drawerText);
+    assert.ok(drawerText.includes('最低単価を下回る'), drawerText);
   } finally {
     await act(async () => { root.unmount(); });
     container.remove();

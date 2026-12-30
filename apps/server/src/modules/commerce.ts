@@ -167,11 +167,13 @@ export function quoteContentHash(
     return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
   }
   const useV2 = fields.hash_version === 2
-    || Boolean(fields.price_book_id)
-    || ordered.some((l) => (l.cost_unit_price ?? 0) > 0
-      || (l.price_book_unit_price ?? null) !== null
-      || (l.billing_cycle ?? 'one_time') !== 'one_time'
-      || (l.base_list_unit_price !== undefined && l.base_list_unit_price !== l.list_unit_price));
+    || (fields.hash_version === undefined && (
+      Boolean(fields.price_book_id)
+      || ordered.some((l) => (l.cost_unit_price ?? 0) > 0
+        || (l.price_book_unit_price ?? null) !== null
+        || (l.billing_cycle ?? 'one_time') !== 'one_time'
+        || (l.base_list_unit_price !== undefined && l.base_list_unit_price !== l.list_unit_price))
+    ));
   if (useV2) {
     const payload = {
       version: 2,
@@ -478,7 +480,8 @@ function quoteBaseDto(row: Row, canSeeCost = false): Dto {
     is_adopted: Boolean(row.is_adopted),
     hash_version: Number(row.hash_version ?? 1),
     approval_reasons: formatApprovalReasons(row.approval_reasons, canSeeCost),
-    requires_approval: Boolean(row.requires_approval), content_revision: Number(row.content_revision),
+    requires_approval: Boolean(row.requires_approval), threshold_bp: discountThresholdBp(),
+    content_revision: Number(row.content_revision),
     version: Number(row.version), confirmed_by: row.confirmed_by ?? null, confirmed_at: row.confirmed_at ?? null,
     created_by: row.created_by, created_at: row.created_at, updated_at: row.updated_at, archived_at: row.archived_at ?? null,
     deal_name: row.deal_name, deal_owner_id: row.deal_owner_id, owner_name: row.owner_name, creator_name: row.creator_name,
@@ -545,6 +548,7 @@ function buildProductPriceWarnings(row: Row): ProductPriceWarning[] {
   if (minUnitPrice !== null && minUnitPrice < costPrice) {
     warnings.push({ code: 'MIN_PRICE_BELOW_COST', message: '最低単価が原価を下回っています。承認なしで赤字見積になる可能性があります。' });
   }
+  // costPrice === 0 and minUnitPrice === 0 (e.g. free/sample items) intentionally skip the equals-cost warning.
   if (minUnitPrice !== null && costPrice > 0 && minUnitPrice === costPrice) {
     warnings.push({ code: 'MIN_PRICE_EQUALS_COST', message: '最低単価が原価と同額です。原価と別の値に設定することを推奨します。' });
   }
@@ -1327,7 +1331,24 @@ export async function withdrawQuote(db: Db, ctx: Ctx, id: string, body: unknown)
         if (a.run_id) deliveryIds.push(deliveryId);
       }
     }
-    await q("update rock.quote set status = 'draft', version = version + 1, updated_at = now() where id = $1", [id]);
+    const lines = await loadLines(q, ctx.tenantId, id);
+    const summary = summarizeQuote(
+      { quote_number: cur.quote_number, title: cur.title, valid_until: cur.valid_until, notes: cur.notes, content_revision: Number(cur.content_revision), tax_rounding: (cur.tax_rounding ?? 'floor') as TaxRounding, price_book_id: cur.price_book_id ?? null },
+      lines,
+    );
+    await q(
+      `update rock.quote
+         set status = 'draft', version = version + 1, updated_at = now(),
+             subtotal = $2, discount_total = $3, total = $4, tax_total = $5, grand_total = $6,
+             cost_total = $7, cost_total_overflow = $8, gross_profit = $9, gross_margin_bp = $10,
+             hash_version = $11, approval_reasons = $12::jsonb, requires_approval = $13
+       where id = $1`,
+      [
+        id, summary.subtotal, summary.discount_total, summary.total, summary.tax_total, summary.grand_total,
+        summary.cost_total, summary.cost_total_overflow, summary.gross_profit, summary.gross_margin_bp,
+        summary.hash_version, JSON.stringify(summary.approval_reasons), summary.requires_approval,
+      ],
+    );
     await recordAudit(q, ctx, { action: 'quote.approval_withdrawn', objectType: 'quote', objectId: id, detail: { approvalIds } });
     await emitEvent(q, ctx, { type: 'quote.approval_withdrawn', aggregateType: 'quote', aggregateId: id, payload: { approvalIds } });
     return { detail: await readQuote(q, ctx, id), deliveryIds };

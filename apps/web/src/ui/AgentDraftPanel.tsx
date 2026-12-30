@@ -174,6 +174,27 @@ export function AgentDraftPanel({
       if (!signal?.aborted) {
         setData(res);
         setError('');
+        // R2-01: if a refresh invalidated the draft currently being edited/confirmed, clear its lock so nothing gets stuck.
+        const stillOperable = (targetId: string, needRevise: boolean) => {
+          const found = res.drafts.find((x) => x.id === targetId);
+          if (!found) return false;
+          if (effectiveStatus(found) !== 'open' || !found.evidenceVisible || found.fieldRestricted || found.premiseChanged) return false;
+          return needRevise ? res.canRevise : res.canApply;
+        };
+        setEditingId((cur) => {
+          if (cur && !stillOperable(cur, true)) {
+            setNotice('商談が更新されたため、下書きの編集を解除しました。最新の状態を確認してください。');
+            return null;
+          }
+          return cur;
+        });
+        setConfirmState((cur) => {
+          if (cur && !stillOperable(cur.id, false)) {
+            setNotice('商談が更新されたため、確定確認を解除しました。最新の状態を確認してください。');
+            return null;
+          }
+          return cur;
+        });
       }
     } catch (e) {
       if (signal?.aborted) return;
@@ -568,6 +589,7 @@ function AgentDraftRevisionForm({
   return (
     <form noValidate onSubmit={(e) => void submit(e)} className="mt-3 space-y-2.5 rounded-fu-md border border-fu-line bg-fu-sunken/50 p-3">
       <p className="text-xs font-medium">AI担当者の下書きを修正</p>
+      <fieldset disabled={busy} className="contents">
       {draft.fieldNames.map((f) => (
         <Field key={f} label={FIELD_LABEL[f] ?? f}>
           {(p) => {
@@ -578,6 +600,7 @@ function AgentDraftRevisionForm({
                   ariaLabel={FIELD_LABEL[f]}
                   value={values[f] ?? ''}
                   onChange={(next) => setValues((cur) => ({ ...cur, [f]: next }))}
+                  disabled={busy}
                   maxLength={500}
                   minHeight="60px"
                 />
@@ -636,6 +659,7 @@ function AgentDraftRevisionForm({
           }}
         </Field>
       ))}
+      </fieldset>
       <div className="flex justify-end gap-2">
         <Button type="button" size="sm" variant="outline" disabled={busy} onClick={onCancel}>キャンセル</Button>
         <Button type="submit" size="sm" variant="primary" disabled={busy}>{busy ? '保存中…' : '修正を保存'}</Button>

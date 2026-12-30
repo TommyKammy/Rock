@@ -211,7 +211,7 @@ test('Condition P DOM: DealsTable badge -> DealDrawer -> AgentDraftPanel evidenc
     if (method === 'GET' && path === '/api/proposals/availability') return jsonResponse(200, { available: true, tenantEnabled: true, syntheticDeclarationValid: true, applyEnabled: true, maxProposalsPerGeneration: 2, dailyGenerationLimit: 50 });
     if (method === 'GET' && path === `/api/deals/${deal.id}/proposals`) return jsonResponse(200, { dealId: deal.id, version: deal.version, currentValues: { next_step: deal.next_step, next_step_due_date: null }, proposals: [] });
     if (method === 'GET' && path === `/api/deals/${deal.id}/agent-drafts`) return jsonResponse(200, { dealId: deal.id, dealName: deal.name, accountName: deal.account_name, version: deal.version, currentValues: { next_step: deal.next_step, next_step_due_date: null }, canRevise: true, canApply: true, blockReason: null, drafts: [currentDraft] });
-    if (method === 'GET' && path === `/api/deals/${deal.id}/timeline/context`) return jsonResponse(200, { capabilities: { commentAudiences: ['internal'], maxCommentBytes: 6000 }, scope: { tenantId: 't1', subject: { type: 'deal', id: deal.id } } });
+    if (method === 'GET' && path === `/api/deals/${deal.id}/timeline/context`) return jsonResponse(200, { viewerKey: 'u-1', capabilities: { commentAudiences: ['internal'], maxCommentBytes: 6000 }, scope: { tenantId: 't1', subject: { type: 'deal', id: deal.id } } });
     if (method === 'GET' && path.startsWith(`/api/deals/${deal.id}/timeline`)) return jsonResponse(200, { entries: [], nextCursor: null, hasMore: false });
     if (method === 'GET' && path === `/api/deals/${deal.id}/documents`) return jsonResponse(200, [{ id: '00000000-0000-4000-8000-000000000101', deal_id: deal.id, account_id: null, title: '前回議事録', doc: { id: 'd', version: 1, title: '前回議事録', blocks: [] }, version: 1, created_by: 'u-1', created_by_name: '青木 陽', updated_by: 'u-1', updated_by_name: '青木 陽', created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z' }]);
     if (method === 'POST' && path === `/api/proposals/${currentDraft.id}/revision`) {
@@ -353,7 +353,7 @@ test('Round 1 UI fixes [F-03/F-04/F-05/F-09/F-10/F-11]: form lock while applying
     if (method === 'GET' && path === '/api/proposals/availability') return jsonResponse(200, { available: true, tenantEnabled: true, syntheticDeclarationValid: true, applyEnabled: true, maxProposalsPerGeneration: 2, dailyGenerationLimit: 50 });
     if (method === 'GET' && path === `/api/deals/${deal.id}/proposals`) return jsonResponse(200, { dealId: deal.id, version: deal.version, currentValues: { next_step: deal.next_step, next_step_due_date: deal.next_step_due_date }, proposals: [] });
     if (method === 'GET' && path === `/api/deals/${deal.id}/agent-drafts`) return jsonResponse(200, { dealId: deal.id, dealName: deal.name, accountName: deal.account_name, version: deal.version, currentValues: { next_step: deal.next_step, next_step_due_date: deal.next_step_due_date }, canRevise: true, canApply: true, blockReason: null, drafts: [dealDraft, taskDraft] });
-    if (method === 'GET' && path === `/api/deals/${deal.id}/timeline/context`) return jsonResponse(200, { capabilities: { commentAudiences: ['internal'], maxCommentBytes: 6000 }, scope: { tenantId: 't1', subject: { type: 'deal', id: deal.id } } });
+    if (method === 'GET' && path === `/api/deals/${deal.id}/timeline/context`) return jsonResponse(200, { viewerKey: 'u-1', capabilities: { commentAudiences: ['internal'], maxCommentBytes: 6000 }, scope: { tenantId: 't1', subject: { type: 'deal', id: deal.id } } });
     if (method === 'GET' && path.startsWith(`/api/deals/${deal.id}/timeline`)) return jsonResponse(200, { entries: [], nextCursor: null, hasMore: false });
     if (method === 'GET' && path === `/api/deals/${deal.id}/documents`) return jsonResponse(200, [{ id: '00000000-0000-4000-8000-000000000201', deal_id: deal.id, account_id: null, title: '選択検証議事録', doc: { id: 'd', version: 1, title: '選択検証議事録', blocks: [] }, version: 1, created_by: 'u-1', created_by_name: '青木 陽', updated_by: 'u-1', updated_by_name: '青木 陽', created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z' }]);
     if (method === 'POST' && path === `/api/proposals/${dealDraft.id}/apply`) {
@@ -465,6 +465,148 @@ test('Round 1 UI fixes [F-03/F-04/F-05/F-09/F-10/F-11]: form lock while applying
     assert.ok(changedCalls > beforeChanged, 'F-09: reject/close must invoke parent changed()');
   } finally {
     await act(async () => { d.root.unmount(); });
+    d.container.remove();
+  }
+});
+
+test('Round 2 UI fixes [R2-01/R2-02/R2-03/F-10]: stage/save locked while editing, revision form disabled while saving, discard button blocked during apply, comment focus & consecutive jumps', async () => {
+  const deal = {
+    id: 'deal-r2', name: 'Round3商談', account_id: 'acc-1', account_name: '現在の取引先株式会社',
+    owner_id: 'u-1', owner_name: '青木 陽', stage: 'discovery', amount: 500000,
+    close_date: '2027-03-31', next_step: 'いまの次の一手', next_step_due_date: '2027-05-01',
+    is_next_step_overdue: false, stage_since: '2026-12-01T00:00:00Z', touched_at: '2026-12-01T00:00:00Z',
+    last_contact_at: '2026-12-01T00:00:00Z', version: 2, primary_contact_id: null,
+    lost_reason: '', management_note: undefined, custom: {}, is_open: true, is_stalled: true, is_overdue: false, quiet_days: 29, events: [],
+  };
+  let draftRev: any = {
+    id: 'draft-r2-1', dealId: deal.id, dealName: deal.name, accountName: deal.account_name,
+    effectKind: 'task.create', originKind: 'agent', status: 'open', decisionReasonCode: null,
+    aiWorkerId: 'w-1', aiWorkerName: '朝礼AI担当', baseVersion: 2, fieldNames: ['title', 'kind', 'priority'],
+    baseValues: {}, proposedValues: { title: '修正ロック検証', kind: 'todo', priority: 'normal' },
+    evidenceVisible: true,
+    evidenceRefs: [
+      { ref: 'deal_event:501', kind: 'deal_event', id: '501', cited: true, eventKind: 'note', createdAt: '2026-12-20T00:00:00Z' },
+      { ref: 'deal_event:502', kind: 'deal_event', id: '502', cited: false, eventKind: 'call', createdAt: '2026-12-21T00:00:00Z' },
+    ],
+    evidenceReadAt: '2026-12-30T00:00:00Z', fieldRestricted: false, premiseChanged: false,
+    derivedFromId: null, humanEditedFields: [], expiresAt: '2027-01-06T00:00:00Z',
+    createdAt: '2026-12-30T00:00:00Z', updatedAt: '2026-12-30T00:00:00Z', payloadPurgedAt: null, isExpired: false,
+  };
+  let resolveRev!: (v: any) => void;
+  let resolveApply!: (v: any) => void;
+  let closed = 0;
+
+  handler = (method, path) => {
+    if (method === 'GET' && path.startsWith('/api/custom-fields?')) return jsonResponse(200, []);
+    if (method === 'GET' && path === `/api/deals/${deal.id}`) return jsonResponse(200, deal);
+    if (method === 'GET' && path === '/api/deals') return jsonResponse(200, [deal]);
+    if (method === 'GET' && path.startsWith('/api/contacts?')) return jsonResponse(200, []);
+    if (method === 'GET' && path === '/api/pipelines') return jsonResponse(200, { items: [] });
+    if (method === 'GET' && path === `/api/deals/${deal.id}/checklist`) return jsonResponse(200, { dealId: deal.id, stage: 'discovery', stageLabel: 'ヒアリング', pipelineId: null, items: [], completedCount: 0, totalCount: 0 });
+    if (method === 'GET' && path === `/api/deals/${deal.id}/contact-roles`) return jsonResponse(200, []);
+    if (method === 'GET' && path === `/api/deals/${deal.id}/team`) return jsonResponse(200, { members: [] });
+    if (method === 'GET' && path.startsWith('/api/attachments?')) return jsonResponse(200, { items: [] });
+    if (method === 'GET' && path === '/api/assistant/status') return jsonResponse(200, { enabled: false });
+    if (method === 'GET' && path === '/api/proposals/availability') return jsonResponse(200, { available: true, tenantEnabled: true, syntheticDeclarationValid: true, applyEnabled: true, maxProposalsPerGeneration: 2, dailyGenerationLimit: 50 });
+    if (method === 'GET' && path === `/api/deals/${deal.id}/proposals`) return jsonResponse(200, { dealId: deal.id, version: deal.version, currentValues: { next_step: deal.next_step, next_step_due_date: deal.next_step_due_date }, proposals: [] });
+    if (method === 'GET' && path === `/api/deals/${deal.id}/agent-drafts`) return jsonResponse(200, { dealId: deal.id, dealName: deal.name, accountName: deal.account_name, version: deal.version, currentValues: { next_step: deal.next_step, next_step_due_date: deal.next_step_due_date }, canRevise: true, canApply: true, blockReason: null, drafts: [draftRev] });
+    if (method === 'GET' && path === `/api/deals/${deal.id}/timeline/context`) return jsonResponse(200, { viewerKey: 'u-1', capabilities: { commentAudiences: ['internal'], maxCommentBytes: 6000 }, scope: { tenantId: 't1', subject: { type: 'deal', id: deal.id } } });
+    if (method === 'GET' && path.startsWith(`/api/deals/${deal.id}/timeline`)) {
+      return jsonResponse(200, {
+        entries: [
+          { id: 'evt_501', scope: { tenantId: 't1', subject: { type: 'deal', id: deal.id } }, eventType: 'comment.created', actor: { id: 'u-1', displayName: '青木 陽' }, occurredAt: '2026-12-20T00:00:00Z', recordedAt: '2026-12-20T00:00:00Z', audience: 'internal', summary: 'メモ', contentState: 'visible', content: { kind: 'comment', body: { format: 'plain', text: '対象メモ本文' } } },
+          { id: 'evt_502', scope: { tenantId: 't1', subject: { type: 'deal', id: deal.id } }, eventType: 'rock.call', actor: { id: 'u-1', displayName: '青木 陽' }, occurredAt: '2026-12-21T00:00:00Z', recordedAt: '2026-12-21T00:00:00Z', audience: 'internal', summary: '電話', contentState: 'visible', content: { kind: 'activity', body: { format: 'plain', text: '対象電話本文' } } },
+        ],
+        nextCursor: null,
+        hasMore: false,
+      });
+    }
+    if (method === 'POST' && path === `/api/proposals/${draftRev.id}/revision`) {
+      return new Promise((res) => { resolveRev = res; });
+    }
+    if (method === 'POST' && path === `/api/proposals/${draftRev.id}/apply`) {
+      return new Promise((res) => { resolveApply = res; });
+    }
+    return jsonResponse(404, { error: 'not found' });
+  };
+
+  const me = { user: { id: 'u-1', name: '青木 陽', role: '営業' }, team: [], isManager: false, isAdmin: false, stallDays: 14, capabilities: {} };
+  const d = await mount(DealDrawer, { id: deal.id, me, rev: 0, onClose() { closed += 1; }, changed() {}, say() {} });
+  try {
+    await flush(80);
+
+    // F-10: findVisibleEntry works for comment.created (evt_501) and consecutive jump clears prior is-focused!
+    const tlEl = dom.window.document.querySelector('timeline-kit') as any;
+    assert.ok(tlEl, 'timeline-kit element must be mounted');
+    const fakeNote = dom.window.document.createElement('li');
+    const fakeCall = dom.window.document.createElement('li');
+    tlEl.findVisibleEntry = (id: string) => id === 'evt_501' ? fakeNote : id === 'evt_502' ? fakeCall : null;
+    const noteEvBtn = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.includes('メモ') && b.textContent?.includes('12/20')) as HTMLButtonElement;
+    const callEvBtn = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.includes('電話') && b.textContent?.includes('12/21')) as HTMLButtonElement;
+    assert.ok(noteEvBtn && callEvBtn);
+    await act(async () => { noteEvBtn.click(); });
+    await flush(20);
+    assert.equal(fakeNote.classList.contains('is-focused'), true, 'F-10: comment.created note row must receive is-focused');
+    assert.equal(dom.window.document.body.textContent?.includes('見つかりませんでした'), false);
+    await act(async () => { callEvBtn.click(); });
+    await flush(20);
+    assert.equal(fakeNote.classList.contains('is-focused'), false, 'F-10: consecutive jump must clear prior is-focused');
+    assert.equal(fakeCall.classList.contains('is-focused'), true, 'F-10: second target row must receive is-focused');
+
+    // R2-01: while editing, stage buttons and deal save button are disabled
+    const editBtn = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.includes('修正する')) as HTMLButtonElement;
+    await act(async () => { editBtn.click(); });
+    await flush(20);
+    const stageGroup = dom.window.document.querySelector('[role="group"][aria-label="ステージ"]');
+    const stageButtons = stageGroup ? [...stageGroup.querySelectorAll('button')] as HTMLButtonElement[] : [];
+    assert.ok(stageButtons.length > 0 && stageButtons.every((b) => b.disabled), 'R2-01: stage buttons must be disabled while editing AI draft');
+    const saveDealBtn = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.trim() === '変更を保存') as HTMLButtonElement;
+    assert.equal(saveDealBtn.disabled, true, 'R2-01: deal save button must be disabled while editing AI draft');
+
+    // R2-02: deferred revision save disables the entire revision form fieldset
+    const revForm = [...dom.window.document.querySelectorAll('form')].find((f) => f.textContent?.includes('AI担当者の下書きを修正')) as HTMLFormElement;
+    const revSaveBtn = [...revForm.querySelectorAll('button')].find((b) => b.textContent?.includes('修正を保存')) as HTMLButtonElement;
+    await act(async () => { revSaveBtn.click(); });
+    await flush(20);
+    const revFieldset = revForm.querySelector('fieldset') as HTMLFieldSetElement;
+    assert.equal(revFieldset.disabled, true, 'R2-02: revision form fieldset must be disabled while saving');
+    // Refresh returns premiseChanged: true -> clears editingId lock cleanly!
+    draftRev = { ...draftRev, premiseChanged: true };
+    resolveRev(jsonResponse(201, { proposal: draftRev, supersededProposalId: 'old' }));
+    await flush(50);
+    assert.ok(dom.window.document.body.textContent?.includes('前提が変わりました'));
+    assert.equal(stageButtons.every((b) => !b.disabled), true, 'R2-01: stage buttons unlock after stale edit clears');
+
+    // R2-03: open confirm -> trigger discard prompt -> start deferred apply -> discard button disappears & drawer stays open!
+    draftRev = { ...draftRev, id: 'draft-r2-1', premiseChanged: false };
+    await act(async () => { d.root.unmount(); });
+    d.container.remove();
+
+    const d2 = await mount(DealDrawer, { id: deal.id, me, rev: 0, onClose() { closed += 1; }, changed() {}, say() {} });
+    try {
+      await flush(60);
+      const cBtn = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.trim() === '確定する') as HTMLButtonElement;
+      await act(async () => { cBtn.click(); });
+      await flush(20);
+      const closeBtn = dom.window.document.querySelector('button[aria-label="閉じる"]') as HTMLButtonElement;
+      await act(async () => { closeBtn.click(); });
+      await flush(20);
+      assert.ok(dom.window.document.body.textContent?.includes('破棄して閉じる'), 'discard prompt shown before apply starts');
+      const execBtn = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.includes('この内容で確定する')) as HTMLButtonElement;
+      await act(async () => { execBtn.click(); });
+      await flush(25);
+      const discardDuringApply = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.trim() === '破棄して閉じる');
+      assert.equal(discardDuringApply, undefined, 'R2-03: discard button must be hidden/removed while apply is in flight');
+      assert.equal(closed, 0, 'R2-03: drawer must remain open during in-flight apply');
+      draftRev = { ...draftRev, status: 'applied' };
+      resolveApply(jsonResponse(200, { applied: true, status: 'applied', proposalId: draftRev.id, effectKind: 'task.create', appliedAt: '2026-12-30T01:00:00Z', appliedBy: 'u-1', resultVersion: null, resultRef: 't-1', result: { effectKind: 'task.create', status: 'applied', resultVersion: null, resultRef: 't-1' }, idempotentReplay: false, proposal: draftRev }));
+      await flush(40);
+    } finally {
+      await act(async () => { d2.root.unmount(); });
+      d2.container.remove();
+    }
+  } finally {
+    try { await act(async () => { d.root.unmount(); }); } catch { /* already unmounted */ }
     d.container.remove();
   }
 });

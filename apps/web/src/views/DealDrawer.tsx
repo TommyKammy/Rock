@@ -46,6 +46,10 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
   const applyingAny = proposalApplying || agentDraftApplying;
   const timelineSectionRef = useRef<HTMLHeadingElement>(null);
   const [focusTimelineEvent, setFocusTimelineEvent] = useState<{ id: string; nonce: number } | null>(null);
+  // R2-03: clear any previously shown discard prompt once an apply starts so closing stays blocked until settled.
+  useEffect(() => {
+    if (applyingAny) setError((cur) => (cur.includes('破棄') ? '' : cur));
+  }, [applyingAny]);
   const [pipeline, setPipeline] = useState<PipelineConfig | null>(null);
   const [checklist, setChecklist] = useState<ChecklistResponse | null>(null);
   const [checklistBusy, setChecklistBusy] = useState<string | null>(null);
@@ -185,11 +189,13 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
   };
   const save = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault(); if (!deal || !base || !formOk(e.currentTarget)) return;
+    if (applyingAny || agentDraftDirty) { setError('AI下書きの修正または確定確認を完了してから商談を更新してください。'); return; }
     const b = edits(); if (!Object.keys(b).length) { say('変更はありません。'); return; }
     if (await run(() => api('PATCH', `/deals/${id}`, { version: base.version, ...b }), '保存しました。')) setFresh((x) => x + 1);
   };
   const setStage = (stage: Stage) => {
     if (!deal || stage === deal.stage) return;
+    if (applyingAny || agentDraftDirty) { setError('AI下書きの修正または確定確認を完了してから商談を更新してください。'); return; }
     if (stage === 'lost') {
       const typed = form.current ? String(new FormData(form.current).get('lostReason') ?? '').trim() : '';
       if (!typed && !deal.lost_reason) { setError('失注にするときは、フォームの「失注理由」を入力してから「失注」を押してください。'); return; }
@@ -215,13 +221,13 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
           <Button size="sm" onClick={() => setShowDocs(true)}><FileText className="size-3.5" />議事録</Button>
           <CloseButton onClick={() => { if (canClose()) onClose(); }} />
         </header>
-        {error && <div role="alert" className="flex items-center gap-2 bg-fu-negative-soft px-5 py-2.5 text-[13px] text-fu-negative-text"><span className="flex-1">{error}</span>{deal && (needsReload || error.includes('読み直') || error.includes('再読み込み')) && <Button size="sm" onClick={() => { setError(''); setNeedsReload(false); void load(); }}>読み直す</Button>}{deal && error.includes('破棄') && <Button size="sm" onClick={onClose}>破棄して閉じる</Button>}</div>}
+        {error && <div role="alert" className="flex items-center gap-2 bg-fu-negative-soft px-5 py-2.5 text-[13px] text-fu-negative-text"><span className="flex-1">{error}</span>{deal && (needsReload || error.includes('読み直') || error.includes('再読み込み')) && <Button size="sm" onClick={() => { setError(''); setNeedsReload(false); void load(); }}>読み直す</Button>}{deal && !applyingAny && error.includes('破棄') && <Button size="sm" onClick={() => { if (!applyingAny) onClose(); }}>破棄して閉じる</Button>}</div>}
         {deal && !auxReady && <div className="flex-1 px-5 py-4"><p role="status" className="rounded-fu-md bg-fu-sunken px-3 py-4 text-center text-xs text-fu-muted">商談の詳細を読み込んでいます…</p></div>}
         {deal && auxReady && (
           <div className="flex-1 overflow-y-auto px-5 py-4">
             {auxError && <p role="alert" className="mb-2 rounded-fu-md bg-fu-warning-soft px-3 py-2 text-xs leading-5 text-fu-warning-text">{auxError}入力内容はそのまま保存できます。</p>}
             <div role="group" aria-label="ステージ" className="grid grid-cols-3 gap-1.5 sm:grid-cols-6">{stageOptions.map((s) => (
-              <button key={s.id} type="button" disabled={busy} aria-pressed={deal.stage === s.id} onClick={() => setStage(s.id)} className={cn('h-8 rounded-full border px-1 text-xs font-medium whitespace-nowrap', deal.stage === s.id ? 'border-fu-accent/50 bg-fu-accent-soft text-fu-accent-text' : 'border-fu-line-strong bg-fu-surface text-fu-body hover:bg-fu-hover')}>{s.label}</button>
+              <button key={s.id} type="button" disabled={busy || applyingAny || agentDraftDirty} aria-pressed={deal.stage === s.id} onClick={() => setStage(s.id)} className={cn('h-8 rounded-full border px-1 text-xs font-medium whitespace-nowrap', deal.stage === s.id ? 'border-fu-accent/50 bg-fu-accent-soft text-fu-accent-text' : 'border-fu-line-strong bg-fu-surface text-fu-body hover:bg-fu-hover')}>{s.label}</button>
             ))}</div>
 
             {checklist && checklist.items.length > 0 && (
@@ -240,7 +246,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
                           type="checkbox"
                           className="size-5 shrink-0 accent-fu-accent"
                           checked={item.checked}
-                          disabled={checklistBusy === item.id || applyingAny}
+                          disabled={checklistBusy === item.id || applyingAny || agentDraftDirty}
                           onChange={() => void toggleChecklist(item)}
                         />
                         <span className={cn('min-w-0 flex-1 leading-5', item.checked && 'text-fu-muted line-through')}>
@@ -282,7 +288,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
                 </div>
               </div>
               <NobitaTextInput ariaLabel="活動の内容" value={note} onChange={setNote} maxLength={2000} disabled={applyingAny} placeholder="話した内容や、分かったこと（1行メモでもOK）" minHeight="76px" />
-              <div className="mt-2 flex justify-end"><Button type="submit" disabled={busy || applyingAny || !note.trim()} className="min-h-[44px] px-5 sm:min-h-0 sm:px-3">記録する</Button></div>
+              <div className="mt-2 flex justify-end"><Button type="submit" disabled={busy || applyingAny || agentDraftDirty || !note.trim()} className="min-h-[44px] px-5 sm:min-h-0 sm:px-3">記録する</Button></div>
             </form>
 
             <form key={fresh} ref={form} noValidate onSubmit={save} onInput={() => bumpFormDirty((x) => x + 1)} className="mt-3 grid grid-cols-2 gap-x-3 gap-y-4 border-t border-fu-line pt-4">
@@ -297,7 +303,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
               {canUpdateField('lost_reason') && <div className={me.isManager ? '' : 'col-span-2'}><Field label="失注理由（失注のときは必須）">{(p) => <input {...p} name="lostReason" maxLength={500} defaultValue={deal.lost_reason} placeholder="例：競合が価格面で優位だった" className={inputClass} />}</Field></div>}
               {canUpdateField('management_note') && deal.management_note !== undefined && <div className="col-span-2"><Field label="上長メモ（上長だけが読み書きできます）">{(p) => <NobitaTextInput {...p} name="managementNote" maxLength={1000} defaultValue={deal.management_note} disabled={applyingAny} placeholder="上長向けの内部メモ" minHeight="64px" />}</Field></div>}
               <CustomFields defs={defs} current={deal.custom} disabled={applyingAny} />
-              <div className="col-span-2 flex justify-end"><Button type="submit" variant="primary" disabled={busy || applyingAny}>変更を保存</Button></div>
+              <div className="col-span-2 flex justify-end"><Button type="submit" variant="primary" disabled={busy || applyingAny || agentDraftDirty}>変更を保存</Button></div>
               </fieldset>
             </form>
 

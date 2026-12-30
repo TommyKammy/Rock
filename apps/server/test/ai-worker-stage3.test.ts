@@ -4,6 +4,7 @@ import { openDb, runWithTenant } from '@rock/db';
 import { TENANT, USER } from '@rock/db/seed';
 import { setup } from '@rock/db/setup';
 import { createApp } from '../src/app.ts';
+import * as uc from '../src/usecases.ts';
 import { type Ctx } from '../src/access.ts';
 import { runAiWorkerInitCli } from '../src/ai-worker-init-cli.ts';
 import { runAiWorkerAdvanceStageCli } from '../src/ai-worker-stage-cli.ts';
@@ -143,7 +144,7 @@ function humanCtx(userId: string, opts: { isAdmin?: boolean; roles?: ('rep' | 'm
   };
 }
 
-/** Polls pg_locks/pg_stat_activity until a real lock waiter exists (no fixed sleeps). */
+/** Polls pg_stat_activity until a backend is explicitly blocked by targetPid (no fixed sleeps). */
 async function waitForLockWaiter(targetPid: number, timeoutMs = 4000): Promise<number> {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
@@ -151,13 +152,13 @@ async function waitForLockWaiter(targetPid: number, timeoutMs = 4000): Promise<n
       `select pid from pg_stat_activity
         where datname = current_database()
           and wait_event_type = 'Lock'
-          and pid <> $1`,
+          and $1 = any(pg_blocking_pids(pid))`,
       [targetPid],
     ));
     if (r.rows.length > 0) return Number(r.rows[0].pid);
     await new Promise((res) => setTimeout(res, 15));
   }
-  throw new Error('timed out waiting for DB lock waiter');
+  throw new Error(`timed out waiting for DB lock waiter blocked by pid ${targetPid}`);
 }
 
 async function applyAsOwner(userId: string, draftId: string, idempotencyKey: string, opts: { isAdmin?: boolean; roles?: ('rep' | 'manager' | 'admin')[] } = {}) {
@@ -330,55 +331,109 @@ test('Stage 3 [17, G, N]: owner-only access (manager/shared/admin/prev owner 404
     );
   }
 
-  // Condition N: agent draft counts live ONLY on /agent-drafts/counts, never on /deals, /deals/query, /v1/deals, /views, /search, /exports, or outbox_event.
+  // Condition N: agent draft counts/values live ONLY on /agent-drafts/counts, never on general CRM/API/MCP/assistant/outbox paths.
   const ownerCounts = await api(USER.aoki, 'GET', '/agent-drafts/counts');
   assert.equal(ownerCounts.status, 200);
   assert.equal(ownerCounts.body.enabled, true);
   assert.equal(ownerCounts.body.counts[dealId], 1);
   const mgrCounts = await api(USER.east, 'GET', '/agent-drafts/counts');
   assert.equal(mgrCounts.body.counts[dealId], undefined);
+
   const dealRes = await api(USER.aoki, 'GET', `/deals/${dealId}`);
+  assert.equal(dealRes.status, 200);
+  assert.equal(dealRes.body.id, dealId);
   assert.equal(JSON.stringify(dealRes.body).includes('権限検証案'), false);
   assert.equal('agentDraftCount' in dealRes.body, false);
-  const queryRes = await api(USER.aoki, 'POST', '/views/query', { objectType: 'deal', page: 1, pageSize: 25 });
+
+  const queryRes = await api(USER.aoki, 'POST', '/views/query', { objectType: 'deal', page: 1, pageSize: 50 });
   assert.equal(queryRes.status, 200);
+  assert.ok((queryRes.body.items ?? []).some((x: any) => x.id === dealId), 'target deal must appear in /views/query');
   assert.equal(JSON.stringify(queryRes.body).includes('権限検証案'), false);
   assert.equal(JSON.stringify(queryRes.body).includes('agentDraft'), false);
+
   const viewsRes = await api(USER.aoki, 'GET', '/views?entity=deal');
+  assert.equal(viewsRes.status, 200);
   assert.equal(JSON.stringify(viewsRes.body).includes('権限検証案'), false);
+
+  // Assistant backing read functions share deal DTOs; verify no draft leak.
+  const aokiCtx = humanCtx(USER.aoki);
+  const asstList = await runWithTenant(TENANT, () => uc.listDeals(db, aokiCtx));
+  assert.ok(asstList.some((x: any) => x.id === dealId));
+  assert.equal(JSON.stringify(asstList).includes('権限検証案'), false);
+  const asstDetail = await runWithTenant(TENANT, () => uc.getDeal(db, aokiCtx, dealId)) as Record<string, any>;
+  assert.equal(asstDetail.id, dealId);
+  assert.equal(JSON.stringify(asstDetail).includes('権限検証案'), false);
+
   const prevPubApi = process.env.ROCK_PUBLIC_API_ENABLED;
   const prevMcp = process.env.ROCK_MCP_ENABLED;
   process.env.ROCK_PUBLIC_API_ENABLED = 'true';
   process.env.ROCK_MCP_ENABLED = 'true';
   try {
-    const pubTok = await api(USER.director, 'POST', '/tokens', { name: 'stage3-n-check', userId: USER.aoki, scopes: ['api:read'], expiresInDays: 7 });
+    const pubTok = await api(USER.director, 'POST', '/tokens', { name: 'stage3-n-check', userId: USER.aoki, scopes: ['api:read', 'mcp:read'], expiresInDays: 7 });
     assert.equal(pubTok.status, 201, JSON.stringify(pubTok.body));
     const v1Deals = await app.request('/api/v1/deals', { headers: { authorization: `Bearer ${pubTok.body.token}` } });
     assert.equal(v1Deals.status, 200);
     const v1Body = await v1Deals.text();
+    assert.ok(v1Body.includes(dealId), 'target deal must appear in /api/v1/deals');
     assert.equal(v1Body.includes('権限検証案'), false);
     assert.equal(v1Body.includes('agentDraft'), false);
+
+    // Real MCP tools/call invocation for list_deals and get_deal
+    const mcpList = await app.request('/api/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${pubTok.body.token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_deals', arguments: {} } }),
+    });
+    assert.equal(mcpList.status, 200);
+    const mcpListText = await mcpList.text();
+    assert.ok(mcpListText.includes(dealId), 'target deal must appear in MCP list_deals');
+    assert.equal(mcpListText.includes('権限検証案'), false);
+    assert.equal(mcpListText.includes('agentDraft'), false);
+
+    const mcpGet = await app.request('/api/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${pubTok.body.token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'get_deal', arguments: { id: dealId } } }),
+    });
+    assert.equal(mcpGet.status, 200);
+    const mcpGetText = await mcpGet.text();
+    assert.ok(mcpGetText.includes(dealId), 'target deal must appear in MCP get_deal');
+    assert.equal(mcpGetText.includes('権限検証案'), false);
+    assert.equal(mcpGetText.includes('agentDraft'), false);
   } finally {
     if (prevPubApi === undefined) delete process.env.ROCK_PUBLIC_API_ENABLED;
     else process.env.ROCK_PUBLIC_API_ENABLED = prevPubApi;
     if (prevMcp === undefined) delete process.env.ROCK_MCP_ENABLED;
     else process.env.ROCK_MCP_ENABLED = prevMcp;
   }
-  const searchRes = await api(USER.aoki, 'GET', '/search?q=権限検証案');
-  assert.equal(JSON.stringify(searchRes.body).includes('権限検証案'), false);
+
+  const searchHit = await api(USER.aoki, 'GET', `/search?q=${encodeURIComponent('AC17権限と交代')}`);
+  assert.equal(searchHit.status, 200);
+  assert.ok(JSON.stringify(searchHit.body).includes(dealId), 'target deal must appear in /search');
+  assert.equal(JSON.stringify(searchHit.body).includes('権限検証案'), false);
+  const searchMiss = await api(USER.aoki, 'GET', `/search?q=${encodeURIComponent('権限検証案')}`);
+  assert.equal(searchMiss.status, 200);
+  assert.equal(JSON.stringify(searchMiss.body).includes('権限検証案'), false);
+
   const csvRes = await api(USER.director, 'GET', '/exports/deals');
+  assert.equal(csvRes.status, 200);
+  assert.ok(String(csvRes.body).includes('AC17権限と交代'), 'target deal must appear in CSV export');
   assert.equal(String(csvRes.body).includes('権限検証案'), false);
-  const outboxLeaks = (await db.read((q) => q(
-    "select count(*)::int as n from rock.outbox_event where tenant_id = $1 and payload::text like '%権限検証案%'",
-    [TENANT],
-  ))).rows[0].n;
-  assert.equal(outboxLeaks, 0);
 
   // Condition G: owner revises the draft, then ownership moves to USER_EXTRA_SALES.
-  // Only the new owner can see and close it (as conflict); previous owner who revised gets 404.
+  // Only the new owner can see and close it (as conflict); previous owner who revised gets 404 on ALL 5 operations.
   const rev = await api(USER.aoki, 'POST', `/proposals/${draft.draftId}/revision`, { proposedValues: { next_step: '人修正後の案' } });
   assert.equal(rev.status, 201, JSON.stringify(rev.body));
   const revId = String(rev.body.proposal.id);
+
+  // Trigger a normal deal update so outbox_event has a real payload for this deal, then verify zero draft leaks.
+  await api(USER.aoki, 'PATCH', `/deals/${dealId}`, { version: 1, nextStep: '通常更新後の次の一手' });
+  const dealOutbox = (await db.read((q) => q(
+    "select payload::text as p from rock.outbox_event where tenant_id = $1 and aggregate_id = $2",
+    [TENANT, dealId],
+  ))).rows;
+  assert.ok(dealOutbox.length >= 1, 'deal outbox event must exist for leak check');
+  assert.equal(dealOutbox.every((r) => !String(r.p).includes('権限検証案') && !String(r.p).includes('人修正後の案') && !String(r.p).includes('agentDraft')), true);
 
   await db.write(async (q) => {
     await q('update rock.deal set owner_id = $2, version = version + 1 where id = $1', [dealId, USER_EXTRA_SALES]);
@@ -387,7 +442,12 @@ test('Stage 3 [17, G, N]: owner-only access (manager/shared/admin/prev owner 404
 
   assert.equal((await api(USER.aoki, 'GET', `/deals/${dealId}/agent-drafts`)).status, 404);
   assert.equal((await api(USER.aoki, 'GET', `/proposals/${revId}`)).status, 404);
+  assert.equal((await api(USER.aoki, 'POST', `/proposals/${revId}/revision`, { proposedValues: { next_step: '前担当者侵入' } })).status, 404);
   assert.equal((await api(USER.aoki, 'POST', `/proposals/${revId}/reject`, {})).status, 404);
+  await assert.rejects(
+    async () => { await applyAsOwner(USER.aoki, revId, 'prev-owner-apply'); },
+    (e: any) => e?.status === 404,
+  );
 
   const newOwnerList = await api(USER_EXTRA_SALES, 'GET', `/deals/${dealId}/agent-drafts`);
   assert.equal(newOwnerList.status, 200);
@@ -396,6 +456,7 @@ test('Stage 3 [17, G, N]: owner-only access (manager/shared/admin/prev owner 404
   assert.equal(item.premiseChanged, true);
   const closed = await api(USER_EXTRA_SALES, 'POST', `/proposals/${revId}/reject`, {});
   assert.equal(closed.status, 200);
+  assert.deepEqual(Object.keys(closed.body).sort(), ['outcome', 'proposal']);
   assert.equal(closed.body.outcome, 'conflict');
   assert.equal(closed.body.proposal.status, 'conflict');
 });
@@ -515,9 +576,53 @@ test('Stage 3 [19, H, I, 21]: 2x human revision lineage, reject vs conflict cool
   // Apply revised task -> reconcile CLI reports 0 discrepancies, investigate CLI shows agent metadata + ai_draft event
   const appTask = await applyAsOwner(USER.aoki, rev2Id, 'ac19-apply-task');
   assert.equal(appTask.ok, true, JSON.stringify(appTask));
+  // F-01: deal.update where only ONE of (next_step, next_step_due_date) actually changes reconciles with 0 discrepancies
+  const dSingle1 = await createStalledDeal(USER.aoki, 'F01-next_stepのみ変更');
+  await db.write((q) => q("update rock.deal set next_step = '元の次手', next_step_due_date = '2027-06-15' where id = $1", [dSingle1]));
+  const s1Draft = await submitDraft(dSingle1, 'deal.update', { next_step: '新しい次手', next_step_due_date: '2027-06-15' }, 'f01-only-step');
+  assert.equal((await applyAsOwner(USER.aoki, s1Draft.draftId, 'f01-apply-step')).ok, true);
+
+  const dSingle2 = await createStalledDeal(USER.aoki, 'F01-期限のみ変更');
+  await db.write((q) => q("update rock.deal set next_step = '不変の次手', next_step_due_date = '2027-06-15' where id = $1", [dSingle2]));
+  const s2Draft = await submitDraft(dSingle2, 'deal.update', { next_step: '不変の次手', next_step_due_date: '2027-07-20' }, 'f01-only-due');
+  assert.equal((await applyAsOwner(USER.aoki, s2Draft.draftId, 'f01-apply-due')).ok, true);
+
   const rec = await runProposalReconcileCli(['--tenant-id', TENANT], { ROCK_DB: DB });
   assert.equal(rec.ok, true, JSON.stringify(rec.discrepancies));
   assert.equal(rec.discrepancies.length, 0);
+
+  // F-08: rule reject response preserves exact base keys ['proposal'] (no 'outcome')
+  const dRuleRej = await createStalledDeal(USER.aoki, 'F08-ルール却下形式');
+  const ruleGenRej = await api(USER.aoki, 'POST', `/deals/${dRuleRej}/proposals`, { text: '次回: ルール却下形式確認' });
+  assert.equal(ruleGenRej.status, 201);
+  const ruleRejId = String(ruleGenRej.body.openProposals[0].id);
+  const ruleRejRes = await api(USER.aoki, 'POST', `/proposals/${ruleRejId}/reject`, {});
+  assert.equal(ruleRejRes.status, 200);
+  assert.deepEqual(Object.keys(ruleRejRes.body), ['proposal']);
+
+  // F-07: >50 non-open historical agent rows on a deal must NOT hide an open draft from /deals/:id/agent-drafts
+  const dMany = await createStalledDeal(USER.aoki, 'F07-履歴51件とopen');
+  const openInMany = await submitDraft(dMany, 'deal.update', { next_step: '残っている開放下書き' }, 'f07-open-draft');
+  await db.write(async (q) => {
+    for (let i = 0; i < 52; i++) {
+      await q(
+        `insert into rock.ai_change_proposal
+          (tenant_id, target_type, target_id, effect_kind, base_version, base_values, proposed_values,
+           evidence, field_names, generator, origin_kind, ai_worker_id, status, decided_by, decided_at,
+           retention_until, expires_at, created_at)
+         select tenant_id, target_type, target_id, effect_kind, base_version, base_values, proposed_values,
+                evidence, field_names, generator, origin_kind, ai_worker_id, 'conflict', $3, clock_timestamp(),
+                clock_timestamp() + interval '30 days', expires_at, clock_timestamp() + ($4::int * interval '1 second')
+           from rock.ai_change_proposal where tenant_id = $1 and id = $2`,
+        [TENANT, openInMany.draftId, USER.aoki, i + 1],
+      );
+    }
+  });
+  const manyCounts = await api(USER.aoki, 'GET', '/agent-drafts/counts');
+  assert.equal(manyCounts.body.counts[dMany], 1);
+  const manyList = await api(USER.aoki, 'GET', `/deals/${dMany}/agent-drafts`);
+  assert.equal(manyList.status, 200);
+  assert.ok(manyList.body.drafts.some((d: any) => d.id === openInMany.draftId && d.status === 'open'), 'open draft must remain visible past 50 history rows');
 
   const inv = await runProposalInvestigationCli(
     ['--tenant-id', TENANT, '--requested-by', USER.director, '--approval-ref', 'PO-INV-20261230-01', '--target-id', rev2Id, '--expires-at', new Date(Date.now() + 3600_000).toISOString()],
@@ -807,7 +912,16 @@ test('Stage 3 [20, J, O, 22]: normal stop allows apply; incident stop blocks app
   // Restore ownership to aoki for remaining assertions
   await db.write((q) => q('update rock.deal set owner_id = $2 where tenant_id = $1 and owner_id = $3', [TENANT, USER.aoki, USER_EXTRA_SALES]));
 
-  // Incident stop blocks agent revise, apply, and replay — while close/reject stays allowed!
+  // Prepare an open agent draft BEFORE triggering incident stop so awaiting_report can test both rule AND agent applies.
+  const dAwaitAgent = await createStalledDeal(USER.aoki, 'AC22報告待ちagent');
+  const agentAwaitDraft = await submitDraft(dAwaitAgent, 'deal.update', { next_step: '報告待ちで止まる案' }, 'ac22-agent-draft');
+
+  // Incident stop blocks agent revise, apply, and replay — while close/reject AND normal rule apply stay allowed!
+  const dRuleUnderInc = await createStalledDeal(USER.aoki, 'AC20事故停止中rule');
+  const ruleGenInc = await api(USER.aoki, 'POST', `/deals/${dRuleUnderInc}/proposals`, { text: '次回: 事故停止中でもルールは適用可能' });
+  assert.equal(ruleGenInc.status, 201);
+  const ruleIncId = String(ruleGenInc.body.openProposals[0].id);
+
   await runAiWorkerStopCli(['--tenant-id', TENANT, '--actor-id', USER.director, '--stop-kind', 'incident', '--reason', 'incident stop test'], { ROCK_DB: DB });
   await assert.rejects(
     async () => { await applyAsOwner(USER.aoki, draftLock.draftId, 'ac20-inc-apply'); },
@@ -821,10 +935,12 @@ test('Stage 3 [20, J, O, 22]: normal stop allows apply; incident stop blocks app
     async () => { await runWithTenant(TENANT, () => reviseProposal(db.app!, humanCtx(USER.aoki), draftLock.draftId, { proposedValues: { next_step: '事故中修正' } })); },
     (e: any) => e?.status === 409 && e?.code === 'AI_WORKER_INCIDENT_STOPPED',
   );
+  const ruleUnderIncApply = await applyAsOwner(USER.aoki, ruleIncId, 'ac20-rule-under-incident');
+  assert.equal(ruleUnderIncApply.ok, true, 'rule proposal apply must NOT be blocked by AI worker incident stop');
   const closeUnderIncident = await api(USER.aoki, 'POST', `/proposals/${draftLock.draftId}/reject`, {});
   assert.equal(closeUnderIncident.status, 200);
 
-  // Condition 22: advancing to awaiting_report blocks ALL applies (including rule proposals)
+  // Condition 22: advancing to awaiting_report blocks ALL applies (both rule AND agent proposals)
   const dAwait = await createStalledDeal(USER.aoki, 'AC22報告待ち');
   const ruleGen = await api(USER.aoki, 'POST', `/deals/${dAwait}/proposals`, { text: '次回: 報告待ちルール確認' });
   assert.equal(ruleGen.status, 201);
@@ -834,12 +950,20 @@ test('Stage 3 [20, J, O, 22]: normal stop allows apply; incident stop blocks app
     async () => { await applyAsOwner(USER.aoki, ruleId, 'ac22-rule-apply'); },
     (e: any) => e?.status === 409 && e?.code === 'AI_WORKER_TRIAL_STAGE_BLOCKED',
   );
+  await assert.rejects(
+    async () => { await applyAsOwner(USER.aoki, agentAwaitDraft.draftId, 'ac22-agent-apply'); },
+    (e: any) => e?.status === 409 && ['AI_WORKER_INCIDENT_STOPPED', 'AI_WORKER_TRIAL_STAGE_BLOCKED'].includes(e?.code),
+  );
 
-  // Condition 22: ending the trial permanently blocks rule apply, simulated restart, advance-stage back to 3, and resume
+  // Condition 22: ending the trial permanently blocks rule/agent apply, simulated restart, advance-stage back to 3, resume, and re-register
   const endRes = await api(USER.director, 'POST', '/admin/ai-worker/end', { reason: 'stage3 complete' });
   assert.equal(endRes.status, 200, JSON.stringify(endRes.body));
   await assert.rejects(
     async () => { await applyAsOwner(USER.aoki, ruleId, 'ac22-ended-rule-apply'); },
+    (e: any) => e?.status === 409 && e?.code === 'AI_WORKER_TRIAL_ENDED',
+  );
+  await assert.rejects(
+    async () => { await applyAsOwner(USER.aoki, agentAwaitDraft.draftId, 'ac22-ended-agent-apply'); },
     (e: any) => e?.status === 409 && e?.code === 'AI_WORKER_TRIAL_ENDED',
   );
   const restartedApp = createApp(db);
@@ -849,8 +973,138 @@ test('Stage 3 [20, J, O, 22]: normal stop allows apply; incident stop blocks app
     body: JSON.stringify({ reason: 'try reopen' }),
   });
   assert.equal(resumeAfterEnd.status, 409);
+  const reregAfterEnd = await restartedApp.request('/api/admin/ai-worker', {
+    method: 'POST',
+    headers: { 'x-rock-user': USER.director, 'content-type': 'application/json' },
+    body: JSON.stringify({ name: '再登録試行', sponsorUserId: USER.director, registeredExpiresAt: new Date(Date.now() + 30 * 86400_000).toISOString() }),
+  });
+  assert.equal(reregAfterEnd.status, 409);
   await assert.rejects(
     () => runAiWorkerAdvanceStageCli(['--tenant-id', TENANT, '--to', '3', '--actor-id', USER.director, '--reason', 'try regress'], { ROCK_DB: DB }),
   );
   assert.ok(dirCtx);
+});
+
+test('Stage 3 [AC20-both-orders]: apply vs proposal stop / emergency stop / external AI / doc archive with blocking PID checks and audit counts', async () => {
+  // Use a fresh isolated trial DB so we never pollute or conflict with the ended trial above.
+  const DB2 = 'rock_mvp_test_ai_worker_stage3_race';
+  await setup(DB2, true);
+  const db2 = openDb(DB2);
+  try {
+    const acc = (await db2.read((q) => q('select id from rock.account where tenant_id = $1 and archived_at is null order by id limit 1', [TENANT]))).rows[0].id as string;
+    await runAiWorkerInitCli(['--tenant-id', TENANT], { ROCK_DB: DB2 });
+    await runAiWorkerAdvanceStageCli(['--tenant-id', TENANT, '--to', '2', '--actor-id', USER.director, '--reason', 'race test'], { ROCK_DB: DB2 });
+    await runAiWorkerAdvanceStageCli(['--tenant-id', TENANT, '--to', '3', '--actor-id', USER.director, '--reason', 'race test'], { ROCK_DB: DB2 });
+    const dirCtx = humanCtx(USER.director, { isAdmin: true, roles: ['rep', 'manager', 'admin'] });
+    await runWithTenant(TENANT, () => updateControl(db2, dirCtx, { enabled: true, reasonCode: 'RACE_TEST' }));
+    const prevDb = process.env.ROCK_DB;
+    process.env.ROCK_DB = DB2;
+    const app2 = createApp(db2);
+    const reg = await app2.request('/api/admin/ai-worker', { method: 'POST', headers: { 'x-rock-user': USER.director, 'content-type': 'application/json' }, body: JSON.stringify({ name: 'RaceWorker', sponsorUserId: USER.director, registeredExpiresAt: new Date(Date.now() + 30 * 86400_000).toISOString() }) });
+    assert.equal(reg.status, 201);
+    await app2.request('/api/admin/ai-worker/assignments', { method: 'PUT', headers: { 'x-rock-user': USER.director, 'content-type': 'application/json' }, body: JSON.stringify({ salesUserIds: [USER.aoki] }) });
+    const tok2 = ((await (await app2.request('/api/admin/ai-worker/token', { method: 'POST', headers: { 'x-rock-user': USER.director, 'content-type': 'application/json' }, body: JSON.stringify({ ttlDays: 14 }) })).json()) as any).token as string;
+    const mk = async (tag: string) => {
+      const dId = (await db2.write((q) => q(`insert into rock.deal (tenant_id, account_id, name, stage, amount, close_date, next_step, owner_id, last_contact_at) values ($1,$2,$3,'discovery',100000,current_date+30,'初期',$4,clock_timestamp()-interval '30 days') returning id`, [TENANT, acc, tag, USER.aoki]))).rows[0].id as string;
+      const docId = (await db2.write((q) => q(`insert into rock.note_document (tenant_id, deal_id, title, doc, version, created_by, updated_by) values ($1,$2,'議事録',$3::jsonb,1,$4,$4) returning id`, [TENANT, dId, JSON.stringify({ id: 'd', version: 1, title: '議事録', blocks: [{ id: 'b', type: 'paragraph', content: [{ type: 'text', text: '本文' }] }] }), USER.aoki]))).rows[0].id as string;
+      const c = await (await app2.request(`/api/agent/v1/deals/${dId}/context`, { headers: { authorization: `Bearer ${tok2}`, 'x-rock-run-id': 'race' } })).json() as any;
+      const s = await (await app2.request('/api/agent/v1/drafts', { method: 'POST', headers: { authorization: `Bearer ${tok2}`, 'x-rock-run-id': 'race', 'Idempotency-Key': `race-${tag}`, 'content-type': 'application/json' }, body: JSON.stringify({ dealId: dId, effectKind: 'deal.update', proposedValues: { next_step: `更新-${tag}` }, contextId: c.contextId, citedRefs: [`note_document:${docId}`] }) })).json() as any;
+      return { dealId: dId, docId, draftId: s.draftId as string };
+    };
+    const counts = async (draftId: string, dealId: string) => ({
+      apply: (await db2.read((q) => q('select count(*)::int as n from rock.ai_proposal_apply where proposal_id = $1', [draftId]))).rows[0].n,
+      event: (await db2.read((q) => q("select count(*)::int as n from rock.deal_event where deal_id = $1 and kind = 'ai_draft'", [dealId]))).rows[0].n,
+      audit: (await db2.read((q) => q("select count(*)::int as n from rock.audit_event where action = 'ai_proposal.applied' and object_id = $1 and outcome = 'success'", [draftId]))).rows[0].n,
+    });
+    const waitBlockedBy = async (targetPid: number) => {
+      const start = Date.now();
+      while (Date.now() - start < 4000) {
+        const r = await db2.read((q) => q(`select pid from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid))`, [targetPid]));
+        if (r.rows.length > 0) return Number(r.rows[0].pid);
+        await new Promise((res) => setTimeout(res, 15));
+      }
+      throw new Error(`timed out waiting for blocker pid ${targetPid}`);
+    };
+    try {
+      const cases = [
+        { name: 'env_stop', lockSql: 'select id from rock.ai_environment_control where id = 1 for update', denySql: 'update rock.ai_environment_control set runtime_stopped = true where id = 1', resetSql: 'update rock.ai_environment_control set runtime_stopped = false where id = 1' },
+        { name: 'ext_ai', lockSql: 'select id from rock.ai_environment_control where id = 1 for update', denySql: 'update rock.ai_environment_control set external_ai_enabled = true where id = 1', resetSql: 'update rock.ai_environment_control set external_ai_enabled = false where id = 1' },
+        { name: 'prop_stop', lockSql: `select tenant_id from rock.ai_proposal_control where tenant_id = '${TENANT}' for update`, denySql: `update rock.ai_proposal_control set enabled = false where tenant_id = '${TENANT}'`, resetSql: `update rock.ai_proposal_control set enabled = true where tenant_id = '${TENANT}'` },
+      ];
+      for (const tc of cases) {
+        // Order A: state change locks & commits BEFORE apply -> apply rejected, 0 apply/event/audit
+        const a = await mk(`${tc.name}-A`);
+        let pidA = 0; let relA!: () => void; const relPromA = new Promise<void>((r) => { relA = r; });
+        const holdA = db2.write(async (q) => {
+          pidA = Number((await q('select pg_backend_pid() as pid')).rows[0].pid);
+          await q(tc.lockSql);
+          await relPromA;
+          await q(tc.denySql);
+        });
+        while (!pidA) await new Promise((r) => setTimeout(r, 10));
+        const appPromA = (async () => {
+          try {
+            return await runWithTenant(TENANT, () => applyProposal(db2.app!, humanCtx(USER.aoki), a.draftId, { idempotencyKey: `race-A-${tc.name}` }));
+          } catch (e) {
+            return e;
+          }
+        })();
+        await waitBlockedBy(pidA);
+        relA();
+        await holdA;
+        const resA = await appPromA;
+        assert.equal((resA as any)?.status, 409, `${tc.name} Order A must return 409, got ${String(resA)}`);
+        assert.deepEqual(await counts(a.draftId, a.dealId), { apply: 0, event: 0, audit: 0 });
+        await db2.write((q) => q(tc.resetSql));
+
+        // Order B: apply locks deal FOR UPDATE BEFORE state change -> apply commits cleanly (1/1/1), then state change applies afterwards
+        const b = await mk(`${tc.name}-B`);
+        let pidB = 0; let relB!: () => void; const relPromB = new Promise<void>((r) => { relB = r; });
+        const holdB = db2.write(async (q) => {
+          pidB = Number((await q('select pg_backend_pid() as pid')).rows[0].pid);
+          await q(tc.lockSql);
+          await relPromB;
+        });
+        while (!pidB) await new Promise((r) => setTimeout(r, 10));
+        const appPromB = runWithTenant(TENANT, () => applyProposal(db2.app!, humanCtx(USER.aoki), b.draftId, { idempotencyKey: `race-B-${tc.name}` }));
+        await waitBlockedBy(pidB);
+        relB();
+        await holdB;
+        const resB = await appPromB;
+        assert.equal(resB.ok, true, `${tc.name} Order B apply must succeed`);
+        await db2.write((q) => q(tc.denySql));
+        assert.deepEqual(await counts(b.draftId, b.dealId), { apply: 1, event: 1, audit: 1 });
+        await db2.write((q) => q(tc.resetSql));
+      }
+      // Doc archive Order A (blocker commits archive before apply)
+      const da = await mk('doc-archive-A');
+      let pidD = 0; let relD!: () => void; const relPromD = new Promise<void>((r) => { relD = r; });
+      const holdD = db2.write(async (q) => {
+        pidD = Number((await q('select pg_backend_pid() as pid')).rows[0].pid);
+        await q('select id from rock.deal where id = $1 for update', [da.dealId]);
+        await relPromD;
+        await q('update rock.note_document set archived_at = clock_timestamp() where id = $1', [da.docId]);
+      });
+      while (!pidD) await new Promise((r) => setTimeout(r, 10));
+      const appPromD = (async () => {
+        try {
+          return await runWithTenant(TENANT, () => applyProposal(db2.app!, humanCtx(USER.aoki), da.draftId, { idempotencyKey: 'race-doc-A' }));
+        } catch (e) {
+          return e;
+        }
+      })();
+      await waitBlockedBy(pidD);
+      relD();
+      await holdD;
+      const resD = await appPromD;
+      assert.equal((resD as any)?.status, 409);
+      assert.equal((resD as any)?.code, 'EVIDENCE_UNAVAILABLE');
+      assert.deepEqual(await counts(da.draftId, da.dealId), { apply: 0, event: 0, audit: 0 });
+    } finally {
+      if (prevDb === undefined) delete process.env.ROCK_DB;
+      else process.env.ROCK_DB = prevDb;
+    }
+  } finally {
+    await db2.close();
+  }
 });

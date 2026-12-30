@@ -258,8 +258,10 @@ test('Condition P DOM: DealsTable badge -> DealDrawer -> AgentDraftPanel evidenc
     assert.ok(evBtn);
     await act(async () => { evBtn.click(); });
     await flush(40);
-    assert.ok(dom.window.document.querySelector('dialog[open]'), 'DocumentsDialog should open for cited doc');
-    const closeDocBtn = [...dom.window.document.querySelectorAll('dialog[open] button')].find((b) => b.textContent?.includes('閉じる')) as HTMLButtonElement | undefined;
+    const docDialogs = [...dom.window.document.querySelectorAll('dialog[open]')];
+    const docDialog = docDialogs.at(-1);
+    assert.ok(docDialog, 'DocumentsDialog should open for cited doc');
+    const closeDocBtn = (docDialog.querySelector('button[aria-label="閉じる"]') ?? [...docDialog.querySelectorAll('button')].find((b) => b.textContent?.includes('閉じる'))) as HTMLButtonElement | undefined;
     if (closeDocBtn) {
       await act(async () => { closeDocBtn.click(); });
       await flush(20);
@@ -282,14 +284,185 @@ test('Condition P DOM: DealsTable badge -> DealDrawer -> AgentDraftPanel evidenc
     // 4. Confirm dialog & apply
     const confirmOpenBtn = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.trim() === '確定する') as HTMLButtonElement;
     assert.ok(confirmOpenBtn);
+    assert.equal(confirmOpenBtn.disabled, false, 'confirmOpenBtn should be enabled after revision save');
     await act(async () => { confirmOpenBtn.click(); });
-    await flush(20);
-    assert.ok(dom.window.document.body.textContent?.includes('下書きの値：修正後の安全なタスク'));
+    await flush(30);
+    assert.ok(dom.window.document.body.textContent?.includes('下書きの値：修正後の安全なタスク'), dom.window.document.body.textContent ?? '');
     const applyBtn = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.includes('この内容で確定する')) as HTMLButtonElement;
     assert.ok(applyBtn);
     await act(async () => { applyBtn.click(); });
     await flush(40);
     assert.equal(applyCalled, 1);
+  } finally {
+    await act(async () => { d.root.unmount(); });
+    d.container.remove();
+  }
+});
+
+test('Round 1 UI fixes [F-03/F-04/F-05/F-09/F-10/F-11]: form lock while applying, sibling lock while editing, idempotency key reuse on 503, changed() on reject, 3-way deal.update compare, maxLength=150 & due_date required', async () => {
+  const deal = {
+    id: 'deal-p2', name: 'Round2商談', account_id: 'acc-1', account_name: '現在の取引先株式会社',
+    owner_id: 'u-1', owner_name: '青木 陽', stage: 'discovery', amount: 500000,
+    close_date: '2027-03-31', next_step: 'いまの次の一手', next_step_due_date: '2027-05-01',
+    is_next_step_overdue: false, stage_since: '2026-12-01T00:00:00Z', touched_at: '2026-12-01T00:00:00Z',
+    last_contact_at: '2026-12-01T00:00:00Z', version: 2, primary_contact_id: null,
+    lost_reason: '', management_note: undefined, custom: {}, is_open: true, is_stalled: true, is_overdue: false, quiet_days: 29, events: [],
+  };
+  let dealDraft: any = {
+    id: 'draft-du', dealId: deal.id, dealName: deal.name, accountName: deal.account_name,
+    effectKind: 'deal.update', originKind: 'agent', status: 'open', decisionReasonCode: null,
+    aiWorkerId: 'w-1', aiWorkerName: '朝礼AI担当', baseVersion: 2, fieldNames: ['next_step', 'next_step_due_date'],
+    baseValues: { next_step: '作成時の次の一手', next_step_due_date: '2027-04-01' },
+    proposedValues: { next_step: '提案の次の一手', next_step_due_date: '2027-06-01' },
+    evidenceVisible: true,
+    evidenceRefs: [
+      { ref: 'note_document:00000000-0000-4000-8000-000000000201', kind: 'note_document', id: '00000000-0000-4000-8000-000000000201', cited: true, version: 1, title: '選択検証議事録' },
+      { ref: 'deal_event:99999', kind: 'deal_event', id: '99999', cited: false, eventKind: 'call', createdAt: '2026-12-20T00:00:00Z' },
+    ],
+    evidenceReadAt: '2026-12-30T00:00:00Z', fieldRestricted: false, premiseChanged: false,
+    derivedFromId: null, humanEditedFields: [], expiresAt: '2027-01-06T00:00:00Z',
+    createdAt: '2026-12-30T00:00:00Z', updatedAt: '2026-12-30T00:00:00Z', payloadPurgedAt: null, isExpired: false,
+  };
+  let taskDraft: any = {
+    id: 'draft-tc', dealId: deal.id, dealName: deal.name, accountName: deal.account_name,
+    effectKind: 'task.create', originKind: 'agent', status: 'open', decisionReasonCode: null,
+    aiWorkerId: 'w-1', aiWorkerName: '朝礼AI担当', baseVersion: 2, fieldNames: ['title', 'kind', 'priority'],
+    baseValues: {}, proposedValues: { title: '共存タスク案', kind: 'todo', priority: 'normal' },
+    evidenceVisible: true, evidenceRefs: [], evidenceReadAt: '2026-12-30T00:00:00Z',
+    fieldRestricted: false, premiseChanged: false, derivedFromId: null, humanEditedFields: [],
+    expiresAt: '2027-01-06T00:00:00Z', createdAt: '2026-12-30T00:00:00Z', updatedAt: '2026-12-30T00:00:00Z',
+    payloadPurgedAt: null, isExpired: false,
+  };
+
+  let resolveApply!: (v: any) => void;
+  const applyKeys: string[] = [];
+  let applyAttempt = 0;
+  let changedCalls = 0;
+
+  handler = (method, path, body) => {
+    if (method === 'GET' && path.startsWith('/api/custom-fields?')) return jsonResponse(200, []);
+    if (method === 'GET' && path === `/api/deals/${deal.id}`) return jsonResponse(200, deal);
+    if (method === 'GET' && path === '/api/deals') return jsonResponse(200, [deal]);
+    if (method === 'GET' && path.startsWith('/api/contacts?')) return jsonResponse(200, []);
+    if (method === 'GET' && path === '/api/pipelines') return jsonResponse(200, { items: [] });
+    if (method === 'GET' && path === `/api/deals/${deal.id}/checklist`) return jsonResponse(200, { dealId: deal.id, stage: 'discovery', stageLabel: 'ヒアリング', pipelineId: null, items: [], completedCount: 0, totalCount: 0 });
+    if (method === 'GET' && path === `/api/deals/${deal.id}/contact-roles`) return jsonResponse(200, []);
+    if (method === 'GET' && path === `/api/deals/${deal.id}/team`) return jsonResponse(200, { members: [] });
+    if (method === 'GET' && path.startsWith('/api/attachments?')) return jsonResponse(200, { items: [] });
+    if (method === 'GET' && path === '/api/assistant/status') return jsonResponse(200, { enabled: false });
+    if (method === 'GET' && path === '/api/proposals/availability') return jsonResponse(200, { available: true, tenantEnabled: true, syntheticDeclarationValid: true, applyEnabled: true, maxProposalsPerGeneration: 2, dailyGenerationLimit: 50 });
+    if (method === 'GET' && path === `/api/deals/${deal.id}/proposals`) return jsonResponse(200, { dealId: deal.id, version: deal.version, currentValues: { next_step: deal.next_step, next_step_due_date: deal.next_step_due_date }, proposals: [] });
+    if (method === 'GET' && path === `/api/deals/${deal.id}/agent-drafts`) return jsonResponse(200, { dealId: deal.id, dealName: deal.name, accountName: deal.account_name, version: deal.version, currentValues: { next_step: deal.next_step, next_step_due_date: deal.next_step_due_date }, canRevise: true, canApply: true, blockReason: null, drafts: [dealDraft, taskDraft] });
+    if (method === 'GET' && path === `/api/deals/${deal.id}/timeline/context`) return jsonResponse(200, { capabilities: { commentAudiences: ['internal'], maxCommentBytes: 6000 }, scope: { tenantId: 't1', subject: { type: 'deal', id: deal.id } } });
+    if (method === 'GET' && path.startsWith(`/api/deals/${deal.id}/timeline`)) return jsonResponse(200, { entries: [], nextCursor: null, hasMore: false });
+    if (method === 'GET' && path === `/api/deals/${deal.id}/documents`) return jsonResponse(200, [{ id: '00000000-0000-4000-8000-000000000201', deal_id: deal.id, account_id: null, title: '選択検証議事録', doc: { id: 'd', version: 1, title: '選択検証議事録', blocks: [] }, version: 1, created_by: 'u-1', created_by_name: '青木 陽', updated_by: 'u-1', updated_by_name: '青木 陽', created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z' }]);
+    if (method === 'POST' && path === `/api/proposals/${dealDraft.id}/apply`) {
+      applyAttempt += 1;
+      applyKeys.push(String(body.idempotencyKey));
+      if (applyAttempt === 1) {
+        return new Promise((res) => { resolveApply = res; });
+      }
+      dealDraft = { ...dealDraft, status: 'applied' };
+      return jsonResponse(200, { applied: true, status: 'applied', proposalId: dealDraft.id, effectKind: 'deal.update', appliedAt: '2026-12-30T01:00:00Z', appliedBy: 'u-1', resultVersion: 3, resultRef: null, result: { effectKind: 'deal.update', status: 'applied', resultVersion: 3, resultRef: null }, idempotentReplay: false, proposal: dealDraft });
+    }
+    if (method === 'POST' && path === `/api/proposals/${taskDraft.id}/reject`) {
+      taskDraft = { ...taskDraft, status: 'rejected', decisionReasonCode: 'HUMAN_REJECTED' };
+      return jsonResponse(200, { outcome: 'rejected', proposal: taskDraft });
+    }
+    return jsonResponse(404, { error: 'not found' });
+  };
+
+  const me = { user: { id: 'u-1', name: '青木 陽', role: '営業' }, team: [], isManager: false, isAdmin: false, stallDays: 14, capabilities: {} };
+  const d = await mount(DealDrawer, { id: deal.id, me, rev: 0, onClose() {}, changed() { changedCalls += 1; }, say() {} });
+  try {
+    await flush(60);
+
+    // F-10: clicking activity evidence link shows focused/not-loaded notice with exact event id
+    const actBtn = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.includes('電話') && b.textContent?.includes('12/20')) as HTMLButtonElement;
+    assert.ok(actBtn, 'activity evidence button must exist');
+    await act(async () => { actBtn.click(); });
+    await flush(30);
+    assert.ok(dom.window.document.body.textContent?.includes('#99999'), dom.window.document.body.textContent ?? '');
+
+    // DocumentsDialog selects the cited document title
+    const docBtn = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.includes('選択検証議事録')) as HTMLButtonElement;
+    assert.ok(docBtn);
+    await act(async () => { docBtn.click(); });
+    await flush(40);
+    const openDialog = [...dom.window.document.querySelectorAll('dialog[open]')].at(-1);
+    assert.ok(openDialog && openDialog.textContent?.includes('選択検証議事録'));
+    const closeDoc = (openDialog.querySelector('button[aria-label="閉じる"]') ?? [...openDialog.querySelectorAll('button')].find((b) => b.textContent?.includes('閉じる'))) as HTMLButtonElement | undefined;
+    if (closeDoc) await act(async () => { closeDoc.click(); });
+    await flush(20);
+
+    // F-04 & F-11: editing draft 1 locks draft 2 buttons, and empty due_date is rejected client-side; task title maxLength=150
+    const editButtons = [...dom.window.document.querySelectorAll('button')].filter((b) => b.textContent?.includes('修正する')) as HTMLButtonElement[];
+    assert.equal(editButtons.length, 2);
+    await act(async () => { editButtons[0]!.click(); });
+    await flush(20);
+    const remainingEditBtns = [...dom.window.document.querySelectorAll('button')].filter((b) => b.textContent?.includes('修正する')) as HTMLButtonElement[];
+    assert.ok(remainingEditBtns.every((b) => b.disabled), 'sibling draft edit button must be locked while editing');
+    const revForm = [...dom.window.document.querySelectorAll('form')].find((f) => f.textContent?.includes('AI担当者の下書きを修正')) as HTMLFormElement;
+    assert.ok(revForm, 'AgentDraftRevisionForm must be mounted');
+    const dueInput = revForm.querySelector('input[type="date"][required]') as HTMLInputElement;
+    assert.ok(dueInput, 'due_date input inside AgentDraftRevisionForm must exist');
+    await act(async () => { setNativeValue(dueInput, ''); });
+    await flush(15);
+    const saveRevBtn2 = [...revForm.querySelectorAll('button')].find((b) => b.textContent?.includes('修正を保存')) as HTMLButtonElement;
+    assert.ok(saveRevBtn2);
+    await act(async () => { saveRevBtn2.click(); });
+    await flush(20);
+    assert.ok(dom.window.document.body.textContent?.includes('期限は空にできません'), dom.window.document.body.textContent?.slice(-500) ?? '');
+    const cancelEdit = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'キャンセル') as HTMLButtonElement;
+    await act(async () => { cancelEdit.click(); });
+    await flush(20);
+
+    // Verify task title maxLength=150
+    const editBtns2 = [...dom.window.document.querySelectorAll('button')].filter((b) => b.textContent?.includes('修正する')) as HTMLButtonElement[];
+    await act(async () => { editBtns2[1]!.click(); });
+    await flush(20);
+    const taskTitleInput = [...dom.window.document.querySelectorAll('input')].find((el) => (el as HTMLInputElement).value === '共存タスク案') as HTMLInputElement;
+    assert.equal(taskTitleInput.maxLength, 150);
+    const cancelEdit2 = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'キャンセル') as HTMLButtonElement;
+    await act(async () => { cancelEdit2.click(); });
+    await flush(20);
+
+    // F-03 & F-05 & 3-way deal.update compare: start confirm, apply -> deferred -> form fieldset disabled -> 503 preserves key -> retry reuses exact same key
+    const confirmBtns = [...dom.window.document.querySelectorAll('button')].filter((b) => b.textContent?.trim() === '確定する') as HTMLButtonElement[];
+    await act(async () => { confirmBtns[0]!.click(); });
+    await flush(20);
+    const bodyTxt = dom.window.document.body.textContent ?? '';
+    assert.ok(bodyTxt.includes('いまの値：いまの次の一手'));
+    assert.ok(bodyTxt.includes('作成時の値：作成時の次の一手'));
+    assert.ok(bodyTxt.includes('下書きの値：提案の次の一手'));
+
+    const applyExec = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.includes('この内容で確定する')) as HTMLButtonElement;
+    await act(async () => { applyExec.click(); });
+    await flush(25);
+    const dealFieldset = dom.window.document.querySelector('form fieldset') as HTMLFieldSetElement;
+    assert.equal(dealFieldset.disabled, true, 'F-03: deal form fieldset must be disabled during AI draft apply');
+    const closeBtn = dom.window.document.querySelector('button[aria-label="閉じる"]') as HTMLButtonElement;
+    await act(async () => { closeBtn.click(); });
+    await flush(15);
+    assert.ok(dom.window.document.body.textContent?.includes('AI下書きを確定しています。完了するまでお待ちください。'));
+
+    resolveApply(jsonResponse(503, { error: '再試行してください。', code: 'APPLY_RETRY_REQUIRED' }));
+    await flush(40);
+    assert.equal(dealFieldset.disabled, false);
+    const retryExec = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.includes('この内容で確定する')) as HTMLButtonElement;
+    assert.ok(retryExec, 'F-05: confirmation dialog and idempotency key must stay open after 503 APPLY_RETRY_REQUIRED');
+    await act(async () => { retryExec.click(); });
+    await flush(40);
+    assert.equal(applyKeys.length, 2);
+    assert.equal(applyKeys[0], applyKeys[1], 'F-05: retry must reuse exact same idempotencyKey');
+
+    // F-09: rejecting the remaining task draft invokes parent changed()
+    const rejectBtn = [...dom.window.document.querySelectorAll('button')].find((b) => b.textContent?.trim() === '却下する') as HTMLButtonElement;
+    assert.ok(rejectBtn);
+    const beforeChanged = changedCalls;
+    await act(async () => { rejectBtn.click(); });
+    await flush(40);
+    assert.ok(changedCalls > beforeChanged, 'F-09: reject/close must invoke parent changed()');
   } finally {
     await act(async () => { d.root.unmount(); });
     d.container.remove();

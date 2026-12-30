@@ -424,13 +424,23 @@ export async function listDealAgentDrafts(db: Db, ctx: Ctx, dealId: string) {
     if (!deal) throw new HttpError(404, '商談が見つかりません。');
     const nowMs = await dbNowMs(q);
     const nextStepRestricted = await readNextStepDeniedForTenantInTx(q, ctx.tenantId, { lock: false });
-    const rows = (await q(
+    // Always fetch every open draft (matching /agent-drafts/counts) plus at most 50 non-superseded history rows.
+    const openRows = (await q(
+      `select ${PROPOSAL_SELECT_COLS}
+         from rock.ai_change_proposal p
+        where p.tenant_id = $1 and p.target_id = $2::uuid and p.origin_kind = 'agent' and p.status = 'open'
+        order by p.created_at desc, p.id desc`,
+      [ctx.tenantId, dealId],
+    )).rows;
+    const historyRows = (await q(
       `select ${PROPOSAL_SELECT_COLS}
          from rock.ai_change_proposal p
         where p.tenant_id = $1 and p.target_id = $2::uuid and p.origin_kind = 'agent'
+          and p.status not in ('open', 'superseded')
         order by p.created_at desc, p.id desc limit 50`,
       [ctx.tenantId, dealId],
     )).rows;
+    const rows = [...openRows, ...historyRows];
     const snapshot = rows.length > 0 ? await computeDealContextSnapshot(q, ctx.tenantId, dealId) : null;
     const workerIds = [...new Set(rows.map((r) => String(r.ai_worker_id ?? '')).filter(Boolean))];
     const workerNames = new Map<string, string>();
@@ -917,7 +927,7 @@ export async function rejectProposal(db: Db, ctx: Ctx, id: string): Promise<Reje
         [ctx.tenantId, id, ctx.userId, PROPOSAL_UNJUDGED_RETENTION_DAYS],
       )).rows[0];
       await auditProposalState(q, ctx, updated, 'ai_proposal.rejected', 'rejected', { decisionReasonCode: 'HUMAN_REJECTED' });
-      return { ok: true as const, outcome: 'rejected' as const, proposal: dto(updated, dealReadableFieldSet(ctx), nowMs) };
+      return { ok: true as const, proposal: dto(updated, dealReadableFieldSet(ctx), nowMs) };
     });
   } catch (e) {
     rethrowAsRetryableIfConflict(e);
@@ -1706,7 +1716,7 @@ export function mountProposals(app: Hono<AppEnv>, db: Db): void {
     only(await readOptionalJson(c), []);
     const r = await rejectProposal(db, c.var.ctx, requireId(c.req.param('id') ?? '', '提案が見つかりません。'));
     if (!r.ok) return jsonError(c, r.status, r.error, r.code);
-    return c.json({ proposal: r.proposal, ...(r.outcome ? { outcome: r.outcome } : {}) });
+    return c.json(r.outcome ? { proposal: r.proposal, outcome: r.outcome } : { proposal: r.proposal });
   }));
   app.post('/proposals/:id/revision', gated(async (c) => {
     const r = await reviseProposal(db, c.var.ctx, requireId(c.req.param('id') ?? '', '提案が見つかりません。'), await readJson(c));

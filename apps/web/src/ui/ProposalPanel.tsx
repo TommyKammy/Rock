@@ -143,9 +143,10 @@ type ProposalPanelProps = {
   parentUnsaved?: boolean;
   checkParentUnsaved?: () => boolean;
   onApplyingChange?: (applying: boolean) => void;
+  externalBusy?: boolean;
 };
 
-export function ProposalPanel({ dealId, dealVersion, dealName, onDirtyChange, onApplied, parentUnsaved, checkParentUnsaved, onApplyingChange }: ProposalPanelProps) {
+export function ProposalPanel({ dealId, dealVersion, dealName, onDirtyChange, onApplied, parentUnsaved, checkParentUnsaved, onApplyingChange, externalBusy }: ProposalPanelProps) {
   const [availability, setAvailability] = useState<ProposalAvailability | null>(null);
   useEffect(() => {
     const ac = new AbortController();
@@ -156,10 +157,10 @@ export function ProposalPanel({ dealId, dealVersion, dealName, onDirtyChange, on
     return () => ac.abort();
   }, [dealId]);
   if (availability?.available !== true) return null;
-  return <ProposalWorkspace dealId={dealId} dealVersion={dealVersion} dealName={dealName} availability={availability} onDirtyChange={onDirtyChange} onApplied={onApplied} parentUnsaved={parentUnsaved} checkParentUnsaved={checkParentUnsaved} onApplyingChange={onApplyingChange} />;
+  return <ProposalWorkspace dealId={dealId} dealVersion={dealVersion} dealName={dealName} availability={availability} onDirtyChange={onDirtyChange} onApplied={onApplied} parentUnsaved={parentUnsaved} checkParentUnsaved={checkParentUnsaved} onApplyingChange={onApplyingChange} externalBusy={externalBusy} />;
 }
 
-function ProposalWorkspace({ dealId, dealVersion, dealName, availability, onDirtyChange, onApplied, parentUnsaved, checkParentUnsaved, onApplyingChange }: { dealId: string; dealVersion: number; dealName?: string; availability: ProposalAvailability; onDirtyChange?: (dirty: boolean) => void; onApplied?: () => Promise<boolean | void> | boolean | void; parentUnsaved?: boolean; checkParentUnsaved?: () => boolean; onApplyingChange?: (applying: boolean) => void }) {
+function ProposalWorkspace({ dealId, dealVersion, dealName, availability, onDirtyChange, onApplied, parentUnsaved, checkParentUnsaved, onApplyingChange, externalBusy }: { dealId: string; dealVersion: number; dealName?: string; availability: ProposalAvailability; onDirtyChange?: (dirty: boolean) => void; onApplied?: () => Promise<boolean | void> | boolean | void; parentUnsaved?: boolean; checkParentUnsaved?: () => boolean; onApplyingChange?: (applying: boolean) => void; externalBusy?: boolean }) {
   const titleId = useId();
   const [tenantEnabled, setTenantEnabled] = useState(availability.tenantEnabled);
   const [syntheticValid, setSyntheticValid] = useState(availability.syntheticDeclarationValid !== false);
@@ -241,7 +242,7 @@ function ProposalWorkspace({ dealId, dealVersion, dealName, availability, onDirt
     void loadProposals(true).then((ok) => { if (ok && alive.current) setDealUpdatedNotice(true); });
   }, [dealVersion, loadProposals]);
 
-  const busy = pending !== null;
+  const busy = pending !== null || externalBusy === true;
   const activeConfirmTarget = applyConfirm ? list?.proposals.find((p) => p.id === applyConfirm.id) : undefined;
   const confirming = applyConfirm !== null && Boolean(activeConfirmTarget) && !proposalHasHiddenFields(activeConfirmTarget);
   const overLimit = text.length > MAX_INPUT_LENGTH;

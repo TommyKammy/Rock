@@ -113,9 +113,20 @@ type Props = {
   parentUnsaved?: boolean;
   checkParentUnsaved?: () => boolean;
   onApplied?: () => Promise<boolean | void> | boolean | void;
+  onChanged?: () => void;
+  externalBusy?: boolean;
   onOpenDocument?: (docId: string) => void;
-  onJumpTimeline?: () => void;
+  onJumpTimeline?: (eventId: string) => void;
 };
+
+const NON_RETRYABLE_AGENT_CODES = new Set([
+  'PROPOSAL_EXPIRED', 'PROPOSAL_NOT_OPEN', 'PROPOSAL_ALREADY_APPLIED',
+  'PREMISE_CHANGED', 'CONFLICT', 'conflict', 'EVIDENCE_UNAVAILABLE', 'FIELD_RESTRICTED',
+  'AI_WORKER_INCIDENT_STOPPED', 'AI_WORKER_TRIAL_STAGE_BLOCKED', 'AI_WORKER_TRIAL_EXPIRED',
+  'AI_WORKER_TRIAL_ENDED', 'AI_WORKER_TRIAL_FLAG_OFF', 'PROPOSALS_TENANT_DISABLED',
+  'INVALID_VALUE', 'INVALID_EVIDENCE', 'NOT_FOUND',
+  'APPLY_DISABLED', 'PROPOSALS_ENV_DISABLED', 'SYNTHETIC_ONLY_REQUIRED', 'LEGACY_ASSISTANT_ENABLED',
+]);
 
 /**
  * Dedicated review/revision/reject/apply card for origin_kind = 'agent' drafts.
@@ -129,6 +140,8 @@ export function AgentDraftPanel({
   parentUnsaved,
   checkParentUnsaved,
   onApplied,
+  onChanged,
+  externalBusy,
   onOpenDocument,
   onJumpTimeline,
 }: Props) {
@@ -191,10 +204,10 @@ export function AgentDraftPanel({
   if (avail !== true || !data || data.drafts.length === 0) return null;
 
   const isParentDirty = () => Boolean(checkParentUnsaved ? checkParentUnsaved() : parentUnsaved);
-  const hasActionLock = busyId !== null || confirmState !== null;
+  const hasActionLock = busyId !== null || confirmState !== null || editingId !== null || externalBusy === true;
 
   const rejectOrClose = async (d: AgentDraftDto) => {
-    if (busyId || confirmState) return;
+    if (busyId || confirmState || editingId || externalBusy) return;
     setBusyId(d.id);
     setRowErrors((prev) => ({ ...prev, [d.id]: '' }));
     setNotice('');
@@ -207,6 +220,7 @@ export function AgentDraftPanel({
         setNotice('AI担当者の下書きを却下しました（同じ種別の下書きは14日間届きません）。');
       }
       setEditingId(null);
+      onChanged?.();
       await load();
     } catch (e) {
       if (!alive.current) return;
@@ -218,7 +232,7 @@ export function AgentDraftPanel({
   };
 
   const applyDraft = async (d: AgentDraftDto, key: string) => {
-    if (busyId) return;
+    if (busyId || externalBusy) return;
     if (isParentDirty()) {
       setRowErrors((prev) => ({ ...prev, [d.id]: '商談フォームに未保存の変更があります。先に保存または破棄してから確定してください。' }));
       return;
@@ -236,9 +250,18 @@ export function AgentDraftPanel({
       await load();
     } catch (e) {
       if (!alive.current) return;
-      setConfirmState(null);
+      const code = e instanceof ApiError ? e.code : undefined;
       setRowErrors((prev) => ({ ...prev, [d.id]: errorText(e, '下書きを確定できませんでした。') }));
-      await load();
+      if (code === 'PROPOSAL_ALREADY_APPLIED' || code === 'conflict') {
+        await onApplied?.();
+        if (!alive.current) return;
+      }
+      // Preserve confirmState and its idempotencyKey on ambiguous/network errors or APPLY_RETRY_REQUIRED (503).
+      const shouldClear = code !== undefined && NON_RETRYABLE_AGENT_CODES.has(code);
+      if (shouldClear) {
+        setConfirmState(null);
+        await load();
+      }
     } finally {
       if (alive.current) setBusyId(null);
     }
@@ -279,7 +302,7 @@ export function AgentDraftPanel({
           const isEditing = editingId === d.id;
           const isConfirming = confirmState?.id === d.id;
           const rowError = rowErrors[d.id];
-          const blockedByUnsaved = isParentDirty();
+          const blockedByUnsaved = Boolean(parentUnsaved);
 
           return (
             <li key={d.id} className="rounded-fu-md border border-fu-line bg-fu-surface p-3 text-xs">
@@ -374,10 +397,23 @@ export function AgentDraftPanel({
                   draft={d}
                   busy={busyId === d.id}
                   onCancel={() => setEditingId(null)}
-                  onSaved={async () => {
-                    setEditingId(null);
-                    setNotice('AI担当者の下書きを修正しました。内容を確認してから確定してください。');
-                    await load();
+                  onSubmitRevision={async (proposedValues) => {
+                    if (busyId || externalBusy) return;
+                    setBusyId(d.id);
+                    setRowErrors((prev) => ({ ...prev, [d.id]: '' }));
+                    try {
+                      await api('POST', `/proposals/${d.id}/revision`, { proposedValues });
+                      if (!alive.current) return;
+                      setEditingId(null);
+                      setNotice('AI担当者の下書きを修正しました。内容を確認してから確定してください。');
+                      onChanged?.();
+                      await load();
+                    } catch (err) {
+                      if (!alive.current) return;
+                      setRowErrors((prev) => ({ ...prev, [d.id]: errorText(err, '修正を保存できませんでした。') }));
+                    } finally {
+                      if (alive.current) setBusyId(null);
+                    }
                   }}
                   onError={(msg) => setRowErrors((prev) => ({ ...prev, [d.id]: msg }))}
                 />
@@ -464,7 +500,7 @@ function EvidenceLinkButton({
 }: {
   item: AgentEvidenceRefDto;
   onOpenDocument?: (docId: string) => void;
-  onJumpTimeline?: () => void;
+  onJumpTimeline?: (eventId: string) => void;
 }) {
   if (item.kind === 'note_document') {
     return (
@@ -482,7 +518,7 @@ function EvidenceLinkButton({
   return (
     <button
       type="button"
-      onClick={() => onJumpTimeline?.()}
+      onClick={() => onJumpTimeline?.(item.id)}
       className="inline-flex items-center gap-1 rounded-full border border-fu-line-strong bg-fu-surface px-2.5 py-1 text-[11px] text-fu-ink hover:bg-fu-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-fu-accent"
     >
       <History className="size-3 shrink-0 text-fu-muted" aria-hidden="true" />
@@ -496,13 +532,13 @@ function AgentDraftRevisionForm({
   draft,
   busy,
   onCancel,
-  onSaved,
+  onSubmitRevision,
   onError,
 }: {
   draft: AgentDraftDto;
   busy: boolean;
   onCancel: () => void;
-  onSaved: () => Promise<void>;
+  onSubmitRevision: (proposedValues: Record<string, unknown>) => Promise<void>;
   onError: (msg: string) => void;
 }) {
   const [values, setValues] = useState<Record<string, string>>(() => {
@@ -513,31 +549,24 @@ function AgentDraftRevisionForm({
     }
     return init;
   });
-  const [submitting, setSubmitting] = useState(false);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (busy || submitting) return;
-    setSubmitting(true);
-    onError('');
-    try {
-      const proposedValues: Record<string, unknown> = {};
-      for (const f of draft.fieldNames) {
-        const raw = values[f] ?? '';
-        if ((f === 'next_step_due_date' || f === 'due_date') && raw.trim() === '') proposedValues[f] = null;
-        else proposedValues[f] = raw;
+    if (busy) return;
+    const proposedValues: Record<string, unknown> = {};
+    for (const f of draft.fieldNames) {
+      const raw = values[f] ?? '';
+      if ((f === 'next_step_due_date' || f === 'due_date') && raw.trim() === '') {
+        onError('期限は空にできません。日付を指定してください。');
+        return;
       }
-      await api('POST', `/proposals/${draft.id}/revision`, { proposedValues });
-      await onSaved();
-    } catch (err) {
-      onError(errorText(err, '修正を保存できませんでした。'));
-    } finally {
-      setSubmitting(false);
+      proposedValues[f] = raw;
     }
+    await onSubmitRevision(proposedValues);
   };
 
   return (
-    <form onSubmit={(e) => void submit(e)} className="mt-3 space-y-2.5 rounded-fu-md border border-fu-line bg-fu-sunken/50 p-3">
+    <form noValidate onSubmit={(e) => void submit(e)} className="mt-3 space-y-2.5 rounded-fu-md border border-fu-line bg-fu-sunken/50 p-3">
       <p className="text-xs font-medium">AI担当者の下書きを修正</p>
       {draft.fieldNames.map((f) => (
         <Field key={f} label={FIELD_LABEL[f] ?? f}>
@@ -559,6 +588,7 @@ function AgentDraftRevisionForm({
                 <input
                   {...p}
                   type="date"
+                  required
                   value={values[f] ?? ''}
                   onChange={(e) => setValues((cur) => ({ ...cur, [f]: e.target.value }))}
                   className={inputClass}
@@ -598,7 +628,7 @@ function AgentDraftRevisionForm({
               <input
                 {...p}
                 value={values[f] ?? ''}
-                maxLength={200}
+                maxLength={f === 'title' ? 150 : 200}
                 onChange={(e) => setValues((cur) => ({ ...cur, [f]: e.target.value }))}
                 className={inputClass}
               />
@@ -607,8 +637,8 @@ function AgentDraftRevisionForm({
         </Field>
       ))}
       <div className="flex justify-end gap-2">
-        <Button type="button" size="sm" variant="outline" disabled={busy || submitting} onClick={onCancel}>キャンセル</Button>
-        <Button type="submit" size="sm" variant="primary" disabled={busy || submitting}>{submitting ? '保存中…' : '修正を保存'}</Button>
+        <Button type="button" size="sm" variant="outline" disabled={busy} onClick={onCancel}>キャンセル</Button>
+        <Button type="submit" size="sm" variant="primary" disabled={busy}>{busy ? '保存中…' : '修正を保存'}</Button>
       </div>
     </form>
   );

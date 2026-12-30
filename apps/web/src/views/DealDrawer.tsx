@@ -45,6 +45,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
   const [agentDraftApplying, setAgentDraftApplying] = useState(false);
   const applyingAny = proposalApplying || agentDraftApplying;
   const timelineSectionRef = useRef<HTMLHeadingElement>(null);
+  const [focusTimelineEvent, setFocusTimelineEvent] = useState<{ id: string; nonce: number } | null>(null);
   const [pipeline, setPipeline] = useState<PipelineConfig | null>(null);
   const [checklist, setChecklist] = useState<ChecklistResponse | null>(null);
   const [checklistBusy, setChecklistBusy] = useState<string | null>(null);
@@ -124,6 +125,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
   const canUpdateField = (f: string) => !me.dealUpdateFields || me.dealUpdateFields.includes(f);
   const edits = () => {
     const f = form.current; if (!f || !deal || !base) return {};
+    if (f.querySelector('fieldset')?.disabled) return {};
     const v = new FormData(f); const out: Record<string, unknown> = {};
     const put = (k: string, now: unknown, was: unknown) => { if (now !== was) out[k] = now; };
     put('name', String(v.get('name')).trim(), base.name); put('amount', Math.round(Number(v.get('amount')) * 10_000), base.amount);
@@ -238,7 +240,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
                           type="checkbox"
                           className="size-5 shrink-0 accent-fu-accent"
                           checked={item.checked}
-                          disabled={checklistBusy === item.id || proposalApplying}
+                          disabled={checklistBusy === item.id || applyingAny}
                           onChange={() => void toggleChecklist(item)}
                         />
                         <span className={cn('min-w-0 flex-1 leading-5', item.checked && 'text-fu-muted line-through')}>
@@ -279,12 +281,12 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
                   <Segments label="種類" value={kind} onChange={setKind} options={(Object.keys(NOTE) as (keyof typeof NOTE)[]).map((k) => { const [label, Icon] = NOTE[k]; return { id: k, label: <><Icon className="size-3.5" />{label}</> }; })} />
                 </div>
               </div>
-              <NobitaTextInput ariaLabel="活動の内容" value={note} onChange={setNote} maxLength={2000} disabled={proposalApplying} placeholder="話した内容や、分かったこと（1行メモでもOK）" minHeight="76px" />
-              <div className="mt-2 flex justify-end"><Button type="submit" disabled={busy || !note.trim()} className="min-h-[44px] px-5 sm:min-h-0 sm:px-3">記録する</Button></div>
+              <NobitaTextInput ariaLabel="活動の内容" value={note} onChange={setNote} maxLength={2000} disabled={applyingAny} placeholder="話した内容や、分かったこと（1行メモでもOK）" minHeight="76px" />
+              <div className="mt-2 flex justify-end"><Button type="submit" disabled={busy || applyingAny || !note.trim()} className="min-h-[44px] px-5 sm:min-h-0 sm:px-3">記録する</Button></div>
             </form>
 
             <form key={fresh} ref={form} noValidate onSubmit={save} onInput={() => bumpFormDirty((x) => x + 1)} className="mt-3 grid grid-cols-2 gap-x-3 gap-y-4 border-t border-fu-line pt-4">
-              <fieldset disabled={proposalApplying} className="contents">
+              <fieldset disabled={applyingAny} className="contents">
               {canUpdateField('next_step') && <div className="col-span-2"><Field label="次の一手">{(p) => <input {...p} name="nextStep" maxLength={500} defaultValue={deal.next_step} placeholder="例：木曜に見積の前提を電話で確認" className={inputClass} />}</Field></div>}
               <div className="col-span-2"><Field label="次の一手の期限（任意・期限切れは要注意）">{(p) => <input {...p} name="nextStepDueDate" type="date" defaultValue={deal.next_step_due_date ?? ''} className={inputClass} />}</Field></div>
               <Field label="金額（万円）" error="0 以上の数字を入力してください。">{(p) => <input {...p} name="amount" type="number" required min={0} max={100_000_000} step="any" inputMode="decimal" defaultValue={deal.amount / 10_000} className={inputClass} />}</Field>
@@ -293,9 +295,9 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
               {me.isManager && <Field label="担当者">{(p) => <select {...p} name="ownerId" defaultValue={deal.owner_id} className={inputClass}>{me.team.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}</select>}</Field>}
               {canUpdateField('primary_contact_id') && <div className={me.isManager ? '' : 'col-span-2'}><Field label="主な担当者（任意）">{(p) => <select {...p} name="primaryContactId" defaultValue={deal.primary_contact_id ?? ''} className={inputClass}><option value="">未設定</option>{deal.primary_contact_id && !contacts.some((c) => c.id === deal.primary_contact_id) && <option value={deal.primary_contact_id}>現在の主担当者（候補一覧に表示されない連絡先）</option>}{contacts.map((c) => <option key={c.id} value={c.id}>{c.name}{c.title ? `（${c.title}）` : ''}</option>)}</select>}</Field></div>}
               {canUpdateField('lost_reason') && <div className={me.isManager ? '' : 'col-span-2'}><Field label="失注理由（失注のときは必須）">{(p) => <input {...p} name="lostReason" maxLength={500} defaultValue={deal.lost_reason} placeholder="例：競合が価格面で優位だった" className={inputClass} />}</Field></div>}
-              {canUpdateField('management_note') && deal.management_note !== undefined && <div className="col-span-2"><Field label="上長メモ（上長だけが読み書きできます）">{(p) => <NobitaTextInput {...p} name="managementNote" maxLength={1000} defaultValue={deal.management_note} disabled={proposalApplying} placeholder="上長向けの内部メモ" minHeight="64px" />}</Field></div>}
-              <CustomFields defs={defs} current={deal.custom} disabled={proposalApplying} />
-              <div className="col-span-2 flex justify-end"><Button type="submit" variant="primary" disabled={busy}>変更を保存</Button></div>
+              {canUpdateField('management_note') && deal.management_note !== undefined && <div className="col-span-2"><Field label="上長メモ（上長だけが読み書きできます）">{(p) => <NobitaTextInput {...p} name="managementNote" maxLength={1000} defaultValue={deal.management_note} disabled={applyingAny} placeholder="上長向けの内部メモ" minHeight="64px" />}</Field></div>}
+              <CustomFields defs={defs} current={deal.custom} disabled={applyingAny} />
+              <div className="col-span-2 flex justify-end"><Button type="submit" variant="primary" disabled={busy || applyingAny}>変更を保存</Button></div>
               </fieldset>
             </form>
 
@@ -303,7 +305,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
             <DealTeamPanel dealId={deal.id} ownerId={deal.owner_id} me={me} onChanged={() => { changed(); setFeedRev((x) => x + 1); }} />
             <AttachmentsPanel objectType="deal" objectId={deal.id} />
             <MinutesAssistant deal={deal} onApplied={(d) => { setDeal(d); setBase(d); setFresh((x) => x + 1); setFeedRev((x) => x + 1); changed(); say('議事録から更新案を反映しました。'); }} />
-            <ProposalPanel dealId={deal.id} dealVersion={deal.version} dealName={deal.name} onDirtyChange={setProposalDirty} parentUnsaved={parentDirty} checkParentUnsaved={parentFormDirty} onApplyingChange={setProposalApplying} onApplied={reloadAfterProposalApply} />
+            <ProposalPanel dealId={deal.id} dealVersion={deal.version} dealName={deal.name} onDirtyChange={setProposalDirty} parentUnsaved={parentDirty} checkParentUnsaved={parentFormDirty} onApplyingChange={setProposalApplying} externalBusy={agentDraftApplying} onApplied={reloadAfterProposalApply} />
             <AgentDraftPanel
               dealId={deal.id}
               dealVersion={deal.version}
@@ -311,13 +313,18 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
               onApplyingChange={setAgentDraftApplying}
               parentUnsaved={parentDirty}
               checkParentUnsaved={parentFormDirty}
+              externalBusy={proposalApplying}
               onApplied={reloadAfterProposalApply}
+              onChanged={changed}
               onOpenDocument={(docId) => { setInitialDocId(docId); setShowDocs(true); }}
-              onJumpTimeline={() => timelineSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+              onJumpTimeline={(eventId) => {
+                timelineSectionRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+                setFocusTimelineEvent((prev) => ({ id: eventId, nonce: (prev?.nonce ?? 0) + 1 }));
+              }}
             />
 
             <h3 ref={timelineSectionRef} className="mt-3 border-t border-fu-line pt-4 text-sm font-medium">活動と経緯</h3>
-            <div className="mt-1 pb-20 sm:pb-0"><TimelineFeed dealId={id} refreshToken={feedRev} onDraftChange={setCommentDraft} onChanged={() => changed()} /></div>
+            <div className="mt-1 pb-20 sm:pb-0"><TimelineFeed dealId={id} refreshToken={feedRev} focusEventId={focusTimelineEvent} onDraftChange={setCommentDraft} onChanged={() => changed()} /></div>
           </div>
         )}
         {deal && auxReady && (

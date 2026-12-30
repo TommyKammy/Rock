@@ -82,11 +82,18 @@ export async function runProposalReconcileCli(args = process.argv.slice(2), env:
             const events = (await q("select kind, new_value from rock.deal_event e where e.tenant_id=$1 and e.deal_id=$2 and e.actor_id=(select applied_by from rock.ai_proposal_apply where tenant_id=$1 and proposal_id=$3) and e.created_at=(select applied_at from rock.ai_proposal_apply where tenant_id=$1 and proposal_id=$3) and e.kind='next_step'", [tenantId, p.target_id, id])).rows;
             if (events.length === 0) addError(id, 'DEAL_EVENT_MISSING');
             else if (p.proposed_values && typeof p.proposed_values === 'object' && !Array.isArray(p.proposed_values)) {
-              const proposed = p.proposed_values as Record<string, unknown>; const values = new Set(events.map((e: any) => String(e.new_value ?? '')));
+              const proposed = p.proposed_values as Record<string, unknown>;
+              const base = p.base_values && typeof p.base_values === 'object' && !Array.isArray(p.base_values) ? p.base_values as Record<string, unknown> : null;
+              const values = new Set(events.map((e: any) => String(e.new_value ?? '')));
               for (const field of Array.isArray(p.field_names) ? p.field_names.map(String) : []) {
-                if (field === 'next_step') { if (!values.has(String(proposed.next_step ?? ''))) addError(id, 'DEAL_EVENT_VALUE_MISMATCH'); }
-                else if (field === 'next_step_due_date') {
+                if (field === 'next_step') {
+                  const expected = String(proposed.next_step ?? '');
+                  if (p.origin_kind === 'agent' && base && String(base.next_step ?? '') === expected) continue;
+                  if (!values.has(expected)) addError(id, 'DEAL_EVENT_VALUE_MISMATCH');
+                } else if (field === 'next_step_due_date') {
                   const expected = proposed.next_step_due_date === null || proposed.next_step_due_date === undefined ? '' : String(proposed.next_step_due_date);
+                  const baseVal = !base || base.next_step_due_date === null || base.next_step_due_date === undefined ? '' : String(base.next_step_due_date);
+                  if (p.origin_kind === 'agent' && base && baseVal === expected) continue;
                   if (!values.has(expected)) addError(id, 'DEAL_EVENT_VALUE_MISMATCH');
                 }
               }

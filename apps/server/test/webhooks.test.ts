@@ -16,11 +16,12 @@ enableSyntheticTestPolicy();
 let db: ReturnType<typeof openDb>; let app: ReturnType<typeof createApp>;
 let server: http.Server; let port = 0; let nextStatus = 200;
 let received: { headers: http.IncomingHttpHeaders; body: string }[] = [];
-let delayMs = 0;
+/** When set, the hook server reports each arrival and holds its response until released, so tests can inspect an in-flight delivery. */
+let hold: { arrived: () => void; released: Promise<void> } | null = null;
 before(async () => {
   await setup(DB, true); db = openDb(DB); app = createApp(db);
   await dispatchOutbox(db.app!);
-  server = http.createServer((req, res) => { const chunks: Buffer[] = []; req.on('data', (c) => chunks.push(c)); req.on('end', () => { received.push({ headers: req.headers, body: Buffer.concat(chunks).toString('utf8') }); const reply = () => { res.writeHead(nextStatus, { 'content-type': 'text/plain' }); res.end('ok'); }; if (delayMs > 0) setTimeout(reply, delayMs); else reply(); }); });
+  server = http.createServer((req, res) => { const chunks: Buffer[] = []; req.on('data', (c) => chunks.push(c)); req.on('end', () => { received.push({ headers: req.headers, body: Buffer.concat(chunks).toString('utf8') }); const reply = () => { res.writeHead(nextStatus, { 'content-type': 'text/plain' }); res.end('ok'); }; if (hold) { hold.arrived(); void hold.released.then(reply); } else reply(); }); });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   port = (server.address() as any).port;
 });
@@ -183,16 +184,20 @@ test('two-phase delivery: in-flight rows are claimed as processing and not resen
   const ep = await call(USER.director, 'POST', '/webhooks', { name: '並行配信', url: hookUrl('/concurrent'), events: ['webhook.ping'] });
   assert.equal(ep.status, 201);
   await call(USER.director, 'POST', '/webhooks/' + ep.body.id + '/test', {});
-  received = []; nextStatus = 200; delayMs = 150;
+  received = []; nextStatus = 200;
+  const arrived = Promise.withResolvers<void>(); const release = Promise.withResolvers<void>();
+  hold = { arrived: arrived.resolve, released: release.promise };
   const firstRun = deliverWebhookDeliveries(db.app!);
-  await new Promise((resolve) => setTimeout(resolve, 30));
-  const mid = await one('select status, claimed_at from rock.webhook_delivery where endpoint_id=$1 order by id desc limit 1', [ep.body.id]);
-  assert.equal(mid.status, 'processing'); assert.ok(mid.claimed_at);
-  const concurrent = await deliverWebhookDeliveries(db.app!);
-  assert.equal(concurrent.delivered + concurrent.pending + concurrent.failed, 0, 'a concurrent worker skips in-flight processing rows');
+  try {
+    // If the run ends without sending anything, stop waiting and let the assertions below report it.
+    await Promise.race([arrived.promise, firstRun]);
+    const mid = await one('select status, claimed_at from rock.webhook_delivery where endpoint_id=$1 order by id desc limit 1', [ep.body.id]);
+    assert.equal(mid.status, 'processing'); assert.ok(mid.claimed_at);
+    const concurrent = await deliverWebhookDeliveries(db.app!);
+    assert.equal(concurrent.delivered + concurrent.pending + concurrent.failed, 0, 'a concurrent worker skips in-flight processing rows');
+  } finally { hold = null; release.resolve(); }
   const first = await firstRun;
   assert.equal(first.delivered, 1); assert.equal(received.length, 1);
-  delayMs = 0;
   // A row stranded in processing (crash simulation) is recovered after the stale threshold and delivered exactly once.
   await call(USER.director, 'POST', '/webhooks/' + ep.body.id + '/test', {});
   const stuck = await one('select id from rock.webhook_delivery where endpoint_id=$1 order by id desc limit 1', [ep.body.id]);

@@ -227,3 +227,394 @@ test('merge guards: managers can only merge accounts they can edit; contacts mus
   assert.equal(cross.status, 422); assert.ok(cross.body.error.includes('同じ取引先'));
   assert.equal((await one('select archived_at from rock.contact where id=$1', [c2])).archived_at, null);
 });
+
+const newAccount = (name: string, parentId: string | null = null) => idOf('insert into rock.account (tenant_id, owner_id, name, parent_account_id) values ($1,$2,$3,$4) returning id', [TENANT, USER.aoki, name, parentId]);
+const newContact = (accountId: string, name: string) => idOf('insert into rock.contact (tenant_id, account_id, owner_id, name) values ($1,$2,$3,$4) returning id', [TENANT, accountId, USER.aoki, name]);
+const newDeal = (accountId: string, name: string) => idOf("insert into rock.deal (tenant_id, account_id, owner_id, name, stage, amount, close_date) values ($1,$2,$3,$4,'discovery',1000000,'2027-01-20') returning id", [TENANT, accountId, USER.aoki, name]);
+const newRole = (dealId: string, contactId: string, role: string, isPrimary: boolean, note = '') => idOf('insert into rock.deal_contact_role (tenant_id, deal_id, contact_id, role, is_primary, note) values ($1,$2,$3,$4,$5,$6) returning id', [TENANT, dealId, contactId, role, isPrimary, note]);
+const newAttachment = (objectType: string, objectId: string) => idOf("insert into rock.attachment (tenant_id, object_type, object_id, uploader_id, file_name, content_type, size_bytes, storage_key, storage_backend) values ($1,$2,$3,$4,'merge.txt','text/plain',1,$5,'local') returning id", [TENANT, objectType, objectId, USER.aoki, `merge-test/${objectType}/${objectId}`]);
+const merge = (entity: 'account' | 'contact', primaryId: string, duplicateIds: string[]) => call(USER.east, 'POST', '/duplicates/merge', { entity, primaryId, duplicateIds });
+const parentOf = async (id: string) => (await one('select parent_account_id from rock.account where id=$1', [id])).parent_account_id;
+
+test('account merge moves contracts, installed assets, child accounts and attachments to the primary', async () => {
+  const primary = await newAccount('付替検証 統合先');
+  const dup = await newAccount('付替検証 統合元');
+  const child = await newAccount('付替検証 子会社', dup);
+  const contract = await idOf("insert into rock.contract (tenant_id, contract_number, account_id, title, start_date, end_date, owner_id, created_by) values ($1,'MERGE-C-1',$2,'付替検証契約','2027-01-01','2027-12-31',$3,$3) returning id", [TENANT, dup, USER.aoki]);
+  const asset = await idOf("insert into rock.installed_asset (tenant_id, asset_code, account_id, contract_id, name, owner_id, created_by) values ($1,'MERGE-A-1',$2,$3,'付替検証資産',$4,$4) returning id", [TENANT, dup, contract, USER.aoki]);
+  const attachment = await newAttachment('account', dup);
+  // Same UUID under a different object type must not be touched: references are typed.
+  const unrelated = await newAttachment('deal', dup);
+
+  const merged = await merge('account', primary, [dup]);
+  assert.equal(merged.status, 200, JSON.stringify(merged.body));
+  for (const [table, id] of [['contract', contract], ['installed_asset', asset]] as const) {
+    const row = await one(`select account_id, version, updated_at > created_at as touched from rock.${table} where id=$1`, [id]);
+    assert.deepEqual(row, { account_id: primary, version: 2, touched: true }, table);
+  }
+  assert.deepEqual(await one('select parent_account_id, version from rock.account where id=$1', [child]), { parent_account_id: primary, version: 2 });
+  const hierarchy = await get(USER.east, `/accounts/${primary}/hierarchy`);
+  assert.deepEqual(hierarchy.children.map((r: any) => r.id), [child]);
+  assert.deepEqual((await get(USER.east, `/attachments?objectType=account&objectId=${primary}`)).items.map((r: any) => r.id), [attachment]);
+  assert.equal((await one('select object_id from rock.attachment where id=$1', [unrelated])).object_id, dup);
+
+  const { counts } = merged.body;
+  assert.deepEqual([counts.contracts, counts.assets, counts.children, counts.attachments], [1, 1, 1, 1]);
+  const audit = await one("select detail from rock.audit_event where action='account.merge' and object_id=$1", [primary]);
+  assert.deepEqual(audit.detail.counts, counts);
+});
+
+test('account merge keeps the hierarchy free of self references, archived parents, cycles and excess depth', async () => {
+  // The primary sits below two of the duplicates: it inherits the nearest parent that survives the merge.
+  const top = await newAccount('階層検証 最上位');
+  const upper = await newAccount('階層検証 上位重複', top);
+  const lower = await newAccount('階層検証 下位重複', upper);
+  const primary = await newAccount('階層検証 統合先', lower);
+  const sibling = await newAccount('階層検証 兄弟', lower);
+  const nested = await merge('account', primary, [upper, lower]);
+  assert.equal(nested.status, 200, JSON.stringify(nested.body));
+  assert.equal(await parentOf(primary), top);
+  assert.equal(await parentOf(sibling), primary);
+  assert.equal(nested.body.counts.children, 1, 'only surviving children are counted');
+
+  // Merging a root into its own direct child leaves the child as the new root.
+  const root = await newAccount('階層検証 根');
+  const direct = await newAccount('階層検証 直下', root);
+  assert.equal((await merge('account', direct, [root])).status, 200);
+  assert.equal(await parentOf(direct), null);
+
+  // primary -> middle -> dup: middle would be both parent and child of the primary, so nothing is changed.
+  const dup = await newAccount('循環検証 統合元');
+  const middle = await newAccount('循環検証 中間', dup);
+  const leaf = await newAccount('循環検証 統合先', middle);
+  const contact = await newContact(dup, '循環検証担当');
+  const cycle = await merge('account', leaf, [dup]);
+  assert.equal(cycle.status, 422, JSON.stringify(cycle.body));
+  assert.equal(cycle.body.code, 'ACCOUNT_HIERARCHY_CYCLE');
+  assert.equal(await parentOf(middle), dup);
+  assert.equal((await one('select archived_at from rock.account where id=$1', [dup])).archived_at, null);
+  assert.equal((await one('select account_id from rock.contact where id=$1', [contact])).account_id, dup);
+
+  // A primary at the maximum depth cannot take over children.
+  let deepest: string | null = null;
+  for (let i = 1; i <= 20; i++) deepest = await newAccount(`深さ検証 ${i}`, deepest);
+  const wide = await newAccount('深さ検証 統合元');
+  const wideChild = await newAccount('深さ検証 子', wide);
+  const deep = await merge('account', deepest!, [wide]);
+  assert.equal(deep.status, 422, JSON.stringify(deep.body));
+  assert.equal(deep.body.code, 'ACCOUNT_HIERARCHY_TOO_DEEP');
+  assert.equal(await parentOf(wideChild), wide);
+
+  // An already archived parent of the primary does not block a merge that cannot create a cycle.
+  const archivedParent = await newAccount('保管親検証 親');
+  const under = await newAccount('保管親検証 統合先', archivedParent);
+  const other = await newAccount('保管親検証 統合元');
+  const otherChild = await newAccount('保管親検証 子', other);
+  await db.write((q) => q('update rock.account set archived_at = now() where id = $1', [archivedParent]));
+  assert.equal((await merge('account', under, [other])).status, 200);
+  assert.equal(await parentOf(otherChild), under);
+});
+
+test('contact merge moves deal contact roles and attachments, folding roles that collide on the same deal', async () => {
+  const account = await newAccount('関係者付替検証');
+  const [primary, dupA, dupB, bystander] = await Promise.all(['統合先', '統合元A', '統合元B', '無関係'].map((n) => newContact(account, '関係者 ' + n)));
+  const [moved, collided, dupsOnly] = await Promise.all(['移動', '衝突', '重複同士'].map((n) => newDeal(account, '関係者検証 ' + n)));
+  await newRole(moved, dupA, 'champion', true, '移動メモ');
+  await newRole(moved, bystander, 'other', false, '無関係メモ');
+  await newRole(collided, primary, 'influencer', false);
+  await newRole(collided, dupA, 'decision_maker', true, '補完メモ');
+  await newRole(dupsOnly, dupA, 'evaluator', false, 'Aのメモ');
+  await newRole(dupsOnly, dupB, 'procurement', true, '');
+  const attachment = await newAttachment('contact', dupA);
+
+  const merged = await merge('contact', primary, [dupA, dupB]);
+  assert.equal(merged.status, 200, JSON.stringify(merged.body));
+  const rolesOf = async (dealId: string) => (await get(USER.east, `/deals/${dealId}/contacts`)).items.map((r: any) => [r.contactId, r.role, r.isPrimary, r.note]);
+  assert.deepEqual(await rolesOf(moved), [[primary, 'champion', true, '移動メモ'], [bystander, 'other', false, '無関係メモ']]);
+  // The primary's own role wins; the primary flag and a blank note are taken over from the duplicate.
+  assert.deepEqual(await rolesOf(collided), [[primary, 'influencer', true, '補完メモ']]);
+  // Without a role for the primary, the duplicate flagged as primary on the deal wins.
+  assert.deepEqual(await rolesOf(dupsOnly), [[primary, 'procurement', true, 'Aのメモ']]);
+  assert.equal((await one('select count(*)::int as n from rock.deal_contact_role where contact_id = any($1::uuid[])', [[dupA, dupB]])).n, 0);
+  assert.deepEqual((await get(USER.east, `/attachments?objectType=contact&objectId=${primary}`)).items.map((r: any) => r.id), [attachment]);
+
+  const { counts } = merged.body;
+  assert.deepEqual([counts.contactRoles, counts.contactRolesFolded, counts.attachments], [2, 2, 1]);
+  const audit = await one("select detail from rock.audit_event where action='contact.merge' and object_id=$1", [primary]);
+  assert.deepEqual(audit.detail.counts, counts);
+});
+
+// Mirrors the column changes of the contacts step in POST /retention/run. Deal role notes are intentionally left as is.
+const anonymize = (id: string) => db.write((q) => q("update rock.contact set name='匿名化済み担当者', title='', department='', email='', phone='', mobile='', custom='{}'::jsonb, is_primary=false, anonymized_at=now(), version=version+1 where id=$1", [id]));
+/** Everything a contact merge could change for the given contacts, plus the number of successful merges audited. */
+const contactState = async (ids: string[]) => ({
+  contacts: await rows('select * from rock.contact where id = any($1::uuid[]) order by id', [ids]),
+  roles: await rows('select * from rock.deal_contact_role where contact_id = any($1::uuid[]) order by id', [ids]),
+  deals: await rows('select id, primary_contact_id, version from rock.deal where primary_contact_id = any($1::uuid[]) order by id', [ids]),
+  audits: await rows("select id from rock.audit_event where action='contact.merge' and outcome='success' and object_id = any($1::text[])", [ids]),
+});
+async function assertAnonymizedRefused(primaryId: string, duplicateIds: string[]) {
+  const ids = [primaryId, ...duplicateIds];
+  const before = await contactState(ids);
+  assert.equal(before.audits.length, 0);
+  const refused = await merge('contact', primaryId, duplicateIds);
+  assert.equal(refused.status, 422, JSON.stringify(refused.body));
+  assert.equal(refused.body.code, 'CONTACT_ANONYMIZED');
+  assert.deepEqual(await contactState(ids), before);
+}
+async function contactWithRole(accountId: string, name: string, note: string) {
+  const id = await newContact(accountId, name);
+  await db.write((q) => q("update rock.contact set title='部長', department='営業部', email='anonymize-merge@example.test', phone='03-0000-0000', mobile='090-0000-0000', custom='{\"memo\":\"個人情報\"}'::jsonb where id=$1", [id]));
+  const deal = await newDeal(accountId, name + ' 商談');
+  await newRole(deal, id, 'champion', true, note);
+  await db.write((q) => q('update rock.deal set primary_contact_id=$2 where id=$1', [deal, id]));
+  return id;
+}
+
+test('contact merge refuses an anonymized duplicate and leaves roles, notes and both contacts untouched', async () => {
+  const account = await newAccount('匿名化統合検証 重複側');
+  const primary = await newContact(account, '統合先');
+  const dup = await contactWithRole(account, '統合元', '匿名化後も残るメモ');
+  await anonymize(dup);
+  await assertAnonymizedRefused(primary, [dup]);
+});
+
+test('contact merge refuses an anonymized primary so personal data is not written back', async () => {
+  const account = await newAccount('匿名化統合検証 統合先');
+  const primary = await newContact(account, '統合先');
+  const dup = await contactWithRole(account, '統合元', 'メモ');
+  await anonymize(primary);
+  await assertAnonymizedRefused(primary, [dup]);
+  assert.deepEqual(await one('select title, department, email, phone, mobile, custom from rock.contact where id=$1', [primary]), { title: '', department: '', email: '', phone: '', mobile: '', custom: {} });
+});
+
+test('contact merge refuses the whole request when only one of several duplicates is anonymized', async () => {
+  const account = await newAccount('匿名化統合検証 複数');
+  const primary = await newContact(account, '統合先');
+  const live = await contactWithRole(account, '統合元A', 'メモA');
+  const anonymized = await contactWithRole(account, '統合元B', 'メモB');
+  await anonymize(anonymized);
+  await assertAnonymizedRefused(primary, [live, anonymized]);
+});
+
+test('contact merge reports an invisible anonymized contact as not found, without revealing its state', async () => {
+  const account = await newAccount('匿名化統合検証 閲覧不可');
+  const primary = await newContact(account, '統合先');
+  const visible = await newContact(account, '閲覧可の匿名化済み');
+  const hidden = await idOf("insert into rock.contact (tenant_id, account_id, owner_id, name) values ($1,$2,$3,'閲覧不可') returning id", [TENANT, account, USER.koyanagi]);
+  await anonymize(hidden); await anonymize(visible);
+  for (const duplicateIds of [[hidden], [visible, hidden]]) {
+    const r = await merge('contact', primary, duplicateIds);
+    assert.equal(r.status, 404, JSON.stringify(r.body));
+    assert.notEqual(r.body.code, 'CONTACT_ANONYMIZED');
+  }
+});
+
+test('account merge still moves anonymized contacts and keeps them anonymized', async () => {
+  const primary = await newAccount('匿名化統合検証 取引先統合先');
+  const dup = await newAccount('匿名化統合検証 取引先統合元');
+  const contact = await newContact(dup, '匿名化対象');
+  await anonymize(contact);
+  const { anonymized_at: anonymizedAt } = await one('select anonymized_at from rock.contact where id=$1', [contact]);
+  assert.ok(anonymizedAt);
+  const merged = await merge('account', primary, [dup]);
+  assert.equal(merged.status, 200, JSON.stringify(merged.body));
+  assert.equal(merged.body.counts.contacts, 1);
+  assert.deepEqual(await one('select account_id, anonymized_at, name from rock.contact where id=$1', [contact]), { account_id: primary, anonymized_at: anonymizedAt, name: '匿名化済み担当者' });
+});
+
+test('concurrent account and contact merges over the same contact and deal do not deadlock', async () => {
+  const primary = await newAccount('同時統合検証 統合先');
+  const dup = await newAccount('同時統合検証 統合元');
+  const elsewhere = await newAccount('同時統合検証 別取引先');
+  const contact = await newContact(dup, '同時統合検証 担当');
+  // Sorts before every other contact, so the contact merge locks it first and can be paused there.
+  const gate = await idOf("insert into rock.contact (id, tenant_id, account_id, owner_id, name) values ('00000000-0000-4000-8000-000000000001',$1,$2,$3,'同時統合検証 待機用') returning id", [TENANT, elsewhere, USER.aoki]);
+  const deal = await newDeal(dup, '同時統合検証 商談');
+  await newRole(deal, contact, 'champion', true);
+  const waitForBlocked = async (n: number) => {
+    for (let i = 0; i < 200; i++) {
+      if ((await one("select count(*)::int as n from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'")).n >= n) return;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.fail(`expected ${n} blocked sessions`);
+  };
+  let contactMerge!: ReturnType<typeof merge>; let accountMerge!: ReturnType<typeof merge>;
+  await db.write(async (q) => {
+    await q('select id from rock.contact where id = $1 for update', [gate]);
+    contactMerge = merge('contact', contact, [gate]);
+    await waitForBlocked(1);
+    accountMerge = merge('account', primary, [dup]);
+    await waitForBlocked(2);
+  });
+  const [contactResult, accountResult] = await Promise.all([contactMerge, accountMerge]);
+  // The contacts belong to different accounts, so the contact merge is refused by validation, not aborted by the database.
+  assert.equal(contactResult.status, 422, JSON.stringify(contactResult.body));
+  assert.equal(accountResult.status, 200, JSON.stringify(accountResult.body));
+  assert.equal((await one('select account_id from rock.deal where id=$1', [deal])).account_id, primary);
+});
+
+const until = async (what: string, condition: () => boolean | Promise<boolean>) => {
+  for (const deadline = Date.now() + 4000; Date.now() < deadline;) {
+    if (await condition()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.fail(`timed out waiting until ${what}`);
+};
+const blockedBy = async (pid: number): Promise<number[]> => (await rows('select pid from pg_stat_activity where datname = current_database() and $1 = any(pg_blocking_pids(pid))', [pid])).map((r) => r.pid);
+const pidOf = async (q: Parameters<Parameters<typeof db.write>[0]>[0]): Promise<number> => (await q('select pg_backend_pid() as pid')).rows[0].pid;
+
+/**
+ * Runs `during` in the gap where a contact merge has locked its deals but none of its contacts yet:
+ * `gate` sorts before the other merged contacts, so holding it stops the merge at its first contact lock.
+ */
+async function mergeInterruptedBy(primary: string, gate: string, dup: string, during: () => Promise<void>) {
+  let merged!: ReturnType<typeof merge>;
+  await db.write(async (q) => {
+    const pid = await pidOf(q);
+    await q('select id from rock.contact where id = $1 for update', [gate]);
+    merged = merge('contact', primary, [gate, dup]);
+    await until('the merge waits for the gate contact', async () => (await blockedBy(pid)).length === 1);
+    await during();
+  });
+  return { merged }; // wrapped, so that awaiting this function does not wait for the merge
+}
+const newGate = (accountId: string, n: number) => idOf("insert into rock.contact (id, tenant_id, account_id, owner_id, name) values ($1,$2,$3,$4,'待機用') returning id", [`00000000-0000-4000-8000-0000000001${String(n).padStart(2, '0')}`, TENANT, accountId, USER.aoki]);
+const addRole = async (dealId: string, contactId: string, isPrimary: boolean) => {
+  const r = await call(USER.east, 'POST', `/deals/${dealId}/contacts`, { contactId, role: 'champion', isPrimary });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+};
+const primariesOf = async (dealId: string) => (await rows('select contact_id from rock.deal_contact_role where deal_id = $1 and is_primary', [dealId])).map((r) => r.contact_id);
+
+test('contact merge is refused without side effects when a deal is linked to its contacts after the deals were locked', async () => {
+  const links: [string, (deal: string, primary: string, dup: string) => Promise<void>][] = [
+    ['deal contact roles', async (deal, primary, dup) => { await addRole(deal, primary, false); await addRole(deal, dup, true); }],
+    ['primary contact of the deal', async (deal, _primary, dup) => {
+      const { version } = await one('select version from rock.deal where id = $1', [deal]);
+      const r = await call(USER.east, 'PATCH', `/deals/${deal}`, { version, primaryContactId: dup });
+      assert.equal(r.status, 200, JSON.stringify(r.body));
+    }],
+  ];
+  for (const [i, [name, link]] of links.entries()) {
+    const account = await newAccount('統合競合検証 ' + name);
+    const [primary, dup] = [await newContact(account, '統合競合 統合先'), await newContact(account, '統合競合 統合元')];
+    const gate = await newGate(account, i);
+    // A deal that is linked, and therefore locked, from the start must not hide the one linked later.
+    const known = await newDeal(account, '統合競合 既知の商談');
+    await newRole(known, dup, 'evaluator', true);
+    const deal = await newDeal(account, '統合競合 後から紐づく商談');
+    const state = async () => ({
+      contacts: await rows('select id, name, version, archived_at, updated_at from rock.contact where account_id = $1 order by id', [account]),
+      deals: await rows('select id, primary_contact_id, version, updated_at from rock.deal where account_id = $1 order by id', [account]),
+      roles: await rows('select id, deal_id, contact_id, role, is_primary, note, updated_at from rock.deal_contact_role where deal_id = any($1::uuid[]) order by id', [[known, deal]]),
+      audits: (await one("select count(*)::int as n from rock.audit_event where action = 'contact.merge' and object_id = $1", [primary])).n,
+      events: (await one("select count(*)::int as n from rock.outbox_event where event_type = 'contact.merged' and aggregate_id = $1", [primary])).n,
+    });
+
+    let before!: Awaited<ReturnType<typeof state>>;
+    const { merged } = await mergeInterruptedBy(primary, gate, dup, async () => { await link(deal, primary, dup); before = await state(); });
+    const refused = await merged;
+    assert.equal(refused.status, 409, `${name}: ${JSON.stringify(refused.body)}`);
+    assert.deepEqual([refused.body.code, refused.body.error], ['CONTACT_MERGE_CONFLICT', 'ほかの操作と重なったため統合できませんでした。もう一度お試しください。'], name);
+    assert.deepEqual(await state(), before, name);
+    assert.deepEqual([before.audits, before.events], [0, 0], name);
+    if (i === 0) assert.deepEqual(await primariesOf(deal), [dup]);
+
+    const retried = await merge('contact', primary, [gate, dup]);
+    assert.equal(retried.status, 200, `${name}: ${JSON.stringify(retried.body)}`);
+    if (i === 0) assert.deepEqual(await primariesOf(deal), [primary]);
+    else assert.equal((await one('select primary_contact_id from rock.deal where id = $1', [deal])).primary_contact_id, primary);
+    assert.deepEqual(await primariesOf(known), [primary], name);
+  }
+});
+
+test('a deal keeps a single primary contact when a contact merge overlaps with role edits', async () => {
+  const account = await newAccount('主担当競合検証');
+  const [primary, dup, other] = [await newContact(account, '主担当競合 統合先'), await newContact(account, '主担当競合 統合元'), await newContact(account, '主担当競合 別の担当')];
+  const gate = await newGate(account, 50);
+  const deal = await newDeal(account, '主担当競合 商談');
+  // The merge moves tasks after the roles, so holding this task stops a merge that got that far before it commits.
+  const task = await idOf("insert into rock.task (tenant_id, title, assignee_id, created_by, contact_id) values ($1,'主担当競合 タスク',$2,$2,$3) returning id", [TENANT, USER.aoki, dup]);
+  let merged!: ReturnType<typeof merge>; let promoted!: ReturnType<typeof call>;
+  await db.write(async (q) => {
+    const pid = await pidOf(q);
+    await q('select id from rock.task where id = $1 for update', [task]);
+    ({ merged } = await mergeInterruptedBy(primary, gate, dup, async () => { await addRole(deal, primary, false); await addRole(deal, dup, true); }));
+    let mergeDone = false; void merged.then(() => { mergeDone = true; });
+    let mergePid: number | undefined;
+    await until('the merge finishes or waits for the task', async () => { [mergePid] = await blockedBy(pid); return mergeDone || mergePid !== undefined; });
+    promoted = call(USER.east, 'POST', `/deals/${deal}/contacts`, { contactId: other, role: 'decision_maker', isPrimary: true });
+    let promoteDone = false; void promoted.then(() => { promoteDone = true; });
+    await until('the role edit finishes or waits for the merge', async () => promoteDone || (mergePid !== undefined && (await blockedBy(mergePid)).length > 0));
+  });
+  const [mergeResult, promoteResult] = await Promise.all([merged, promoted]);
+  assert.equal(promoteResult.status, 201, JSON.stringify(promoteResult.body));
+  assert.deepEqual(await primariesOf(deal), [other]);
+  assert.equal(mergeResult.status, 409, JSON.stringify(mergeResult.body));
+  assert.equal((await merge('contact', primary, [gate, dup])).status, 200);
+  assert.deepEqual(await primariesOf(deal), [other]);
+});
+
+const newContract = (accountId: string, title: string) => idOf("insert into rock.contract (tenant_id, contract_number, account_id, title, status, start_date, end_date, owner_id, created_by) values ($1, 'CT-T-' || gen_random_uuid(), $2, $3, 'active', '2026-01-01', '2026-12-31', $4, $4) returning id", [TENANT, accountId, title, USER.aoki]);
+const contractsOf = async (accountId: string) => (await rows('select id from rock.contract where account_id = $1', [accountId])).map((r) => r.id).sort();
+const renew = async (contractId: string) => call(USER.east, 'POST', `/contracts/${contractId}/renew`, { version: (await one('select version from rock.contract where id = $1', [contractId])).version });
+
+test('account merge is refused without side effects when a contract of the duplicate is renewed first', async () => {
+  const [primary, dup] = [await newAccount('契約更新競合 統合先'), await newAccount('契約更新競合 統合元')];
+  const contact = await newContact(dup, '契約更新競合 担当');
+  const contract = await newContract(dup, '契約更新競合 契約');
+  const state = async () => ({
+    accounts: await rows('select id, version, archived_at, updated_at from rock.account where id = any($1::uuid[]) order by id', [[primary, dup]]),
+    contact: await one('select account_id, version, updated_at from rock.contact where id = $1', [contact]),
+    audits: (await one("select count(*)::int as n from rock.audit_event where action = 'account.merge' and object_id = $1", [primary])).n,
+    events: (await one("select count(*)::int as n from rock.outbox_event where event_type = 'account.merged' and aggregate_id = $1", [primary])).n,
+  });
+  const before = await state();
+  let renewed!: ReturnType<typeof call>; let merged!: ReturnType<typeof merge>;
+  await db.write(async (q) => {
+    const pid = await pidOf(q);
+    // The new contract's tenant is checked before its account, so the renewal stops here holding only the old contract.
+    await q('select id from rock.tenant where id = $1 for update', [TENANT]);
+    renewed = renew(contract);
+    let renewPid: number | undefined;
+    await until('the renewal waits for the tenant', async () => { [renewPid] = await blockedBy(pid); return renewPid !== undefined; });
+    merged = merge('account', primary, [dup]);
+    await until('the merge waits for the renewal', async () => (await blockedBy(renewPid!)).length === 1);
+  });
+  const [renewResult, mergeResult] = await Promise.all([renewed, merged]);
+  assert.equal(renewResult.status, 201, JSON.stringify(renewResult.body));
+  assert.equal(mergeResult.status, 409, JSON.stringify(mergeResult.body));
+  assert.deepEqual([mergeResult.body.code, mergeResult.body.error], ['ACCOUNT_MERGE_CONFLICT', 'ほかの操作と重なったため統合できませんでした。もう一度お試しください。']);
+  assert.deepEqual(await state(), before);
+  assert.deepEqual([before.audits, before.events], [0, 0]);
+  const both = [contract, renewResult.body.id].sort();
+  assert.deepEqual(await contractsOf(dup), both);
+
+  const retried = await merge('account', primary, [dup]);
+  assert.equal(retried.status, 200, JSON.stringify(retried.body));
+  assert.deepEqual([await contractsOf(primary), await contractsOf(dup)], [both, []]);
+});
+
+test('a contract renewal that overlaps with a running account merge does not deadlock or stay on the duplicate', async () => {
+  const [primary, dup] = [await newAccount('統合先行競合 統合先'), await newAccount('統合先行競合 統合元')];
+  const contact = await newContact(dup, '統合先行競合 担当');
+  const contract = await newContract(dup, '統合先行競合 契約');
+  let renewed!: ReturnType<typeof call>; let merged!: ReturnType<typeof merge>;
+  await db.write(async (q) => {
+    const pid = await pidOf(q);
+    // Contacts are the first rows the merge moves, so it stops here with its accounts locked.
+    await q('select id from rock.contact where id = $1 for update', [contact]);
+    merged = merge('account', primary, [dup]);
+    let mergePid: number | undefined;
+    await until('the merge waits for the contact', async () => { [mergePid] = await blockedBy(pid); return mergePid !== undefined; });
+    renewed = renew(contract);
+    await until('the renewal waits for the merge', async () => (await blockedBy(mergePid!)).length === 1);
+  });
+  const [mergeResult, renewResult] = await Promise.all([merged, renewed]);
+  assert.equal(mergeResult.status, 200, JSON.stringify(mergeResult.body));
+  // The merge moved the contract and raised its version, so the renewal is told to reload instead of being aborted by the database.
+  assert.equal(renewResult.status, 409, JSON.stringify(renewResult.body));
+  assert.deepEqual([await contractsOf(primary), await contractsOf(dup)], [[contract], []]);
+  assert.equal((await renew(contract)).status, 201);
+  assert.deepEqual([(await contractsOf(primary)).length, await contractsOf(dup)], [2, []]);
+});

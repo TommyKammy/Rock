@@ -861,3 +861,23 @@ test('a handover never moves a task added after its check whose deal the new own
   assert.ok([200, 422].includes(handover.status), JSON.stringify(handover.body));
   assert.equal((await one('select assignee_id from rock.task where deal_id = $1', [deal])).assignee_id, from);
 });
+
+test('a handover never moves a task linked to a contact that was added after the contacts had moved', async () => {
+  const [from, to] = [await newUser('引継元 担当者'), await newUser('引継先 担当者')];
+  const account = await ownAccount(from, '担当者追加競合');
+  const paused = pausedAfter(/update rock\.contact set owner_id/);
+  const handedOver = call(USER.director, 'POST', '/admin/handover', { fromUserId: from, toUserId: to, resources: ['contacts', 'tasks'], includeClosed: false }, paused.app);
+  let created!: ReturnType<typeof call>; let createDone = false;
+  await whilePaused(paused, async () => {
+    created = (async () => {
+      const contact = await idOf("insert into rock.contact (tenant_id, account_id, owner_id, name) values ($1,$2,$3,'移管後に追加') returning id", [TENANT, account, from]);
+      return call(from, 'POST', '/tasks', { title: '移管後に追加', contactId: contact });
+    })().finally(() => { createDone = true; });
+    await until('the task is added or waits for the handover', async () => createDone || (await waiting()) === 1);
+  });
+  const [handover, task] = await Promise.all([handedOver, created]);
+  assert.equal(task.status, 201, JSON.stringify(task.body));
+  assert.ok([200, 422].includes(handover.status), JSON.stringify(handover.body));
+  const saved = await one('select t.assignee_id, c.owner_id from rock.task t join rock.contact c on c.id = t.contact_id where c.account_id = $1', [account]);
+  assert.deepEqual(saved, { assignee_id: from, owner_id: from });
+});

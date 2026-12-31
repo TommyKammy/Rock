@@ -217,8 +217,9 @@ export function mountOrg(app: Hono<AppEnv>, db: Db): void {
       if (req.resources.includes('leads')) moved.leads = (await q('update rock.lead set owner_id = $3, version = version + 1, touched_at = now(), updated_at = now() where tenant_id = $1 and owner_id = $2 and archived_at is null', [ctx.tenantId, req.fromUserId, req.toUserId])).rowCount ?? 0;
       if (req.resources.includes('tasks')) {
         const tasks = (await q("update rock.task set assignee_id = $3, version = version + 1, updated_at = now() where tenant_id = $1 and assignee_id = $2 and status = 'open' and archived_at is null returning id, deal_id, contact_id, lead_id, account_id", [ctx.tenantId, req.fromUserId, req.toUserId])).rows;
-        // Tasks can still be assigned to the previous owner after the check above, so check the ones that moved; a violation rolls the handover back.
-        await assertTaskLinksVisible(q, ctx, req.fromUserId, req.toUserId, req.resources, req.includeClosed, tasks);
+        // Tasks and linked records can still be added for the previous owner after the check above, so check the tasks that moved; a violation rolls the
+        // handover back. Everything else has moved by now, so no resources are passed: a link still owned by the previous owner stays there.
+        await assertTaskLinksVisible(q, ctx, req.fromUserId, req.toUserId, [], req.includeClosed, tasks);
         moved.tasks = tasks.length;
       }
       await recordAudit(q, ctx, { action: 'org.handover', objectType: 'user', objectId: req.fromUserId, detail: { ...req, counts: moved } });

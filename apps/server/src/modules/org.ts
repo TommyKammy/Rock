@@ -59,8 +59,8 @@ function parseResources(v: unknown): HandoverResource[] {
   return [...new Set(v)] as HandoverResource[];
 }
 
-async function assertTaskLinksVisible(q: Q, ctx: Ctx, from: string, to: string, resources: HandoverResource[], includeClosed: boolean) {
-  const tasks = (await q("select id, deal_id, contact_id, lead_id, account_id from rock.task where tenant_id = $1 and assignee_id = $2 and status = 'open' and archived_at is null", [ctx.tenantId, from])).rows;
+async function assertTaskLinksVisible(q: Q, ctx: Ctx, from: string, to: string, resources: HandoverResource[], includeClosed: boolean, movedTasks?: Record<string, any>[]) {
+  const tasks = movedTasks ?? (await q("select id, deal_id, contact_id, lead_id, account_id from rock.task where tenant_id = $1 and assignee_id = $2 and status = 'open' and archived_at is null", [ctx.tenantId, from])).rows;
   if (!tasks.length) return;
   const visible = await visibleUserIds(q, ctx.tenantId, to);
   const bad = () => new HttpError(422, '移管先が参照できないレコードに紐づく未完了タスクがあります。関連する商談・担当者・リードも一緒に移管するか、タスクの割当を外してください。');
@@ -200,7 +200,8 @@ export function mountOrg(app: Hono<AppEnv>, db: Db): void {
     const ctx = c.var.ctx; await denyNonAdmin(db, ctx, 'org.handover');
     const req = await parseHandover(db, ctx, await readJson(c));
     const result = await db.write(async (q) => {
-      const users = (await q('select id, name, active from rock.app_user where tenant_id = $1 and id in ($2, $3) for update', [ctx.tenantId, req.fromUserId, req.toUserId])).rows;
+      // Not "for update": it blocks foreign key checks, and a record change waiting to check its updated_by can be what an account merge ahead of this handover waits for.
+      const users = (await q('select id, name, active from rock.app_user where tenant_id = $1 and id in ($2, $3) for no key update', [ctx.tenantId, req.fromUserId, req.toUserId])).rows;
       const source = users.find((u) => u.id === req.fromUserId); const target = users.find((u) => u.id === req.toUserId);
       if (!source) throw new HttpError(404, '移管元の利用者が見つかりません。');
       if (!target || !target.active) throw new HttpError(422, '移管先は有効な利用者を選んでください。');
@@ -214,7 +215,12 @@ export function mountOrg(app: Hono<AppEnv>, db: Db): void {
       if (req.resources.includes('accounts')) moved.accounts = (await q('update rock.account set owner_id = $3, version = version + 1, updated_at = now() where tenant_id = $1 and owner_id = $2 and archived_at is null', [ctx.tenantId, req.fromUserId, req.toUserId])).rowCount ?? 0;
       if (req.resources.includes('contacts')) moved.contacts = (await q('update rock.contact set owner_id = $3, version = version + 1, updated_at = now() where tenant_id = $1 and owner_id = $2 and archived_at is null', [ctx.tenantId, req.fromUserId, req.toUserId])).rowCount ?? 0;
       if (req.resources.includes('leads')) moved.leads = (await q('update rock.lead set owner_id = $3, version = version + 1, touched_at = now(), updated_at = now() where tenant_id = $1 and owner_id = $2 and archived_at is null', [ctx.tenantId, req.fromUserId, req.toUserId])).rowCount ?? 0;
-      if (req.resources.includes('tasks')) moved.tasks = (await q("update rock.task set assignee_id = $3, version = version + 1, updated_at = now() where tenant_id = $1 and assignee_id = $2 and status = 'open' and archived_at is null", [ctx.tenantId, req.fromUserId, req.toUserId])).rowCount ?? 0;
+      if (req.resources.includes('tasks')) {
+        const tasks = (await q("update rock.task set assignee_id = $3, version = version + 1, updated_at = now() where tenant_id = $1 and assignee_id = $2 and status = 'open' and archived_at is null returning id, deal_id, contact_id, lead_id, account_id", [ctx.tenantId, req.fromUserId, req.toUserId])).rows;
+        // Tasks can still be assigned to the previous owner after the check above, so check the ones that moved; a violation rolls the handover back.
+        await assertTaskLinksVisible(q, ctx, req.fromUserId, req.toUserId, req.resources, req.includeClosed, tasks);
+        moved.tasks = tasks.length;
+      }
       await recordAudit(q, ctx, { action: 'org.handover', objectType: 'user', objectId: req.fromUserId, detail: { ...req, counts: moved } });
       await emitEvent(q, ctx, { type: 'org.handover', aggregateType: 'user', aggregateId: req.fromUserId, payload: { toUserId: req.toUserId, resources: req.resources, counts: moved } });
       return { ...req, counts: moved };

@@ -8,6 +8,7 @@ import type { AppEnv } from '../env.ts';
 import { readJson } from '../http.ts';
 import { EMAIL_RE, only, uuid, validateCorporateNumber } from '../validation.ts';
 import { CsvFormatError, parseCsvRecords } from './admin.ts';
+import { moveAccountLookups } from './custom-objects.ts';
 import { assertHierarchyShape, lockAccountHierarchy } from './relations.ts';
 
 // CSV migration for accounts, contacts and deals, plus duplicate detection and safe merge.
@@ -815,6 +816,7 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
           assets: await count('update rock.installed_asset set account_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and account_id = any($3::uuid[])'),
           children: await count('update rock.account set parent_account_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and parent_account_id = any($3::uuid[]) and id <> $2 and id <> all($3::uuid[])'),
           attachments: await count("update rock.attachment set object_id = $2 where tenant_id = $1 and object_type = 'account' and object_id = any($3::uuid[])"),
+          customRecords: await moveAccountLookups(q, ctx.tenantId, primaryId, duplicateIds),
         };
         await q('update rock.account set version = version + 1, updated_at = now(), custom = $3::jsonb, parent_account_id = $4 where tenant_id = $1 and id = $2', [ctx.tenantId, primaryId, custom, parentId]);
         // Checked after the moves so the whole merged subtree is covered; a violation rolls the merge back.

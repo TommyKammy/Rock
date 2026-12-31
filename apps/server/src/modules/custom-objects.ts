@@ -259,10 +259,15 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return p === Object.prototype || p === null;
 }
 
-async function loadObjectAndFields(q: Q, tenantId: string, key: string, opts: { activeOnly?: boolean } = {}): Promise<{ obj: ObjectDefRow; fields: FieldRow[] } | null> {
+/**
+ * Whoever saves record values locks the definition 'for share', and whoever changes a field locks it 'for update', so a field cannot change
+ * or be recreated with another type while values checked against it are being saved. The fields are read by a later statement than the lock,
+ * which therefore sees them as they are once the lock is held. Lock order: definition, then accounts or the field, then records.
+ */
+async function loadObjectAndFields(q: Q, tenantId: string, key: string, opts: { activeOnly?: boolean; lock?: 'for share' | 'for update' } = {}): Promise<{ obj: ObjectDefRow; fields: FieldRow[] } | null> {
   const obj = (await q(
     `select ${OBJ_COLS} from rock.custom_object_def
-      where tenant_id = $1 and key = $2${opts.activeOnly ? ' and active = true' : ''}`,
+      where tenant_id = $1 and key = $2${opts.activeOnly ? ' and active = true' : ''} ${opts.lock ?? ''}`,
     [tenantId, key],
   )).rows[0] as ObjectDefRow | undefined;
   if (!obj) return null;
@@ -275,13 +280,52 @@ async function loadObjectAndFields(q: Q, tenantId: string, key: string, opts: { 
   return { obj, fields };
 }
 
+/**
+ * Locks the active accounts that `input` refers to, so none can be archived by a merge before the record is saved, and returns their ids.
+ * Call before locking the record: a merge locks its accounts first and then the records it moves. Sorted by id, like the merge.
+ */
+async function lockLookupAccounts(q: Q, ctx: Ctx, fields: FieldRow[], input: unknown): Promise<Set<string>> {
+  if (!isPlainObject(input)) return new Set();
+  const ids = fields.filter((f) => f.active && f.type === 'lookup_account').map((f) => input[f.key]).filter(isUuid);
+  if (ids.length === 0) return new Set();
+  const rows = (await q(
+    'select id from rock.account where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null order by id for key share',
+    [ctx.tenantId, ids],
+  )).rows;
+  return new Set(rows.map((r) => String(r.id)));
+}
+
+/**
+ * Points every account lookup at the primary instead of the merged duplicates and returns the number of records changed.
+ * Covers archived records and disabled fields, as both can come back. The caller must already hold the account locks.
+ */
+export async function moveAccountLookups(q: Q, tenantId: string, primaryId: string, duplicateIds: string[]): Promise<number> {
+  // Keeps a field from being deleted, and its key reused with another type, until the merge commits. Field deletion also locks the field before its records.
+  await q("select id from rock.custom_object_field where tenant_id = $1 and type = 'lookup_account' order by id for key share", [tenantId]);
+  // Saved UUIDs keep the case they were sent in.
+  const lookups = `from rock.custom_object_field f
+      where f.tenant_id = r.tenant_id and f.object_def_id = r.object_def_id and f.type = 'lookup_account'
+        and lower(r.values ->> f.key) = any($2::uuid[]::text[])`;
+  const ids = (await q(
+    `select r.id from rock.custom_object_record r where r.tenant_id = $1 and exists (select 1 ${lookups}) order by r.id for update of r`,
+    [tenantId, duplicateIds],
+  )).rows.map((r) => r.id);
+  if (ids.length === 0) return 0;
+  return (await q(
+    `update rock.custom_object_record r
+        set values = r.values || (select jsonb_object_agg(f.key, $3::uuid) ${lookups}), version = r.version + 1, updated_at = now()
+      where r.tenant_id = $1 and r.id = any($4::uuid[])`,
+    [tenantId, duplicateIds, primaryId, ids],
+  )).rowCount ?? 0;
+}
+
 async function normalizeRecordValues(
   q: Q,
   ctx: Ctx,
   fields: FieldRow[],
   rawInput: unknown,
   existing: Record<string, unknown>,
-  opts: { partial: boolean },
+  opts: { partial: boolean; lockedAccounts: Set<string> },
 ): Promise<Record<string, unknown>> {
   if (rawInput === undefined) {
     if (!opts.partial) {
@@ -364,11 +408,7 @@ async function normalizeRecordValues(
         if (typeof raw !== 'string' || !isUuid(raw)) {
           throw new HttpError(422, `${def.label}は取引先 UUID で指定してください。`, 'VALIDATION_ERROR');
         }
-        const exists = (await q(
-          'select id from rock.account where id = $1 and tenant_id = $2 and archived_at is null',
-          [raw, ctx.tenantId],
-        )).rowCount;
-        if (!exists) throw new HttpError(404, `${def.label}で指定された取引先が見つかりません。`, 'NOT_FOUND');
+        if (!opts.lockedAccounts.has(raw.toLowerCase())) throw new HttpError(404, `${def.label}で指定された取引先が見つかりません。`, 'NOT_FOUND');
         next[def.key] = raw;
         break;
       }
@@ -680,7 +720,7 @@ export function mountCustomObjects(app: Hono<AppEnv>, db: Db): void {
     const revision = parseRevision(b.revision);
 
     const saved = await db.write(async (q) => {
-      const loaded = await loadObjectAndFields(q, ctx.tenantId, objKey);
+      const loaded = await loadObjectAndFields(q, ctx.tenantId, objKey, { lock: 'for update' });
       if (!loaded) throw new HttpError(404, 'カスタムオブジェクトが見つかりません。', 'NOT_FOUND');
       const cur = (await q(
         `select ${FIELD_COLS} from rock.custom_object_field where tenant_id = $1 and object_def_id = $2 and id = $3 for update`,
@@ -724,7 +764,7 @@ export function mountCustomObjects(app: Hono<AppEnv>, db: Db): void {
     const fieldId = requireId(c.req.param('fieldId'), '項目が見つかりません。');
     await requireAdmin(db, ctx, 'custom_object_field.delete', fieldId, 'custom_object_field');
     const out = await db.write(async (q) => {
-      const loaded = await loadObjectAndFields(q, ctx.tenantId, objKey);
+      const loaded = await loadObjectAndFields(q, ctx.tenantId, objKey, { lock: 'for update' });
       if (!loaded) throw new HttpError(404, 'カスタムオブジェクトが見つかりません。', 'NOT_FOUND');
       const cur = (await q(
         'select id, key from rock.custom_object_field where tenant_id = $1 and object_def_id = $2 and id = $3 for update',
@@ -733,11 +773,13 @@ export function mountCustomObjects(app: Hono<AppEnv>, db: Db): void {
       if (!cur) throw new HttpError(404, '項目が見つかりません。', 'NOT_FOUND');
       const fieldKey = String(cur.key);
       // Remove historical values for the deleted key from all records (including archived) so key reuse never resurfaces stale data.
+      // Locked in id order, like an account merge, which may be moving lookups in the same records. Only these are updated, so none is locked out of order.
+      const recordIds = (await q('select id from rock.custom_object_record where tenant_id = $1 and object_def_id = $2 and values ? $3::text order by id for update', [ctx.tenantId, loaded.obj.id, fieldKey])).rows.map((r) => r.id);
       const stripped = await q(
         `update rock.custom_object_record
             set values = values - $3::text
-          where tenant_id = $1 and object_def_id = $2 and values ? $3::text`,
-        [ctx.tenantId, loaded.obj.id, fieldKey],
+          where tenant_id = $1 and object_def_id = $2 and id = any($4::uuid[])`,
+        [ctx.tenantId, loaded.obj.id, fieldKey, recordIds],
       );
       await q('delete from rock.custom_object_field where tenant_id = $1 and object_def_id = $2 and id = $3', [ctx.tenantId, loaded.obj.id, fieldId]);
       await recordAudit(q, ctx, { action: 'custom_object_field.delete', objectType: 'custom_object_field', objectId: fieldId, detail: { objectKey: objKey, fieldKey, strippedRecords: stripped.rowCount ?? 0 } });
@@ -847,10 +889,11 @@ export function mountCustomObjects(app: Hono<AppEnv>, db: Db): void {
     const ownerId = b.ownerId === undefined ? ctx.userId : uuid(b.ownerId, '担当者');
 
     const created = await db.write(async (q) => {
-      const loaded = await loadObjectAndFields(q, ctx.tenantId, objKey, { activeOnly: true });
+      const loaded = await loadObjectAndFields(q, ctx.tenantId, objKey, { activeOnly: true, lock: 'for share' });
       if (!loaded) throw new HttpError(404, 'カスタムオブジェクトが見つかりません。', 'NOT_FOUND');
       await assertOwnerAssignable(q, ctx, ownerId);
-      const values = await normalizeRecordValues(q, ctx, loaded.fields, b.values, {}, { partial: false });
+      const lockedAccounts = await lockLookupAccounts(q, ctx, loaded.fields, b.values);
+      const values = await normalizeRecordValues(q, ctx, loaded.fields, b.values, {}, { partial: false, lockedAccounts });
       const inserted = (await q(
         `insert into rock.custom_object_record (tenant_id, object_def_id, name, owner_id, values, created_by, updated_by)
          values ($1, $2, $3, $4, $5::jsonb, $6, $6)
@@ -883,7 +926,7 @@ export function mountCustomObjects(app: Hono<AppEnv>, db: Db): void {
     const version = parseRevision(b.version, 'version');
 
     const saved = await db.write(async (q) => {
-      const loaded = await loadObjectAndFields(q, ctx.tenantId, objKey, { activeOnly: true });
+      const loaded = await loadObjectAndFields(q, ctx.tenantId, objKey, { activeOnly: true, lock: 'for share' });
       if (!loaded) throw new HttpError(404, 'カスタムオブジェクトが見つかりません。', 'NOT_FOUND');
       const params: unknown[] = [ctx.tenantId, loaded.obj.id, recId];
       let where = 'tenant_id = $1 and object_def_id = $2 and id = $3 and archived_at is null';
@@ -891,6 +934,7 @@ export function mountCustomObjects(app: Hono<AppEnv>, db: Db): void {
         params.push(ctx.userId);
         where += ` and ${ownerVisiblePredicate('owner_id', '$1', `$${params.length}`)}`;
       }
+      const lockedAccounts = await lockLookupAccounts(q, ctx, loaded.fields, b.values);
       const cur = (await q(
         `select id, name, owner_id, values, version from rock.custom_object_record where ${where} for update`,
         params,
@@ -911,7 +955,7 @@ export function mountCustomObjects(app: Hono<AppEnv>, db: Db): void {
       const nextOwnerId = b.ownerId === undefined ? String(cur.owner_id) : uuid(b.ownerId, '担当者');
       if (b.ownerId !== undefined) await assertOwnerAssignable(q, ctx, nextOwnerId);
       const curValues = isPlainObject(cur.values) ? cur.values : {};
-      const nextValues = await normalizeRecordValues(q, ctx, loaded.fields, b.values, curValues, { partial: true });
+      const nextValues = await normalizeRecordValues(q, ctx, loaded.fields, b.values, curValues, { partial: true, lockedAccounts });
 
       await q(
         `update rock.custom_object_record

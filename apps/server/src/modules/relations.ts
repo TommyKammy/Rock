@@ -53,6 +53,11 @@ export async function validateParentAccount(q: Q, tenantId: string, accountId: s
   if (!parent) {
     throw new HttpError(422, '指定された親取引先が見つかりません。', 'VALIDATION_ERROR');
   }
+  await assertHierarchyShape(q, tenantId, accountId, parentAccountId);
+}
+
+/** Rejects a parent link that closes a cycle or exceeds the depth limit (incl. the account's subtree). Caller must hold lockAccountHierarchy. */
+export async function assertHierarchyShape(q: Q, tenantId: string, accountId: string | null, parentAccountId: string): Promise<void> {
   // Walk upward from parentAccountId tracking visited ids and computing ancestor depth.
   const ancestors = (await q(
     `with recursive anc as (

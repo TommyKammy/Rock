@@ -227,3 +227,198 @@ test('merge guards: managers can only merge accounts they can edit; contacts mus
   assert.equal(cross.status, 422); assert.ok(cross.body.error.includes('同じ取引先'));
   assert.equal((await one('select archived_at from rock.contact where id=$1', [c2])).archived_at, null);
 });
+
+const newAccount = (name: string, parentId: string | null = null) => idOf('insert into rock.account (tenant_id, owner_id, name, parent_account_id) values ($1,$2,$3,$4) returning id', [TENANT, USER.aoki, name, parentId]);
+const newContact = (accountId: string, name: string) => idOf('insert into rock.contact (tenant_id, account_id, owner_id, name) values ($1,$2,$3,$4) returning id', [TENANT, accountId, USER.aoki, name]);
+const newDeal = (accountId: string, name: string) => idOf("insert into rock.deal (tenant_id, account_id, owner_id, name, stage, amount, close_date) values ($1,$2,$3,$4,'discovery',1000000,'2027-01-20') returning id", [TENANT, accountId, USER.aoki, name]);
+const newRole = (dealId: string, contactId: string, role: string, isPrimary: boolean, note = '') => idOf('insert into rock.deal_contact_role (tenant_id, deal_id, contact_id, role, is_primary, note) values ($1,$2,$3,$4,$5,$6) returning id', [TENANT, dealId, contactId, role, isPrimary, note]);
+const newAttachment = (objectType: string, objectId: string) => idOf("insert into rock.attachment (tenant_id, object_type, object_id, uploader_id, file_name, content_type, size_bytes, storage_key, storage_backend) values ($1,$2,$3,$4,'merge.txt','text/plain',1,$5,'local') returning id", [TENANT, objectType, objectId, USER.aoki, `merge-test/${objectType}/${objectId}`]);
+const merge = (entity: 'account' | 'contact', primaryId: string, duplicateIds: string[]) => call(USER.east, 'POST', '/duplicates/merge', { entity, primaryId, duplicateIds });
+const parentOf = async (id: string) => (await one('select parent_account_id from rock.account where id=$1', [id])).parent_account_id;
+
+test('account merge moves contracts, installed assets, child accounts and attachments to the primary', async () => {
+  const primary = await newAccount('付替検証 統合先');
+  const dup = await newAccount('付替検証 統合元');
+  const child = await newAccount('付替検証 子会社', dup);
+  const contract = await idOf("insert into rock.contract (tenant_id, contract_number, account_id, title, start_date, end_date, owner_id, created_by) values ($1,'MERGE-C-1',$2,'付替検証契約','2027-01-01','2027-12-31',$3,$3) returning id", [TENANT, dup, USER.aoki]);
+  const asset = await idOf("insert into rock.installed_asset (tenant_id, asset_code, account_id, contract_id, name, owner_id, created_by) values ($1,'MERGE-A-1',$2,$3,'付替検証資産',$4,$4) returning id", [TENANT, dup, contract, USER.aoki]);
+  const attachment = await newAttachment('account', dup);
+  // Same UUID under a different object type must not be touched: references are typed.
+  const unrelated = await newAttachment('deal', dup);
+
+  const merged = await merge('account', primary, [dup]);
+  assert.equal(merged.status, 200, JSON.stringify(merged.body));
+  for (const [table, id] of [['contract', contract], ['installed_asset', asset]] as const) {
+    const row = await one(`select account_id, version, updated_at > created_at as touched from rock.${table} where id=$1`, [id]);
+    assert.deepEqual(row, { account_id: primary, version: 2, touched: true }, table);
+  }
+  assert.deepEqual(await one('select parent_account_id, version from rock.account where id=$1', [child]), { parent_account_id: primary, version: 2 });
+  const hierarchy = await get(USER.east, `/accounts/${primary}/hierarchy`);
+  assert.deepEqual(hierarchy.children.map((r: any) => r.id), [child]);
+  assert.deepEqual((await get(USER.east, `/attachments?objectType=account&objectId=${primary}`)).items.map((r: any) => r.id), [attachment]);
+  assert.equal((await one('select object_id from rock.attachment where id=$1', [unrelated])).object_id, dup);
+
+  const { counts } = merged.body;
+  assert.deepEqual([counts.contracts, counts.assets, counts.children, counts.attachments], [1, 1, 1, 1]);
+  const audit = await one("select detail from rock.audit_event where action='account.merge' and object_id=$1", [primary]);
+  assert.deepEqual(audit.detail.counts, counts);
+});
+
+test('account merge keeps the hierarchy free of self references, archived parents, cycles and excess depth', async () => {
+  // The primary sits below two of the duplicates: it inherits the nearest parent that survives the merge.
+  const top = await newAccount('階層検証 最上位');
+  const upper = await newAccount('階層検証 上位重複', top);
+  const lower = await newAccount('階層検証 下位重複', upper);
+  const primary = await newAccount('階層検証 統合先', lower);
+  const sibling = await newAccount('階層検証 兄弟', lower);
+  const nested = await merge('account', primary, [upper, lower]);
+  assert.equal(nested.status, 200, JSON.stringify(nested.body));
+  assert.equal(await parentOf(primary), top);
+  assert.equal(await parentOf(sibling), primary);
+  assert.equal(nested.body.counts.children, 1, 'only surviving children are counted');
+
+  // Merging a root into its own direct child leaves the child as the new root.
+  const root = await newAccount('階層検証 根');
+  const direct = await newAccount('階層検証 直下', root);
+  assert.equal((await merge('account', direct, [root])).status, 200);
+  assert.equal(await parentOf(direct), null);
+
+  // primary -> middle -> dup: middle would be both parent and child of the primary, so nothing is changed.
+  const dup = await newAccount('循環検証 統合元');
+  const middle = await newAccount('循環検証 中間', dup);
+  const leaf = await newAccount('循環検証 統合先', middle);
+  const contact = await newContact(dup, '循環検証担当');
+  const cycle = await merge('account', leaf, [dup]);
+  assert.equal(cycle.status, 422, JSON.stringify(cycle.body));
+  assert.equal(cycle.body.code, 'ACCOUNT_HIERARCHY_CYCLE');
+  assert.equal(await parentOf(middle), dup);
+  assert.equal((await one('select archived_at from rock.account where id=$1', [dup])).archived_at, null);
+  assert.equal((await one('select account_id from rock.contact where id=$1', [contact])).account_id, dup);
+
+  // A primary at the maximum depth cannot take over children.
+  let deepest: string | null = null;
+  for (let i = 1; i <= 20; i++) deepest = await newAccount(`深さ検証 ${i}`, deepest);
+  const wide = await newAccount('深さ検証 統合元');
+  const wideChild = await newAccount('深さ検証 子', wide);
+  const deep = await merge('account', deepest!, [wide]);
+  assert.equal(deep.status, 422, JSON.stringify(deep.body));
+  assert.equal(deep.body.code, 'ACCOUNT_HIERARCHY_TOO_DEEP');
+  assert.equal(await parentOf(wideChild), wide);
+
+  // An already archived parent of the primary does not block a merge that cannot create a cycle.
+  const archivedParent = await newAccount('保管親検証 親');
+  const under = await newAccount('保管親検証 統合先', archivedParent);
+  const other = await newAccount('保管親検証 統合元');
+  const otherChild = await newAccount('保管親検証 子', other);
+  await db.write((q) => q('update rock.account set archived_at = now() where id = $1', [archivedParent]));
+  assert.equal((await merge('account', under, [other])).status, 200);
+  assert.equal(await parentOf(otherChild), under);
+});
+
+test('contact merge moves deal contact roles and attachments, folding roles that collide on the same deal', async () => {
+  const account = await newAccount('関係者付替検証');
+  const [primary, dupA, dupB, bystander] = await Promise.all(['統合先', '統合元A', '統合元B', '無関係'].map((n) => newContact(account, '関係者 ' + n)));
+  const [moved, collided, dupsOnly] = await Promise.all(['移動', '衝突', '重複同士'].map((n) => newDeal(account, '関係者検証 ' + n)));
+  await newRole(moved, dupA, 'champion', true, '移動メモ');
+  await newRole(moved, bystander, 'other', false, '無関係メモ');
+  await newRole(collided, primary, 'influencer', false);
+  await newRole(collided, dupA, 'decision_maker', true, '補完メモ');
+  await newRole(dupsOnly, dupA, 'evaluator', false, 'Aのメモ');
+  await newRole(dupsOnly, dupB, 'procurement', true, '');
+  const attachment = await newAttachment('contact', dupA);
+
+  const merged = await merge('contact', primary, [dupA, dupB]);
+  assert.equal(merged.status, 200, JSON.stringify(merged.body));
+  const rolesOf = async (dealId: string) => (await get(USER.east, `/deals/${dealId}/contacts`)).items.map((r: any) => [r.contactId, r.role, r.isPrimary, r.note]);
+  assert.deepEqual(await rolesOf(moved), [[primary, 'champion', true, '移動メモ'], [bystander, 'other', false, '無関係メモ']]);
+  // The primary's own role wins; the primary flag and a blank note are taken over from the duplicate.
+  assert.deepEqual(await rolesOf(collided), [[primary, 'influencer', true, '補完メモ']]);
+  // Without a role for the primary, the duplicate flagged as primary on the deal wins.
+  assert.deepEqual(await rolesOf(dupsOnly), [[primary, 'procurement', true, 'Aのメモ']]);
+  assert.equal((await one('select count(*)::int as n from rock.deal_contact_role where contact_id = any($1::uuid[])', [[dupA, dupB]])).n, 0);
+  assert.deepEqual((await get(USER.east, `/attachments?objectType=contact&objectId=${primary}`)).items.map((r: any) => r.id), [attachment]);
+
+  const { counts } = merged.body;
+  assert.deepEqual([counts.contactRoles, counts.contactRolesFolded, counts.attachments], [2, 2, 1]);
+  const audit = await one("select detail from rock.audit_event where action='contact.merge' and object_id=$1", [primary]);
+  assert.deepEqual(audit.detail.counts, counts);
+});
+
+// Mirrors the column changes of the contacts step in POST /retention/run. Deal role notes are intentionally left as is.
+const anonymize = (id: string) => db.write((q) => q("update rock.contact set name='匿名化済み担当者', title='', department='', email='', phone='', mobile='', custom='{}'::jsonb, is_primary=false, anonymized_at=now(), version=version+1 where id=$1", [id]));
+/** Everything a contact merge could change for the given contacts, plus the number of successful merges audited. */
+const contactState = async (ids: string[]) => ({
+  contacts: await rows('select * from rock.contact where id = any($1::uuid[]) order by id', [ids]),
+  roles: await rows('select * from rock.deal_contact_role where contact_id = any($1::uuid[]) order by id', [ids]),
+  deals: await rows('select id, primary_contact_id, version from rock.deal where primary_contact_id = any($1::uuid[]) order by id', [ids]),
+  audits: await rows("select id from rock.audit_event where action='contact.merge' and outcome='success' and object_id = any($1::text[])", [ids]),
+});
+async function assertAnonymizedRefused(primaryId: string, duplicateIds: string[]) {
+  const ids = [primaryId, ...duplicateIds];
+  const before = await contactState(ids);
+  assert.equal(before.audits.length, 0);
+  const refused = await merge('contact', primaryId, duplicateIds);
+  assert.equal(refused.status, 422, JSON.stringify(refused.body));
+  assert.equal(refused.body.code, 'CONTACT_ANONYMIZED');
+  assert.deepEqual(await contactState(ids), before);
+}
+async function contactWithRole(accountId: string, name: string, note: string) {
+  const id = await newContact(accountId, name);
+  await db.write((q) => q("update rock.contact set title='部長', department='営業部', email='anonymize-merge@example.test', phone='03-0000-0000', mobile='090-0000-0000', custom='{\"memo\":\"個人情報\"}'::jsonb where id=$1", [id]));
+  const deal = await newDeal(accountId, name + ' 商談');
+  await newRole(deal, id, 'champion', true, note);
+  await db.write((q) => q('update rock.deal set primary_contact_id=$2 where id=$1', [deal, id]));
+  return id;
+}
+
+test('contact merge refuses an anonymized duplicate and leaves roles, notes and both contacts untouched', async () => {
+  const account = await newAccount('匿名化統合検証 重複側');
+  const primary = await newContact(account, '統合先');
+  const dup = await contactWithRole(account, '統合元', '匿名化後も残るメモ');
+  await anonymize(dup);
+  await assertAnonymizedRefused(primary, [dup]);
+});
+
+test('contact merge refuses an anonymized primary so personal data is not written back', async () => {
+  const account = await newAccount('匿名化統合検証 統合先');
+  const primary = await newContact(account, '統合先');
+  const dup = await contactWithRole(account, '統合元', 'メモ');
+  await anonymize(primary);
+  await assertAnonymizedRefused(primary, [dup]);
+  assert.deepEqual(await one('select title, department, email, phone, mobile, custom from rock.contact where id=$1', [primary]), { title: '', department: '', email: '', phone: '', mobile: '', custom: {} });
+});
+
+test('contact merge refuses the whole request when only one of several duplicates is anonymized', async () => {
+  const account = await newAccount('匿名化統合検証 複数');
+  const primary = await newContact(account, '統合先');
+  const live = await contactWithRole(account, '統合元A', 'メモA');
+  const anonymized = await contactWithRole(account, '統合元B', 'メモB');
+  await anonymize(anonymized);
+  await assertAnonymizedRefused(primary, [live, anonymized]);
+});
+
+test('contact merge reports an invisible anonymized contact as not found, without revealing its state', async () => {
+  const account = await newAccount('匿名化統合検証 閲覧不可');
+  const primary = await newContact(account, '統合先');
+  const visible = await newContact(account, '閲覧可の匿名化済み');
+  const hidden = await idOf("insert into rock.contact (tenant_id, account_id, owner_id, name) values ($1,$2,$3,'閲覧不可') returning id", [TENANT, account, USER.koyanagi]);
+  await anonymize(hidden); await anonymize(visible);
+  for (const duplicateIds of [[hidden], [visible, hidden]]) {
+    const r = await merge('contact', primary, duplicateIds);
+    assert.equal(r.status, 404, JSON.stringify(r.body));
+    assert.notEqual(r.body.code, 'CONTACT_ANONYMIZED');
+  }
+});
+
+test('account merge still moves anonymized contacts and keeps them anonymized', async () => {
+  const primary = await newAccount('匿名化統合検証 取引先統合先');
+  const dup = await newAccount('匿名化統合検証 取引先統合元');
+  const contact = await newContact(dup, '匿名化対象');
+  await anonymize(contact);
+  const { anonymized_at: anonymizedAt } = await one('select anonymized_at from rock.contact where id=$1', [contact]);
+  assert.ok(anonymizedAt);
+  const merged = await merge('account', primary, [dup]);
+  assert.equal(merged.status, 200, JSON.stringify(merged.body));
+  assert.equal(merged.body.counts.contacts, 1);
+  assert.deepEqual(await one('select account_id, anonymized_at, name from rock.contact where id=$1', [contact]), { account_id: primary, anonymized_at: anonymizedAt, name: '匿名化済み担当者' });
+});

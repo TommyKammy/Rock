@@ -8,6 +8,7 @@ import type { AppEnv } from '../env.ts';
 import { readJson } from '../http.ts';
 import { EMAIL_RE, only, uuid, validateCorporateNumber } from '../validation.ts';
 import { CsvFormatError, parseCsvRecords } from './admin.ts';
+import { assertHierarchyShape, lockAccountHierarchy } from './relations.ts';
 
 // CSV migration for accounts, contacts and deals, plus duplicate detection and safe merge.
 // Only admins/managers may import or merge; managers are limited to their visible team for contacts/leads and owner assignment.
@@ -611,6 +612,36 @@ function groupBy<T>(rows: T[], keyFn: (r: T) => string | null): Map<string, T[]>
   return map;
 }
 
+/**
+ * Moves the duplicates' deal roles to the primary contact, keeping one row per deal (UNIQUE tenant/deal/contact).
+ * The primary's own row wins, then the duplicate flagged is_primary, then the oldest. The kept row takes over
+ * the is_primary flag and, when its note is blank, the first non-blank note.
+ */
+async function mergeContactRoles(q: Q, tenantId: string, primaryId: string, duplicateIds: string[]): Promise<{ moved: number; folded: number }> {
+  const params = [tenantId, primaryId, duplicateIds];
+  const total = (await q('select id from rock.deal_contact_role where tenant_id = $1 and (contact_id = $2 or contact_id = any($3::uuid[])) order by id for update', params)).rows.length;
+  if (!total) return { moved: 0, folded: 0 };
+  const moved = (await q(
+    `with ranked as (
+       select id, deal_id, contact_id, is_primary, note, row_number() over (partition by deal_id order by (contact_id = $2) desc, is_primary desc, created_at, id) as rn
+         from rock.deal_contact_role r
+        where tenant_id = $1 and (contact_id = $2 or contact_id = any($3::uuid[]))
+     ), kept as (
+       select (array_agg(id order by rn))[1] as id,
+              (array_agg(contact_id order by rn))[1] as old_contact_id,
+              bool_or(is_primary) as is_primary,
+              coalesce((array_agg(note order by rn) filter (where note <> ''))[1], '') as note
+         from ranked group by deal_id having bool_or(contact_id <> $2)
+     )
+     update rock.deal_contact_role r
+        set contact_id = $2, is_primary = kept.is_primary, note = kept.note, updated_at = now()
+       from kept where r.tenant_id = $1 and r.id = kept.id
+     returning kept.old_contact_id`, params)).rows.filter((r) => r.old_contact_id !== primaryId).length;
+  // Every kept row now belongs to the primary, so whatever is left on a duplicate has been folded into it.
+  const folded = (await q('delete from rock.deal_contact_role where tenant_id = $1 and contact_id = any($2::uuid[])', [tenantId, duplicateIds])).rowCount ?? 0;
+  return { moved, folded };
+}
+
 export function mountData(app: Hono<AppEnv>, db: Db): void {
   app.post('/imports/accounts', makeImportRoute(db, IMPORTERS.accounts));
   app.post('/imports/contacts', makeImportRoute(db, IMPORTERS.contacts));
@@ -748,10 +779,20 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
       if (b.entity === 'account') {
         // Accounts are tenant-shared; any manager/admin may merge them.
         const ids = [primaryId, ...duplicateIds];
-        const rows = (await q(`select id, custom from rock.account where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null and ${ownerVisiblePredicate('owner_id', '$1', '$3')} order by id for update`, [ctx.tenantId, ids, ctx.userId])).rows;
+        // Same order as account updates: hierarchy advisory lock first, then account rows.
+        await lockAccountHierarchy(q, ctx.tenantId);
+        const rows = (await q(`select id, parent_account_id, custom from rock.account where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null and ${ownerVisiblePredicate('owner_id', '$1', '$3')} order by id for update`, [ctx.tenantId, ids, ctx.userId])).rows;
         if (rows.length !== ids.length) throw new HttpError(404, '統合対象の取引先が見つかりません。');
         const primary = rows.find((r) => r.id === primaryId); const dups = rows.filter((r) => r.id !== primaryId);
         const custom = fillCustom(primary.custom, dups.map((d) => d.custom));
+        // If the primary sits below merged duplicates, it inherits their nearest parent that is not being merged.
+        const mergedParents = new Map<string, string | null>([[primaryId, null], ...dups.map((d): [string, string | null] => [d.id, d.parent_account_id])]);
+        let parentId: string | null = primary.parent_account_id;
+        while (parentId && mergedParents.has(parentId)) {
+          const next: string | null = mergedParents.get(parentId) ?? null;
+          mergedParents.set(parentId, null); // terminates even if stored data already contains a cycle
+          parentId = next;
+        }
         const count = async (sql: string) => (await q(sql, [ctx.tenantId, primaryId, duplicateIds])).rowCount ?? 0;
         counts = {
           contacts: await count('update rock.contact set account_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and account_id = any($3::uuid[])'),
@@ -760,26 +801,40 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
           tasks: await count('update rock.task set account_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and account_id = any($3::uuid[])'),
           documents: await count('update rock.note_document set account_id = $2 where tenant_id = $1 and account_id = any($3::uuid[])'),
           cases: await count('update rock."case" set account_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and account_id = any($3::uuid[])'),
+          contracts: await count('update rock.contract set account_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and account_id = any($3::uuid[])'),
+          assets: await count('update rock.installed_asset set account_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and account_id = any($3::uuid[])'),
+          children: await count('update rock.account set parent_account_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and parent_account_id = any($3::uuid[]) and id <> $2 and id <> all($3::uuid[])'),
+          attachments: await count("update rock.attachment set object_id = $2 where tenant_id = $1 and object_type = 'account' and object_id = any($3::uuid[])"),
         };
-        await q('update rock.account set version = version + 1, updated_at = now(), custom = $3::jsonb where tenant_id = $1 and id = $2', [ctx.tenantId, primaryId, custom]);
+        await q('update rock.account set version = version + 1, updated_at = now(), custom = $3::jsonb, parent_account_id = $4 where tenant_id = $1 and id = $2', [ctx.tenantId, primaryId, custom, parentId]);
+        // Checked after the moves so the whole merged subtree is covered; a violation rolls the merge back.
+        if (parentId && (counts.children > 0 || parentId !== primary.parent_account_id)) await assertHierarchyShape(q, ctx.tenantId, primaryId, parentId);
         await q('update rock.account set archived_at = now(), version = version + 1, updated_at = now() where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null', [ctx.tenantId, duplicateIds]);
         merged = { primaryId, mergedIds: duplicateIds, counts };
         await recordAudit(q, ctx, { action: 'account.merge', objectType: 'account', objectId: primaryId, detail: merged });
         await emitEvent(q, ctx, { type: 'account.merged', aggregateType: 'account', aggregateId: primaryId, payload: merged });
       } else if (b.entity === 'contact') {
         const ids = [primaryId, ...duplicateIds];
-        const rows = (await q(`select id, account_id, title, department, email, phone, mobile, custom from rock.contact where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null and ${ownerVisiblePredicate('owner_id', '$1', '$3')} order by id for update`, [ctx.tenantId, ids, ctx.userId])).rows;
+        // Same order as the deal contact routes (deal, then contact/role) so a concurrent role edit cannot leave two primaries.
+        await q('select id from rock.deal where tenant_id = $1 and id in (select deal_id from rock.deal_contact_role where tenant_id = $1 and contact_id = any($2::uuid[])) order by id for update', [ctx.tenantId, ids]);
+        const rows = (await q(`select id, account_id, title, department, email, phone, mobile, custom, anonymized_at from rock.contact where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null and ${ownerVisiblePredicate('owner_id', '$1', '$3')} order by id for update`, [ctx.tenantId, ids, ctx.userId])).rows;
     if (rows.length !== ids.length) throw new HttpError(404, '統合対象の担当者が見つかりません。');
+        // Merging would carry role notes out of an anonymized contact, or write personal data back into one. Checked after the 404 so hidden contacts reveal nothing.
+        if (rows.some((r) => r.anonymized_at !== null)) throw new HttpError(422, '匿名化済みの担当者は統合できません。', 'CONTACT_ANONYMIZED');
     if (rows.some((r) => r.account_id !== rows[0].account_id)) throw new HttpError(422, '同じ取引先に紐づく担当者のみ統合できます。');
         const primary = rows.find((r) => r.id === primaryId); const dups = rows.filter((r) => r.id !== primaryId);
         const filled = fillText(primary, dups, ['title', 'department', 'email', 'phone', 'mobile']);
         assertMergeFieldsAllowed(primary, filled, ['title', 'department', 'email', 'phone', 'mobile']);
         const count = async (sql: string) => (await q(sql, [ctx.tenantId, primaryId, duplicateIds])).rowCount ?? 0;
+        const roles = await mergeContactRoles(q, ctx.tenantId, primaryId, duplicateIds);
         counts = {
           deals: await count('update rock.deal set primary_contact_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and primary_contact_id = any($3::uuid[])'),
           tasks: await count('update rock.task set contact_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and contact_id = any($3::uuid[])'),
           leads: await count('update rock.lead set converted_contact_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and converted_contact_id = any($3::uuid[])'),
           cases: await count('update rock."case" set contact_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and contact_id = any($3::uuid[])'),
+          contactRoles: roles.moved,
+          contactRolesFolded: roles.folded,
+          attachments: await count("update rock.attachment set object_id = $2 where tenant_id = $1 and object_type = 'contact' and object_id = any($3::uuid[])"),
         };
         await q('update rock.contact set version = version + 1, updated_at = now(), title = $3, department = $4, email = $5, phone = $6, mobile = $7, custom = $8::jsonb where tenant_id = $1 and id = $2', [ctx.tenantId, primaryId, filled.title, filled.department, filled.email, filled.phone, filled.mobile, fillCustom(primary.custom, dups.map((d) => d.custom))]);
         await q('update rock.contact set archived_at = now(), version = version + 1, updated_at = now() where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null', [ctx.tenantId, duplicateIds]);

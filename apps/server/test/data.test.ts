@@ -422,3 +422,34 @@ test('account merge still moves anonymized contacts and keeps them anonymized', 
   assert.equal(merged.body.counts.contacts, 1);
   assert.deepEqual(await one('select account_id, anonymized_at, name from rock.contact where id=$1', [contact]), { account_id: primary, anonymized_at: anonymizedAt, name: '匿名化済み担当者' });
 });
+
+test('concurrent account and contact merges over the same contact and deal do not deadlock', async () => {
+  const primary = await newAccount('同時統合検証 統合先');
+  const dup = await newAccount('同時統合検証 統合元');
+  const elsewhere = await newAccount('同時統合検証 別取引先');
+  const contact = await newContact(dup, '同時統合検証 担当');
+  // Sorts before every other contact, so the contact merge locks it first and can be paused there.
+  const gate = await idOf("insert into rock.contact (id, tenant_id, account_id, owner_id, name) values ('00000000-0000-4000-8000-000000000001',$1,$2,$3,'同時統合検証 待機用') returning id", [TENANT, elsewhere, USER.aoki]);
+  const deal = await newDeal(dup, '同時統合検証 商談');
+  await newRole(deal, contact, 'champion', true);
+  const waitForBlocked = async (n: number) => {
+    for (let i = 0; i < 200; i++) {
+      if ((await one("select count(*)::int as n from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'")).n >= n) return;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.fail(`expected ${n} blocked sessions`);
+  };
+  let contactMerge!: ReturnType<typeof merge>; let accountMerge!: ReturnType<typeof merge>;
+  await db.write(async (q) => {
+    await q('select id from rock.contact where id = $1 for update', [gate]);
+    contactMerge = merge('contact', contact, [gate]);
+    await waitForBlocked(1);
+    accountMerge = merge('account', primary, [dup]);
+    await waitForBlocked(2);
+  });
+  const [contactResult, accountResult] = await Promise.all([contactMerge, accountMerge]);
+  // The contacts belong to different accounts, so the contact merge is refused by validation, not aborted by the database.
+  assert.equal(contactResult.status, 422, JSON.stringify(contactResult.body));
+  assert.equal(accountResult.status, 200, JSON.stringify(accountResult.body));
+  assert.equal((await one('select account_id from rock.deal where id=$1', [deal])).account_id, primary);
+});

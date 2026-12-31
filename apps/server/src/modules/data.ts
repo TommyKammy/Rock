@@ -776,6 +776,8 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
     try {
       result = await db.write(async (q) => {
       let counts: Record<string, number> = {}; let merged: Record<string, unknown> = {};
+      // Account, contact and lead merges update overlapping tables in different orders, so run them one at a time per tenant. Taken before any other lock.
+      await q('select pg_advisory_xact_lock(hashtext($1))', [`rock:duplicate_merge:${ctx.tenantId}`]);
       if (b.entity === 'account') {
         // Accounts are tenant-shared; any manager/admin may merge them.
         const ids = [primaryId, ...duplicateIds];
@@ -815,8 +817,8 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
         await emitEvent(q, ctx, { type: 'account.merged', aggregateType: 'account', aggregateId: primaryId, payload: merged });
       } else if (b.entity === 'contact') {
         const ids = [primaryId, ...duplicateIds];
-        // Same order as the deal contact routes (deal, then contact/role) so a concurrent role edit cannot leave two primaries.
-        await q('select id from rock.deal where tenant_id = $1 and id in (select deal_id from rock.deal_contact_role where tenant_id = $1 and contact_id = any($2::uuid[])) order by id for update', [ctx.tenantId, ids]);
+        // Same order as the deal contact routes (deal, then contact/role) so a concurrent role edit neither deadlocks nor leaves two primaries.
+        await q('select id from rock.deal where tenant_id = $1 and (primary_contact_id = any($2::uuid[]) or id in (select deal_id from rock.deal_contact_role where tenant_id = $1 and contact_id = any($2::uuid[]))) order by id for update', [ctx.tenantId, ids]);
         const rows = (await q(`select id, account_id, title, department, email, phone, mobile, custom, anonymized_at from rock.contact where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null and ${ownerVisiblePredicate('owner_id', '$1', '$3')} order by id for update`, [ctx.tenantId, ids, ctx.userId])).rows;
     if (rows.length !== ids.length) throw new HttpError(404, '統合対象の担当者が見つかりません。');
         // Merging would carry role notes out of an anonymized contact, or write personal data back into one. Checked after the 404 so hidden contacts reveal nothing.

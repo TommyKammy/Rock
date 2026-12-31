@@ -554,3 +554,67 @@ test('a deal keeps a single primary contact when a contact merge overlaps with r
   assert.equal((await merge('contact', primary, [gate, dup])).status, 200);
   assert.deepEqual(await primariesOf(deal), [other]);
 });
+
+const newContract = (accountId: string, title: string) => idOf("insert into rock.contract (tenant_id, contract_number, account_id, title, status, start_date, end_date, owner_id, created_by) values ($1, 'CT-T-' || gen_random_uuid(), $2, $3, 'active', '2026-01-01', '2026-12-31', $4, $4) returning id", [TENANT, accountId, title, USER.aoki]);
+const contractsOf = async (accountId: string) => (await rows('select id from rock.contract where account_id = $1', [accountId])).map((r) => r.id).sort();
+const renew = async (contractId: string) => call(USER.east, 'POST', `/contracts/${contractId}/renew`, { version: (await one('select version from rock.contract where id = $1', [contractId])).version });
+
+test('account merge is refused without side effects when a contract of the duplicate is renewed first', async () => {
+  const [primary, dup] = [await newAccount('契約更新競合 統合先'), await newAccount('契約更新競合 統合元')];
+  const contact = await newContact(dup, '契約更新競合 担当');
+  const contract = await newContract(dup, '契約更新競合 契約');
+  const state = async () => ({
+    accounts: await rows('select id, version, archived_at, updated_at from rock.account where id = any($1::uuid[]) order by id', [[primary, dup]]),
+    contact: await one('select account_id, version, updated_at from rock.contact where id = $1', [contact]),
+    audits: (await one("select count(*)::int as n from rock.audit_event where action = 'account.merge' and object_id = $1", [primary])).n,
+    events: (await one("select count(*)::int as n from rock.outbox_event where event_type = 'account.merged' and aggregate_id = $1", [primary])).n,
+  });
+  const before = await state();
+  let renewed!: ReturnType<typeof call>; let merged!: ReturnType<typeof merge>;
+  await db.write(async (q) => {
+    const pid = await pidOf(q);
+    // The new contract's tenant is checked before its account, so the renewal stops here holding only the old contract.
+    await q('select id from rock.tenant where id = $1 for update', [TENANT]);
+    renewed = renew(contract);
+    let renewPid: number | undefined;
+    await until('the renewal waits for the tenant', async () => { [renewPid] = await blockedBy(pid); return renewPid !== undefined; });
+    merged = merge('account', primary, [dup]);
+    await until('the merge waits for the renewal', async () => (await blockedBy(renewPid!)).length === 1);
+  });
+  const [renewResult, mergeResult] = await Promise.all([renewed, merged]);
+  assert.equal(renewResult.status, 201, JSON.stringify(renewResult.body));
+  assert.equal(mergeResult.status, 409, JSON.stringify(mergeResult.body));
+  assert.deepEqual([mergeResult.body.code, mergeResult.body.error], ['ACCOUNT_MERGE_CONFLICT', 'ほかの操作と重なったため統合できませんでした。もう一度お試しください。']);
+  assert.deepEqual(await state(), before);
+  assert.deepEqual([before.audits, before.events], [0, 0]);
+  const both = [contract, renewResult.body.id].sort();
+  assert.deepEqual(await contractsOf(dup), both);
+
+  const retried = await merge('account', primary, [dup]);
+  assert.equal(retried.status, 200, JSON.stringify(retried.body));
+  assert.deepEqual([await contractsOf(primary), await contractsOf(dup)], [both, []]);
+});
+
+test('a contract renewal that overlaps with a running account merge does not deadlock or stay on the duplicate', async () => {
+  const [primary, dup] = [await newAccount('統合先行競合 統合先'), await newAccount('統合先行競合 統合元')];
+  const contact = await newContact(dup, '統合先行競合 担当');
+  const contract = await newContract(dup, '統合先行競合 契約');
+  let renewed!: ReturnType<typeof call>; let merged!: ReturnType<typeof merge>;
+  await db.write(async (q) => {
+    const pid = await pidOf(q);
+    // Contacts are the first rows the merge moves, so it stops here with its accounts locked.
+    await q('select id from rock.contact where id = $1 for update', [contact]);
+    merged = merge('account', primary, [dup]);
+    let mergePid: number | undefined;
+    await until('the merge waits for the contact', async () => { [mergePid] = await blockedBy(pid); return mergePid !== undefined; });
+    renewed = renew(contract);
+    await until('the renewal waits for the merge', async () => (await blockedBy(mergePid!)).length === 1);
+  });
+  const [mergeResult, renewResult] = await Promise.all([merged, renewed]);
+  assert.equal(mergeResult.status, 200, JSON.stringify(mergeResult.body));
+  // The merge moved the contract and raised its version, so the renewal is told to reload instead of being aborted by the database.
+  assert.equal(renewResult.status, 409, JSON.stringify(renewResult.body));
+  assert.deepEqual([await contractsOf(primary), await contractsOf(dup)], [[contract], []]);
+  assert.equal((await renew(contract)).status, 201);
+  assert.deepEqual([(await contractsOf(primary)).length, await contractsOf(dup)], [2, []]);
+});

@@ -612,6 +612,8 @@ function groupBy<T>(rows: T[], keyFn: (r: T) => string | null): Map<string, T[]>
   return map;
 }
 
+const mergeConflict = (code: string) => new HttpError(409, 'ほかの操作と重なったため統合できませんでした。もう一度お試しください。', code);
+
 /**
  * Moves the duplicates' deal roles to the primary contact, keeping one row per deal (UNIQUE tenant/deal/contact).
  * The primary's own row wins, then the duplicate flagged is_primary, then the oldest. The kept row takes over
@@ -783,8 +785,14 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
         const ids = [primaryId, ...duplicateIds];
         // Same order as account updates: hierarchy advisory lock first, then account rows.
         await lockAccountHierarchy(q, ctx.tenantId);
+        // Contract renewals lock the contract, then its account through a foreign key, so lock the contracts before the accounts. Sorted like the
+        // renewal alert batch, which also locks several; not "for update", which would block foreign key checks from installed assets and cases.
+        const sourceContracts = 'select id from rock.contract where tenant_id = $1 and account_id = any($2::uuid[]) order by end_date, id';
+        const lockedContracts = new Set((await q(`${sourceContracts} for no key update`, [ctx.tenantId, duplicateIds])).rows.map((r) => r.id));
         const rows = (await q(`select id, parent_account_id, custom from rock.account where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null and ${ownerVisiblePredicate('owner_id', '$1', '$3')} order by id for update`, [ctx.tenantId, ids, ctx.userId])).rows;
         if (rows.length !== ids.length) throw new HttpError(404, '統合対象の取引先が見つかりません。');
+        // From here on, foreign key checks make new contracts wait. One added before that is not locked, and locking it now would reverse the order.
+        if ((await q(sourceContracts, [ctx.tenantId, duplicateIds])).rows.some((r) => !lockedContracts.has(r.id))) throw mergeConflict('ACCOUNT_MERGE_CONFLICT');
         const primary = rows.find((r) => r.id === primaryId); const dups = rows.filter((r) => r.id !== primaryId);
         const custom = fillCustom(primary.custom, dups.map((d) => d.custom));
         // If the primary sits below merged duplicates, it inherits their nearest parent that is not being merged.
@@ -830,7 +838,7 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
         assertMergeFieldsAllowed(primary, filled, ['title', 'department', 'email', 'phone', 'mobile']);
         // A deal may have been linked before the contacts were locked; from here on, foreign key checks make new links wait. Locking it now would
         // reverse the deal-then-contact order, and merging its roles unlocked could leave two primaries, so give up and let the user retry.
-        if ((await q(linkedDeals, [ctx.tenantId, ids])).rows.some((r) => !lockedDeals.has(r.id))) throw new HttpError(409, 'ほかの操作と重なったため統合できませんでした。もう一度お試しください。', 'CONTACT_MERGE_CONFLICT');
+        if ((await q(linkedDeals, [ctx.tenantId, ids])).rows.some((r) => !lockedDeals.has(r.id))) throw mergeConflict('CONTACT_MERGE_CONFLICT');
         const count = async (sql: string) => (await q(sql, [ctx.tenantId, primaryId, duplicateIds])).rowCount ?? 0;
         const roles = await mergeContactRoles(q, ctx.tenantId, primaryId, duplicateIds);
         counts = {

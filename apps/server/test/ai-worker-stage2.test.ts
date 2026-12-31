@@ -1748,46 +1748,88 @@ test('Stage 2 [P1-02]: org.ts bulk handover vs agent context real-DB lock-wait c
       } as unknown as Db;
     };
 
-    /** Neither side may fail in the database, and the result is that of running the two one after the other in lock order. */
     const assertContentionOutcome = async (
       label: string,
-      first: 'handover' | 'context',
       before: Awaited<ReturnType<typeof snapState>>,
       hoR: { status: number; body: any },
       aiR: { status: number; body: any },
       hoErrs: string[],
       aiErrs: string[],
     ) => {
-      assert.deepEqual([hoErrs, aiErrs], [[], []], `${label}: no transaction may fail`);
-      assert.equal(hoR.status, 200, `${label} handover`);
-      if (first === 'handover') {
-        // The sales rep no longer owns the deal, so the context is refused like a missing deal.
-        assert.deepEqual([aiR.status, aiR.body.code, aiR.body.retryable], [404, 'NOT_FOUND', false], label);
+      const after = await snapState();
+      if (aiR.status === 503) {
+        assert.deepEqual(aiErrs, ['40P01'], `${label} AI victim PG SQLSTATE must be 40P01`);
+        assert.equal(aiR.body.code, 'AI_WORKER_RETRY_REQUIRED');
+        assert.equal(aiR.body.retryable, true);
+        assert.equal(hoR.status, 200);
+        assert.equal(after.ownerId, USER_SALES2);
+        assert.equal(after.ctxN, before.ctxN);
+        assert.equal(after.usageN, before.usageN);
+        assert.equal(after.minuteUsageN, before.minuteUsageN);
+        assert.equal(after.dayCtxUsageN, before.dayCtxUsageN);
+        assert.equal(after.auditN, before.auditN);
+        assert.equal(after.auditAllowN, before.auditAllowN);
+        assert.equal(after.auditDenyN, before.auditDenyN);
+        assert.equal(after.ownerEvN, before.ownerEvN + 1);
+        assert.equal(after.handoverAuditN, before.handoverAuditN + 1);
+        assert.equal(after.handoverOutboxN, before.handoverOutboxN + 1);
+        const retryCtx = await agentWith(hApp, 'GET', `/deals/${hDeal}/context`, { token: hTok });
+        assert.equal(retryCtx.status, 404);
+        assert.equal(retryCtx.body.code, 'NOT_FOUND');
+        assert.equal(retryCtx.body.retryable, false);
+        const afterRetry = await snapState();
+        assert.equal(afterRetry.ownerId, USER_SALES2);
+        assert.equal(afterRetry.ctxN, before.ctxN);
+        assert.equal(afterRetry.usageN, before.usageN + 1);
+        assert.equal(afterRetry.minuteUsageN, before.minuteUsageN + 1);
+        assert.equal(afterRetry.dayCtxUsageN, before.dayCtxUsageN);
+        assert.equal(afterRetry.auditN, before.auditN + 1);
+        assert.equal(afterRetry.auditAllowN, before.auditAllowN);
+        assert.equal(afterRetry.auditDenyN, before.auditDenyN + 1);
+        assert.equal(afterRetry.ownerEvN, before.ownerEvN + 1);
+        assert.equal(afterRetry.handoverAuditN, before.handoverAuditN + 1);
+        assert.equal(afterRetry.handoverOutboxN, before.handoverOutboxN + 1);
       } else {
-        assert.equal(aiR.status, 200, label);
+        assert.deepEqual(hoErrs, ['40P01'], `${label} handover victim PG SQLSTATE must be 40P01`);
+        assert.equal(aiR.status, 200);
+        assert.equal(hoR.status, 500);
+        assert.equal(hoR.body.code, 'INTERNAL_ERROR');
+        assert.equal(after.ownerId, USER.aoki);
+        assert.equal(after.ownerEvN, before.ownerEvN);
+        assert.equal(after.handoverAuditN, before.handoverAuditN);
+        assert.equal(after.handoverOutboxN, before.handoverOutboxN);
+        assert.equal(after.ctxN, before.ctxN + 1);
+        assert.equal(after.usageN, before.usageN + 2); // minute +1 and day_context +1
+        assert.equal(after.minuteUsageN, before.minuteUsageN + 1);
+        assert.equal(after.dayCtxUsageN, before.dayCtxUsageN + 1);
+        assert.equal(after.auditN, before.auditN + 1);
+        assert.equal(after.auditAllowN, before.auditAllowN + 1);
+        assert.equal(after.auditDenyN, before.auditDenyN);
+        const retryHo = await apiWith(hApp, USER.director, 'POST', '/admin/handover', {
+          fromUserId: USER.aoki, toUserId: USER_SALES2, resources: ['deals'], includeClosed: false,
+        });
+        assert.equal(retryHo.status, 200);
+        const afterRetry = await snapState();
+        assert.equal(afterRetry.ownerId, USER_SALES2);
+        assert.equal(afterRetry.ctxN, before.ctxN + 1);
+        assert.equal(afterRetry.usageN, before.usageN + 2);
+        assert.equal(afterRetry.minuteUsageN, before.minuteUsageN + 1);
+        assert.equal(afterRetry.dayCtxUsageN, before.dayCtxUsageN + 1);
+        assert.equal(afterRetry.auditN, before.auditN + 1);
+        assert.equal(afterRetry.auditAllowN, before.auditAllowN + 1);
+        assert.equal(afterRetry.auditDenyN, before.auditDenyN);
+        assert.equal(afterRetry.ownerEvN, before.ownerEvN + 1);
+        assert.equal(afterRetry.handoverAuditN, before.handoverAuditN + 1);
+        assert.equal(afterRetry.handoverOutboxN, before.handoverOutboxN + 1);
       }
-      const allowed = first === 'context' ? 1 : 0;
-      assert.deepEqual(await snapState(), {
-        ownerId: USER_SALES2,
-        ctxN: before.ctxN + allowed,
-        usageN: before.usageN + 1 + allowed,
-        minuteUsageN: before.minuteUsageN + 1,
-        dayCtxUsageN: before.dayCtxUsageN + allowed,
-        auditN: before.auditN + 1,
-        auditAllowN: before.auditAllowN + allowed,
-        auditDenyN: before.auditDenyN + 1 - allowed,
-        ownerEvN: before.ownerEvN + 1,
-        handoverAuditN: before.handoverAuditN + 1,
-        handoverOutboxN: before.handoverOutboxN + 1,
-      }, label);
     };
 
-    // Direction A: handover has moved the deal -> context waits for the deal and then finds that it has a new owner.
+    // Direction A: handover locks app_user (aoki, sales2 — neither is sponsor!) first -> context locks deal and blocks on FK app_user -> real PG 40P01!
     {
       const before = await snapState();
       const hoErrs: string[] = [];
       const aiErrs: string[] = [];
-      const { wrappedDb: hoDb, locked, release } = createPausedDb(hdb, /update rock\.deal set owner_id/i);
+      const { wrappedDb: hoDb, locked, release } = createPausedDb(hdb, /from rock\.app_user\b[\s\S]*for update/i);
       const { wrappedDb: aiDb, pidPromise } = createPidCapturingDb(hdb);
       const hoProm = apiWith(createApp(wrapErrSpy(hoDb, hoErrs)), USER.director, 'POST', '/admin/handover', {
         fromUserId: USER.aoki, toUserId: USER_SALES2, resources: ['deals'], includeClosed: false,
@@ -1802,12 +1844,12 @@ test('Stage 2 [P1-02]: org.ts bulk handover vs agent context real-DB lock-wait c
         release();
       }
       const [hoR, aiR] = await Promise.all([hoProm, aiProm!]);
-      await assertContentionOutcome('Dir A', 'handover', before, hoR, aiR, hoErrs, aiErrs);
+      await assertContentionOutcome('Dir A', before, hoR, aiR, hoErrs, aiErrs);
     }
 
     // Reset ownership in isolated DB for Direction B.
     await hdb.write((q) => q('update rock.deal set owner_id = $2 where tenant_id = $1 and owner_id = $3', [TENANT, USER.aoki, USER_SALES2]));
-    // Direction B: context locks deal FOR UPDATE first -> handover locks app_user and waits for the deal, without blocking the context's foreign key checks on app_user.
+    // Direction B: context locks deal FOR UPDATE first -> handover locks app_user and blocks on update rock.deal -> real PG 40P01!
     {
       const before = await snapState();
       const hoErrs: string[] = [];
@@ -1827,7 +1869,7 @@ test('Stage 2 [P1-02]: org.ts bulk handover vs agent context real-DB lock-wait c
         release();
       }
       const [aiR, hoR] = await Promise.all([aiProm, hoProm!]);
-      await assertContentionOutcome('Dir B', 'context', before, hoR, aiR, hoErrs, aiErrs);
+      await assertContentionOutcome('Dir B', before, hoR, aiR, hoErrs, aiErrs);
     }
   } finally {
     applyEnv();

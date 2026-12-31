@@ -243,6 +243,9 @@ async function waitForAppLockWaiter(timeoutMs = 3000, advisoryShareOnly = false)
 }
 
 /** Runs a two-connection lock barrier test guaranteeing lock release, full settlement, and wait-error propagation. */
+const settle = <T>(p: Promise<T>): Promise<PromiseSettledResult<T>> =>
+  p.then((value) => ({ status: 'fulfilled' as const, value }), (reason) => ({ status: 'rejected' as const, reason }));
+
 async function runWithLockBarrier<T>(
   writerFn: (q: any, markLocked: () => void, waitGo: Promise<void>) => Promise<void>,
   readerFn: () => Promise<T>,
@@ -252,27 +255,33 @@ async function runWithLockBarrier<T>(
   let markLocked!: () => void;
   const writerReady = new Promise<void>((r) => { markLocked = r; });
   const writerGo = new Promise<void>((r) => { releaseWriter = r; });
-  const writerDone = owner.write((q) => writerFn(q, markLocked, writerGo));
-  let readerPromise: Promise<T> | null = null;
+  const writerSettled = settle(owner.write((q) => writerFn(q, markLocked, writerGo)));
+  let readerSettled: Promise<PromiseSettledResult<T>> | null = null;
   let waitErr: unknown = null;
   try {
     await Promise.race([
       writerReady,
-      writerDone.then(() => { throw new Error('writer exited before acquiring lock'); }),
+      writerSettled.then(() => { throw new Error('writer exited before acquiring lock'); }),
     ]);
-    readerPromise = readerFn();
+    readerSettled = settle(readerFn());
     try {
-      await waitForAppLockWaiter(3000, opts.advisoryShareOnly ?? false);
+      await Promise.race([
+        waitForAppLockWaiter(3000, opts.advisoryShareOnly ?? false),
+        readerSettled.then((o) => {
+          if (o.status === 'rejected') throw o.reason;
+          throw new Error('reader resolved before encountering lock contention');
+        }),
+      ]);
     } catch (e) {
       waitErr = e;
     }
   } finally {
     releaseWriter();
   }
-  const [readerOutcome, writerOutcome] = await Promise.allSettled([
-    readerPromise ?? Promise.reject(new Error('reader was not started')),
-    writerDone,
-  ]);
+  const readerOutcome: PromiseSettledResult<T> = readerSettled
+    ? await readerSettled
+    : { status: 'rejected', reason: new Error('reader was not started') };
+  const writerOutcome = await writerSettled;
   if (waitErr) throw waitErr;
   return { readerOutcome, writerOutcome };
 }
@@ -867,46 +876,58 @@ test('P1-07: rock_app least privilege, project_id/key_id binding, stage2 3-day w
       let hexALocked!: () => void;
       const hexAReady = new Promise<void>((r) => { hexALocked = r; });
       const hexAGo = new Promise<void>((r) => { releaseHexA = r; });
-      const hexLoadA = stageDb.write(async (q) => {
+      const hexLoadA = settle(stageDb.write(async (q) => {
         await upsertDealSummaryManifestInTx(q, { tenantId: HEX_TENANT.toLowerCase(), trialId: 'stage-cli-01', datasetVersion: 'ds-concurrent', entries: [hexDealEntry] });
         hexALocked();
         await hexAGo;
-      });
-      let hexLoadB: Promise<void> = Promise.resolve();
+      }));
+      let hexLoadB: Promise<PromiseSettledResult<void>> | null = null;
       let hexWaitErr: unknown = null;
       try {
         await Promise.race([hexAReady, hexLoadA.then(() => { throw new Error('hexLoadA exited early'); })]);
-        hexLoadB = stageDb.write((q) => upsertDealSummaryManifestInTx(q, { tenantId: HEX_TENANT.toUpperCase(), trialId: 'stage-cli-01', datasetVersion: 'ds-concurrent', entries: [hexDealEntry, hexEvtEntry] }));
+        hexLoadB = settle(stageDb.write((q) => upsertDealSummaryManifestInTx(q, { tenantId: HEX_TENANT.toUpperCase(), trialId: 'stage-cli-01', datasetVersion: 'ds-concurrent', entries: [hexDealEntry, hexEvtEntry] })));
         // Wait specifically for advisory ExclusiveLock contention between lowercase and uppercase UUIDs.
-        const startWait = Date.now();
-        let sawContention = false;
-        while (Date.now() - startWait < 3000) {
-          const lockCheck = await stageDb.read((q) => q(
-            `select count(*)::int as c from pg_locks l
-               join pg_stat_activity a on a.pid = l.pid
-              where a.datname = current_database() and l.locktype = 'advisory'
-                and l.mode = 'ExclusiveLock' and l.granted = false`,
-          ));
-          if (Number(lockCheck.rows[0]?.c ?? 0) > 0) { sawContention = true; break; }
-          await new Promise((r) => setTimeout(r, 10));
-        }
-        if (!sawContention) throw new Error('Timed out waiting for advisory ExclusiveLock contention across UUID case');
+        const waitContention = (async () => {
+          const startWait = Date.now();
+          while (Date.now() - startWait < 3000) {
+            const lockCheck = await stageDb.read((q) => q(
+              `select count(*)::int as c from pg_locks l
+                 join pg_stat_activity a on a.pid = l.pid
+                where a.datname = current_database() and l.locktype = 'advisory'
+                  and l.mode = 'ExclusiveLock' and l.granted = false`,
+            ));
+            if (Number(lockCheck.rows[0]?.c ?? 0) > 0) return;
+            await new Promise((r) => setTimeout(r, 10));
+          }
+          throw new Error('Timed out waiting for advisory ExclusiveLock contention across UUID case');
+        })();
+        await Promise.race([
+          waitContention,
+          hexLoadB.then((o) => {
+            if (o.status === 'rejected') throw o.reason;
+            throw new Error('hexLoadB resolved before encountering advisory ExclusiveLock contention');
+          }),
+        ]);
       } catch (e) {
         hexWaitErr = e;
       } finally {
         releaseHexA();
       }
-      const [hexOutA, hexOutB] = await Promise.allSettled([hexLoadA, hexLoadB]);
+      const hexOutA = await hexLoadA;
+      const hexOutB: PromiseSettledResult<void> = hexLoadB
+        ? await hexLoadB
+        : { status: 'rejected', reason: new Error('hexLoadB was not started') };
       if (hexWaitErr) throw hexWaitErr;
       assert.equal(hexOutA.status, 'fulfilled');
       assert.equal(hexOutB.status, 'rejected');
       assert.match(String((hexOutB as PromiseRejectedResult).reason?.message ?? ''), /集合は変更できません/);
       const persistedHex = (await stageDb.read((q) => q(
-        `select entity_type, deal_id::text as deal_id, entity_id, expected_version, expected_event_kind, expected_event_ts, content_sha256
+        `select trial_id, entity_type, deal_id::text as deal_id, entity_id, expected_version, expected_event_kind, expected_event_ts, content_sha256
            from rock.deal_summary_manifest where tenant_id = $1 and dataset_version = 'ds-concurrent' order by entity_type, entity_id`,
         [HEX_TENANT],
       ))).rows;
       assert.equal(persistedHex.length, 1);
+      assert.equal(persistedHex[0].trial_id, 'stage-cli-01');
       assert.equal(persistedHex[0].entity_type, hexDealEntry.entityType);
       assert.equal(persistedHex[0].entity_id, hexDealEntry.entityId);
       assert.equal(persistedHex[0].deal_id, hexDealEntry.dealId);
@@ -1704,7 +1725,7 @@ test('P1-08 & R4-P2-01: combined settlement_audit + stop_flag_write failure bloc
   // Independent concurrent call launched INSIDE active uncommitted settlement Tx blocks until commit fails, then rejects 503.
   await seedCleanTrialState('3');
   let concurrentCalls = 0;
-  let concurrentInSettlementPromise: Promise<any> = Promise.resolve();
+  let concurrentInSettlementPromise: Promise<PromiseSettledResult<any>> = Promise.resolve({ status: 'fulfilled', value: undefined });
   let releaseSettlement!: () => void;
   let settlementWaitErr: unknown = null;
   const settlementGo = new Promise<void>((r) => { releaseSettlement = r; });
@@ -1717,12 +1738,18 @@ test('P1-08 & R4-P2-01: combined settlement_audit + stop_flag_write failure bloc
         injectFailure: 'settlement_commit',
         injectStopFlagFailure: true,
         onInSettlementTx: async () => {
-          concurrentInSettlementPromise = inTenant(() => executeDealSummary(appDb, poCtx(), { dealId, entryKind: 'ui' }, {
+          concurrentInSettlementPromise = settle(inTenant(() => executeDealSummary(appDb, poCtx(), { dealId, entryKind: 'ui' }, {
             ownerInstanceId: instA,
             transport: async () => { concurrentCalls += 1; return makeFakeResponse(); },
-          }));
+          })));
           try {
-            await waitForAppLockWaiter();
+            await Promise.race([
+              waitForAppLockWaiter(),
+              concurrentInSettlementPromise.then((o) => {
+                if (o.status === 'rejected') throw o.reason;
+                throw new Error('concurrent settlement call resolved before encountering lock contention');
+              }),
+            ]);
           } catch (e) {
             settlementWaitErr = e;
           } finally {
@@ -1738,7 +1765,7 @@ test('P1-08 & R4-P2-01: combined settlement_audit + stop_flag_write failure bloc
     settlementTestErr = e;
   } finally {
     releaseSettlement();
-    [concOutcome] = await Promise.allSettled([concurrentInSettlementPromise]);
+    concOutcome = await concurrentInSettlementPromise;
   }
   if (settlementTestErr && settlementWaitErr) throw new AggregateError([settlementTestErr, settlementWaitErr], 'settlement conflict assertion and waiter both failed');
   if (settlementTestErr) throw settlementTestErr;

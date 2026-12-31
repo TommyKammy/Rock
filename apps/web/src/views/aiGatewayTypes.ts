@@ -1,6 +1,6 @@
 export type ProviderKind = 'openai' | 'opencode' | 'opencode_go' | 'custom';
 export type ProviderModel = { id: string; name: string; tools: boolean; efforts: string[] };
-export type AiProvider = { id: string; provider: ProviderKind; label: string; baseUrl: string; keyLast4: string; models: ProviderModel[]; modelsFetchedAt: string | null; createdAt: string; updatedAt: string; updatedBy: string | null; keyError: string | null; inUse: boolean };
+export type AiProvider = { id: string; provider: ProviderKind; label: string; baseUrl: string; keyLast4: string; models: ProviderModel[]; modelsFetchedAt: string | null; purposeScope?: 'general' | 'deal_summary_trial'; projectId?: string | null; createdAt: string; updatedAt: string; updatedBy: string | null; keyError: string | null; inUse: boolean };
 export type AiSettings = { baseUrl: string; hasAdminKey: boolean; adminKeyLast4: string | null; monthlyBudgetUsd: number | null; updatedAt: string | null; updatedBy: string | null };
 export type AiConnection = { connected: boolean; latencyMs: number | null; error: string | null; checkedAt: string };
 export type AiModel = { id: string; name: string; providerModel: string; provider: string };

@@ -21,6 +21,7 @@ export function AiProvidersSection({ providers, reload, onAction }: Props) {
   const [label, setLabel] = useState('');
   const [baseUrl, setBaseUrl] = useState(PRESETS[0].defaultBaseUrl);
   const [apiKey, setApiKey] = useState('');
+  const [projectId, setProjectId] = useState('');
   const [busy, setBusy] = useState('');
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
@@ -31,7 +32,7 @@ export function AiProvidersSection({ providers, reload, onAction }: Props) {
 
   const changeKind = (next: ProviderKind) => {
     setKind(next); const p = PRESETS.find((x) => x.kind === next) ?? PRESETS[0];
-    setBaseUrl(p.defaultBaseUrl); setLabel(''); setApiKey(''); setError(''); setNotice('');
+    setBaseUrl(p.defaultBaseUrl); setLabel(''); setApiKey(''); setProjectId(''); setError(''); setNotice('');
   };
   const createProvider = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault(); if (busy) return;
@@ -41,8 +42,9 @@ export function AiProvidersSection({ providers, reload, onAction }: Props) {
     try {
       const body: Record<string, unknown> = { provider: kind, baseUrl: baseUrl.trim(), apiKey: apiKey.trim() };
       if (label.trim()) body.label = label.trim();
+      if (projectId.trim()) body.projectId = projectId.trim();
       await api<{ provider: AiProvider }>('POST', '/ai-gateway/providers', body);
-      setApiKey(''); setLabel('');
+      setApiKey(''); setLabel(''); setProjectId('');
       setNotice('プロバイダー接続を追加し、利用可能なモデルを取得しました。APIキーは暗号化して保存しました。');
       await reload();
     } catch (e) { setError((e as Error).message); }
@@ -136,6 +138,10 @@ export function AiProvidersSection({ providers, reload, onAction }: Props) {
             <label htmlFor="provider-api-key" className="block text-xs leading-5 text-fu-muted">APIキー</label>
             <input id="provider-api-key" type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} disabled={Boolean(busy)} placeholder={preset.keyPlaceholder} className={cn(inputClass, 'mt-1 w-full font-mono text-xs')} autoComplete="new-password" spellCheck={false} />
           </div>
+          <div>
+            <label htmlFor="provider-project-id" className="block text-xs leading-5 text-fu-muted">プロジェクト識別子（任意）</label>
+            <input id="provider-project-id" value={projectId} onChange={(e) => setProjectId(e.target.value)} disabled={Boolean(busy)} maxLength={128} placeholder="proj_..." className={cn(inputClass, 'mt-1 w-full font-mono text-xs')} autoComplete="off" spellCheck={false} />
+          </div>
           <div className="flex flex-wrap items-center gap-2">
             <Button type="submit" size="sm" variant="primary" disabled={Boolean(busy) || !apiKey.trim() || !baseUrl.trim()}><Plus className="size-3.5" />{busy === 'create' ? '確認・保存中…' : '接続を追加してモデルを取得'}</Button>
             <span className="text-xs leading-5 text-fu-muted">接続テスト（<code className="font-mono">GET /models</code>）に成功した場合だけ保存します。</span>
@@ -160,6 +166,7 @@ export function AiProvidersSection({ providers, reload, onAction }: Props) {
                   </div>
                   <dl className="mt-2.5 space-y-1 text-xs leading-5">
                     <div className="flex gap-2"><dt className="shrink-0 text-fu-muted">接続先</dt><dd className="min-w-0 break-all font-mono text-[11px] text-fu-body">{p.baseUrl}</dd></div>
+                    {p.projectId && <div className="flex gap-2"><dt className="shrink-0 text-fu-muted">プロジェクト</dt><dd className="min-w-0 break-all font-mono text-[11px] text-fu-body">{p.projectId}</dd></div>}
                     <div className="flex gap-2"><dt className="shrink-0 text-fu-muted">APIキー</dt><dd className="font-mono text-fu-body">…{p.keyLast4}</dd></div>
                     <div className="flex gap-2"><dt className="shrink-0 text-fu-muted">最終確認</dt><dd className="text-fu-muted">{p.modelsFetchedAt ? when(p.modelsFetchedAt) : '未確認'}</dd></div>
                   </dl>

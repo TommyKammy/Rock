@@ -70,8 +70,8 @@ function parseApprovedManifest(filePath: string, expectedVersion: string): Appro
   if (parsed.datasetVersion !== expectedVersion) {
     throw new Error(`--manifest-file の datasetVersion (${String(parsed.datasetVersion)}) が --dataset-version (${expectedVersion}) と一致しません。`);
   }
-  if (!Array.isArray(parsed.deals) || parsed.deals.length === 0 || parsed.deals.length > 24) {
-    throw new Error('--manifest-file の deals は 1〜24 件の配列である必要があります。');
+  if (!Array.isArray(parsed.deals) || parsed.deals.length === 0 || parsed.deals.length > 100) {
+    throw new Error('--manifest-file の deals は 1〜100 件の配列である必要があります。');
   }
   for (const d of parsed.deals) {
     if (!d || !isUuid(d.dealId) || !Number.isInteger(d.expectedVersion) || d.expectedVersion < 1 || !SHA256_RE.test(String(d.contentSha256))) {

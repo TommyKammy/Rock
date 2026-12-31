@@ -11,8 +11,8 @@ let db: ReturnType<typeof openDb>; let app: ReturnType<typeof createApp>;
 before(async () => { await setup(DB, true); db = openDb(DB); app = createApp(db); });
 after(async () => { await db.close(); });
 
-async function call(user: string | null, method: string, path: string, body?: unknown): Promise<{ status: number; body: any; text: string; headers: Headers }> {
-  const r = await app.request('/api' + path, { method, headers: { 'content-type': 'application/json', ...(user ? { 'x-rock-user': user } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
+async function call(user: string | null, method: string, path: string, body?: unknown, target = app): Promise<{ status: number; body: any; text: string; headers: Headers }> {
+  const r = await target.request('/api' + path, { method, headers: { 'content-type': 'application/json', ...(user ? { 'x-rock-user': user } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
   const text = await r.text(); let parsed: any; try { parsed = text ? JSON.parse(text) : undefined; } catch { parsed = text; }
   return { status: r.status, body: parsed, text, headers: r.headers };
 }
@@ -617,4 +617,197 @@ test('a contract renewal that overlaps with a running account merge does not dea
   assert.deepEqual([await contractsOf(primary), await contractsOf(dup)], [[contract], []]);
   assert.equal((await renew(contract)).status, 201);
   assert.deepEqual([(await contractsOf(primary)).length, await contractsOf(dup)], [2, []]);
+});
+
+const newCustomObject = async (key: string, fields: [key: string, type: string][]) => {
+  const created = await call(USER.director, 'POST', '/custom-objects', { key, label: key, visibilityScope: 'tenant_wide' });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const ids: Record<string, string> = {};
+  for (const [fieldKey, type] of fields) {
+    const field = await call(USER.director, 'POST', `/custom-objects/${key}/fields`, { key: fieldKey, label: fieldKey, type });
+    assert.equal(field.status, 201, JSON.stringify(field.body));
+    ids[fieldKey] = field.body.id;
+  }
+  return { id: created.body.id as string, fields: ids };
+};
+const newRecord = async (key: string, name: string, values: Record<string, unknown>): Promise<string> => {
+  const r = await call(USER.aoki, 'POST', `/custom-objects/${key}/records`, { name, values });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  return r.body.id;
+};
+// Saves waiting for the same row queue behind each other, so blockedBy on the row's holder would see only the first.
+const waiting = async (): Promise<number> => (await one('select count(*)::int as n from pg_stat_activity where datname = current_database() and cardinality(pg_blocking_pids(pid)) > 0')).n;
+const recordOf = (id: string) => one('select values, version from rock.custom_object_record where id = $1', [id]);
+
+test('account merge moves custom object account lookups, leaving other field types and tenants alone', async () => {
+  const [primary, dup1, dup2, other] = [await newAccount('参照付替 統合先'), await newAccount('参照付替 統合元1'), await newAccount('参照付替 統合元2'), await newAccount('参照付替 対象外')];
+  const { fields } = await newCustomObject('merge_ref', [['buyer', 'lookup_account'], ['seller', 'lookup_account'], ['memo', 'text']]);
+  const both = await newRecord('merge_ref', '両方の項目', { buyer: dup1, seller: dup2, memo: dup1 });
+  const upper = await newRecord('merge_ref', '大文字の UUID', { buyer: dup1.toUpperCase(), seller: other });
+  const textOnly = await newRecord('merge_ref', '文字列だけ', { memo: dup1, seller: other });
+  const archived = await newRecord('merge_ref', 'アーカイブ済み', { buyer: dup2 });
+  assert.equal((await call(USER.aoki, 'POST', `/custom-objects/merge_ref/records/${archived}/archive`, { version: 1 })).status, 200);
+  // A disabled field keeps its values and can be enabled again.
+  assert.equal((await call(USER.director, 'PATCH', `/custom-objects/merge_ref/fields/${fields.seller}`, { revision: 1, active: false })).status, 200);
+  // The same key is an account lookup above but plain text here.
+  await newCustomObject('merge_text', [['buyer', 'text']]);
+  const sameKey = await newRecord('merge_text', '同じキーの文字列', { buyer: dup1 });
+  // Another tenant with the same definition and the same UUID.
+  const tenant2 = await idOf("insert into rock.tenant (id, name) values (gen_random_uuid(), '参照付替 別テナント') returning id");
+  const def2 = await idOf("insert into rock.custom_object_def (tenant_id, key, label, plural_label, created_by) values ($1,'merge_ref','別','別',$2) returning id", [tenant2, USER.aoki]);
+  await idOf("insert into rock.custom_object_field (tenant_id, object_def_id, key, label, type) values ($1,$2,'buyer','別','lookup_account') returning id", [tenant2, def2]);
+  const foreign = await idOf("insert into rock.custom_object_record (tenant_id, object_def_id, name, owner_id, values, created_by) values ($1,$2,'別',$3,jsonb_build_object('buyer',$4::text),$3) returning id", [tenant2, def2, USER.aoki, dup1]);
+
+  const merged = await merge('account', primary, [dup1, dup2]);
+  assert.equal(merged.status, 200, JSON.stringify(merged.body));
+  assert.deepEqual(await recordOf(both), { values: { buyer: primary, seller: primary, memo: dup1 }, version: 2 });
+  assert.deepEqual(await recordOf(upper), { values: { buyer: primary, seller: other }, version: 2 });
+  assert.deepEqual(await recordOf(archived), { values: { buyer: primary }, version: 3 });
+  assert.deepEqual(await recordOf(textOnly), { values: { memo: dup1, seller: other }, version: 1 });
+  assert.deepEqual(await recordOf(sameKey), { values: { buyer: dup1 }, version: 1 });
+  assert.deepEqual(await recordOf(foreign), { values: { buyer: dup1 }, version: 1 });
+
+  const { counts } = merged.body;
+  assert.equal(counts.customRecords, 3, 'records are counted once even when several fields move');
+  assert.deepEqual((await one("select detail from rock.audit_event where action='account.merge' and object_id=$1", [primary])).detail.counts, counts);
+  assert.deepEqual((await one("select payload from rock.outbox_event where event_type='account.merged' and aggregate_id=$1", [primary])).payload.counts, counts);
+});
+
+test('a custom record saved while an account merge is running never keeps the merged account', async () => {
+  const [primary, dup] = [await newAccount('参照保存競合 統合先'), await newAccount('参照保存競合 統合元')];
+  const contact = await newContact(dup, '参照保存競合 担当');
+  await newCustomObject('merge_race', [['buyer', 'lookup_account'], ['memo', 'text']]);
+  const empty = await newRecord('merge_race', '参照なし', {});
+  const linked = await newRecord('merge_race', '参照あり', { buyer: dup });
+  let merged!: ReturnType<typeof merge>; let created!: ReturnType<typeof call>; let updated!: ReturnType<typeof call>; let relinked!: ReturnType<typeof call>;
+  await db.write(async (q) => {
+    const pid = await pidOf(q);
+    // Contacts are the first rows the merge moves, so it stops here with its accounts locked.
+    await q('select id from rock.contact where id = $1 for update', [contact]);
+    merged = merge('account', primary, [dup]);
+    await until('the merge waits for the contact', async () => (await blockedBy(pid)).length === 1);
+    let settled = 0; const count = () => { settled += 1; };
+    created = call(USER.aoki, 'POST', '/custom-objects/merge_race/records', { name: '新規', values: { buyer: dup } });
+    updated = call(USER.aoki, 'PATCH', `/custom-objects/merge_race/records/${empty}`, { version: 1, values: { buyer: dup } });
+    // This one holds a record the merge is about to move, so locking the record before the account would deadlock.
+    relinked = call(USER.aoki, 'PATCH', `/custom-objects/merge_race/records/${linked}`, { version: 1, values: { buyer: dup, memo: '更新' } });
+    for (const save of [created, updated, relinked]) void save.then(count, count);
+    await until('every save finishes or waits for the merge', async () => settled + (await waiting()) - 1 === 3);
+  });
+  const [mergeResult, ...saves] = await Promise.all([merged, created, updated, relinked]);
+  assert.equal(mergeResult.status, 200, JSON.stringify(mergeResult.body));
+  assert.deepEqual(saves.map((r) => r.status), [404, 404, 409], JSON.stringify(saves.map((r) => r.body)));
+  assert.deepEqual(await rows("select id from rock.custom_object_record where values ->> 'buyer' = $1", [dup]), []);
+  assert.deepEqual(await recordOf(empty), { values: {}, version: 1 });
+  assert.deepEqual(await recordOf(linked), { values: { buyer: primary }, version: 2 });
+});
+
+test('an account merge waits for custom records that are being saved and then moves them', async () => {
+  const [primary, dup] = [await newAccount('参照先行競合 統合先'), await newAccount('参照先行競合 統合元')];
+  await newCustomObject('merge_wait', [['buyer', 'lookup_account'], ['memo', 'text']]);
+  const empty = await newRecord('merge_wait', '参照なし', {});
+  const linked = await newRecord('merge_wait', '参照あり', { buyer: dup });
+  let merged!: ReturnType<typeof merge>; let updated!: ReturnType<typeof call>; let noted!: ReturnType<typeof call>;
+  await db.write(async (q) => {
+    const pid = await pidOf(q);
+    // Both saves stop at their record: the first with the account locked, the second without, as it does not send a lookup.
+    await q('select id from rock.custom_object_record where id = any($1::uuid[]) for update', [[empty, linked]]);
+    updated = call(USER.aoki, 'PATCH', `/custom-objects/merge_wait/records/${empty}`, { version: 1, values: { buyer: dup } });
+    await until('the lookup save waits for its record', async () => (await blockedBy(pid)).length === 1);
+    noted = call(USER.aoki, 'PATCH', `/custom-objects/merge_wait/records/${linked}`, { version: 1, values: { memo: '更新' } });
+    await until('the other save waits for its record', async () => (await blockedBy(pid)).length === 2);
+    let mergeDone = false;
+    merged = merge('account', primary, [dup]);
+    void merged.finally(() => { mergeDone = true; });
+    await until('the merge finishes or waits', async () => mergeDone || (await waiting()) === 3);
+  });
+  const [mergeResult, ...saves] = await Promise.all([merged, updated, noted]);
+  assert.deepEqual([mergeResult.status, ...saves.map((r) => r.status)], [200, 200, 200], JSON.stringify([mergeResult.body, ...saves.map((r) => r.body)]));
+  assert.equal(mergeResult.body.counts.customRecords, 2);
+  assert.deepEqual(await recordOf(empty), { values: { buyer: primary }, version: 3 });
+  assert.deepEqual(await recordOf(linked), { values: { buyer: primary, memo: '更新' }, version: 3 });
+});
+
+test('deleting a custom field while an account merge moves the same records does not deadlock', async () => {
+  const [primary, dup] = [await newAccount('項目削除競合 統合先'), await newAccount('項目削除競合 統合元')];
+  const { id: defId, fields } = await newCustomObject('merge_strip', [['buyer', 'lookup_account'], ['memo', 'text']]);
+  // Both the storage order and the index on updated_at run opposite to the ids, so a deletion that follows either would lock the records the other way round.
+  const [low, high] = ['00000000-0000-4000-8000-000000000201', '00000000-0000-4000-8000-000000000202'];
+  for (const [id, age] of [[high, '1 hour'], [low, '2 hours']]) await idOf("insert into rock.custom_object_record (id, tenant_id, object_def_id, name, owner_id, values, created_by, updated_at) values ($1,$2,$3,'項目削除競合',$4,jsonb_build_object('buyer',$5::text,'memo','削除対象'),$4,now() - $6::interval) returning id", [id, TENANT, defId, USER.aoki, dup, age]);
+  let merged!: ReturnType<typeof merge>; let deleted!: ReturnType<typeof call>;
+  await db.write(async (q) => {
+    const pid = await pidOf(q);
+    await q('select id from rock.custom_object_record where id = $1 for update', [low]);
+    merged = merge('account', primary, [dup]);
+    await until('the merge waits for the first record', async () => (await blockedBy(pid)).length === 1);
+    deleted = call(USER.director, 'DELETE', `/custom-objects/merge_strip/fields/${fields.memo}`);
+    await until('the deletion waits too', async () => (await waiting()) === 2);
+  });
+  const [mergeResult, deleteResult] = await Promise.all([merged, deleted]);
+  assert.deepEqual([mergeResult.status, deleteResult.status], [200, 200], JSON.stringify([mergeResult.body, deleteResult.body]));
+  for (const id of [low, high]) assert.deepEqual((await recordOf(id)).values, { buyer: primary }, id);
+});
+
+/** An app that stops in its first write statement matching `sql`, right after running it and keeping its locks, until `release` is called. */
+function pausedAfter(sql: RegExp) {
+  let reached = false; let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const appDb = db.app!;
+  const write: typeof appDb.write = (fn) => appDb.write((q) => fn(async (text, params) => {
+    const result = await q(text, params);
+    if (!reached && sql.test(text)) { reached = true; await gate; }
+    return result;
+  }));
+  return { app: createApp({ ...db, app: { ...appDb, write } }), reached: () => reached, release };
+}
+/** Runs `during` while `paused` is stopped, and always lets it go on afterwards. */
+async function whilePaused(paused: ReturnType<typeof pausedAfter>, during: () => Promise<void>) {
+  try { await until('the paused request reaches its statement', paused.reached); await during(); } finally { paused.release(); }
+}
+
+test('a save that read a text field before it was recreated as an account lookup cannot store a merged account', async () => {
+  for (const method of ['POST', 'PATCH'] as const) {
+    const [primary, dup] = [await newAccount(`項目再作成 統合先 ${method}`), await newAccount(`項目再作成 統合元 ${method}`)];
+    const key = `merge_retype_${method.toLowerCase()}`;
+    const { id: defId, fields } = await newCustomObject(key, [['buyer', 'text']]);
+    const record = await newRecord(key, '既存', {});
+    const paused = pausedAfter(/from rock\.custom_object_field/);
+    const saved = method === 'POST'
+      ? call(USER.aoki, 'POST', `/custom-objects/${key}/records`, { name: '新規', values: { buyer: dup } }, paused.app)
+      : call(USER.aoki, 'PATCH', `/custom-objects/${key}/records/${record}`, { version: 1, values: { buyer: dup } }, paused.app);
+    let changesDone = false; let changes!: Promise<number[]>;
+    await whilePaused(paused, async () => {
+      changes = (async () => [
+        (await call(USER.director, 'DELETE', `/custom-objects/${key}/fields/${fields.buyer}`)).status,
+        (await call(USER.director, 'POST', `/custom-objects/${key}/fields`, { key: 'buyer', label: 'buyer', type: 'lookup_account' })).status,
+        (await merge('account', primary, [dup])).status,
+      ])().finally(() => { changesDone = true; });
+      await until('the field changes and the merge finish or wait for the save', async () => changesDone || (await waiting()) === 1);
+    });
+    assert.deepEqual([(await saved).status, await changes], [method === 'POST' ? 201 : 200, [200, 201, 200]], method);
+    assert.deepEqual(await rows("select name, values from rock.custom_object_record where object_def_id = $1 and values ->> 'buyer' = $2", [defId, dup]), [], method);
+  }
+});
+
+test('deleting a custom field does not deadlock with a merge when another save adds the field to an earlier record', async () => {
+  const [primary, dup] = [await newAccount('項目追加競合 統合先'), await newAccount('項目追加競合 統合元')];
+  const { id: defId, fields } = await newCustomObject('merge_added', [['buyer', 'lookup_account'], ['memo', 'text']]);
+  const [low, high] = ['00000000-0000-4000-8000-000000000211', '00000000-0000-4000-8000-000000000212'];
+  for (const [id, values] of [[low, { buyer: dup }], [high, { buyer: dup, memo: '削除対象' }]] as const) await idOf("insert into rock.custom_object_record (id, tenant_id, object_def_id, name, owner_id, values, created_by) values ($1,$2,$3,'項目追加競合',$4,$5::jsonb,$4) returning id", [id, TENANT, defId, USER.aoki, JSON.stringify(values)]);
+  // The deletion stops after locking the records that have the field, which is only the later one.
+  const paused = pausedAfter(/from rock\.custom_object_record[\s\S]*for update/);
+  const deleted = call(USER.director, 'DELETE', `/custom-objects/merge_added/fields/${fields.memo}`, undefined, paused.app);
+  let saveDone = false; let saved!: ReturnType<typeof call>; let merged!: ReturnType<typeof merge>;
+  await whilePaused(paused, async () => {
+    saved = call(USER.aoki, 'PATCH', `/custom-objects/merge_added/records/${low}`, { version: 1, values: { memo: '追加' } });
+    void saved.finally(() => { saveDone = true; });
+    await until('the save finishes or waits for the deletion', async () => saveDone || (await waiting()) === 1);
+    merged = merge('account', primary, [dup]);
+    await until('the merge waits for the later record', async () => (await waiting()) === (saveDone ? 1 : 2));
+  });
+  const [deleteResult, mergeResult, saveResult] = await Promise.all([deleted, merged, saved]);
+  assert.deepEqual([deleteResult.status, mergeResult.status], [200, 200], JSON.stringify([deleteResult.body, mergeResult.body]));
+  // The field is gone; the save hears about that or, if the merge moved the record first, about the newer version.
+  assert.ok([409, 422].includes(saveResult.status), JSON.stringify(saveResult.body));
+  for (const id of [low, high]) assert.deepEqual((await recordOf(id)).values, { buyer: primary }, id);
 });

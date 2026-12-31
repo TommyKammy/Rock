@@ -24,17 +24,18 @@ test('minutes assistant suggests rules-based updates without writing; explicit a
   assert.equal((await call(null, 'POST', '/deals/not-a-uuid/assistant/suggestions', { text: 'x' })).status, 401);
   const accounts = await get(USER.aoki, '/accounts');
   const today = (await one("select (current_date + 30)::text as d")).d;
+  const suggestedCloseDate = (await one("select (current_date + 75)::text as d")).d;
   const created = await call(USER.aoki, 'POST', '/deals', { name: '議事録アシスタント検証', accountId: accounts[0].id, amount: 1_000_000, closeDate: today, stage: 'discovery', nextStep: '初回ヒアリング' });
   assert.equal(created.status, 201, JSON.stringify(created.body));
   const deal = created.body;
   const path = '/deals/' + deal.id + '/assistant/';
-  const minutesA = 'ヒアリングの結果、提案書を提出することになった。予算は1,500万円。\n次回: 見積書を送付する\n次の一手期限: 2027年2月5日\nクローズ予定日: 2027/03/15';
+  const minutesA = `ヒアリングの結果、提案書を提出することになった。予算は1,500万円。\n次回: 見積書を送付する\n次の一手期限: 2027年2月5日\nクローズ予定日: ${suggestedCloseDate.replaceAll('-', '/')}`;
 
   const suggested = await call(USER.aoki, 'POST', path + 'suggestions', { text: minutesA });
   assert.equal(suggested.status, 200, JSON.stringify(suggested.body));
   assert.equal(suggested.body.source, 'rules-v1'); assert.equal(suggested.body.version, deal.version);
   const map = Object.fromEntries(suggested.body.suggestions.map((s: any) => [s.field, s.suggested]));
-  assert.equal(map.stage, 'proposal'); assert.equal(map.amount, 15_000_000); assert.equal(map.nextStep, '見積書を送付する'); assert.equal(map.nextStepDueDate, '2027-02-05'); assert.equal(map.closeDate, '2027-03-15');
+  assert.equal(map.stage, 'proposal'); assert.equal(map.amount, 15_000_000); assert.equal(map.nextStep, '見積書を送付する'); assert.equal(map.nextStepDueDate, '2027-02-05'); assert.equal(map.closeDate, suggestedCloseDate);
   assert.ok(suggested.body.suggestions.every((s: any) => !/management_note/.test(s.field)));
   assert.ok(suggested.body.notice.includes('外部のAIサービスへ議事録は送信していません'));
   // Suggestions are read-only for the deal; only an audit record of suggested field names is written.
@@ -104,11 +105,12 @@ test('minutes assistant handles lost (requires lost reason) and won signals; val
   assert.deepEqual([won.body.deal.stage, won.body.deal.amount], ['won', 2_000_000]);
 
   // Forecast wording does not close a deal as won.
-  const forecastText = '受注予定です。完了予定日は2027/01/20です。';
+  const forecastCloseDate = (await one("select (current_date + 40)::text as d")).d;
+  const forecastText = `受注予定です。完了予定日は${forecastCloseDate.replaceAll('-', '/')}です。`;
   const fsug = await call(USER.aoki, 'POST', path + 'suggestions', { text: forecastText });
   assert.equal(fsug.status, 200);
   const fmap = Object.fromEntries(fsug.body.suggestions.map((s: any) => [s.field, s.suggested]));
-  assert.equal(fmap.closeDate, '2027-01-20'); assert.equal(fmap.stage, undefined);
+  assert.equal(fmap.closeDate, forecastCloseDate); assert.equal(fmap.stage, undefined);
 
   // Validation of request shape and size.
   for (const [p, body] of [

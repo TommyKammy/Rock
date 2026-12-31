@@ -818,7 +818,8 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
       } else if (b.entity === 'contact') {
         const ids = [primaryId, ...duplicateIds];
         // Same order as the deal contact routes (deal, then contact/role) so a concurrent role edit neither deadlocks nor leaves two primaries.
-        await q('select id from rock.deal where tenant_id = $1 and (primary_contact_id = any($2::uuid[]) or id in (select deal_id from rock.deal_contact_role where tenant_id = $1 and contact_id = any($2::uuid[]))) order by id for update', [ctx.tenantId, ids]);
+        const linkedDeals = 'select id from rock.deal where tenant_id = $1 and (primary_contact_id = any($2::uuid[]) or id in (select deal_id from rock.deal_contact_role where tenant_id = $1 and contact_id = any($2::uuid[]))) order by id';
+        const lockedDeals = new Set((await q(`${linkedDeals} for update`, [ctx.tenantId, ids])).rows.map((r) => r.id));
         const rows = (await q(`select id, account_id, title, department, email, phone, mobile, custom, anonymized_at from rock.contact where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null and ${ownerVisiblePredicate('owner_id', '$1', '$3')} order by id for update`, [ctx.tenantId, ids, ctx.userId])).rows;
     if (rows.length !== ids.length) throw new HttpError(404, '統合対象の担当者が見つかりません。');
         // Merging would carry role notes out of an anonymized contact, or write personal data back into one. Checked after the 404 so hidden contacts reveal nothing.
@@ -827,6 +828,9 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
         const primary = rows.find((r) => r.id === primaryId); const dups = rows.filter((r) => r.id !== primaryId);
         const filled = fillText(primary, dups, ['title', 'department', 'email', 'phone', 'mobile']);
         assertMergeFieldsAllowed(primary, filled, ['title', 'department', 'email', 'phone', 'mobile']);
+        // A deal may have been linked before the contacts were locked; from here on, foreign key checks make new links wait. Locking it now would
+        // reverse the deal-then-contact order, and merging its roles unlocked could leave two primaries, so give up and let the user retry.
+        if ((await q(linkedDeals, [ctx.tenantId, ids])).rows.some((r) => !lockedDeals.has(r.id))) throw new HttpError(409, 'ほかの操作と重なったため統合できませんでした。もう一度お試しください。', 'CONTACT_MERGE_CONFLICT');
         const count = async (sql: string) => (await q(sql, [ctx.tenantId, primaryId, duplicateIds])).rowCount ?? 0;
         const roles = await mergeContactRoles(q, ctx.tenantId, primaryId, duplicateIds);
         counts = {

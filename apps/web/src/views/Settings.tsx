@@ -463,7 +463,9 @@ function DuplicatePanel({ changed, say }: { changed: () => void; say: (m: string
   const merge = async (group: DuplicateGroup, gid: string) => {
     const ids = picked[gid] ?? [];
     if (ids.length < 2) { say('統合するレコードを2件以上選んでください。', true); return; }
-    if (!window.confirm(ENTITY[group.entity] + 'を統合します。最初に選んだレコードを残し、残りはアーカイブします。関連する商談・担当者・タスク等のリンクも付け替えます。よろしいですか？')) return;
+    // 担当者の統合では役割・メモと添付も統合先へ移り、統合元を見られなかった人にも見えるようになり得る。
+    const visibilityNote = group.entity === 'contact' ? '\n\n統合元の商談関係者の役割・メモと添付ファイルは、統合先の担当者を閲覧できる利用者にも見えるようになる場合があります。役割・メモの閲覧には、その商談の閲覧権限も必要です。\n\n' : '';
+    if (!window.confirm(ENTITY[group.entity] + 'を統合します。最初に選んだレコードを残し、残りはアーカイブします。関連する商談・担当者・タスク等のリンクも付け替えます。' + visibilityNote + 'よろしいですか？')) return;
     setBusy(gid);
     try {
       await api('POST', '/duplicates/merge', { entity: group.entity, primaryId: ids[0], duplicateIds: ids.slice(1) });

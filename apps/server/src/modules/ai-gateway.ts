@@ -9,8 +9,10 @@ import { isUuid, only } from '../validation.ts';
 import { safeRequest, UnsafeProviderHostError, ResponseTooLargeError, RedirectNotAllowedError } from '../ai-safe-http.ts';
 import { defaultErrorCode, jsonError, logServerError, newErrorId } from '../error-response.ts';
 import { isProduction } from '../runtime-config.ts';
-import { evaluateExternalAiGate, readAiPolicyStatus, setEmergencyStop, setExternalAiEnabled } from '../data-policy.ts';
+import { evaluateExternalAiGate, externalAiGateForPolicy, readAiPolicyStatus, readRuntimeControlInTx, resolveDataPolicy, setEmergencyStop, setExternalAiEnabled } from '../data-policy.ts';
+import { dealSummaryTrialEnabled } from '../features.ts';
 import { isLoopbackHostname, isPrivateHostname } from '../host-policy.ts';
+import { checkTrialWindow } from './deal-summary-pricing.ts';
 
 // Admin-only LiteLLM gateway settings. Rock stores only the tenant's gateway URL, encrypted admin key and optional
 // monthly budget; models, virtual keys and spend logs live in LiteLLM (or the bundled local compatible API).
@@ -39,8 +41,9 @@ export type AssistantView = {
   providerId: string | null; provider: ProviderKind | null; providerLabel: string | null;
   keyLast4: string | null; keyAlias: string | null; createdAt: string | null; updatedAt: string | null; updatedBy: string | null; error: string | null;
 };
-type ProviderRow = { id: string; tenant_id: string; provider: ProviderKind; label: string; base_url: string; api_key_cipher: string; api_key_last4: string; models: unknown; models_fetched_at: string | null; created_at: string; updated_at: string; updated_by: string | null; updated_by_name?: string | null };
-type ProviderView = { id: string; provider: ProviderKind; label: string; baseUrl: string; keyLast4: string; models: ProviderModel[]; modelsFetchedAt: string | null; createdAt: string; updatedAt: string; updatedBy: string | null; keyError: string | null; inUse: boolean };
+export type ProviderScope = 'general' | 'deal_summary_trial';
+type ProviderRow = { id: string; tenant_id: string; provider: ProviderKind; label: string; base_url: string; api_key_cipher: string; api_key_last4: string; models: unknown; models_fetched_at: string | null; purpose_scope: ProviderScope; key_version: number; project_id: string | null; created_at: string; updated_at: string; updated_by: string | null; updated_by_name?: string | null };
+type ProviderView = { id: string; provider: ProviderKind; label: string; baseUrl: string; keyLast4: string; models: ProviderModel[]; modelsFetchedAt: string | null; purposeScope: ProviderScope; keyVersion: number; projectId: string | null; createdAt: string; updatedAt: string; updatedBy: string | null; keyError: string | null; inUse: boolean };
 type AssistantConfigRow = { tenant_id: string; route: 'litellm' | 'provider'; provider_id: string | null; model: string | null; effort: string | null; updated_at: string; updated_by: string | null; updated_by_name?: string | null };
 type ProviderExtra = { rows: ProviderRow[]; providers: ProviderView[]; config: AssistantConfigRow | null };
 
@@ -75,7 +78,9 @@ function encryptionKey(): Buffer {
     cachedEncryptionKey = { raw, key };
     return key;
   }
-  if (isProduction()) throw new HttpError(503, 'AIゲートウェイの暗号化キー（ROCK_AI_ENCRYPTION_KEY）が設定されていません。');
+  if (isProduction() || dealSummaryTrialEnabled()) {
+    throw new HttpError(503, 'AIゲートウェイの暗号化キー（ROCK_AI_ENCRYPTION_KEY）が設定されていません。');
+  }
   const fallback = 'rock-local-development-ai-key';
   if (cachedEncryptionKey?.raw === fallback) return cachedEncryptionKey.key;
   const key = scryptSync(fallback, 'rock-ai-gateway-v1', 32);
@@ -94,6 +99,10 @@ function decryptSecret(blob: string, label = '管理者キー'): string {
     decipher.setAuthTag(Buffer.from(tag, 'base64url'));
     return Buffer.concat([decipher.update(Buffer.from(ct, 'base64url')), decipher.final()]).toString('utf8');
   } catch (e) { if (e instanceof HttpError) throw e; throw new HttpError(500, '保存された' + label + 'を復号できませんでした。暗号化キーの設定を確認してください。'); }
+}
+
+export function decryptProviderApiKey(blob: string): string {
+  return decryptSecret(blob, 'プロバイダーAPIキー');
 }
 
 function gatewayAllowedHosts(): string[] {
@@ -254,11 +263,16 @@ export function parseProviderModels(raw: unknown, provider?: ProviderKind): Prov
   return out;
 }
 
-async function providerFetchModels(provider: ProviderKind, rawBaseUrl: unknown, apiKey: string): Promise<{ baseUrl: string; models: ProviderModel[] }> {
+async function providerFetchModels(
+  provider: ProviderKind,
+  rawBaseUrl: unknown,
+  apiKey: string,
+  httpRequest: typeof safeRequest = safeRequest,
+): Promise<{ baseUrl: string; models: ProviderModel[] }> {
   const endpoints = providerEndpoints(provider, rawBaseUrl);
   let response: { status: number; body: string };
   try {
-    response = await safeRequest(endpoints.modelsUrl, { method: 'GET', headers: { authorization: 'Bearer ' + apiKey, accept: 'application/json', 'user-agent': 'Rock-CRM-AI/0.1' }, timeoutMs: providerTimeoutMs(), maxBytes: 2_000_000, policy: { rejectRedirects: true } });
+    response = await httpRequest(endpoints.modelsUrl, { method: 'GET', headers: { authorization: 'Bearer ' + apiKey, accept: 'application/json', 'user-agent': 'Rock-CRM-AI/0.1' }, timeoutMs: providerTimeoutMs(), maxBytes: 2_000_000, policy: { rejectRedirects: true } });
   } catch (e) {
     if (e instanceof UnsafeProviderHostError) throw new HttpError(422, 'プロバイダーの接続先ホストが許可されていません。パブリックなホスト、または ROCK_AI_ALLOWED_HOSTS で許可されたホストを指定してください。');
     if (e instanceof RedirectNotAllowedError) throw new HttpError(502, 'プロバイダーがリダイレクトを返しました。接続先URLを確認してください。');
@@ -289,6 +303,7 @@ function providerView(row: ProviderRow, config: AssistantConfigRow | null): Prov
   return {
     id: row.id, provider: row.provider, label: row.label, baseUrl: row.base_url, keyLast4: row.api_key_last4,
     models: parseProviderModels(row.models, row.provider), modelsFetchedAt: row.models_fetched_at ?? null,
+    purposeScope: row.purpose_scope ?? 'general', keyVersion: Number(row.key_version ?? 1), projectId: row.project_id ?? null,
     createdAt: row.created_at, updatedAt: row.updated_at, updatedBy: row.updated_by_name ?? null,
     keyError, inUse: Boolean(config && config.route === 'provider' && config.provider_id === row.id),
   };
@@ -298,7 +313,7 @@ const AI_GATEWAY_SETTINGS_COLS = `s.tenant_id, s.base_url, s.admin_key_cipher, s
   s.updated_at, s.updated_by, s.assistant_model, s.assistant_key_cipher, s.assistant_key_token_cipher,
   s.assistant_key_last4, s.assistant_key_alias, s.assistant_key_created_at, s.assistant_updated_at`;
 const AI_PROVIDER_COLS = `p.id, p.tenant_id, p.provider, p.label, p.base_url, p.api_key_cipher, p.api_key_last4,
-  p.models, p.models_fetched_at, p.created_at, p.updated_at, p.updated_by`;
+  p.models, p.models_fetched_at, p.purpose_scope, p.key_version, p.project_id, p.created_at, p.updated_at, p.updated_by`;
 const AI_ASSISTANT_CONFIG_COLS = `c.tenant_id, c.route, c.provider_id, c.model, c.effort, c.updated_at, c.updated_by`;
 
 async function readProviderExtra(db: Db, ctx: Pick<Ctx, 'tenantId'>): Promise<ProviderExtra> {
@@ -650,6 +665,9 @@ async function requireGateway(db: Db, ctx: Ctx): Promise<GatewayConfig> {
  * upstream error details; admins get the detailed status in the AI gateway overview instead.
  */
 export async function loadAssistantRuntime(db: Db, ctx: Ctx): Promise<{ ok: true; runtime: AssistantRuntime } | { ok: false; reason: 'not_configured' | 'unavailable' | 'policy_blocked'; message?: string }> {
+  if (dealSummaryTrialEnabled()) {
+    return { ok: false, reason: 'policy_blocked' as const, message: '要約試行環境では通常の AI アシスタント実送信を停止しています。' };
+  }
   const gate = await evaluateExternalAiGate(db);
   if (!gate.allowed) return { ok: false, reason: 'policy_blocked' as const, message: gate.message ?? '環境の外部送信ポリシーによりAIアシスタントは無効です。' };
   return db.read(async (q) => {
@@ -658,6 +676,9 @@ export async function loadAssistantRuntime(db: Db, ctx: Ctx): Promise<{ ok: true
       if (!cfg.provider_id || !cfg.model) return { ok: false, reason: 'unavailable' as const };
       const provider = (await q(`select ${AI_PROVIDER_COLS} from rock.ai_provider_connection p where p.tenant_id = $1 and p.id = $2`, [ctx.tenantId, cfg.provider_id])).rows[0] as ProviderRow | undefined;
       if (!provider) return { ok: false, reason: 'unavailable' as const };
+      if (provider.purpose_scope === 'deal_summary_trial') {
+        return { ok: false, reason: 'policy_blocked' as const, message: '要約試行専用のプロバイダー接続は通常のアシスタントでは利用できません。' };
+      }
       try {
         const endpoints = providerEndpoints(provider.provider, provider.base_url);
         const apiKey = decryptSecret(provider.api_key_cipher, 'プロバイダーAPIキー');
@@ -701,7 +722,8 @@ async function deleteGatewayKey(config: GatewayConfig, token: string | null, raw
 }
 const cleanString = (v: unknown, label: string, max: number): string => { if (typeof v !== 'string' || !v.trim() || v.trim().length > max) throw new HttpError(422, label + 'は1〜' + max + '文字で入力してください。'); return v.trim(); };
 
-export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
+export function mountAiGateway(app: Hono<AppEnv>, db: Db, opts?: { httpRequest?: typeof safeRequest }): void {
+  const modelHttpRequest = opts?.httpRequest ?? safeRequest;
   app.get('/ai-gateway', async (c) => {
     const ctx = c.var.ctx; await requireAdmin(db, ctx, 'ai_gateway.read');
     return c.json(await buildOverview(db, ctx));
@@ -911,12 +933,91 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
     return found;
   };
 
+  // Admin-gated model list fetch when the trial flag is active or the connection is trial-scoped.
+  const guardTrialModelListFetch = async (
+    ctx: Ctx,
+    provider: ProviderKind,
+    normalizedBase: string,
+    purposeScope: ProviderScope,
+    operation: string,
+    targetId: string | null,
+  ): Promise<void> => {
+    if (!dealSummaryTrialEnabled() && purposeScope !== 'deal_summary_trial') return;
+    // Trial-scoped connections always require the dedicated trial flag enabled.
+    if (!dealSummaryTrialEnabled()) {
+      throw new HttpError(403, '要約試行専用接続のモデル一覧取得には ROCK_DEAL_SUMMARY_TRIAL_ENABLED=true が必要です。', 'TRIAL_FLAG_DISABLED');
+    }
+    if (provider !== 'openai' || normalizedBase.replace(/\/+$/, '') !== 'https://api.openai.com/v1') {
+      throw new HttpError(403, '要約試行では https://api.openai.com/v1/models 以外のモデル一覧取得は許可されていません。', 'AI_MODEL_LIST_BLOCKED');
+    }
+    await db.write(async (q) => {
+      let envCtl;
+      try {
+        envCtl = await readRuntimeControlInTx(q, 'share');
+      } catch {
+        throw new HttpError(503, '環境制御行の読み取りまたはロックに失敗したためモデル一覧を取得できません。', 'ENV_CONTROL_MISSING');
+      }
+      if (!envCtl.exists) {
+        throw new HttpError(503, '環境制御行が存在しないためモデル一覧を取得できません。', 'ENV_CONTROL_MISSING');
+      }
+      if (envCtl.runtimeStopped) {
+        throw new HttpError(403, '緊急停止中のためモデル一覧を取得できません。', 'EMERGENCY_STOPPED');
+      }
+      const tsRow = (await q('select clock_timestamp() as ts')).rows[0] as { ts: Date | string };
+      const dbNow = tsRow.ts instanceof Date ? tsRow.ts : new Date(tsRow.ts);
+      const dbNowMs = dbNow.getTime();
+      const policy = resolveDataPolicy(process.env, dbNow);
+      const gate = externalAiGateForPolicy(policy, envCtl);
+      if (!gate.allowed) {
+        throw new HttpError(403, gate.message ?? '外部 AI 送信が無効のためモデル一覧を取得できません。', gate.reason);
+      }
+      const trialCtl = (await q(
+        'select stage, stopped, started_at, expires_at from rock.deal_summary_trial_control where singleton = true and tenant_id = $1 for share',
+        [ctx.tenantId],
+      )).rows[0] as { stage?: string; stopped?: boolean; started_at?: string | Date | null; expires_at?: string | Date | null } | undefined;
+      if (!trialCtl) {
+        throw new HttpError(503, '試行制御行が存在しないためモデル一覧を取得できません。', 'TRIAL_CONTROL_MISSING');
+      }
+      if (trialCtl.stage !== '2' && trialCtl.stage !== '3') {
+        throw new HttpError(403, '段階 2 以降でのみモデル一覧を取得できます。', 'TRIAL_STAGE_BLOCKED');
+      }
+      if (trialCtl.stopped) {
+        throw new HttpError(403, '試行が停止中のためモデル一覧を取得できません。', 'TRIAL_STOPPED');
+      }
+      const synExpMs = policy.syntheticOnly ? Date.parse(policy.syntheticOnly.expiresAt) : NaN;
+      const win = checkTrialWindow(trialCtl, dbNowMs, synExpMs);
+      if (!win.ok) {
+        throw new HttpError(403, win.message, win.code);
+      }
+      await recordAudit(q, ctx, {
+        action: 'ai_gateway.provider_models_fetch_planned',
+        objectType: 'ai_provider_connection',
+        objectId: targetId ?? 'new',
+        detail: { operation, provider, modelsUrl: 'https://api.openai.com/v1/models', purposeScope },
+      });
+    });
+  };
+
   // ---- Direct AI provider connections (ChatGPT/OpenAI API, OpenCode, OpenCode Go, generic OpenAI-compatible) ----
   app.post('/ai-gateway/providers', async (c) => {
     const ctx = c.var.ctx; await requireAdmin(db, ctx, 'ai_gateway.provider_create');
-    const b = only(await readJson(c), ['provider', 'label', 'baseUrl', 'apiKey']);
+    const b = only(await readJson(c), ['provider', 'label', 'baseUrl', 'apiKey', 'purposeScope', 'projectId']);
     if (typeof b.provider !== 'string' || !PROVIDER_KINDS.includes(b.provider as ProviderKind)) throw new HttpError(422, 'プロバイダー種別は openai / opencode / opencode_go / custom から選択してください。');
     const provider = b.provider as ProviderKind;
+    let projectId: string | null = null;
+    if (b.projectId !== undefined && b.projectId !== null && b.projectId !== '') {
+      projectId = cleanString(b.projectId, 'プロジェクト識別子', 128);
+    }
+    let purposeScope: ProviderScope = 'general';
+    if (b.purposeScope !== undefined) {
+      if (b.purposeScope !== 'general' && b.purposeScope !== 'deal_summary_trial') {
+        throw new HttpError(422, 'purposeScope は general または deal_summary_trial を指定してください。');
+      }
+      purposeScope = b.purposeScope;
+    }
+    if (dealSummaryTrialEnabled() && purposeScope === 'general') {
+      purposeScope = 'deal_summary_trial';
+    }
     let label = PROVIDER_DEFAULTS[provider].label;
     if (b.label !== undefined && b.label !== null && b.label !== '') {
       if (typeof b.label !== 'string') throw new HttpError(422, '接続名は文字列で入力してください。');
@@ -927,7 +1028,8 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
     if (!rawBase) throw new HttpError(422, 'プロバイダーの接続先URLを入力してください。');
     const normalizedBase = normalizeProviderUrl(rawBase);
     const apiKey = validateProviderApiKey(b.apiKey);
-    const fetched = await providerFetchModels(provider, normalizedBase, apiKey);
+    await guardTrialModelListFetch(ctx, provider, normalizedBase, purposeScope, 'create', null);
+    const fetched = await providerFetchModels(provider, normalizedBase, apiKey, modelHttpRequest);
     const keyCipher = encryptSecret(apiKey); const last4 = apiKey.slice(-4);
     let providerId = '';
     try {
@@ -935,8 +1037,8 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
         await q("select pg_advisory_xact_lock(hashtext('rock_ai_provider_limit:' || $1))", [ctx.tenantId]);
         const countRow = (await q('select count(*)::int as n from rock.ai_provider_connection where tenant_id = $1', [ctx.tenantId])).rows[0] as { n: number };
         if (countRow.n >= MAX_PROVIDERS) throw new HttpError(422, 'プロバイダー接続は最大' + MAX_PROVIDERS + '件まで登録できます。');
-        const inserted = (await q('insert into rock.ai_provider_connection (tenant_id, provider, label, base_url, api_key_cipher, api_key_last4, models, models_fetched_at, created_by, updated_by) values ($1,$2,$3,$4,$5,$6,$7::jsonb,now(),$8,$8) returning id', [ctx.tenantId, provider, label, fetched.baseUrl, keyCipher, last4, JSON.stringify(fetched.models), ctx.userId])).rows[0] as { id: string };
-        await recordAudit(q, ctx, { action: 'ai_gateway.provider_created', objectType: 'ai_provider_connection', objectId: inserted.id, detail: { provider, label, baseUrl: fetched.baseUrl, keyLast4: last4, modelCount: fetched.models.length } });
+        const inserted = (await q('insert into rock.ai_provider_connection (tenant_id, provider, label, base_url, api_key_cipher, api_key_last4, models, models_fetched_at, purpose_scope, key_version, project_id, created_by, updated_by) values ($1,$2,$3,$4,$5,$6,$7::jsonb,now(),$8,1,$9,$10,$10) returning id', [ctx.tenantId, provider, label, fetched.baseUrl, keyCipher, last4, JSON.stringify(fetched.models), purposeScope, projectId, ctx.userId])).rows[0] as { id: string };
+        await recordAudit(q, ctx, { action: 'ai_gateway.provider_created', objectType: 'ai_provider_connection', objectId: inserted.id, detail: { provider, label, baseUrl: fetched.baseUrl, keyLast4: last4, modelCount: fetched.models.length, purposeScope, projectId } });
         return inserted.id;
       });
     } catch (e) {
@@ -949,13 +1051,18 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
   app.put('/ai-gateway/providers/:id', async (c) => {
     const ctx = c.var.ctx; await requireAdmin(db, ctx, 'ai_gateway.provider_update');
     const row = await requireProviderRow(ctx.tenantId, c.req.param('id'));
-    const b = only(await readJson(c), ['label', 'baseUrl', 'apiKey']);
+    const b = only(await readJson(c), ['label', 'baseUrl', 'apiKey', 'projectId']);
     if (Object.keys(b).length === 0) throw new HttpError(422, '更新する項目を指定してください。');
     let nextLabel: string | null = null;
     if (b.label !== undefined) {
       if (typeof b.label !== 'string') throw new HttpError(422, '接続名は文字列で入力してください。');
       nextLabel = b.label.trim(); if (nextLabel.length < 1 || nextLabel.length > 60) throw new HttpError(422, '接続名は1〜60文字で入力してください。');
     }
+    let nextProjectId: string | null | undefined = undefined;
+    if (b.projectId !== undefined) {
+      nextProjectId = (b.projectId === null || b.projectId === '') ? null : cleanString(b.projectId, 'プロジェクト識別子', 128);
+    }
+    const projectChanged = nextProjectId !== undefined && nextProjectId !== row.project_id;
     let requestedBase: string | null = null;
     if (b.baseUrl !== undefined) requestedBase = normalizeProviderUrl(b.baseUrl);
     let newApiKey: string | null = null;
@@ -966,10 +1073,11 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
     const keyChanged = Boolean(newApiKey);
     let fetchedBaseUrl = row.base_url; let fetchedModels: ProviderModel[] | null = null;
     if (keyChanged) {
-      const fetched = await providerFetchModels(row.provider, requestedBase ?? row.base_url, newApiKey!);
+      await guardTrialModelListFetch(ctx, row.provider, requestedBase ?? row.base_url, row.purpose_scope, 'update', row.id);
+      const fetched = await providerFetchModels(row.provider, requestedBase ?? row.base_url, newApiKey!, modelHttpRequest);
       fetchedBaseUrl = fetched.baseUrl; fetchedModels = fetched.models;
     }
-    if (!keyChanged && nextLabel === null) {
+    if (!keyChanged && nextLabel === null && !projectChanged) {
       // Nothing effective changed (for example the same canonical base URL was submitted without a new key).
       return c.json({ provider: await readProviderViewById(ctx.tenantId, row.id) });
     }
@@ -977,16 +1085,21 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
       await db.write(async (q) => {
         if (keyChanged) {
           // Only update columns owned by this request. Omitted label is preserved from the current row (COALESCE), so a concurrent label-only edit cannot lose a rotated key and vice versa.
-          const result = await q('update rock.ai_provider_connection set label=coalesce($3,label), base_url=$4, api_key_cipher=$5, api_key_last4=$6, models=$7::jsonb, models_fetched_at=now(), updated_by=$8, updated_at=now() where tenant_id=$1 and id=$2 returning id, provider, label, base_url, models', [ctx.tenantId, row.id, nextLabel, fetchedBaseUrl, encryptSecret(newApiKey!), newApiKey!.slice(-4), JSON.stringify(fetchedModels), ctx.userId]);
-          const saved = result.rows[0] as { id: string; provider: ProviderKind; label: string; base_url: string; models: unknown } | undefined;
+          const result = await q('update rock.ai_provider_connection set label=coalesce($3,label), base_url=$4, api_key_cipher=$5, api_key_last4=$6, models=$7::jsonb, models_fetched_at=now(), key_version=key_version+1, project_id=case when $9::boolean then $10 else project_id end, updated_by=$8, updated_at=now() where tenant_id=$1 and id=$2 returning id, provider, label, base_url, models, key_version, project_id', [ctx.tenantId, row.id, nextLabel, fetchedBaseUrl, encryptSecret(newApiKey!), newApiKey!.slice(-4), JSON.stringify(fetchedModels), ctx.userId, nextProjectId !== undefined, nextProjectId ?? null]);
+          const saved = result.rows[0] as { id: string; provider: ProviderKind; label: string; base_url: string; models: unknown; key_version: number; project_id: string | null } | undefined;
           if (!saved) throw new HttpError(404, '接続先プロバイダーが見つかりません。');
-          await recordAudit(q, ctx, { action: 'ai_gateway.provider_updated', objectType: 'ai_provider_connection', objectId: saved.id, detail: { provider: saved.provider, label: saved.label, baseUrl: saved.base_url, labelChanged: saved.label !== row.label, baseUrlChanged: saved.base_url !== row.base_url, keyChanged: true, modelCount: parseProviderModels(saved.models, saved.provider).length } });
+          // Auto-revoke any deal_summary trial permit bound to this connection on key/destination/project change.
+          await q('update rock.deal_summary_trial_permit set stopped = true, updated_at = clock_timestamp() where tenant_id = $1 and connection_id = $2 and stopped = false', [ctx.tenantId, saved.id]);
+          await recordAudit(q, ctx, { action: 'ai_gateway.provider_updated', objectType: 'ai_provider_connection', objectId: saved.id, detail: { provider: saved.provider, label: saved.label, baseUrl: saved.base_url, labelChanged: saved.label !== row.label, baseUrlChanged: saved.base_url !== row.base_url, keyChanged: true, projectChanged, keyVersion: Number(saved.key_version), modelCount: parseProviderModels(saved.models, saved.provider).length } });
           return;
         }
-        const result = await q('update rock.ai_provider_connection set label=$3, updated_by=$4, updated_at=now() where tenant_id=$1 and id=$2 returning id, provider, label, base_url, models', [ctx.tenantId, row.id, nextLabel, ctx.userId]);
+        const result = await q('update rock.ai_provider_connection set label=coalesce($3,label), project_id=case when $5::boolean then $6 else project_id end, updated_by=$4, updated_at=now() where tenant_id=$1 and id=$2 returning id, provider, label, base_url, models', [ctx.tenantId, row.id, nextLabel, ctx.userId, nextProjectId !== undefined, nextProjectId ?? null]);
         const saved = result.rows[0] as { id: string; provider: ProviderKind; label: string; base_url: string; models: unknown } | undefined;
         if (!saved) throw new HttpError(404, '接続先プロバイダーが見つかりません。');
-        await recordAudit(q, ctx, { action: 'ai_gateway.provider_updated', objectType: 'ai_provider_connection', objectId: saved.id, detail: { provider: saved.provider, label: saved.label, baseUrl: saved.base_url, labelChanged: saved.label !== row.label, baseUrlChanged: false, keyChanged: false, modelCount: parseProviderModels(saved.models, saved.provider).length } });
+        if (projectChanged) {
+          await q('update rock.deal_summary_trial_permit set stopped = true, updated_at = clock_timestamp() where tenant_id = $1 and connection_id = $2 and stopped = false', [ctx.tenantId, saved.id]);
+        }
+        await recordAudit(q, ctx, { action: 'ai_gateway.provider_updated', objectType: 'ai_provider_connection', objectId: saved.id, detail: { provider: saved.provider, label: saved.label, baseUrl: saved.base_url, labelChanged: saved.label !== row.label, baseUrlChanged: false, keyChanged: false, projectChanged, modelCount: parseProviderModels(saved.models, saved.provider).length } });
       });
     } catch (e) {
       if ((e as { code?: string }).code === '23505') throw new HttpError(422, '同じ名前のプロバイダー接続が既にあります。別の名前にしてください。');
@@ -998,10 +1111,11 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
   app.post('/ai-gateway/providers/:id/refresh', async (c) => {
     const ctx = c.var.ctx; await requireAdmin(db, ctx, 'ai_gateway.provider_refresh');
     const row = await requireProviderRow(ctx.tenantId, c.req.param('id'));
+    await guardTrialModelListFetch(ctx, row.provider, row.base_url, row.purpose_scope, 'refresh', row.id);
     let apiKey: string;
     try { apiKey = decryptSecret(row.api_key_cipher, 'プロバイダーAPIキー'); }
     catch { throw new HttpError(503, '保存されたAPIキーを復号できませんでした。APIキーを更新してください。'); }
-    const fetched = await providerFetchModels(row.provider, row.base_url, apiKey);
+    const fetched = await providerFetchModels(row.provider, row.base_url, apiKey, modelHttpRequest);
     await db.write(async (q) => {
       // Update only the model cache and only if the credential/destination snapshot used for the fetch is still current.
       const updated = await q('update rock.ai_provider_connection set models=$3::jsonb, models_fetched_at=now(), updated_by=$4, updated_at=now() where tenant_id=$1 and id=$2 and base_url=$5 and api_key_cipher=$6 returning id, provider, label', [ctx.tenantId, row.id, JSON.stringify(fetched.models), ctx.userId, row.base_url, row.api_key_cipher]);
@@ -1050,6 +1164,9 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
       const model = cleanString(b.model, 'モデル', 128);
       // Early validation produces clear errors; the authoritative checks run again on the locked provider row inside the transaction below.
       const precheck = await requireProviderRow(ctx.tenantId, providerId);
+      if (precheck.purpose_scope === 'deal_summary_trial') {
+        throw new HttpError(403, '要約試行専用のプロバイダー接続は通常の AI アシスタントに設定できません。', 'TRIAL_CONNECTION_ISOLATED');
+      }
       const preModels = parseProviderModels(precheck.models, precheck.provider);
       const preChosen = preModels.find((m) => m.id === model);
       if (!preChosen) throw new HttpError(422, '接続先プロバイダーのモデル一覧からモデルを選択してください。');
@@ -1060,6 +1177,9 @@ export function mountAiGateway(app: Hono<AppEnv>, db: Db): void {
       await db.write(async (q) => {
         const locked = (await q('select p.* from rock.ai_provider_connection p where p.tenant_id=$1 and p.id=$2 for share', [ctx.tenantId, providerId])).rows[0] as ProviderRow | undefined;
         if (!locked) throw new HttpError(404, '接続先プロバイダーが見つかりません。選び直してください。');
+        if (locked.purpose_scope === 'deal_summary_trial') {
+          throw new HttpError(403, '要約試行専用のプロバイダー接続は通常の AI アシスタントに設定できません。', 'TRIAL_CONNECTION_ISOLATED');
+        }
         const lockedModels = parseProviderModels(locked.models, locked.provider);
         const lockedChosen = lockedModels.find((m) => m.id === model);
         if (!lockedChosen) throw new HttpError(422, '接続先プロバイダーのモデル一覧からモデルを選択してください。');

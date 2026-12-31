@@ -92,6 +92,8 @@ export function mountSharing(app: Hono<AppEnv>, db: Db): void {
     const accessLevel = oneOf(b.accessLevel ?? 'read', ACCESS_LEVELS, 'アクセス権');
 
     const saved = await db.write(async (q) => {
+      // Serialize sharing/team writes with authorization snapshot readers using the shared advisory lock.
+      await q("select pg_advisory_xact_lock(hashtext('rock_authz_sync:' || lower($1::text)))", [ctx.tenantId]);
       const deal = (await q(
         `select id, owner_id from rock.deal
           where id = $1 and tenant_id = $2 and archived_at is null
@@ -124,6 +126,7 @@ export function mountSharing(app: Hono<AppEnv>, db: Db): void {
     const dealId = requireId(c.req.param('id'), DEAL_NOT_FOUND);
     const targetUserId = requireId(c.req.param('userId'), 'メンバーが見つかりません。');
     await db.write(async (q) => {
+      await q("select pg_advisory_xact_lock(hashtext('rock_authz_sync:' || lower($1::text)))", [ctx.tenantId]);
       const deal = (await q(
         `select id from rock.deal
           where id = $1 and tenant_id = $2 and archived_at is null
@@ -230,6 +233,7 @@ export function mountSharing(app: Hono<AppEnv>, db: Db): void {
     }
 
     const saved = await db.write(async (q) => {
+      await q("select pg_advisory_xact_lock(hashtext('rock_authz_sync:' || lower($1::text)))", [ctx.tenantId]);
       if (sourceOwnerId) {
         const srcRow = (await q('select 1 from rock.app_user where id = $1 and tenant_id = $2', [sourceOwnerId, ctx.tenantId])).rowCount;
         if (!srcRow) throw new HttpError(422, '指定された対象元担当者が見つかりません。', 'VALIDATION_ERROR');
@@ -270,6 +274,7 @@ export function mountSharing(app: Hono<AppEnv>, db: Db): void {
     }
     const b = only(await readJson(c), ['name', 'enabled', 'accessLevel']);
     const saved = await db.write(async (q) => {
+      await q("select pg_advisory_xact_lock(hashtext('rock_authz_sync:' || lower($1::text)))", [ctx.tenantId]);
       const cur = (await q('select id, name, enabled, source_owner_id, target_user_id, target_role_id, access_level from rock.sharing_rule where id = $1 and tenant_id = $2 for update', [id, ctx.tenantId])).rows[0];
       if (!cur) throw new HttpError(404, RULE_NOT_FOUND);
       if (!ctx.isAdmin) {
@@ -309,6 +314,7 @@ export function mountSharing(app: Hono<AppEnv>, db: Db): void {
       await throwDenied(db, ctx, { action: 'sharing_rule.delete', objectType: 'sharing_rule', objectId: id, detail: { reason: 'NO_GRANT' } }, new HttpError(403, '共有ルールの削除は上長以上の権限が必要です。', 'NO_GRANT'));
     }
     await db.write(async (q) => {
+      await q("select pg_advisory_xact_lock(hashtext('rock_authz_sync:' || lower($1::text)))", [ctx.tenantId]);
       const cur = (await q('select id, name, enabled, source_owner_id, target_user_id, target_role_id, access_level from rock.sharing_rule where id = $1 and tenant_id = $2 for update', [id, ctx.tenantId])).rows[0];
       if (!cur) throw new HttpError(404, RULE_NOT_FOUND);
       if (!ctx.isAdmin) {

@@ -15,6 +15,8 @@ type Props = {
   parentType: 'deal' | 'account';
   parentId: string;
   initialDocId?: string | null;
+  /** When true, missing/archived initialDocId shows an unavailable message instead of opening another document. */
+  strictInitialDoc?: boolean;
   me?: Me;
   canWrite?: boolean;
   onClose: () => void;
@@ -25,7 +27,7 @@ const newDoc = (title: string): Record<string, unknown> => ({ id: crypto.randomU
 const formatWhen = (iso: string) => new Intl.DateTimeFormat('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Tokyo' }).format(new Date(iso));
 
 /** Rock's host dialog for Nobita documents on a deal or an account: list, create, edit, archive, version conflicts. */
-export function DocumentsDialog({ parentType, parentId, initialDocId, me, canWrite, onClose, onChanged }: Props) {
+export function DocumentsDialog({ parentType, parentId, initialDocId, strictInitialDoc, me, canWrite, onClose, onChanged }: Props) {
   const base = parentType === 'deal' ? `/deals/${parentId}/documents` : `/accounts/${parentId}/documents`;
   const [docs, setDocs] = useState<DocDto[] | null>(null);
   const [selected, setSelected] = useState<string | 'new' | null>(initialDocId ?? null);
@@ -41,6 +43,8 @@ export function DocumentsDialog({ parentType, parentId, initialDocId, me, canWri
   const docBtnRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const archiveCancelRef = useRef<HTMLButtonElement | null>(null);
   const archiveFocusTargetRef = useRef<'archive' | 'refresh' | 'list' | null>(null);
+  // Track whether the user explicitly chose another document; until then, strictInitialDoc stays pinned across reloads.
+  const userChoseDocRef = useRef(false);
   const newTitle = `議事録 ${new Intl.DateTimeFormat('ja-JP', { year: 'numeric', month: 'numeric', day: 'numeric' }).format(new Date())}`;
 
   const canArchive = Boolean(me?.capabilities?.NoteDocument?.archive) && (canWrite ?? true);
@@ -53,6 +57,10 @@ export function DocumentsDialog({ parentType, parentId, initialDocId, me, canWri
         const wanted = prefer ?? prev ?? initialDocId;
         if (wanted === 'new') return 'new';
         if (typeof wanted === 'string' && list.some((d) => d.id === wanted)) return wanted;
+        // When opened from a citation link, never substitute a different document if missing/archived (including on refresh).
+        if (strictInitialDoc && typeof initialDocId === 'string' && !userChoseDocRef.current && wanted === initialDocId) {
+          return initialDocId;
+        }
         return list[0]?.id ?? 'new';
       });
       setError('');
@@ -62,7 +70,7 @@ export function DocumentsDialog({ parentType, parentId, initialDocId, me, canWri
       setError((e as Error).message);
       return [];
     }
-  }, [base, initialDocId]);
+  }, [base, initialDocId, strictInitialDoc]);
 
   useEffect(() => { void load(); }, [load]);
 
@@ -90,6 +98,7 @@ export function DocumentsDialog({ parentType, parentId, initialDocId, me, canWri
   const choose = (id: string | 'new') => {
     if (id === selected) return;
     if (!confirmDiscard()) return;
+    userChoseDocRef.current = true;
     setDirty(false); setError(''); setNotice(''); setSelected(id);
   };
   const close = () => { if (!confirmDiscard()) return; onClose(); };
@@ -210,7 +219,9 @@ export function DocumentsDialog({ parentType, parentId, initialDocId, me, canWri
             {selected !== null && selected !== 'new' && current && (
               <NobitaEditor key={`${current.id}-${reloadToken}`} title={current.title} doc={current.doc} onSave={save} onDirtyChange={(d) => { setDirty(d); if (d) setNotice(''); }} />
             )}
-            {selected !== null && selected !== 'new' && docs !== null && !current && <Empty>この議事録は表示できません。「読み直す」を押してください。</Empty>}
+            {selected !== null && selected !== 'new' && docs !== null && !current && (
+              <Empty>{strictInitialDoc ? '閲覧できません' : 'この議事録は表示できません。「読み直す」を押してください。'}</Empty>
+            )}
             {me && <p className="mt-2 px-1 text-[11px] text-fu-muted">編集中の画面: {me.user.name}。閲覧・編集できる範囲は、もとの商談または取引先の権限に従います。</p>}
           </main>
         </div>

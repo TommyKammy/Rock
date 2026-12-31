@@ -10,6 +10,9 @@
     "ai-worker:init": "node src/ai-worker-init-cli.ts",
     "ai-worker:advance-stage": "node src/ai-worker-stage-cli.ts",
     "ai-worker:stop": "node src/ai-worker-stop-cli.ts",
+    "deal-summary-trial:init": "node src/deal-summary-trial-init-cli.ts",
+    "deal-summary-trial:load-manifest": "node src/deal-summary-trial-manifest-cli.ts",
+    "deal-summary-trial:advance-stage": "node src/deal-summary-trial-stage-cli.ts",
     "monitor": "node src/monitor-cli.ts",
     "typecheck": "tsc --noEmit",
     "test": "ROCK_ENV=test node --test --test-concurrency=1 --test-reporter=spec 'test/*.test.ts'"
@@ -42,6 +45,7 @@
     "decimal.js": "^10.6.0",
     "exceljs": "^4.4.0",
     "googleapis": "191.0.0",
+    "gpt-tokenizer": "^4.1.2",
     "hono": "^5.0.5",
     "hono-openapi": "^1.7.0",
     "hono-rate-limiter": "^0.5.5",

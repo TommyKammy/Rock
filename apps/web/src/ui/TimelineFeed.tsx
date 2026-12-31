@@ -4,6 +4,7 @@
 import { type CSSProperties, useEffect, useRef, useState } from 'react';
 import '@timelinekit/element/define';
 import type { TimelineKitElement } from '@timelinekit/element';
+import { api } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { mountNobitaComposer } from '@/ui/NobitaField';
 import {
@@ -69,6 +70,7 @@ export function TimelineFeed({ dealId, onChanged, pageSize = DEFAULT_PAGE_SIZE, 
   onDraftChangeRef.current = onDraftChange;
   const [state, setState] = useState<ContextState>({ phase: 'loading' });
   const [focusNotice, setFocusNotice] = useState('');
+  const [fetchedEntry, setFetchedEntry] = useState<{ id: string; summary: string; body: string; createdAt: string; actor: string } | null>(null);
   const focusedElRef = useRef<HTMLElement | null>(null);
   const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const size = Math.min(100, Math.max(1, Number.isFinite(pageSize) ? Math.trunc(pageSize) : DEFAULT_PAGE_SIZE));
@@ -153,34 +155,71 @@ export function TimelineFeed({ dealId, onChanged, pageSize = DEFAULT_PAGE_SIZE, 
     if (focusTimerRef.current) { clearTimeout(focusTimerRef.current); focusTimerRef.current = null; }
     if (focusedElRef.current) { focusedElRef.current.classList.remove('is-focused'); focusedElRef.current = null; }
     const rawId = focusEventId.id;
-    const targetEntryId = rawId.startsWith('evt_') ? rawId : `evt_${rawId}`;
-    const el = elementRef.current;
-    const root = el?.shadowRoot;
-    const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
-      ? CSS.escape(targetEntryId)
-      : targetEntryId.replace(/[^a-zA-Z0-9_-]/g, '');
-    // findVisibleEntry covers ALL entry types including comment.created ('note'); fallback covers custom renderer data-entry-id.
-    const match = el?.findVisibleEntry?.(targetEntryId)
-      ?? root?.querySelector<HTMLElement>(`[data-entry-id="${escaped}"]`)
-      ?? null;
-    if (match) {
-      setFocusNotice('');
-      match.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
-      match.classList.add('is-focused');
-      focusedElRef.current = match;
-      focusTimerRef.current = setTimeout(() => {
-        match.classList.remove('is-focused');
-        if (focusedElRef.current === match) focusedElRef.current = null;
-        focusTimerRef.current = null;
-      }, 2400);
-      return () => {
-        if (focusTimerRef.current) { clearTimeout(focusTimerRef.current); focusTimerRef.current = null; }
-        match.classList.remove('is-focused');
-        if (focusedElRef.current === match) focusedElRef.current = null;
-      };
+    const numericId = rawId.replace(/^evt_/, '');
+    const targetEntryId = `evt_${numericId}`;
+    let alive = true;
+    setFocusNotice('');
+    setFetchedEntry(null);
+
+    if (!/^[0-9]+$/.test(numericId)) {
+      setFocusNotice('閲覧できません');
+      return;
     }
-    setFocusNotice(`対象の活動（#${rawId.replace(/^evt_/, '')}）は現在の表示範囲に見つかりませんでした。「さらに読み込む」で過去の履歴を開いてください。`);
-  }, [focusEventId]);
+
+    // Always re-authorize on click via server API, even if the entry is already rendered in the DOM.
+    api<{ entry: { id: string; summary?: string; content?: { body?: { text?: string } }; recordedAt?: string; actor?: { label?: string } } }>(
+      'GET',
+      `/deals/${dealId}/timeline/events/${numericId}`,
+    ).then(
+      (res) => {
+        if (!alive) return;
+        const e = res?.entry;
+        if (!e) {
+          setFetchedEntry(null);
+          setFocusNotice(`対象の活動（#${numericId}）は閲覧できません。`);
+          return;
+        }
+        const el = elementRef.current;
+        const root = el?.shadowRoot;
+        const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(targetEntryId)
+          : targetEntryId.replace(/[^a-zA-Z0-9_-]/g, '');
+        const match = el?.findVisibleEntry?.(targetEntryId)
+          ?? root?.querySelector<HTMLElement>(`[data-entry-id="${escaped}"]`)
+          ?? null;
+        if (match) {
+          setFocusNotice('');
+          setFetchedEntry(null);
+          match.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+          match.classList.add('is-focused');
+          focusedElRef.current = match;
+          focusTimerRef.current = setTimeout(() => {
+            match.classList.remove('is-focused');
+            if (focusedElRef.current === match) focusedElRef.current = null;
+            focusTimerRef.current = null;
+          }, 2400);
+          return;
+        }
+        setFetchedEntry({
+          id: numericId,
+          summary: String(e.summary ?? `活動 #${numericId}`),
+          body: String(e.content?.body?.text ?? ''),
+          createdAt: String(e.recordedAt ?? ''),
+          actor: String(e.actor?.label ?? ''),
+        });
+      },
+      () => {
+        if (!alive) return;
+        setFetchedEntry(null);
+        setFocusNotice(`対象の活動（#${numericId}）は閲覧できません。`);
+      },
+    );
+    return () => {
+      alive = false;
+      if (focusTimerRef.current) { clearTimeout(focusTimerRef.current); focusTimerRef.current = null; }
+      if (focusedElRef.current) { focusedElRef.current.classList.remove('is-focused'); focusedElRef.current = null; }
+    };
+  }, [dealId, focusEventId]);
 
   return (
     <section className={cn('rock-timeline-feed min-w-0', className)} aria-label="活動履歴">
@@ -188,6 +227,16 @@ export function TimelineFeed({ dealId, onChanged, pageSize = DEFAULT_PAGE_SIZE, 
         <p role="status" className="mb-2 rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-2 text-xs text-fu-body">
           {focusNotice}
         </p>
+      )}
+      {fetchedEntry && (
+        <article role="region" aria-label={`出典の活動 #${fetchedEntry.id}`} className="mb-2 rounded-fu-md border border-fu-line-strong bg-fu-accent-soft/40 px-3 py-2 text-xs text-fu-body">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-medium">{fetchedEntry.summary}</span>
+            <button type="button" onClick={() => setFetchedEntry(null)} className="text-[11px] text-fu-muted hover:text-fu-ink">閉じる</button>
+          </div>
+          {fetchedEntry.body && <p className="mt-1 whitespace-pre-wrap break-words">{fetchedEntry.body}</p>}
+          <p className="mt-1 text-[11px] text-fu-muted">{fetchedEntry.actor}{fetchedEntry.createdAt ? `・${fetchedEntry.createdAt}` : ''}</p>
+        </article>
       )}
       {state.phase === 'error' ? (
         <p role="alert" className="rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-2.5 text-[13px] leading-5 text-fu-body">{state.message}</p>

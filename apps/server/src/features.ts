@@ -33,3 +33,8 @@ export function legacyMinutesAssistantEnabled(env: FeatureEnv = process.env): bo
 export function aiWorkerEnabled(env: FeatureEnv = process.env): boolean {
   return enabled(env.ROCK_AI_WORKER_ENABLED);
 }
+
+/** ADR-0009: Deal summary synthetic-only LLM trial flag. Default-off; exact "true" required. */
+export function dealSummaryTrialEnabled(env: FeatureEnv = process.env): boolean {
+  return enabled(env.ROCK_DEAL_SUMMARY_TRIAL_ENABLED);
+}

@@ -10,7 +10,7 @@
 | CI（直近 `main`） | `main` `5929ccd` push CI run **`52118334663`** 成功（PR #21 最終ヘッド `ad63516` run `52117450263` 成功） |
 | テスト | **全436件合格**（`packages/db` 12・`apps/web` 37［jsdom実DOMテスト15件含む］・`apps/server` 387、fail 0、skip 0。Step 0 ローカル実測） |
 | 静的検証 | `pnpm typecheck`・`pnpm build`・`git diff --check` |
-| DB移行 | 最新は **`packages/db/migrations/052_adr0008_stage3_deal_event_ai_draft.sql`**（次は `053`）、`rock` スキーマ **全89テーブル（RLS有効 84 / 対象外 5）**＋`pgboss`。移行 `052` で `rock.deal_event.kind` に `'ai_draft'` を追加し、AI下書き確定の履歴を指紋対象外の専用種別として記録 |
+| DB移行 | 最新は **`packages/db/migrations/053_adr0009_deal_summary_trial.sql`**（次は `054`）、`rock` スキーマ **全94テーブル（RLS有効 89 / 対象外 5）**＋`pgboss`。移行 `053` で商談経緯要約の合成データ限定試行用テーブル 5 表と `ai_provider_connection` の用途分離・鍵版列を追加 |
 | Open Issue | **0件**（標準試行指摘 Issues #3〜#13 すべて完了・クローズ済み） |
 | 位置づけ | 合成データ専用の実験開発。**G2-localは正式G2・2a Exit・実データ利用の承認ではない** |
 

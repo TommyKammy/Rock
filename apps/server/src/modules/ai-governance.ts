@@ -13,6 +13,7 @@ import { HttpError, type Ctx } from '../access.ts';
 import { recordAudit, throwDenied } from '../audit.ts';
 import { safeRequest } from '../ai-safe-http.ts';
 import { evaluateExternalAiGate, resolveDataPolicy } from '../data-policy.ts';
+import { dealSummaryTrialEnabled } from '../features.ts';
 import { readJson, requireId } from '../http.ts';
 import { isProduction } from '../runtime-config.ts';
 import { bool, oneOf, only, text } from '../validation.ts';
@@ -733,6 +734,9 @@ export function mountAiGovernance(app: Hono<AppEnv>, db: Db): void {
     const ctx = c.var.ctx;
     const b = only(await readJson(c), ['purpose', 'routeKey', 'title']);
     const purpose = oneOf(b.purpose ?? 'qa_assistant', AI_PURPOSES, '用途');
+    if (dealSummaryTrialEnabled() && purpose === 'deal_summary') {
+      throw new HttpError(403, '要約試行中は既存の会話 API で deal_summary を利用できません。', 'TRIAL_ROUTE_SEPARATED');
+    }
     const routeKey = text(b.routeKey, 'ルートキー', 64, true);
     const title = text(b.title ?? '', '会話タイトル', 120, false);
 
@@ -788,6 +792,9 @@ export function mountAiGovernance(app: Hono<AppEnv>, db: Db): void {
     if (!conv) throw new HttpError(404, CONV_NOT_FOUND);
 
     const purpose = conv.purpose as AiPurpose;
+    if (dealSummaryTrialEnabled() && purpose === 'deal_summary') {
+      throw new HttpError(403, '要約試行中は既存の会話 API で deal_summary を利用できません。', 'TRIAL_ROUTE_SEPARATED');
+    }
     const routeKey = String(conv.route_key);
     await assertApprovedRoute(db, ctx.tenantId, routeKey);
     const estPromptTokens = estimateTokens(prompt);

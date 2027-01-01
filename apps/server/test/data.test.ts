@@ -481,7 +481,8 @@ async function mergeInterruptedBy(primary: string, gate: string, dup: string, du
 }
 const newGate = (accountId: string, n: number) => idOf("insert into rock.contact (id, tenant_id, account_id, owner_id, name) values ($1,$2,$3,$4,'待機用') returning id", [`00000000-0000-4000-8000-0000000001${String(n).padStart(2, '0')}`, TENANT, accountId, USER.aoki]);
 const addRole = async (dealId: string, contactId: string, isPrimary: boolean) => {
-  const r = await call(USER.east, 'POST', `/deals/${dealId}/contacts`, { contactId, role: 'champion', isPrimary });
+  const { contactRolesToken } = await get(USER.east, `/deals/${dealId}/contacts`);
+  const r = await call(USER.east, 'POST', `/deals/${dealId}/contacts`, { contactId, role: 'champion', isPrimary, contactRolesToken });
   assert.equal(r.status, 201, JSON.stringify(r.body));
 };
 const primariesOf = async (dealId: string) => (await rows('select contact_id from rock.deal_contact_role where deal_id = $1 and is_primary', [dealId])).map((r) => r.contact_id);
@@ -540,10 +541,11 @@ test('a deal keeps a single primary contact when a contact merge overlaps with r
     const pid = await pidOf(q);
     await q('select id from rock.task where id = $1 for update', [task]);
     ({ merged } = await mergeInterruptedBy(primary, gate, dup, async () => { await addRole(deal, primary, false); await addRole(deal, dup, true); }));
+    const { contactRolesToken: promoteToken } = await get(USER.east, `/deals/${deal}/contacts`);
     let mergeDone = false; void merged.then(() => { mergeDone = true; });
     let mergePid: number | undefined;
     await until('the merge finishes or waits for the task', async () => { [mergePid] = await blockedBy(pid); return mergeDone || mergePid !== undefined; });
-    promoted = call(USER.east, 'POST', `/deals/${deal}/contacts`, { contactId: other, role: 'decision_maker', isPrimary: true });
+    promoted = call(USER.east, 'POST', `/deals/${deal}/contacts`, { contactId: other, role: 'decision_maker', isPrimary: true, contactRolesToken: promoteToken });
     let promoteDone = false; void promoted.then(() => { promoteDone = true; });
     await until('the role edit finishes or waits for the merge', async () => promoteDone || (mergePid !== undefined && (await blockedBy(mergePid)).length > 0));
   });

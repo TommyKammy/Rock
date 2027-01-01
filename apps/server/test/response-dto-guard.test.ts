@@ -73,8 +73,10 @@ function assertExactKeys(label: string, obj: unknown, expected: readonly string[
 function assertCleanPayload(label: string, rawText: string, json?: unknown): void {
   assert.equal(rawText.includes(EXTRA_COL), false, `${label} leaked ${EXTRA_COL}: ${rawText.slice(0, 300)}`);
   assert.equal(rawText.includes(EXTRA_VAL), false, `${label} leaked ${EXTRA_VAL}: ${rawText.slice(0, 300)}`);
+  assert.equal(rawText.includes('contact_roles_token'), false, `${label} leaked contact_roles_token: ${rawText.slice(0, 300)}`);
+  assert.equal(rawText.includes('contactRolesToken'), false, `${label} leaked contactRolesToken: ${rawText.slice(0, 300)}`);
   if (json !== undefined) {
-    const keyHits = findForbiddenKeys(json, new Set([EXTRA_COL, 'tenant_id']));
+    const keyHits = findForbiddenKeys(json, new Set([EXTRA_COL, 'tenant_id', 'contact_roles_token', 'contactRolesToken']));
     assert.deepEqual(keyHits, [], `${label} leaked forbidden JSON keys: ${keyHits.join(', ')}`);
   }
 }

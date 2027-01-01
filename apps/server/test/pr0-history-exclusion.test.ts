@@ -155,11 +155,13 @@ async function setupDealWithAllEventKinds() {
   });
 
   // Add contact role (creates contact event with role body/new_value)
+  const rolesBefore = await apiOk(USER.aoki, 'GET', `/deals/${deal.id}/contacts`);
   await apiOk(USER.aoki, 'POST', `/deals/${deal.id}/contacts`, {
     contactId: c3.id,
     role: 'decision_maker',
     isPrimary: false,
     note: 'ROLE_NOTE_SENTINEL_904',
+    contactRolesToken: rolesBefore.contactRolesToken,
   }, 201);
 
   // Change custom field (creates custom event with old/new JSON values)

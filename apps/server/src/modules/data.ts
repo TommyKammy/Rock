@@ -646,11 +646,12 @@ const mergeConflict = (code: string) => new HttpError(409, 'ほかの操作と�
  * The primary's own row wins, then the duplicate flagged is_primary, then the oldest. The kept row takes over
  * the is_primary flag and, when its note is blank, the first non-blank note.
  */
-async function mergeContactRoles(q: Q, tenantId: string, primaryId: string, duplicateIds: string[]): Promise<{ moved: number; folded: number }> {
+async function mergeContactRoles(q: Q, tenantId: string, primaryId: string, duplicateIds: string[]): Promise<{ moved: number; folded: number; affectedDealIds: string[] }> {
   const params = [tenantId, primaryId, duplicateIds];
   const total = (await q('select id from rock.deal_contact_role where tenant_id = $1 and (contact_id = $2 or contact_id = any($3::uuid[])) order by id for update', params)).rows.length;
-  if (!total) return { moved: 0, folded: 0 };
-  const moved = (await q(
+  if (!total) return { moved: 0, folded: 0, affectedDealIds: [] };
+  const affectedDealIds = new Set<string>();
+  const updatedRows = (await q(
     `with ranked as (
        select id, deal_id, contact_id, is_primary, note, row_number() over (partition by deal_id order by (contact_id = $2) desc, is_primary desc, created_at, id) as rn
          from rock.deal_contact_role r
@@ -665,10 +666,18 @@ async function mergeContactRoles(q: Q, tenantId: string, primaryId: string, dupl
      update rock.deal_contact_role r
         set contact_id = $2, is_primary = kept.is_primary, note = kept.note, updated_at = now()
        from kept where r.tenant_id = $1 and r.id = kept.id
-     returning kept.old_contact_id`, params)).rows.filter((r) => r.old_contact_id !== primaryId).length;
+     returning r.deal_id, kept.old_contact_id`, params)).rows;
+  let moved = 0;
+  for (const r of updatedRows) {
+    affectedDealIds.add(String(r.deal_id).toLowerCase());
+    if (String(r.old_contact_id).toLowerCase() !== primaryId.toLowerCase()) moved += 1;
+  }
   // Every kept row now belongs to the primary, so whatever is left on a duplicate has been folded into it.
-  const folded = (await q('delete from rock.deal_contact_role where tenant_id = $1 and contact_id = any($2::uuid[])', [tenantId, duplicateIds])).rowCount ?? 0;
-  return { moved, folded };
+  const deletedRows = (await q('delete from rock.deal_contact_role where tenant_id = $1 and contact_id = any($2::uuid[]) returning deal_id', [tenantId, duplicateIds])).rows;
+  for (const r of deletedRows) {
+    affectedDealIds.add(String(r.deal_id).toLowerCase());
+  }
+  return { moved, folded: deletedRows.length, affectedDealIds: [...affectedDealIds].sort() };
 }
 
 export function mountData(app: Hono<AppEnv>, db: Db): void {
@@ -875,6 +884,10 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
         if ((await q(linkedDeals, [ctx.tenantId, ids])).rows.some((r) => !lockedDeals.has(r.id))) throw mergeConflict('CONTACT_MERGE_CONFLICT');
         const count = async (sql: string) => (await q(sql, [ctx.tenantId, primaryId, duplicateIds])).rowCount ?? 0;
         const roles = await mergeContactRoles(q, ctx.tenantId, primaryId, duplicateIds);
+        if (roles.affectedDealIds.length > 0) {
+          // Rotate contact_roles_token only (do not touch version/updated_at/touched_at for role changes).
+          await q('update rock.deal set contact_roles_token = gen_random_uuid() where tenant_id = $1 and id = any($2::uuid[])', [ctx.tenantId, roles.affectedDealIds]);
+        }
         counts = {
           deals: await count('update rock.deal set primary_contact_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and primary_contact_id = any($3::uuid[])'),
           tasks: await count('update rock.task set contact_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and contact_id = any($3::uuid[])'),

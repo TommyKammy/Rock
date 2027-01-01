@@ -215,7 +215,10 @@ test('dynamic access policy prevents admin lockout/escalation, rotates epoch, en
   assert.equal(c1.status, 201);
   assert.equal(c2.status, 201);
   assert.equal(c3.status, 201);
-  const addRole = await api(USER.director, 'POST', `/deals/${aokiDeal.id}/contacts`, { contactId: c2.body.id, role: 'champion' });
+  const dirRoles = await api(USER.director, 'GET', `/deals/${aokiDeal.id}/contacts`);
+  const addRole = await api(USER.director, 'POST', `/deals/${aokiDeal.id}/contacts`, {
+    contactId: c2.body.id, role: 'champion', contactRolesToken: dirRoles.body.contactRolesToken,
+  });
   assert.equal(addRole.status, 201);
   const mgrRoles = await api(USER.east, 'GET', `/deals/${aokiDeal.id}/contacts`);
   assert.equal(mgrRoles.status, 200);

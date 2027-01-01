@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { UsersRound } from 'lucide-react';
-import { api } from '@/lib/api';
+import { ApiError, api } from '@/lib/api';
 import { Badge, Button, inputClass, selectClass } from '@/ui/kit';
 
 type ContactOption = { id: string; name: string; title: string };
@@ -21,41 +21,108 @@ const ROLE_LABELS: Record<DealContactRole['role'], string> = {
 
 /** Buying Committee panel for managing multiple contacts and their roles on a deal. */
 export function ContactRolesPanel({ dealId, contacts, onChanged }: { dealId: string; contacts: ContactOption[]; onChanged: () => void }) {
+  return <ContactRolesPanelInner key={dealId} dealId={dealId} contacts={contacts} onChanged={onChanged} />;
+}
+
+function ContactRolesPanelInner({ dealId, contacts, onChanged }: { dealId: string; contacts: ContactOption[]; onChanged: () => void }) {
   const [roles, setRoles] = useState<DealContactRole[]>([]);
+  const [token, setToken] = useState<string | null>(null);
   const [contactId, setContactId] = useState('');
   const [role, setRole] = useState<DealContactRole['role']>('influencer');
   const [isPrimary, setIsPrimary] = useState(false);
   const [note, setNote] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
 
-  const load = useCallback(async () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  const load = useCallback(async (opts?: { keepError?: boolean }) => {
+    const seq = ++loadSeqRef.current;
     try {
-      const r = await api<{ items: DealContactRole[] }>('GET', `/deals/${dealId}/contacts`);
-      setRoles(r.items); setError('');
-    } catch (e) { setError((e as Error).message); }
+      const r = await api<{ items: DealContactRole[]; contactRolesToken?: string }>('GET', `/deals/${dealId}/contacts`);
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
+      setRoles(r.items);
+      setToken(typeof r.contactRolesToken === 'string' ? r.contactRolesToken : null);
+      // Clear selection only if the chosen contact is now registered (prevents submitting a hidden option).
+      setContactId((prev) => (prev && r.items.some((item) => item.contactId === prev) ? '' : prev));
+      if (!opts?.keepError) setError('');
+    } catch (e) {
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
+      setError((e as Error).message);
+    }
   }, [dealId]);
 
   useEffect(() => { void load(); }, [load]);
 
   const add = async () => {
-    if (!contactId) return;
+    if (!contactId || !token) return;
     setBusy(true); setError('');
     try {
-      await api('POST', `/deals/${dealId}/contacts`, { contactId, role, isPrimary, note: note.trim() });
+      await api('POST', `/deals/${dealId}/contacts`, {
+        contactId,
+        role,
+        isPrimary,
+        note: note.trim(),
+        contactRolesToken: token,
+      });
+      if (!mountedRef.current) return;
       setContactId(''); setNote(''); setIsPrimary(false);
-      await load(); onChanged();
-    } catch (e) { setError((e as Error).message); }
-    finally { setBusy(false); }
+      await load();
+      if (!mountedRef.current) return;
+      onChanged();
+    } catch (e) {
+      if (!mountedRef.current) return;
+      if (e instanceof ApiError && e.status === 409) {
+        if (e.code === 'STALE_CONTACT_ROLES') {
+          setError('ほかの人が先に更新しました。最新の一覧を確認してからもう一度お試しください。');
+          await load({ keepError: true });
+        } else if (e.code === 'CONTACT_ROLE_EXISTS') {
+          setError('この担当者は登録済みです。');
+          await load({ keepError: true });
+        } else if (e.code === 'LOCK_CONFLICT') {
+          setError('ほかの処理と重なりました。もう一度お試しください。');
+        } else {
+          setError(e.message);
+        }
+      } else {
+        setError((e as Error).message);
+      }
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
   };
 
   const remove = async (cid: string) => {
+    if (!token) return;
     setBusy(true); setError('');
     try {
-      await api('DELETE', `/deals/${dealId}/contacts/${cid}`);
-      await load(); onChanged();
-    } catch (e) { setError((e as Error).message); }
-    finally { setBusy(false); }
+      await api('DELETE', `/deals/${dealId}/contacts/${cid}`, { contactRolesToken: token });
+      if (!mountedRef.current) return;
+      await load();
+      if (!mountedRef.current) return;
+      onChanged();
+    } catch (e) {
+      if (!mountedRef.current) return;
+      if (e instanceof ApiError && e.status === 409) {
+        if (e.code === 'STALE_CONTACT_ROLES') {
+          setError('ほかの人が先に更新しました。最新の一覧を確認してからもう一度お試しください。');
+          await load({ keepError: true });
+        } else if (e.code === 'LOCK_CONFLICT') {
+          setError('ほかの処理と重なりました。もう一度お試しください。');
+        } else {
+          setError(e.message);
+        }
+      } else {
+        setError((e as Error).message);
+      }
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
   };
 
   return (
@@ -75,12 +142,12 @@ export function ContactRolesPanel({ dealId, contacts, onChanged }: { dealId: str
                 {r.isPrimary && <Badge tone="yellow">主担当</Badge>}
                 {r.note && <p className="mt-0.5 text-fu-muted">{r.note}</p>}
               </div>
-              <Button size="sm" disabled={busy} onClick={() => void remove(r.contactId)}>外す</Button>
+              {token !== null && <Button size="sm" disabled={busy} onClick={() => void remove(r.contactId)}>外す</Button>}
             </li>
           ))}
         </ul>
       )}
-      {contacts.some((c) => !roles.some((r) => r.contactId === c.id)) && (
+      {token !== null && contacts.some((c) => !roles.some((r) => r.contactId === c.id)) && (
         <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-fu-line pt-2.5 text-xs">
           <select aria-label="関係者を選択" value={contactId} onChange={(e) => setContactId(e.target.value)} className={selectClass}>
             <option value="">担当者を選択…</option>

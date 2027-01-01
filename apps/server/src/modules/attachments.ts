@@ -182,7 +182,7 @@ function attachmentDto(row: Record<string, any>) {
 }
 
 /** Verifies AccessKit permission AND Layer-2 visibility on the parent record. Missing/invisible -> 404. */
-async function assertParentAccess(q: Q, ctx: Ctx, objectType: AttachmentObjectType, objectId: string, mode: 'read' | 'write', lock = false): Promise<void> {
+async function assertParentAccess(q: Q, ctx: Ctx, objectType: AttachmentObjectType, objectId: string, mode: 'read' | 'write', lock = false, rejectAnonymized = false): Promise<void> {
   if (!isUuid(objectId)) throw new HttpError(404, PARENT_NOT_FOUND);
   const op = mode === 'read' ? 'read' : 'update';
   if (objectType === 'deal') {
@@ -206,10 +206,13 @@ async function assertParentAccess(q: Q, ctx: Ctx, objectType: AttachmentObjectTy
   if (objectType === 'contact') {
     assertAllowed(ctx, 'Contact', op);
     const r = await q(
-      `select id from rock.contact where id = $3 and tenant_id = $1 and archived_at is null and ${ownerVisiblePredicate('owner_id', '$1', '$2')}${lock && mode === 'write' ? ' for key share' : ''}`,
+      `select id, anonymized_at from rock.contact where id = $3 and tenant_id = $1 and archived_at is null and ${ownerVisiblePredicate('owner_id', '$1', '$2')}${lock && mode === 'write' ? ' for key share' : ''}`,
       [ctx.tenantId, ctx.userId, objectId],
     );
     if (!r.rows[0]) throw new HttpError(404, PARENT_NOT_FOUND);
+    if (rejectAnonymized && r.rows[0].anonymized_at !== null && r.rows[0].anonymized_at !== undefined) {
+      throw new HttpError(422, '匿名化済みの担当者は変更・関連付けできません。新しく担当者を登録してください。', 'CONTACT_ANONYMIZED');
+    }
     return;
   }
   // quote
@@ -264,7 +267,7 @@ export function mountAttachments(app: Hono<AppEnv>, db: Db): void {
       throw new HttpError(422, 'ファイルを指定してください。', 'VALIDATION_ERROR');
     }
     const meta = validateFileMeta(file.name, file.type, file.size);
-    await db.read((q) => assertParentAccess(q, ctx, objectType, objectId, 'write'));
+    await db.read((q) => assertParentAccess(q, ctx, objectType, objectId, 'write', false, true));
 
     const bytes = new Uint8Array(await file.arrayBuffer());
     if (bytes.byteLength !== file.size || bytes.byteLength > MAX_ATTACHMENT_BYTES) {
@@ -282,7 +285,7 @@ export function mountAttachments(app: Hono<AppEnv>, db: Db): void {
     try {
       const writeDb = withLockConflictDb(db, `${c.req.method} ${c.req.path}`);
       saved = await writeDb.write(async (q) => {
-        await assertParentAccess(q, ctx, objectType, objectId, 'write', true);
+        await assertParentAccess(q, ctx, objectType, objectId, 'write', true, true);
         const inserted = (await q(
           `insert into rock.attachment (id, tenant_id, object_type, object_id, uploader_id, file_name, content_type, size_bytes, storage_key, storage_backend, sha256, status)
            values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'ready')

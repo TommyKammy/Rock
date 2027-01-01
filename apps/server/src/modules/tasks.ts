@@ -105,29 +105,68 @@ const LINK_MESSAGES = {
   lead: 'このリードは担当者が参照できないため、リンクできません。',
 } as const;
 
-/** A link is valid only when it is alive in this tenant and visible to the assignee who is going to work on the task. */
-async function assertLinkVisibleToAssignee(q: Q, ctx: Ctx, assigneeId: string, kind: keyof typeof LINK_MESSAGES, id: string): Promise<void> {
-  let ok: boolean;
+/** A link is valid only when it is alive in this tenant and visible to the assignee who is going to work on the task.
+ * When a contact link is newly set (isNewContact), the caller must also be able to see it and it must not be anonymized. */
+async function assertLinkVisibleToAssignee(
+  q: Q,
+  ctx: Ctx,
+  assigneeId: string,
+  kind: keyof typeof LINK_MESSAGES,
+  id: string,
+  isNewContact = false,
+): Promise<void> {
   if (kind === 'account') {
-    ok = Boolean((await q('select 1 from rock.account where id = $1 and tenant_id = $2 and archived_at is null for key share', [id, ctx.tenantId])).rowCount);
-  } else if (kind === 'deal') {
-    ok = Boolean((await q(
-      `select 1 from rock.deal d where d.id = $1 and d.tenant_id = $2 and d.archived_at is null
-         and ${dealReadablePredicate('d', '$2', '$3')}`, [id, ctx.tenantId, assigneeId])).rowCount);
-  } else {
-    const table = kind === 'contact' ? 'rock.contact' : 'rock.lead';
-    const lock = kind === 'contact' ? ' for key share' : '';
-    ok = Boolean((await q(
-      `select 1 from ${table} where id = $1 and tenant_id = $2 and archived_at is null
-         and ${ownerVisiblePredicate('owner_id', '$2', '$3')}${lock}`, [id, ctx.tenantId, assigneeId])).rowCount);
+    const ok = Boolean((await q('select 1 from rock.account where id = $1 and tenant_id = $2 and archived_at is null for key share', [id, ctx.tenantId])).rowCount);
+    if (!ok) throw new HttpError(422, LINK_MESSAGES.account);
+    return;
   }
-  if (!ok) throw new HttpError(422, LINK_MESSAGES[kind]);
+  if (kind === 'deal') {
+    const ok = Boolean((await q(
+      `select 1 from rock.deal d where d.id = $1 and d.tenant_id = $2 and d.archived_at is null
+         and ${dealReadablePredicate('d', '$2', '$3')} for key share of d`, [id, ctx.tenantId, assigneeId])).rowCount);
+    if (!ok) throw new HttpError(422, LINK_MESSAGES.deal);
+    return;
+  }
+  if (kind === 'contact') {
+    if (isNewContact) {
+      const r = await q(
+        `select anonymized_at from rock.contact
+          where id = $1 and tenant_id = $2 and archived_at is null
+            and ${ownerVisiblePredicate('owner_id', '$2', '$3')}
+            and ${ownerVisiblePredicate('owner_id', '$2', '$4')}
+          for key share`,
+        [id, ctx.tenantId, assigneeId, ctx.userId],
+      );
+      if (!r.rowCount) throw new HttpError(422, LINK_MESSAGES.contact);
+      if (r.rows[0].anonymized_at !== null && r.rows[0].anonymized_at !== undefined) {
+        throw new HttpError(422, '匿名化済みの担当者は変更・関連付けできません。新しく担当者を登録してください。', 'CONTACT_ANONYMIZED');
+      }
+      return;
+    }
+    const ok = Boolean((await q(
+      `select 1 from rock.contact where id = $1 and tenant_id = $2 and archived_at is null
+         and ${ownerVisiblePredicate('owner_id', '$2', '$3')} for key share`,
+      [id, ctx.tenantId, assigneeId],
+    )).rowCount);
+    if (!ok) throw new HttpError(422, LINK_MESSAGES.contact);
+    return;
+  }
+  const ok = Boolean((await q(
+    `select 1 from rock.lead where id = $1 and tenant_id = $2 and archived_at is null
+       and ${ownerVisiblePredicate('owner_id', '$2', '$3')}`, [id, ctx.tenantId, assigneeId])).rowCount);
+  if (!ok) throw new HttpError(422, LINK_MESSAGES.lead);
 }
 
-async function assertLinksForAssignee(q: Q, ctx: Ctx, assigneeId: string, links: TaskLinks): Promise<void> {
+async function assertLinksForAssignee(
+  q: Q,
+  ctx: Ctx,
+  assigneeId: string,
+  links: TaskLinks,
+  opts: { isNewContact?: boolean } = {},
+): Promise<void> {
   if (links.dealId) await assertLinkVisibleToAssignee(q, ctx, assigneeId, 'deal', links.dealId);
   if (links.accountId) await assertLinkVisibleToAssignee(q, ctx, assigneeId, 'account', links.accountId);
-  if (links.contactId) await assertLinkVisibleToAssignee(q, ctx, assigneeId, 'contact', links.contactId);
+  if (links.contactId) await assertLinkVisibleToAssignee(q, ctx, assigneeId, 'contact', links.contactId, Boolean(opts.isNewContact));
   if (links.leadId) await assertLinkVisibleToAssignee(q, ctx, assigneeId, 'lead', links.leadId);
 }
 
@@ -234,7 +273,7 @@ export async function createTaskInTx(q: Q, ctx: Ctx, body: unknown) {
     contactId: optionalUuid(b.contactId, '先方担当者'), leadId: optionalUuid(b.leadId, 'リード'),
   };
   await assertAssignable(q, ctx, assigneeId);
-  await assertLinksForAssignee(q, ctx, assigneeId, links);
+  await assertLinksForAssignee(q, ctx, assigneeId, links, { isNewContact: Boolean(links.contactId) });
   const id = (await q(
     `insert into rock.task (tenant_id, title, kind, priority, due_date, notes, assignee_id, created_by, deal_id, account_id, contact_id, lead_id)
        values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) returning id`,
@@ -286,14 +325,18 @@ export const updateTask = (db: Db, ctx: Ctx, id: string, body: unknown) => write
   if (Object.keys(raw).length) checked = validatePatch(ctx, 'Task', cur, raw);
   else assertAllowed(ctx, 'Task', 'update', cur); // version-only / no-op update: action check only (validatePatch refuses an empty patch)
 
+  const normId = (v: unknown) => (v === null || v === undefined || v === '' ? null : String(v).toLowerCase());
   const next: Record<string, any> = { ...cur };
   for (const [k, v] of Object.entries(checked)) next[k] = NULLABLE_COLUMNS.has(k) && v === '' ? null : v;
-  const changed = TASK_MUTABLE.filter((k) => next[k] !== cur[k]);
+  const changed = TASK_MUTABLE.filter((k) => (k === 'contact_id' ? normId(next[k]) !== normId(cur[k]) : next[k] !== cur[k]));
 
   const assigneeChanged = next.assignee_id !== cur.assignee_id;
   if (assigneeChanged) await assertAssignable(q, ctx, next.assignee_id);
+  const contactChanged = normId(next.contact_id) !== normId(cur.contact_id);
   const links = toLinks(next);
-  if (assigneeChanged || LINK_COLUMNS.some((k) => next[k] !== cur[k])) await assertLinksForAssignee(q, ctx, next.assignee_id, links);
+  if (assigneeChanged || LINK_COLUMNS.some((k) => (k === 'contact_id' ? contactChanged : next[k] !== cur[k]))) {
+    await assertLinksForAssignee(q, ctx, next.assignee_id, links, { isNewContact: contactChanged && Boolean(links.contactId) });
+  }
 
   const updated = await q(
     `update rock.task set title = $2, kind = $3, priority = $4, due_date = $5, notes = $6, assignee_id = $7,

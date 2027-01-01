@@ -1,7 +1,7 @@
 import { Archive, ArrowRightLeft, Bot, Boxes, Copy, Download, FileSpreadsheet, FileText, FileUp, Globe, KeyRound, Layers, LayoutGrid, Link2, LockKeyhole, Mail, Package, Pencil, RefreshCw, Share2, ShieldAlert, ShieldCheck, SlidersHorizontal, Tags, UserPlus, Users, Webhook, Workflow, Zap, type LucideIcon } from 'lucide-react';
-import { type FormEvent, useEffect, useRef, useState } from 'react';
+import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import type { ViewProps } from '@/App';
-import { api, currentUser, useData } from '@/lib/api';
+import { ApiError, api, currentUser, useData } from '@/lib/api';
 import { CLIENT_MAX_BYTES, type CsvChunk, buildErrorCsv, remapChunkErrors, splitCsvIntoChunks } from '@/lib/csvChunk';
 import { stageLabel, when } from '@/lib/format';
 import { Badge, Button, CloseButton, Empty, Field, FormFooter, Loading, Modal, Stale, formOk, inputClass, selectClass, table } from '@/ui/kit';
@@ -614,31 +614,133 @@ function WebhooksPanel({ say }: { say: (m: string, bad?: boolean) => void }) {
   );
 }
 
-type RetentionData = { policy: { leadArchiveDays: number; contactAnonymizeDays: number; dealArchiveDays: number; syncedActivityPurgeDays: number }; updatedAt: string | null; updatedBy: string | null; preview: { leads: number; contacts: number; deals: number; syncedActivities: number } };
+type RetentionData = {
+  policy: { leadArchiveDays: number; contactAnonymizeDays: number; dealArchiveDays: number; syncedActivityPurgeDays: number };
+  updatedAt: string | null;
+  updatedBy: string | null;
+  preview: { leads: number; contacts: number; contactsWithDeals: number; deals: number; syncedActivities: number };
+};
 
-function RetentionPanel({ say }: { say: (m: string, bad?: boolean) => void }) {
-  const { data, error, reload } = useData<RetentionData>('/retention');
+export function RetentionPanel({ say }: { say: (m: string, bad?: boolean) => void }) {
+  const [data, setData] = useState<RetentionData | undefined>(undefined);
+  const [error, setError] = useState<string | undefined>(undefined);
+  const [loading, setLoading] = useState(true);
+  const [stale, setStale] = useState(true);
+  const reqSeq = useRef(0);
+  const inFlightRef = useRef(false);
+  const mounted = useRef(true);
   const [lead, setLead] = useState('365'); const [contact, setContact] = useState('1095'); const [deal, setDeal] = useState('730'); const [synced, setSynced] = useState('180');
   const [busy, setBusy] = useState('');
+  const busyRef = useRef('');
+  busyRef.current = busy;
+  const loadRetention = useCallback(async (opts?: { background?: boolean }): Promise<boolean> => {
+    if (opts?.background && inFlightRef.current) return false;
+    const seq = ++reqSeq.current;
+    inFlightRef.current = true;
+    if (!opts?.background) setLoading(true);
+    try {
+      const next = await api<RetentionData>('GET', '/retention');
+      if (!mounted.current || seq !== reqSeq.current) return false;
+      setData(next);
+      setError(undefined);
+      setStale(false);
+      setLoading(false);
+      return true;
+    } catch (x) {
+      if (!mounted.current || seq !== reqSeq.current) return false;
+      setError((x as Error).message);
+      setStale(true);
+      setLoading(false);
+      return false;
+    } finally {
+      if (seq === reqSeq.current) inFlightRef.current = false;
+    }
+  }, []);
+  useEffect(() => {
+    mounted.current = true;
+    void loadRetention();
+    const timer = window.setInterval(() => {
+      if (!busyRef.current && document.visibilityState === 'visible') {
+        void loadRetention({ background: true });
+      }
+    }, 15_000);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible' && !busyRef.current) {
+        void loadRetention({ background: true });
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      mounted.current = false;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [loadRetention]);
   useEffect(() => { if (!data) return; setLead(String(data.policy.leadArchiveDays)); setContact(String(data.policy.contactAnonymizeDays)); setDeal(String(data.policy.dealArchiveDays)); setSynced(String(data.policy.syncedActivityPurgeDays)); }, [data?.updatedAt]);
   const save = async (e: FormEvent) => {
     e.preventDefault(); setBusy('save');
-    try { await api('PUT', '/retention', { policy: { leadArchiveDays: Number(lead), contactAnonymizeDays: Number(contact), dealArchiveDays: Number(deal), syncedActivityPurgeDays: Number(synced) } }); await reload(); say('データ保持ポリシーを保存しました。'); }
-    catch (x) { say((x as Error).message, true); } finally { setBusy(''); }
+    try {
+      await api('PUT', '/retention', { policy: { leadArchiveDays: Number(lead), contactAnonymizeDays: Number(contact), dealArchiveDays: Number(deal), syncedActivityPurgeDays: Number(synced) } });
+      setStale(true);
+      const ok = await loadRetention();
+      say(ok ? 'データ保持ポリシーを保存しました。' : 'データ保持ポリシーを保存しましたが、最新状態の再読み込みに失敗しました。', !ok);
+    } catch (x) { say((x as Error).message, true); } finally { setBusy(''); }
   };
   const run = async () => {
-    if (!data) return;
-    if (!window.confirm('保持ルールを今すぐ実行します。\n・未変換リード ' + data.preview.leads + '件をアーカイブ\n・対象担当者 ' + data.preview.contacts + '件の個人情報を匿名化\n・完了済み商談 ' + data.preview.deals + '件をアーカイブ\n・未記録の同期メール/予定 ' + data.preview.syncedActivities + '件を削除\n\nこの操作は元に戻せません。よろしいですか？')) return;
+    if (!data || stale || loading) return;
+    const confirmedKinds = ['leads', 'contacts', 'deals', 'syncedActivities'] as const;
+    const confirmedPolicy = { ...data.policy };
+    const confirmedContacts = data.preview.contactsWithDeals;
+    const msg = [
+      '保持ルールを今すぐ実行します。',
+      `適用される保持期間（保存済み）: リード ${confirmedPolicy.leadArchiveDays}日 / 担当者 ${confirmedPolicy.contactAnonymizeDays}日 / 商談 ${confirmedPolicy.dealArchiveDays}日 / 同期メール・予定 ${confirmedPolicy.syncedActivityPurgeDays}日`,
+      `・未変換リード ${data.preview.leads}件をアーカイブ`,
+      `・対象担当者 ${confirmedContacts}件の個人情報を匿名化（商談関係者のメモと主担当の指定も消えます）`,
+      `・完了済み商談 ${data.preview.deals}件をアーカイブ`,
+      `・未記録の同期メール/予定 ${data.preview.syncedActivities}件を削除`,
+      '',
+      'この操作は元に戻せません。よろしいですか？',
+    ].join('\n');
+    if (!window.confirm(msg)) return;
     setBusy('run');
-    try { const r = await api<{ counts: { leads: number; contacts: number; deals: number; syncedActivities: number } }>('POST', '/retention/run', { confirm: true }); await reload(); say('保持ルールを実行しました：リード ' + r.counts.leads + '件・担当者 ' + r.counts.contacts + '件・商談 ' + r.counts.deals + '件・同期メール/予定 ' + r.counts.syncedActivities + '件。'); }
-    catch (x) { say((x as Error).message, true); } finally { setBusy(''); }
+    try {
+      const r = await api<{ counts: { leads: number; contacts: number; deals: number; syncedActivities: number } }>('POST', '/retention/run', {
+        confirm: true,
+        kinds: [...confirmedKinds],
+        confirmedKinds: [...confirmedKinds],
+        confirmedPolicy,
+        confirmedContacts,
+      });
+      setStale(true);
+      const ok = await loadRetention();
+      say('保持ルールを実行しました：リード ' + r.counts.leads + '件・担当者 ' + r.counts.contacts + '件・商談 ' + r.counts.deals + '件・同期メール/予定 ' + r.counts.syncedActivities + '件。' + (ok ? '' : '（最新状態の再読み込みに失敗しました）'), !ok);
+    } catch (x) {
+      if (x instanceof ApiError && x.status === 409 && x.code === 'RETENTION_CONFLICT') {
+        setStale(true);
+        const ok = await loadRetention();
+        say(ok ? '確認時と対象条件または件数が変わりました。最新の内容を読み直しましたので、再度確認してから実行してください。' : '確認時と対象条件または件数が変わりましたが、最新の内容の再読み込みに失敗しました。読み直してからもう一度お試しください。', true);
+      } else if (x instanceof ApiError && x.status === 409 && x.code === 'LOCK_CONFLICT') {
+        say('ほかの処理と重なりました。もう一度お試しください。', true);
+      } else {
+        say((x as Error).message, true);
+      }
+    } finally { setBusy(''); }
   };
   return (
     <section className="min-w-0">
       <SettingsHeader icon={Archive} title="データ保持・匿名化ポリシー" description="保持期間を過ぎたデータを、削除ではなく「アーカイブ」または「個人情報の匿名化」で扱います（未記録の同期メール・予定のみ保持期限超過後に削除）。既定では何も自動実行しません。実行は管理者が内容を確認したうえで明示的に行います。監査ログ・outboxに件数のみ記録します（顧客の保存年限・法務判断に応じて設定してください）。" />
       <SettingsBody>
         <Stale error={error} />
-        {!data ? <Loading error={error} /> : (
+        {!data ? (
+          <div>
+            <Loading error={error} />
+            {error && !loading && (
+              <div className="mt-3">
+                <Button size="sm" variant="outline" onClick={() => void loadRetention()}>再読み込み</Button>
+              </div>
+            )}
+          </div>
+        ) : (
           <>
             <form onSubmit={(e) => void save(e)}>
               <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -652,10 +754,13 @@ function RetentionPanel({ say }: { say: (m: string, bad?: boolean) => void }) {
             <div className="mt-5 rounded-fu-md border border-fu-line bg-fu-sunken p-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <p className="text-sm font-medium">現在のポリシーでの対象件数（プレビュー・未実行）</p>
-                <div className="flex flex-wrap gap-1.5 text-xs"><Badge tone="plain">リード {data.preview.leads}件</Badge><Badge tone="plain">担当者 {data.preview.contacts}件</Badge><Badge tone="plain">商談 {data.preview.deals}件</Badge><Badge tone="plain">同期メール/予定 {data.preview.syncedActivities}件</Badge></div>
+                <div className="flex flex-wrap gap-1.5 text-xs"><Badge tone="plain">リード {data.preview.leads}件</Badge><Badge tone="plain">担当者 {data.preview.contactsWithDeals}件</Badge><Badge tone="plain">商談 {data.preview.deals}件</Badge><Badge tone="plain">同期メール/予定 {data.preview.syncedActivities}件</Badge></div>
               </div>
-              <p className="mt-2 text-xs leading-5 text-fu-muted">担当者の匿名化は、進行中の商談の主担当または未完了タスクに紐づく担当者を除外します。商談アーカイブは受注・失注済みのみが対象です。リードは未変換のみ対象です。同期メール/予定は商談へ記録済みの履歴を保持し、未記録のみ削除します。{data.updatedAt ? '最終更新: ' + when(data.updatedAt) + '（' + (data.updatedBy ?? '管理者') + '）' : '未設定（既定値）'}</p>
-              <div className="mt-3"><Button size="sm" variant="outline" disabled={Boolean(busy) || (data.preview.leads + data.preview.contacts + data.preview.deals + data.preview.syncedActivities === 0)} onClick={() => void run()}>{busy === 'run' ? '実行中…' : '確認したうえで保持ルールを実行'}</Button></div>
+              <p className="mt-2 text-xs leading-5 text-fu-muted">担当者の匿名化は、進行中の商談の主担当または未完了タスクに紐づく担当者を除外します（同じ実行でアーカイブされる完了商談を除く。関係者のメモと主担当の指定も消去されます）。商談アーカイブは受注・失注済みのみが対象です。リードは未変換のみ対象です。同期メール/予定は商談へ記録済みの履歴を保持し、未記録のみ削除します。{data.updatedAt ? '最終更新: ' + when(data.updatedAt) + '（' + (data.updatedBy ?? '管理者') + '）' : '未設定（既定値）'}</p>
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <Button size="sm" variant="outline" disabled={Boolean(busy) || stale || loading || (data.preview.leads + data.preview.contactsWithDeals + data.preview.deals + data.preview.syncedActivities === 0)} onClick={() => void run()}>{busy === 'run' ? '実行中…' : loading ? '読み込み中…' : '確認したうえで保持ルールを実行'}</Button>
+                {stale && !loading && <Button size="sm" variant="outline" onClick={() => void loadRetention()}>再読み込み</Button>}
+              </div>
             </div>
           </>
         )}

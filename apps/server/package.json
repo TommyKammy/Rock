@@ -15,6 +15,8 @@
     "deal-summary-trial:advance-stage": "node src/deal-summary-trial-stage-cli.ts",
     "monitor": "node src/monitor-cli.ts",
     "merge:inspect-orphans": "node src/merge-orphan-inspect-cli.ts",
+    "contacts:inspect-anonymized": "node src/contact-anonymize-inspect-cli.ts",
+    "contacts:reanonymize": "node src/contact-reanonymize-cli.ts",
     "typecheck": "tsc --noEmit",
     "test": "ROCK_ENV=test node --test --test-concurrency=1 --test-reporter=spec 'test/*.test.ts'"
   },

@@ -159,13 +159,26 @@ export function useData<T>(path: string, options?: { pollMs?: number | null; pre
   }, [path, preserveSignature]);
   useEffect(() => {
     const ac = new AbortController();
-    // Ignore both rejected and late-resolving requests from an effect that has already been cleaned up.
-    const load = () => api<T>('GET', path, undefined, ac.signal).then((data) => { if (!ac.signal.aborted) set({ data }); }, (e) => { if (!ac.signal.aborted && e.name !== 'AbortError') set((s) => ({ ...s, error: e.message })); });
+    let seq = 0;
+    let inFlight = false;
+    // Ignore both rejected and late-resolving requests from an effect cleanup or an earlier overlapping request.
+    // Skip overlapping background polls so responses slower than pollMs are never starved by seq bumps.
+    const load = (opts?: { background?: boolean }) => {
+      if (opts?.background && inFlight) return;
+      const mySeq = ++seq;
+      inFlight = true;
+      return api<T>('GET', path, undefined, ac.signal).then(
+        (data) => { if (!ac.signal.aborted && mySeq === seq) set({ data }); },
+        (e) => { if (!ac.signal.aborted && mySeq === seq && e.name !== 'AbortError') set((s) => ({ ...s, error: e.message })); },
+      ).finally(() => {
+        if (mySeq === seq) inFlight = false;
+      });
+    };
     void load();
     let t: ReturnType<typeof setInterval> | undefined;
     const seen = () => { if (!document.hidden) void load(); };
     if (pollMs !== null && pollMs > 0) {
-      t = setInterval(() => { if (!document.hidden) void load(); }, pollMs);
+      t = setInterval(() => { if (!document.hidden) void load({ background: true }); }, pollMs);
       document.addEventListener('visibilitychange', seen);
     }
     return () => { ac.abort(); if (t !== undefined) clearInterval(t); document.removeEventListener('visibilitychange', seen); };

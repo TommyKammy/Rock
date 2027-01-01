@@ -18,9 +18,13 @@ const CONTACT_NOT_FOUND = '担当者が見つかりません。';
 const ACCOUNT_NOT_FOUND = '取引先が見つかりません。';
 const STALE_VERSION = '古い版です。ほかの人が先に更新しました。最新の内容を読み直してください。';
 const ACCOUNT_READONLY = 'この取引先は、担当者とその上長だけが編集できます。';
+export const CONTACT_ANONYMIZED_MSG = '匿名化済みの担当者は変更・関連付けできません。新しく担当者を登録してください。';
+export const throwContactAnonymized = (): never => {
+  throw new HttpError(422, CONTACT_ANONYMIZED_MSG, 'CONTACT_ANONYMIZED');
+};
 
 const CONTACT_SELECT = `select c.id, c.tenant_id, c.account_id, a.name as account_name, c.owner_id, u.name as owner_name,
-    c.name, c.title, c.department, c.email, c.phone, c.mobile, c.is_primary, c.custom, c.version
+    c.name, c.title, c.department, c.email, c.phone, c.mobile, c.is_primary, c.custom, c.version, c.anonymized_at
   from rock.contact c
   join rock.account a on a.id = c.account_id and a.tenant_id = c.tenant_id
   join rock.app_user u on u.id = c.owner_id and u.tenant_id = c.tenant_id`;
@@ -47,7 +51,7 @@ function contactAccessValues(row: Record<string, any>): Record<string, unknown> 
 }
 
 /** Contact DTO: only fields AccessKit allows the caller to read, plus host-computed columns. */
-function contactDto(ctx: Ctx, row: Record<string, any>): Record<string, any> {
+function contactDto(ctx: Ctx, row: Record<string, any>, opts: { includeAnonymized?: boolean; includeArchived?: boolean } = {}): Record<string, any> {
   const projected = projectRow(
     ctx, 'Contact',
     { id: row.id, version: row.version, tenant_id: row.tenant_id ?? ctx.tenantId },
@@ -60,7 +64,8 @@ function contactDto(ctx: Ctx, row: Record<string, any>): Record<string, any> {
     name: projected.name, title: projected.title, department: projected.department,
     email: projected.email, phone: projected.phone, mobile: projected.mobile,
     is_primary: projected.is_primary, custom: row.custom ?? {}, version: row.version,
-    ...(row.archived_at !== undefined ? { archived_at: row.archived_at } : {}),
+    ...(opts.includeAnonymized ? { anonymized: row.anonymized_at !== null && row.anonymized_at !== undefined } : {}),
+    ...(opts.includeArchived && row.archived_at !== undefined ? { archived_at: row.archived_at } : {}),
   };
 }
 
@@ -78,20 +83,20 @@ async function contactForUpdate(q: Q, ctx: Ctx, id: string): Promise<Record<stri
   return r.rows[0];
 }
 
-async function readContact(q: Q, ctx: Ctx, id: string): Promise<Record<string, any>> {
+async function readContact(q: Q, ctx: Ctx, id: string, includeAnonymized = false): Promise<Record<string, any>> {
   const row = (await q(`${CONTACT_SELECT} where c.id = $3 and ${VISIBLE_CONTACT}`, [ctx.tenantId, ctx.userId, id])).rows[0];
   if (!row) throw new HttpError(404, CONTACT_NOT_FOUND);
-  return contactDto(ctx, row);
+  return contactDto(ctx, row, { includeAnonymized });
 }
 
 /** Reusable projected/visibility-checked contact read (also used by lead conversion). */
 export async function readVisibleContact(q: Q, ctx: Ctx, id: string): Promise<Record<string, any>> {
-  return readContact(q, ctx, id);
+  return readContact(q, ctx, id, false);
 }
 
 // ---- contacts
 
-export const listContacts = (db: Db, ctx: Ctx, filter: { accountId?: string | null; q?: string | null; archived?: boolean } = {}) => db.read(async (q) => {
+export const listContacts = (db: Db, ctx: Ctx, filter: { accountId?: string | null; q?: string | null; archived?: boolean; includeAnonymized?: boolean } = {}) => db.read(async (q) => {
   const readableFields = new Set(assertAllowed(ctx, 'Contact', 'read'));
   const archived = filter.archived === true;
   const params: unknown[] = [ctx.tenantId, ctx.userId];
@@ -113,18 +118,18 @@ export const listContacts = (db: Db, ctx: Ctx, filter: { accountId?: string | nu
     if (clauses.length === 0) return [];
     where += ` and (${clauses.join(' or ')})`;
   }
-  const select = archived ? CONTACT_SELECT.replace('c.version', 'c.version, c.archived_at') : CONTACT_SELECT;
+  const select = archived ? CONTACT_SELECT.replace('c.version, c.anonymized_at', 'c.version, c.anonymized_at, c.archived_at') : CONTACT_SELECT;
   const rows = (await q(`${select} where ${where} order by ${archived ? 'c.archived_at desc, ' : ''}a.name, c.is_primary desc, c.name, c.id`, params)).rows;
-  return rows.map((row) => contactDto(ctx, row));
+  return rows.map((row) => contactDto(ctx, row, { includeAnonymized: Boolean(filter.includeAnonymized), includeArchived: archived }));
 });
 
-export const getContact = (db: Db, ctx: Ctx, id: string) => readWithDeniedAudit(
+export const getContact = (db: Db, ctx: Ctx, id: string, opts: { includeAnonymized?: boolean } = {}) => readWithDeniedAudit(
   db, ctx,
   { action: 'contact.read', objectType: 'contact', objectId: id, operation: 'read', existenceCheck: { table: 'contact', id } },
-  () => db.read((q) => readContact(q, ctx, id)),
+  () => db.read((q) => readContact(q, ctx, id, Boolean(opts.includeAnonymized))),
 );
 
-export const createContact = (db: Db, ctx: Ctx, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'contact.create', objectType: 'contact', operation: 'create' }, async (q) => {
+export const createContact = (db: Db, ctx: Ctx, body: unknown, opts: { includeAnonymized?: boolean } = {}) => writeWithDeniedAudit(db, ctx, { action: 'contact.create', objectType: 'contact', operation: 'create' }, async (q) => {
   const b = only(body, ['name', 'accountId', 'title', 'department', 'email', 'phone', 'mobile', 'isPrimary', 'ownerId', 'custom']);
   const allowed = new Set(assertAllowed(ctx, 'Contact', 'create'));
   for (const [apiKey, dbKey] of Object.entries(CONTACT_CREATE_API_TO_DB)) {
@@ -149,18 +154,19 @@ export const createContact = (db: Db, ctx: Ctx, body: unknown) => writeWithDenie
     [ctx.tenantId, accountId, ownerId, name, title, department, emailAddress, phone, mobile, isPrimary, customJson])).rows[0].id;
   await recordAudit(q, ctx, { action: 'contact.create', objectType: 'contact', objectId: id, detail: { accountId } });
   await emitEvent(q, ctx, { type: 'contact.created', aggregateType: 'contact', aggregateId: id, payload: { accountId, ownerId, isPrimary } });
-  return readContact(q, ctx, id);
+  return readContact(q, ctx, id, Boolean(opts.includeAnonymized));
 });
 
-export const updateContact = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'contact.update', objectType: 'contact', objectId: id, operation: 'update', existenceCheck: { table: 'contact', id } }, async (q) => {
+export const updateContact = (db: Db, ctx: Ctx, id: string, body: unknown, opts: { includeAnonymized?: boolean } = {}) => writeWithDeniedAudit(db, ctx, { action: 'contact.update', objectType: 'contact', objectId: id, operation: 'update', existenceCheck: { table: 'contact', id } }, async (q) => {
   const cur = await contactForUpdate(q, ctx, id);
   const b = only(body, ['version', 'name', 'title', 'department', 'email', 'phone', 'mobile', 'isPrimary', 'ownerId', 'custom']);
-  if (b.version !== cur.version) throw new HttpError(409, STALE_VERSION);
   // Refuse fields the caller's role may not write before looking at their values (denied attempts are audited).
   const allowed = new Set(assertAllowed(ctx, 'Contact', 'update', cur));
   for (const [apiKey, dbKey] of Object.entries(CONTACT_CREATE_API_TO_DB)) {
     if (b[apiKey] !== undefined && !allowed.has(dbKey)) throw new HttpError(422, 'この項目を変更する権限がありません。', 'FIELD_NOT_ALLOWED');
   }
+  if (cur.anonymized_at !== null && cur.anonymized_at !== undefined) throwContactAnonymized();
+  if (b.version !== cur.version) throw new HttpError(409, STALE_VERSION);
   const raw: Record<string, unknown> = {};
   if (b.name !== undefined) raw.name = text(b.name, '氏名', CONTACT_LIMITS.name);
   if (b.title !== undefined) raw.title = text(b.title ?? '', '役職', CONTACT_LIMITS.title, false);
@@ -191,7 +197,7 @@ export const updateContact = (db: Db, ctx: Ctx, id: string, body: unknown) => wr
     [id, next.name, next.title, next.department, next.email, next.phone, next.mobile, next.is_primary, next.owner_id, ctx.tenantId, nextCustomJson]);
   await recordAudit(q, ctx, { action: 'contact.update', objectType: 'contact', objectId: id, detail: { fields: changed } });
   await emitEvent(q, ctx, { type: 'contact.updated', aggregateType: 'contact', aggregateId: id, payload: { fields: changed, accountId: cur.account_id } });
-  return readContact(q, ctx, id);
+  return readContact(q, ctx, id, Boolean(opts.includeAnonymized));
 });
 
 export const archiveContact = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'contact.archive', objectType: 'contact', objectId: id, operation: 'delete', existenceCheck: { table: 'contact', id } }, async (q) => {
@@ -209,7 +215,7 @@ export const archiveContact = (db: Db, ctx: Ctx, id: string, body: unknown) => w
 
 // ---- account detail and archive (PATCH /accounts/:id stays in usecases.ts)
 
-export const getAccountDetail = (db: Db, ctx: Ctx, id: string) => readWithDeniedAudit(
+export const getAccountDetail = (db: Db, ctx: Ctx, id: string, opts: { includeAnonymized?: boolean } = {}) => readWithDeniedAudit(
   db, ctx,
   { action: 'account.read', objectType: 'account', objectId: id, operation: 'read', existenceCheck: { table: 'account', id } },
   () => db.read(async (q) => {
@@ -233,7 +239,7 @@ export const getAccountDetail = (db: Db, ctx: Ctx, id: string) => readWithDenied
   assertAllowed(ctx, 'Contact', 'read');
   const contacts = (await q(
     `${CONTACT_SELECT} where ${VISIBLE_CONTACT} and c.account_id = $3 order by c.is_primary desc, c.name, c.id`,
-    [ctx.tenantId, ctx.userId, id])).rows.map((c) => contactDto(ctx, c));
+    [ctx.tenantId, ctx.userId, id])).rows.map((c) => contactDto(ctx, c, { includeAnonymized: Boolean(opts.includeAnonymized) }));
   return {
     id: row.id, name: row.name, industry: row.industry, website: row.website,
     phone: row.phone, address: row.address, description: row.description,
@@ -345,13 +351,13 @@ export const restoreAccount = (db: Db, ctx: Ctx, id: string, body: unknown) => w
 });
 
 export function mountContacts(app: Hono<AppEnv>, db: Db): void {
-  app.get('/contacts', async (c) => c.json(await listContacts(db, c.var.ctx, { accountId: c.req.query('accountId'), q: c.req.query('q'), archived: c.req.query('archived') === '1' })));
-  app.post('/contacts', async (c) => c.json(await createContact(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, await readJson(c)), 201));
-  app.get('/contacts/:id', async (c) => c.json(await getContact(db, c.var.ctx, requireId(c.req.param('id'), CONTACT_NOT_FOUND))));
-  app.patch('/contacts/:id', async (c) => c.json(await updateContact(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, requireId(c.req.param('id'), CONTACT_NOT_FOUND), await readJson(c))));
+  app.get('/contacts', async (c) => c.json(await listContacts(db, c.var.ctx, { accountId: c.req.query('accountId'), q: c.req.query('q'), archived: c.req.query('archived') === '1', includeAnonymized: true })));
+  app.post('/contacts', async (c) => c.json(await createContact(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, await readJson(c), { includeAnonymized: true }), 201));
+  app.get('/contacts/:id', async (c) => c.json(await getContact(db, c.var.ctx, requireId(c.req.param('id'), CONTACT_NOT_FOUND), { includeAnonymized: true })));
+  app.patch('/contacts/:id', async (c) => c.json(await updateContact(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, requireId(c.req.param('id'), CONTACT_NOT_FOUND), await readJson(c), { includeAnonymized: true })));
   app.post('/contacts/:id/archive', async (c) => c.json(await archiveContact(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, requireId(c.req.param('id'), CONTACT_NOT_FOUND), await readJson(c))));
   app.post('/contacts/:id/restore', async (c) => c.json(await restoreContact(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, requireId(c.req.param('id'), CONTACT_NOT_FOUND), await readJson(c))));
-  app.get('/accounts/:id', async (c) => c.json(await getAccountDetail(db, c.var.ctx, requireId(c.req.param('id'), ACCOUNT_NOT_FOUND))));
+  app.get('/accounts/:id', async (c) => c.json(await getAccountDetail(db, c.var.ctx, requireId(c.req.param('id'), ACCOUNT_NOT_FOUND), { includeAnonymized: true })));
   app.post('/accounts/:id/archive', async (c) => c.json(await archiveAccount(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, requireId(c.req.param('id'), ACCOUNT_NOT_FOUND), await readJson(c))));
   app.post('/accounts/:id/restore', async (c) => c.json(await restoreAccount(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, requireId(c.req.param('id'), ACCOUNT_NOT_FOUND), await readJson(c))));
 }

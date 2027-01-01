@@ -216,6 +216,22 @@ const MUTATION_CASES = [
     replacement: '  if (false && String(deal.contact_roles_token).toLowerCase() !== expectedToken) { /* MUTATION */',
     testFile: 'test/prb-contact-roles-token.test.ts',
   },
+  {
+    id: 'guard_contact_anonymized_reject',
+    category: 'guard',
+    file: 'apps/server/src/modules/contacts.ts',
+    target: '  if (cur.anonymized_at !== null && cur.anonymized_at !== undefined) throwContactAnonymized();',
+    replacement: '  if (false && cur.anonymized_at !== null && cur.anonymized_at !== undefined) throwContactAnonymized(); /* MUTATION */',
+    testFile: 'test/prc-anonymization.test.ts',
+  },
+  {
+    id: 'guard_reanonymize_fingerprint_match',
+    category: 'guard',
+    file: 'apps/server/src/contact-reanonymize-cli.ts',
+    target: '      if (plan.fingerprint !== opts.fingerprint) {',
+    replacement: '      if (false && plan.fingerprint !== opts.fingerprint) { /* MUTATION */',
+    testFile: 'test/prc-anonymization.test.ts',
+  },
 ];
 
 function runCli() {

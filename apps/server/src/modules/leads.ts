@@ -341,13 +341,16 @@ export async function convertLead(db: Db, ctx: Ctx, rawId: string, body: unknown
     if (existingContactId) {
       // PII-bearing contacts keep layer-2 visibility: only the owner or a role above them may attach one.
       const existing = await q(
-        `select c.id from rock.contact c
+        `select c.id, c.anonymized_at from rock.contact c
            where c.id = $3 and c.tenant_id = $1 and c.account_id = $4 and c.archived_at is null
              and ${ownerVisiblePredicate('c.owner_id', '$1', '$2')}
            for key share of c`,
         [ctx.tenantId, ctx.userId, existingContactId, accountId],
       );
       if (!existing.rowCount) throw bad('その担当者は、この取引先の商談に付けられません。');
+      if (existing.rows[0].anonymized_at !== null && existing.rows[0].anonymized_at !== undefined) {
+        throw new HttpError(422, '匿名化済みの担当者は変更・関連付けできません。新しく担当者を登録してください。', 'CONTACT_ANONYMIZED');
+      }
       contactId = existingContactId;
     } else {
       const contactName = cur.contact_name || `${cur.company_name} 担当者`;

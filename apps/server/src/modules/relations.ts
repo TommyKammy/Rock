@@ -124,10 +124,10 @@ async function assertDealReadable(q: Q, ctx: Ctx, dealId: string): Promise<void>
   if (!r.rows[0]) throw new HttpError(404, DEAL_NOT_FOUND);
 }
 
-async function assertContactVisible(q: Q, ctx: Ctx, contactId: string, lock = false): Promise<{ id: string; name: string }> {
-  const r = await q(`select c.id, c.name from rock.contact c where c.id = $3 and ${VISIBLE_CONTACT}${lock ? ' for key share of c' : ''}`, [ctx.tenantId, ctx.userId, contactId]);
+async function assertContactVisible(q: Q, ctx: Ctx, contactId: string, lock = false): Promise<{ id: string; name: string; anonymized: boolean }> {
+  const r = await q(`select c.id, c.name, c.anonymized_at from rock.contact c where c.id = $3 and ${VISIBLE_CONTACT}${lock ? ' for key share of c' : ''}`, [ctx.tenantId, ctx.userId, contactId]);
   if (!r.rows[0]) throw new HttpError(404, CONTACT_NOT_FOUND);
-  return { id: String(r.rows[0].id), name: String(r.rows[0].name) };
+  return { id: String(r.rows[0].id), name: String(r.rows[0].name), anonymized: r.rows[0].anonymized_at !== null && r.rows[0].anonymized_at !== undefined };
 }
 
 export function mountRelations(app: Hono<AppEnv>, db: Db): void {
@@ -184,10 +184,11 @@ export function mountRelations(app: Hono<AppEnv>, db: Db): void {
       const isPrimary = b.isPrimary === undefined ? false : bool(b.isPrimary, '主担当');
       const note = text(b.note ?? '', 'メモ', 500, false);
       // 3. Contact visibility (incl. archived check) with FOR KEY SHARE lock
-      await assertContactVisible(q, ctx, contactId, true);
+      const contact = await assertContactVisible(q, ctx, contactId, true);
       // 4. Concurrency token comparison after locking deal
       assertContactRolesToken(cur, contactRolesToken);
-      // 5. (Reserved for contact anonymized check in PR C)
+      // 5. Reject anonymized contact for new role registration
+      if (contact.anonymized) throw new HttpError(422, '匿名化済みの担当者は変更・関連付けできません。新しく担当者を登録してください。', 'CONTACT_ANONYMIZED');
       // 6. Reject duplicate registration (POST is insert-only)
       const duplicate = await q(
         'select id from rock.deal_contact_role where tenant_id = $1 and deal_id = $2 and contact_id = $3 for update',
@@ -245,10 +246,11 @@ export function mountRelations(app: Hono<AppEnv>, db: Db): void {
       const requestedPrimary = b.isPrimary === undefined ? undefined : bool(b.isPrimary, '主担当');
       const requestedNote = b.note === undefined ? undefined : text(b.note ?? '', 'メモ', 500, false);
       // 3. Contact visibility (incl. archived check) with FOR KEY SHARE lock
-      await assertContactVisible(q, ctx, contactId, true);
+      const contact = await assertContactVisible(q, ctx, contactId, true);
       // 4. Concurrency token comparison after locking deal
       assertContactRolesToken(cur, contactRolesToken);
-      // 5. (Reserved for contact anonymized check in PR C)
+      // 5. Reject anonymized contact for role update
+      if (contact.anonymized) throw new HttpError(422, '匿名化済みの担当者は変更・関連付けできません。新しく担当者を登録してください。', 'CONTACT_ANONYMIZED');
       // 7. Existing row lookup
       const existing = (await q(
         'select id, role, is_primary, note from rock.deal_contact_role where tenant_id = $1 and deal_id = $2 and contact_id = $3 for update',

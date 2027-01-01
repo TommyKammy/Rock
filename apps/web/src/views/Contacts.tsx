@@ -13,6 +13,7 @@ export type Contact = {
   id: string; account_id: string; account_name: string; owner_id: string; owner_name: string;
   name: string; title: string; department: string; email: string; phone: string; mobile: string;
   is_primary: boolean; custom: Record<string, unknown>; version: number; archived_at?: string | null;
+  anonymized?: boolean;
 };
 
 /** 取引先担当者: searchable by server-side q, filterable by accountId, with create/edit/archive. */
@@ -20,9 +21,9 @@ export function Contacts({ me, rev, changed, say, open }: ViewProps) {
   const [text, setText] = useState('');
   const [accountId, setAccountId] = useState('');
   const [archived, setArchived] = useState(false);
-  const [restoring, setRestoring] = useState<Contact | null>(null);
+  const [restoringTarget, setRestoringTarget] = useState<{ id: string; version: number; anonymized: boolean } | null>(null);
   const [accountDetailId, setAccountDetailId] = useState<string | null>(null);
-  const [detailContact, setDetailContact] = useState<Contact | null>(null);
+  const [detailContactId, setDetailContactId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const q = useDeferredValue(text.trim());
   const params = new URLSearchParams();
@@ -36,6 +37,15 @@ export function Contacts({ me, rev, changed, say, open }: ViewProps) {
 
   const accountList = [...(accounts ?? [])].sort((a, b) => a.name.localeCompare(b.name, 'ja'));
   const filtered = Boolean(q || accountId);
+  const detailContact = detailContactId ? data?.find((c) => c.id === detailContactId) ?? null : null;
+  const restoring = restoringTarget ? data?.find((c) => c.id === restoringTarget.id) ?? null : null;
+  useEffect(() => {
+    if (!restoringTarget || !data) return;
+    if (!restoring || Boolean(restoring.anonymized) !== restoringTarget.anonymized || restoring.version !== restoringTarget.version) {
+      setRestoringTarget(null);
+      say('対象担当者の状態が更新されたため、復元確認を閉じました。最新の内容を確認してからもう一度お試しください。', true);
+    }
+  }, [restoringTarget, data, restoring, say]);
 
   return (
     <>
@@ -50,7 +60,7 @@ export function Contacts({ me, rev, changed, say, open }: ViewProps) {
           {data && <span className="text-xs text-fu-muted tabular-nums">{data.length}名</span>}
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <ArchiveToggle archived={archived} onChange={(v) => { setArchived(v); setRestoring(null); setDetailContact(null); setAccountDetailId(null); }} />
+          <ArchiveToggle archived={archived} onChange={(v) => { setArchived(v); setRestoringTarget(null); setDetailContactId(null); setAccountDetailId(null); }} />
           <Button variant="primary" onClick={() => setCreating(true)}><Plus />担当者を追加</Button>
         </div>
       </div>
@@ -70,12 +80,12 @@ export function Contacts({ me, rev, changed, say, open }: ViewProps) {
             </thead>
             <tbody>
               {data.map((c) => (
-                <tr key={c.id} onClick={archived ? undefined : () => setDetailContact(c)} className={cn(table.row, !archived && 'cursor-pointer transition-colors hover:bg-fu-sunken')}>
+                <tr key={c.id} onClick={archived ? undefined : () => setDetailContactId(c.id)} className={cn(table.row, !archived && 'cursor-pointer transition-colors hover:bg-fu-sunken')}>
                   <td className={table.td}>
                     <div className="flex items-center gap-2.5">
                       <Avatar id={c.id} name={c.name} size={28} />
                       <div className="min-w-0">
-                        <p className="flex flex-wrap items-center gap-1.5 font-medium">{archived ? <span>{c.name}</span> : <button type="button" onClick={(e) => { e.stopPropagation(); setDetailContact(c); }} className="text-left underline-offset-4 hover:underline">{c.name}</button>}{c.is_primary && <Badge tone="blue">主担当</Badge>}</p>
+                        <p className="flex flex-wrap items-center gap-1.5 font-medium">{archived ? <span>{c.name}</span> : <button type="button" onClick={(e) => { e.stopPropagation(); setDetailContactId(c.id); }} className="text-left underline-offset-4 hover:underline">{c.name}</button>}{c.is_primary && <Badge tone="blue">主担当</Badge>}</p>
                         <p className="mt-0.5 text-xs text-fu-muted">{[c.title, c.department].filter(Boolean).join('・') || '役職・部署未記入'}{archived && c.archived_at ? '・アーカイブ ' + when(c.archived_at) : ''}</p>
                       </div>
                     </div>
@@ -93,7 +103,7 @@ export function Contacts({ me, rev, changed, say, open }: ViewProps) {
                     ) : <span className="text-xs text-fu-muted">未登録</span>}
                   </td>
                   <td className={cn(table.td, 'whitespace-nowrap')}><span className="flex items-center gap-2"><Avatar id={c.owner_id} name={c.owner_name} />{c.owner_name}</span></td>
-                  {archived && <td className={cn(table.td, 'text-right whitespace-nowrap')}><Button size="sm" onClick={() => setRestoring(c)}>復元</Button></td>}
+                  {archived && <td className={cn(table.td, 'text-right whitespace-nowrap')}><Button size="sm" onClick={() => setRestoringTarget({ id: c.id, version: c.version, anonymized: Boolean(c.anonymized) })}>復元</Button></td>}
                 </tr>
               ))}
             </tbody>
@@ -101,7 +111,7 @@ export function Contacts({ me, rev, changed, say, open }: ViewProps) {
         </div>
       )}
       <p className="mt-3 text-xs leading-5 text-fu-muted">担当者の連絡先は、担当営業とその上長（自分に見える範囲）だけに表示されます。</p>
-      {detailContact && <ContactDrawer contact={detailContact} accounts={accountList} me={me} say={say} onClose={() => setDetailContact(null)} onChanged={() => { changed(); reload(); }} onOpenAccount={(id) => { setDetailContact(null); setAccountDetailId(id); }} />}
+      {detailContact && <ContactDrawer contact={detailContact} accounts={accountList} me={me} say={say} onClose={() => setDetailContactId(null)} onChanged={() => { changed(); reload(); }} onOpenAccount={(id) => { setDetailContactId(null); setAccountDetailId(id); }} />}
       {accountDetailId && <AccountDrawer key={`${accountDetailId}-${rev}`} accountId={accountDetailId} open={open} me={me} say={say} onChanged={changed} onClose={() => setAccountDetailId(null)} />}
       {creating && (
         <ContactForm
@@ -113,7 +123,7 @@ export function Contacts({ me, rev, changed, say, open }: ViewProps) {
           onSaved={(saved) => { setCreating(false); changed(); say(`「${saved.name}」を追加しました。`); }}
         />
       )}
-      {restoring && <RestoreDialog title="担当者" name={restoring.name} version={restoring.version} endpoint={`/contacts/${restoring.id}/restore`} onClose={() => setRestoring(null)} onRestored={() => { const name = restoring.name; setRestoring(null); changed(); reload(); say(`「${name}」を復元しました。`); }} />}
+      {restoring && <RestoreDialog title="担当者" name={restoring.name} version={restoring.version} endpoint={`/contacts/${restoring.id}/restore`} onClose={() => setRestoringTarget(null)} onRestored={() => { const name = restoring.name; setRestoringTarget(null); changed(); reload(); say(`「${name}」を復元しました。`); }} />}
     </>
   );
 }
@@ -130,6 +140,19 @@ export function ContactForm({ contact, accounts, defaultAccountId, me, onClose, 
   const allowedFields = isEdit ? me.contactUpdateFields : me.contactCreateFields;
   const canField = (f: string) => !allowedFields || allowedFields.includes(f);
   const title = isEdit ? '担当者を編集' : '担当者を追加';
+  if (isEdit && contact?.anonymized) {
+    return (
+      <Modal label="匿名化済みの担当者" onClose={onClose}>
+        <div className="p-5">
+          <h2 className="text-base font-medium tracking-[-0.01em]">匿名化済みの担当者</h2>
+          <p className="mt-2 text-[13px] leading-5 text-fu-body">この担当者は匿名化済みのため編集できません。同じ人物を再び登録する場合は、新しい担当者を作成してください。</p>
+        </div>
+        <div className="flex items-center justify-end border-t border-fu-line px-5 py-4">
+          <Button onClick={onClose}>閉じる</Button>
+        </div>
+      </Modal>
+    );
+  }
   const submit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault(); e.stopPropagation();
     const f = e.currentTarget; if (!formOk(f)) return;
@@ -218,8 +241,16 @@ function ContactDrawer({ contact, accounts, me, say, onClose, onChanged, onOpenA
   onClose: () => void; onChanged: () => void; onOpenAccount: (accountId: string) => void;
 }) {
   const [current, setCurrent] = useState(contact);
-  const [editing, setEditing] = useState(false);
-  const [archiving, setArchiving] = useState(false);
+  const [editingContact, setEditingContact] = useState<Contact | null>(null);
+  const [archivingContact, setArchivingContact] = useState<Contact | null>(null);
+  useEffect(() => {
+    setCurrent(contact);
+    if (contact.anonymized) setEditingContact(null);
+    if (archivingContact && (contact.version !== archivingContact.version || Boolean(contact.anonymized) !== Boolean(archivingContact.anonymized))) {
+      setArchivingContact(null);
+      say('対象担当者の状態が更新されたため、アーカイブ確認を閉じました。最新の内容を確認してからもう一度お試しください。', true);
+    }
+  }, [contact, archivingContact, say]);
   const { data: defs } = useData<CustomDef[]>('/custom-fields?objectType=contact');
   const customRows = (defs ?? []).filter((d) => d.active && current.custom?.[d.key] !== undefined && current.custom?.[d.key] !== '');
   const contactLines = [
@@ -243,9 +274,14 @@ function ContactDrawer({ contact, accounts, me, say, onClose, onChanged, onOpenA
           </header>
           <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
             <div className="flex flex-wrap gap-2">
-              <Button size="sm" onClick={() => setEditing(true)}>編集</Button>
-              <Button size="sm" className="text-fu-negative-text" onClick={() => setArchiving(true)}>アーカイブ</Button>
+              {!current.anonymized && <Button size="sm" onClick={() => setEditingContact(current)}>編集</Button>}
+              <Button size="sm" className="text-fu-negative-text" onClick={() => setArchivingContact(current)}>アーカイブ</Button>
             </div>
+            {current.anonymized && (
+              <p role="note" className="rounded-fu-md border border-fu-line bg-fu-sunken px-3 py-2 text-xs leading-5 text-fu-muted">
+                この担当者は匿名化済みのため編集できません。同じ人物を再び登録する場合は、新しい担当者を作成してください。
+              </p>
+            )}
             <section>
               <h3 className="mb-2 text-sm font-medium">連絡先</h3>
               <dl className="overflow-hidden rounded-fu-md border border-fu-line">
@@ -273,8 +309,8 @@ function ContactDrawer({ contact, accounts, me, say, onClose, onChanged, onOpenA
           </div>
         </div>
       </Modal>
-      {editing && <ContactForm contact={current} accounts={accounts} me={me} onClose={() => setEditing(false)} onSaved={(saved) => { setCurrent(saved); setEditing(false); onChanged(); say(`「${saved.name}」を保存しました。`); }} />}
-      {archiving && <ArchiveContact contact={current} onClose={() => setArchiving(false)} onArchived={() => { setArchiving(false); say(`「${current.name}」をアーカイブしました。`); onClose(); onChanged(); }} />}
+      {editingContact && <ContactForm contact={editingContact} accounts={accounts} me={me} onClose={() => setEditingContact(null)} onSaved={(saved) => { setCurrent(saved); setEditingContact(null); onChanged(); say(`「${saved.name}」を保存しました。`); }} />}
+      {archivingContact && <ArchiveContact contact={archivingContact} onClose={() => setArchivingContact(null)} onArchived={() => { setArchivingContact(null); say(`「${archivingContact.name}」をアーカイブしました。`); onClose(); onChanged(); }} />}
     </>
   );
 }

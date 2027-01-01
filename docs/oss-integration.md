@@ -282,7 +282,7 @@ Phase 1 のうち組織・通知・目標・レビュー/分析を追加し、Ph
   - migration 009: `rock.api_token`（テナント・利用者・名前・SHA-256トークンハッシュ・末尾プレフィックス・スコープ`["mcp:read"]`・有効期限・失効日時・最終使用日時・発行者）。RLS＋tenant_isolation付き。平文トークンは保存しない。
   - 管理API（管理者のみ、拒否は監査）: `GET /api/tokens`（メタデータのみ、ハッシュ/平文/シークレットは返さない）、`POST /api/tokens`（対象の有効な利用者・トークン名・有効日数1〜365日、既定90日。平文トークンは発行時のみ返却）、`DELETE /api/tokens/:id`（即時失効）。監査ログにはトークン文字列を保存しない。トークン形式は `rock_pat_<tenantId>.<秘密>`。
   - MCPエンドポイント `POST /api/mcp`（Bearerトークンのみ、セッション/x-rock-userでは認証不可、本文64KB上限）。JSON-RPC 2.0の `initialize`・`notifications/initialized`・`ping`・`tools/list`・`tools/call` に対応。ツール呼び出しはトークン紐づけ利用者のロール・可視範囲・AccessKit項目権限で実行し、監査ログ `mcp.tool_call` と `last_used_at` を記録。
-  - 公開ツール（すべて読み取り専用、書き込み系ツールなし）: `get_current_user`、`list_deals`（検索・ステージ・担当者・進行中のみ・上限50件）、`get_deal`（可視性・項目権限を適用。部下トークンには上長メモとその履歴を返さない）、`get_overview`、`list_accounts`、`get_forecast`（設定済みステージ確率を反映）。
+  - 公開ツール（すべて読み取り専用、書き込み系ツールなし）: `get_current_user`、`list_deals`（検索・ステージ・担当者・進行中のみ・上限50件）、`get_deal`（可視性・項目権限を適用。商談履歴のうち `contact`・`custom`・`management_note` の3種類は件数上限の前にSQLで常に除外し、現在のカスタム項目値および権限のある利用者への現在の上長メモは従来どおり返却）、`get_overview`、`list_accounts`、`get_forecast`（設定済みステージ確率を反映）。
   - Settingsの管理者パネルにAPIトークン管理UI（発行・利用者選択・有効日数・ワンタイム表示・末尾表示・有効/失効状態・最終使用・失効ボタン）を追加。
   - テスト: `apps/server/test/tokens.test.ts` 2件（管理者限定・入力検証・ハッシュ保存・平文非保存・失効即時・期限切れ拒否、Bearer専用・ツール一覧が読み取り専用のみ・可視範囲・上長メモ非漏えい・監査記録・MCP応答と既存APIの数値一致）。
 
@@ -891,9 +891,10 @@ model_list:
 | メソッド・パス | 内容 |
 |---|---|
 | `GET /api/ai-assistant/status` | `{available, model, reason, message}`。非管理者には未設定／利用不可の案内だけを返し、キーの詳細や上流エラーを返さない。 |
-| `POST /api/ai-assistant/chat` | 入力 `{messages: [{role: 'user'|'assistant', content}...]}`。応答 `{answer, model, steps: [{name,label,status}], usage: {promptTokens,completionTokens,totalTokens}}`。 |
+| `POST /api/ai-assistant/chat` | 入力 `{messages: [{role: 'user'|'assistant', content}...], sessionId?, historyVersion?}`。応答 `{answer, model, effort, steps: [{name,label,status}], usage: {promptTokens,completionTokens,totalTokens}}`。 |
 
 - 入力制限：メッセージ最大20件、各4,000文字、合計20,000文字、最後はuser、roleはuser/assistantのみ、未知のキー・system/toolメッセージ禁止。
+- `historyVersion`（現行値 `2`）：現行値と厳密に一致する場合だけ過去の `messages` と `sessionId`（`x-opencode-session`）を引き継ぐ。省略・null・不一致の場合は `messages` と `sessionId` の形式を従来どおり検証（不正時は `422`）したうえで、モデルに送るのを最新の質問1件だけに絞り、`sessionId` も使わず毎回新しいセッション識別子を割り当てる（切り替え前から開いている古い画面の回答を送り直さないため。切り替え後は画面の読み直しが必要）。
 - 会話はRockに保存しない（ブラウザ画面のメモリのみ。ページを離れたり「会話をクリア」で消える）。ブラウザのlocalStorage/sessionStorageにも保存しない。
 - 監査 `ai_assistant.chat` はモデル、ツール名、ツールエラー数、トークン数、所要時間、メッセージ件数、結果のみを記録し、質問文・回答文・CRMデータ・APIキーは記録しない。監査書き込み失敗は応答を優先するbest-effort。
 - 上流エラー変換：401/403・400/404/500等は秘密を含まない500系メッセージに変換、429は利用上限、タイムアウトは504、接続不可は503。上流のレスポンス本文（エラーメッセージ含む）はブラウザへ中継しない。上流応答は1MB上限。タイムアウトはEffort別の既定値（auto/minimal/low 60秒、medium 90秒、high 180秒、xhigh 240秒、max 300秒）で、`ROCK_AI_ASSISTANT_TIMEOUT_MS`（1,000〜300,000ms）で固定上書きできる。1質問全体の制限時間は `ROCK_AI_ASSISTANT_TOTAL_TIMEOUT_MS`（1,000〜900,000ms、既定360,000ms）で、各モデル呼び出しには残り時間との短い方を適用し、時間切れ後は追加のモデル呼び出しを行わない。ブラウザから接続が切断された場合は `AbortSignal` を上流リクエストへ伝播し、処理を中断する。
@@ -906,7 +907,7 @@ model_list:
 |---|---|---|
 | `get_pipeline_overview` | パイプライン概要 | 閲覧可能なKPI、ステージ別、要注意商談（最大10件）、直近7日の動き（最大10件）。 |
 | `search_deals` | 商談検索 | キーワード（商談名・取引先名）、ステージ、担当者名、要注意フラグ、取得件数（1〜20）で絞り込み。閲覧できない商談は返らない。 |
-| `get_deal_details` | 商談詳細 | UUID指定。閲覧可能な商談の詳細と直近の経歴（最大10件、本文は500文字で切り詰め）。閲覧権限のない商談は404と同じ安全なエラー。 |
+| `get_deal_details` | 商談詳細 | UUID指定。閲覧可能な商談の詳細と直近の経歴（最大10件、本文は500文字で切り詰め）。商談履歴のうち `contact`・`custom`・`management_note` の3種類は、用途ポリシーの有無・接続先・権限によらず件数上限の前にSQLで除外する。閲覧権限のない商談は404と同じ安全なエラー。 |
 | `list_tasks` | タスク一覧 | 状態（open/done）、期限（overdue/today/upcoming）、キーワード、件数で絞り込み。 |
 | `search_accounts` | 取引先検索 | 未アーカイブの取引先をキーワード・件数で絞り込み。金額は閲覧可能な商談のみの集計。 |
 
@@ -1018,7 +1019,7 @@ RockのAIゲートウェイ画面から、ChatGPT（OpenAI API）・OpenCode API
 ### 通常ユーザー向けAPIの変更
 
 - `GET /api/ai-assistant/status`：利用可能時は `{available, model, effort, route, providerLabel, reason:null, message:null}`、利用不可時は `{available:false, model:null, effort:null, route:null, providerLabel:null, reason, message}`。キーやプロバイダーの内部エラー詳細は返さない。
-- `POST /api/ai-assistant/chat`：入力に任意の `sessionId`（英数字・`_`・`-` の8〜100文字）を追加。ブラウザは会話開始・クリアごとにUUIDを生成して送信し、OpenCode／OpenCode Goの `x-opencode-session` の安定性に使用する。応答には `effort` を追加。`reasoning_effort` は非auto時のみ送信する。
+- `POST /api/ai-assistant/chat`：入力に任意の `sessionId`（英数字・`_`・`-` の8〜100文字）と `historyVersion`（現行値 `2`）を持つ。ブラウザは会話開始・クリアごとにUUIDを生成して `sessionId` と `historyVersion: 2` を送信し、OpenCode／OpenCode Goの `x-opencode-session` の安定性に使用する。`historyVersion` が省略または `2` 以外の場合は、形式検査（不正時は `422`）のうえで最新の質問1件だけをモデルへ送り、`x-opencode-session` も毎回新規生成する（そのため `historyVersion` を送らない古い画面やAPI利用者では会話が継続しない）。応答には `effort` を追加。`reasoning_effort` は非auto時のみ送信する。
 - 既存の入力制限・ツール上限・エラー変換・監査・読み取り専用ツールは第28章のとおり維持する。
 
 ### 管理画面UI

@@ -38,6 +38,8 @@ import { safeRequest, UnsafeProviderHostError, ResponseTooLargeError, RedirectNo
 const MAX_MESSAGES = 20;
 const MAX_MESSAGE_CHARS = 4_000;
 const MAX_TOTAL_CHARS = 20_000;
+export const AI_CHAT_HISTORY_VERSION = 2;
+const AI_EXCLUDED_EVENT_KIND_SET = new Set<string>(uc.AI_EXCLUDED_DEAL_EVENT_KINDS);
 const MAX_TOOL_ROUNDS = 4;
 const MAX_MODEL_CALLS = 5;
 const MAX_TOOL_CALLS_PER_ROUND = 4;
@@ -197,9 +199,9 @@ async function toolGetDealDetails(db: Db, ctx: Ctx, rawArgs: unknown, fieldPolic
   const args = objectArgs(rawArgs); allowArgs(args, ['dealId']);
   const dealId = typeof args.dealId === 'string' ? args.dealId.trim() : '';
   if (!dealId) invalidToolInput('dealId を指定してください。');
-  const deal = await uc.getDeal(db, ctx, uc.dealId(dealId)) as Record<string, any> & { events?: any[] };
+  const deal = await uc.getDeal(db, ctx, uc.dealId(dealId), { excludeEventKinds: uc.AI_EXCLUDED_DEAL_EVENT_KINDS }) as Record<string, any> & { events?: any[] };
   const recentEvents = Array.isArray(deal.events)
-    ? deal.events.filter((e: any) => e?.kind !== 'management_note').slice(0, 10)
+    ? deal.events.filter((e: any) => !AI_EXCLUDED_EVENT_KIND_SET.has(String(e?.kind ?? ''))).slice(0, 10)
     : [];
   const projectedEvents = (await Promise.all(recentEvents.map(async (e: any) => {
     const ev: Record<string, unknown> = {
@@ -209,7 +211,7 @@ async function toolGetDealDetails(db: Db, ctx: Ctx, rawArgs: unknown, fieldPolic
       oldValue: truncateText(e.old_value, 120),
       newValue: truncateText(e.new_value, 120),
     };
-    // P1-1: management_note events are filtered out above; activity body is excluded by default and allowed only under policy + DLP.
+    // contact / custom / management_note events are excluded in SQL before LIMIT and filtered above; activity body is allowed only under policy + DLP.
     if (fieldPolicy.allowActivityBody && typeof e.body === 'string' && e.body) {
       const scrubbed = await runDlpScrub(truncateText(e.body, 500), { requirePresidio: fieldPolicy.requirePresidio });
       ev.body = scrubbed.text;
@@ -289,7 +291,7 @@ const TOOL_HANDLERS: Record<string, { label: string; run: (db: Db, ctx: Ctx, arg
 const TOOL_DEFINITIONS = [
   { type: 'function', function: { name: 'get_pipeline_overview', description: 'ログインユーザーが閲覧できる範囲の商談パイプライン概要（KPI、ステージ別内訳、停滞・期限超過・次の一手期限切れの要注意商談、直近7日の動き）を取得します。引数は不要です。', parameters: { type: 'object', properties: {}, additionalProperties: false } } },
   { type: 'function', function: { name: 'search_deals', description: '閲覧権限のある進行中の商談、または直近90日以内にステージが変更された商談を、キーワード・ステージ・担当者名・要注意フラグで絞り込んで最大20件取得します。それより前に終了した商談は含まれません。', parameters: { type: 'object', properties: { query: { type: 'string', description: '商談名・取引先名の部分一致キーワード' }, stage: { type: 'string', enum: DEAL_STAGES, description: '商談ステージ' }, owner: { type: 'string', description: '担当者名の部分一致' }, onlyAttention: { type: 'boolean', description: '停滞・期限超過・次の一手期限切れの商談だけに絞る' }, limit: { type: 'integer', minimum: 1, maximum: 20, description: '最大件数（省略時10）' } }, additionalProperties: false } } },
-  { type: 'function', function: { name: 'get_deal_details', description: '指定した商談の詳細、閲覧可能な直近の経緯・議事録を取得します。dealId は search_deals などで取得したUUIDを指定してください。', parameters: { type: 'object', properties: { dealId: { type: 'string', description: '商談ID（UUID）' } }, required: ['dealId'], additionalProperties: false } } },
+  { type: 'function', function: { name: 'get_deal_details', description: '指定した商談の詳細、閲覧可能な直近の経緯・議事録（取引先担当者・関係者（contact）・カスタム項目（custom）・上長メモ（management_note）の変更履歴を除く）を取得します。dealId は search_deals などで取得したUUIDを指定してください。', parameters: { type: 'object', properties: { dealId: { type: 'string', description: '商談ID（UUID）' } }, required: ['dealId'], additionalProperties: false } } },
   { type: 'function', function: { name: 'list_tasks', description: '閲覧権限のあるタスク（ToDo・電話・打合せ・メール）を取得します。状態・期限・キーワードで絞り込めます。', parameters: { type: 'object', properties: { status: { type: 'string', enum: ['open', 'done'], description: '未完了は open、完了は done' }, due: { type: 'string', enum: ['overdue', 'today', 'upcoming'], description: '期限切れ・今日・将来' }, query: { type: 'string', description: 'タイトル・メモの部分一致キーワード' }, limit: { type: 'integer', minimum: 1, maximum: 20, description: '最大件数（省略時10）' } }, additionalProperties: false } } },
   { type: 'function', function: { name: 'search_accounts', description: '取引先をキーワードで検索し、閲覧可能な未アーカイブの取引先を最大20件取得します。', parameters: { type: 'object', properties: { query: { type: 'string', description: '取引先名・業種・説明の部分一致キーワード' }, limit: { type: 'integer', minimum: 1, maximum: 20, description: '最大件数（省略時10）' } }, additionalProperties: false } } },
 ];
@@ -836,13 +838,16 @@ export function mountAiAssistant(app: Hono<AppEnv>, db: Db): void {
 
   app.post('/ai-assistant/chat', async (c) => {
     const ctx = c.var.ctx;
-    const b = only(await readJson(c), ['messages', 'sessionId']);
+    const b = only(await readJson(c), ['messages', 'sessionId', 'historyVersion']);
     const history = parseChatMessages(b.messages);
     let sessionId: string | null = null;
     if (b.sessionId !== undefined) {
       if (typeof b.sessionId !== 'string' || !/^[A-Za-z0-9_-]{8,100}$/.test(b.sessionId)) throw new HttpError(422, 'sessionIdの形式が正しくありません。');
       sessionId = b.sessionId;
     }
+    const hasCurrentHistoryVersion = b.historyVersion === AI_CHAT_HISTORY_VERSION;
+    const effectiveHistory: ChatMessage[] = hasCurrentHistoryVersion ? history : [history[history.length - 1]];
+    const effectiveSessionId = hasCurrentHistoryVersion ? sessionId : null;
     const resolved = await loadAssistantRuntime(db, ctx);
     if (!resolved.ok) {
       if (resolved.reason === 'not_configured') throw new HttpError(409, 'AIアシスタントはまだ有効化されていません。管理者がAIゲートウェイの設定で有効化してください。');
@@ -854,10 +859,10 @@ export function mountAiAssistant(app: Hono<AppEnv>, db: Db): void {
     const dispatchState: DispatchState = { auditCommittedCount: 0, dispatchAttemptCount: 0 };
     const auditMeta = buildAiAuditMetadata(runtime);
     const opencodeSession = runtime.kind === 'provider' && (runtime.provider === 'opencode' || runtime.provider === 'opencode_go')
-      ? 'ses_' + createHash('sha256').update([ctx.tenantId, ctx.userId, runtime.providerId ?? '', sessionId ?? randomUUID()].join(':')).digest('hex').slice(0, 32)
+      ? 'ses_' + createHash('sha256').update([ctx.tenantId, ctx.userId, runtime.providerId ?? '', effectiveSessionId ?? randomUUID()].join(':')).digest('hex').slice(0, 32)
       : null;
     try {
-      const result = await runAgent(db, ctx, runtime, history, opencodeSession, requestId, dispatchState, c.req.raw.signal);
+      const result = await runAgent(db, ctx, runtime, effectiveHistory, opencodeSession, requestId, dispatchState, c.req.raw.signal);
       await auditChat(db, ctx, {
         requestId,
         auditCommittedCount: dispatchState.auditCommittedCount,
@@ -869,7 +874,7 @@ export function mountAiAssistant(app: Hono<AppEnv>, db: Db): void {
         completionTokens: result.usage.completionTokens,
         totalTokens: result.usage.totalTokens,
         durationMs: Date.now() - started,
-        messageCount: history.length,
+        messageCount: effectiveHistory.length,
       });
       return c.json(result);
     } catch (e) {
@@ -881,7 +886,7 @@ export function mountAiAssistant(app: Hono<AppEnv>, db: Db): void {
           ...auditMeta,
           status: e instanceof HttpError ? e.status : 500,
           durationMs: Date.now() - started,
-          messageCount: history.length,
+          messageCount: effectiveHistory.length,
         }, 'failure');
       }
       throw e;

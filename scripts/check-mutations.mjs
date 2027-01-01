@@ -192,6 +192,22 @@ const MUTATION_CASES = [
     replacement: '        if (false && new Date(peekRow.expires_at).getTime() <= postLockNowMs) { /* MUTATION */',
     testFile: 'test/ai-worker-stage3.test.ts',
   },
+  {
+    id: 'guard_read_deal_exclude_event_kinds',
+    category: 'guard',
+    file: 'apps/server/src/usecases.ts',
+    target: '  const allowedKinds = excludedKinds ? baseAllowedKinds.filter((k) => !excludedKinds.has(k)) : baseAllowedKinds;',
+    replacement: '  const allowedKinds = baseAllowedKinds; /* MUTATION */',
+    testFile: 'test/pr0-history-exclusion.test.ts',
+  },
+  {
+    id: 'guard_ai_chat_history_version',
+    category: 'guard',
+    file: 'apps/server/src/modules/ai-assistant.ts',
+    target: '    const hasCurrentHistoryVersion = b.historyVersion === AI_CHAT_HISTORY_VERSION;',
+    replacement: '    const hasCurrentHistoryVersion = true; /* MUTATION */',
+    testFile: 'test/pr0-history-exclusion.test.ts',
+  },
 ];
 
 function runCli() {

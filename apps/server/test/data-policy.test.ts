@@ -123,7 +123,7 @@ test('startup validation includes data-policy errors in every environment and st
     ROCK_AI_ENCRYPTION_KEY: 'F4!qW8#mN2$pK7@xL9^rT5&bV3*zH6', ROCK_OIDC_ISSUER: 'https://idp.example.jp', ROCK_OIDC_CLIENT_ID: 'rock',
   };
   assert.deepEqual(validateRuntimeConfig(production), []);
-  assert.deepEqual(validateRuntimeConfig({ ROCK_ENV: 'development', ...synthetic() }), []);
+  assert.deepEqual(validateRuntimeConfig({ ROCK_ENV: 'development', ...synthetic({ ROCK_SYNTHETIC_ONLY_EXPIRES_AT: '2099-12-31T23:59:59Z' }) }), []);
   assert.match(validateRuntimeConfig({ ROCK_ENV: 'development', ROCK_DATA_MODE: 'synthetic-only' }).join('\n'), /ROCK_SYNTHETIC_ONLY_APPROVER/);
   assert.match(validateRuntimeConfig({ ROCK_ENV: 'development', ROCK_SYNTHETIC_ONLY_APPROVER: 'x', ROCK_SYNTHETIC_ONLY_PURPOSE: 'y', ROCK_SYNTHETIC_ONLY_EXPIRES_AT: '2020-01-01T00:00:00Z', ROCK_DATA_MODE: 'synthetic-only' }).join('\n'), /有効期限が切れています/);
   const validSynthetic = synthetic({ ROCK_EXTERNAL_AI_ENABLED: 'true', ROCK_MCP_ENABLED: 'true', ROCK_SYNTHETIC_ONLY_EXPIRES_AT: '2099-12-31T23:59:59Z' });

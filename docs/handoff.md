@@ -40,10 +40,10 @@
 
 ### 2.2 AIゲートウェイ・AIアシスタント
 
-- **読み取り専用AIアシスタント**（サイドバー「AIアシスタント」）：閲覧権限のある商談・タスク・取引先に対し、LLMが5つの読み取り専用ツール（`get_pipeline_overview` / `search_deals` / `get_deal_details` / `list_tasks` / `search_accounts`）をマルチステップで呼び出して回答。応答は一括返却、会話履歴はブラウザ内のみ・サーバー保存なし。
+- **読み取り専用AIアシスタント**（サイドバー「AIアシスタント」）：閲覧権限のある商談・タスク・取引先に対し、LLMが5つの読み取り専用ツール（`get_pipeline_overview` / `search_deals` / `get_deal_details` / `list_tasks` / `search_accounts`）をマルチステップで呼び出して回答。`get_deal_details` は商談履歴のうち `contact`・`custom`・`management_note` を件数上限の前にSQLで除外。応答は一括返却、会話履歴はブラウザ内のみ・サーバー保存なし（`historyVersion: 2` 不一致・省略時は最新質問のみ送信しセッションを引き継がない）。
 - **プロバイダー／モデル管理**：LiteLLM経由（仮想キー・利用量・予算）と、ChatGPT（OpenAI API）・OpenCode API・OpenCode Go・OpenAI互換APIへの直接接続。APIキーはAES-256-GCM暗号化、末尾4文字のみ表示。モデル・Effort選択、OpenAI推論モデルはResponses APIを使う。
 - **外部送信の環境ゲート（ADR-0006）**：未宣言・期限切れ・実データ環境は実データ扱いで外部AI/MCPを拒否。合成データ専用宣言（承認者・用途・有効期限）が有効な環境のみ、管理者がWebUIから外部AI送信を有効/無効にできる（下記 3章）。緊急停止はRockのDBで完結し、常に最優先。
-- **MCP／APIトークン**：管理者発行の読み取り専用APIトークン＋`POST /api/mcp`（JSON-RPC 2.0）と `scripts/rock-mcp-stdio.mjs`。ツールは読み取り専用6種。`ROCK_MCP_ENABLED` は環境変数ゲートのまま（G2-localはOFF）。
+- **MCP／APIトークン**：管理者発行の読み取り専用APIトークン＋`POST /api/mcp`（JSON-RPC 2.0）と `scripts/rock-mcp-stdio.mjs`。ツールは読み取り専用6種（`get_deal` は商談履歴のうち `contact`・`custom`・`management_note` を件数上限の前にSQLで除外し、現在のカスタム項目値と権限保持者への現在の上長メモは従来どおり返却）。`ROCK_MCP_ENABLED` は環境変数ゲートのまま（G2-localはOFF）。
 - **旧議事録アシスタント**：ルールベースの更新案抽出は実装済みだがD6で既定停止（`ROCK_LEGACY_MINUTES_ASSISTANT_ENABLED=true` の隔離環境のみ、通常は410）。
 - **未実装／未承認**：AIによる自律的な書き戻し、LLMによる提案生成・要約・下書き、RAG／埋め込み検索、エージェントビルダー、外部カレンダー・メール連携、会話のサーバー保存、ストリーミング、実データでの外部送信の本承認（承認ルート台帳・Purpose別allow-list・DLP・送信前監査fail-closed等）。
 

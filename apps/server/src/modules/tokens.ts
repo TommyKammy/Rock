@@ -20,7 +20,7 @@ import type { AppEnv } from '../env.ts';
 import { readJson } from '../http.ts';
 import { createNotification } from './notifications.ts';
 import { sha256Hex } from '../request-auth.ts';
-import { getDeal, listAccounts, listDeals, me, overview } from '../usecases.ts';
+import { AI_EXCLUDED_DEAL_EVENT_KINDS, getDeal, listAccounts, listDeals, me, overview } from '../usecases.ts';
 import { only, text, uuid } from '../validation.ts';
 import { evaluateMcpGate } from '../data-policy.ts';
 import { ensureTenantPolicyLoaded } from './access-policy.ts';
@@ -42,7 +42,7 @@ type TokenCtx = Ctx & { tokenId: string; tokenName: string; scopes: string[] };
 const TOOLS = [
   { name: 'get_current_user', description: '現在のトークンに紐づく利用者、チーム、権限、停滞日数を返します。', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
   { name: 'list_deals', description: '閲覧可能な商談を一覧します（読み取り専用）。AccessKitにより閲覧できない項目は返しません。', inputSchema: { type: 'object', properties: { q: { type: 'string', description: '商談名・取引先名の部分一致' }, stage: { type: 'string', enum: ['contact', 'discovery', 'proposal', 'negotiation', 'won', 'lost'] }, ownerId: { type: 'string' }, openOnly: { type: 'boolean', description: '既定は true（進行中のみ）' }, limit: { type: 'integer', minimum: 1, maximum: 50 } }, additionalProperties: false } },
-  { name: 'get_deal', description: '閲覧可能な1件の商談詳細と履歴を返します。閲覧権限のない商談IDは見つかりませんとして扱います。', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false } },
+  { name: 'get_deal', description: '閲覧可能な1件の商談詳細と履歴（取引先担当者・関係者（contact）・カスタム項目（custom）・上長メモ（management_note）の変更履歴を除く）を返します。閲覧権限のない商談IDは見つかりませんとして扱います。', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false } },
   { name: 'get_overview', description: '閲覧可能な商談のKPI、ステージ別集計、要注意商談、直近の動きを返します。', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
   { name: 'list_accounts', description: '閲覧可能な取引先を一覧します（読み取り専用）。', inputSchema: { type: 'object', properties: { q: { type: 'string', description: '取引先名の部分一致' }, limit: { type: 'integer', minimum: 1, maximum: 50 } }, additionalProperties: false } },
   { name: 'get_forecast', description: '現在のテナント設定（ステージ確率）を反映した加重予測とステージ別内訳を返します。', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
@@ -145,7 +145,7 @@ async function callTool(db: Db, ctx: TokenCtx, name: string, rawArgs: unknown): 
   }
   if (name === 'get_deal') {
     const id = argString(args.id, 'id', 64); if (!UUID_RE.test(id)) throw new McpToolInputError('idは商談のUUIDで指定してください。');
-    const data = await getDeal(db, ctx, id);
+    const data = await getDeal(db, ctx, id, { excludeEventKinds: AI_EXCLUDED_DEAL_EVENT_KINDS });
     return { data, target: { kind: 'deal', objectType: 'deal', ids: [id.toLowerCase()], count: 1 } };
   }
   if (name === 'get_overview') {

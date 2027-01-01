@@ -2,7 +2,7 @@ import { AlertCircle, Bot, Check, CheckCircle2, Loader2, LockKeyhole, RefreshCw,
 import { type FormEvent, type KeyboardEvent, useEffect, useRef, useState } from 'react';
 import type { ViewProps } from '@/App';
 import { api, useData } from '@/lib/api';
-import { buildChatHistory } from '@/lib/aiChatHistory';
+import { buildChatHistory, CHAT_HISTORY_VERSION } from '@/lib/aiChatHistory';
 import { Badge, Button, Card, Loading, Tile, cardClass } from '@/ui/kit';
 import { cn } from '@/lib/utils';
 import { EFFORT_LABELS } from './aiGatewayTypes';
@@ -54,7 +54,7 @@ export function AiAssistant({ me, go }: ViewProps) {
     setInput('');
     setBusy(true);
     try {
-      const result = await api<ChatResponse>('POST', '/ai-assistant/chat', { messages: history, sessionId: sessionIdRef.current }, ac.signal);
+      const result = await api<ChatResponse>('POST', '/ai-assistant/chat', { messages: history, sessionId: sessionIdRef.current, historyVersion: CHAT_HISTORY_VERSION }, ac.signal);
       setMessages((prev) => [...prev, { id: nextId.current++, role: 'assistant', content: result.answer, steps: result.steps }]);
     } catch (e) {
       if ((e as Error).name === 'AbortError') return;

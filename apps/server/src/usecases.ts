@@ -123,12 +123,17 @@ export function readableDealEventKinds(ctx: Ctx): string[] {
   return readableDealEventKindsForFields(decision.fields);
 }
 
-export async function readDeal(q: Q, ctx: Ctx, id: string) {
+export const AI_EXCLUDED_DEAL_EVENT_KINDS = ['contact', 'custom', 'management_note'] as const;
+export type ReadDealOptions = { excludeEventKinds?: readonly string[] };
+
+export async function readDeal(q: Q, ctx: Ctx, id: string, options?: ReadDealOptions) {
   const raw = (await q(`with ${VISIBLE_DEALS} select ${DEAL_COLS} from v where id = $3`, P(ctx, id))).rows[0];
   if (!raw) throw new HttpError(404, '商談が見つかりません。');
   const deal = readDealDto(ctx, raw);
   const decision = check(ctx, 'Deal', 'read', raw);
-  const allowedKinds = decision.allow ? readableDealEventKindsForFields(decision.fields) : [];
+  const baseAllowedKinds = decision.allow ? readableDealEventKindsForFields(decision.fields) : [];
+  const excludedKinds = options?.excludeEventKinds?.length ? new Set(options.excludeEventKinds) : null;
+  const allowedKinds = excludedKinds ? baseAllowedKinds.filter((k) => !excludedKinds.has(k)) : baseAllowedKinds;
   // Filter hidden field-history kinds in SQL before LIMIT 200 so hidden entries never crowd out visible history.
   const events = allowedKinds.length === 0 ? [] : (await q(
     `select e.id, e.kind, e.body, e.created_at, u.name as actor,
@@ -142,10 +147,10 @@ export async function readDeal(q: Q, ctx: Ctx, id: string) {
       }));
   return { ...deal, events };
 }
-export const getDeal = (db: Db, ctx: Ctx, id: string) => readWithDeniedAudit(
+export const getDeal = (db: Db, ctx: Ctx, id: string, options?: ReadDealOptions) => readWithDeniedAudit(
   db, ctx,
   { action: 'deal.read', objectType: 'deal', objectId: id, operation: 'read', existenceCheck: { table: 'deal', id } },
-  () => db.read((q) => readDeal(q, ctx, id)),
+  () => db.read((q) => readDeal(q, ctx, id, options)),
 );
 
 const addEvent = (q: Q, ctx: Ctx, deal: string, kind: string, body: string, a: string | null = null, b: string | null = null) => q(

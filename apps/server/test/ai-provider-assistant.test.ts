@@ -167,7 +167,7 @@ test('OpenCode Go sends Effort, own User-Agent and stable x-opencode-session; au
   const pid = created.provider.id;
   assert.deepEqual(created.provider.models, [{ id: 'capture-model', name: 'Capture Model', tools: true, efforts: ['low', 'high'] }]);
   await ok(USER.director, 'PUT', '/ai-gateway/assistant', { route: 'provider', providerId: pid, model: 'capture-model', effort: 'high' });
-  const r1 = await ok(USER.aoki, 'POST', '/ai-assistant/chat', { messages: [{ role: 'user', content: '今月の商談は？' }], sessionId: 'session-opencode-0001' });
+  const r1 = await ok(USER.aoki, 'POST', '/ai-assistant/chat', { messages: [{ role: 'user', content: '今月の商談は？' }], sessionId: 'session-opencode-0001', historyVersion: 2 });
   assert.equal(r1.answer, 'OpenCode Go キャプチャ応答'); assert.equal(r1.effort, 'high'); assert.equal(seen.length, 2);
   assert.match(seen[0].headers['x-opencode-session'], /^ses_[a-f0-9]{32}$/); assert.equal(seen[0].headers['x-opencode-session'], seen[1].headers['x-opencode-session']);
   for (const s of seen) {
@@ -176,7 +176,7 @@ test('OpenCode Go sends Effort, own User-Agent and stable x-opencode-session; au
   }
   assert.equal(JSON.parse(seen[1].body.messages.at(-1).content).kpi.open_count > 0, true);
   const sid1 = seen[0].headers['x-opencode-session'];
-  await ok(USER.aoki, 'POST', '/ai-assistant/chat', { messages: [{ role: 'user', content: '今月の商談は？' }], sessionId: 'session-opencode-0002' });
+  await ok(USER.aoki, 'POST', '/ai-assistant/chat', { messages: [{ role: 'user', content: '今月の商談は？' }], sessionId: 'session-opencode-0002', historyVersion: 2 });
   assert.equal(seen.length, 4); assert.equal(seen[2].headers['x-opencode-session'], seen[3].headers['x-opencode-session']); assert.notEqual(seen[2].headers['x-opencode-session'], sid1);
   await ok(USER.director, 'PUT', '/ai-gateway/assistant', { route: 'provider', providerId: pid, model: 'capture-model', effort: 'low' });
   await ok(USER.aoki, 'POST', '/ai-assistant/chat', { messages: [{ role: 'user', content: '今月の商談は？' }] });

@@ -5,6 +5,7 @@ export const CHAT_MAX_MESSAGES = 20;
 export const CHAT_MAX_MESSAGE_CHARS = 4_000;
 export const CHAT_MAX_TOTAL_CHARS = 20_000;
 export const CHAT_HISTORY_ASSISTANT_CHARS = 3_900;
+export const CHAT_HISTORY_VERSION = 2;
 const OMITTED_SUFFIX = '…（省略）';
 
 function truncateText(text: string, maxChars: number): string {

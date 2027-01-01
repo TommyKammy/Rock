@@ -160,9 +160,12 @@ async function primaryContact(q: Q, ctx: Ctx, accountId: string, value: unknown)
   if (value === null || value === undefined || value === '') return null;
   const id = uuid(value, '主な担当者');
   const r = await q(
-    `select 1 from rock.contact c where c.id = $1 and c.tenant_id = $2 and c.account_id = $3 and c.archived_at is null
+    `select c.anonymized_at from rock.contact c where c.id = $1 and c.tenant_id = $2 and c.account_id = $3 and c.archived_at is null
        and ${ownerVisiblePredicate('c.owner_id', '$2', '$4')} for key share of c`, [id, ctx.tenantId, accountId, ctx.userId]);
   if (!r.rowCount) throw bad('その担当者は、この取引先の商談に付けられません。');
+  if (r.rows[0].anonymized_at !== null && r.rows[0].anonymized_at !== undefined) {
+    throw new HttpError(422, '匿名化済みの担当者は変更・関連付けできません。新しく担当者を登録してください。', 'CONTACT_ANONYMIZED');
+  }
   return id;
 }
 
@@ -255,7 +258,11 @@ export async function updateDealInTx(q: Q, ctx: Ctx, id: string, body: unknown) 
     name: 'name', stage: 'stage', amount: 'amount', close_date: 'close_date', next_step: 'next_step',
     owner_id: 'owner', primary_contact_id: 'contact', lost_reason: 'lost_reason', management_note: 'management_note',
   } as const;
-  const changed = (Object.keys(kinds) as (keyof typeof kinds)[]).filter((k) => next[k] !== cur[k]);
+  const curPrimaryNorm = cur.primary_contact_id ? String(cur.primary_contact_id).toLowerCase() : null;
+  const nextPrimaryNorm = next.primary_contact_id ? String(next.primary_contact_id).toLowerCase() : null;
+  const changed = (Object.keys(kinds) as (keyof typeof kinds)[]).filter((k) => (
+    k === 'primary_contact_id' ? nextPrimaryNorm !== curPrimaryNorm : next[k] !== cur[k]
+  ));
   if (next.stage === 'lost' && !next.lost_reason) throw bad('失注のときは失注理由を入力してください。');
   if (changed.includes('stage') && cur.pipeline_id) {
     await assertStageExitCriteria(q, ctx.tenantId, String(cur.pipeline_id), String(next.stage), {
@@ -263,7 +270,13 @@ export async function updateDealInTx(q: Q, ctx: Ctx, id: string, body: unknown) 
       custom: JSON.parse(nextCustomJson),
     });
   }
-  if (changed.includes('primary_contact_id')) next.primary_contact_id = await primaryContact(q, ctx, cur.account_id, next.primary_contact_id);
+  if (changed.includes('primary_contact_id')) {
+    next.primary_contact_id = await primaryContact(q, ctx, cur.account_id, next.primary_contact_id);
+  } else if (changed.includes('stage') && curPrimaryNorm) {
+    // Stage changes update stage_since (the contact retention clock); lock the unchanged primary contact
+    // FOR KEY SHARE without rejecting invisible, archived, or anonymized contacts.
+    await q('select 1 from rock.contact where id = $1 and tenant_id = $2 for key share', [curPrimaryNorm, ctx.tenantId]);
+  }
   if (changed.length || customChanged || nextDueChanged) {
     if (changed.includes('owner_id')) await assertAssignable(q, ctx, next.owner_id);
     await q(

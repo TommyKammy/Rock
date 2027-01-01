@@ -195,7 +195,7 @@ async function validateCaseLinks(
 ): Promise<void> {
   if (changedFlags.contact && links.contactId) {
     const r = await q(
-      `select ct.id, ct.account_id from rock.contact ct
+      `select ct.id, ct.account_id, ct.anonymized_at from rock.contact ct
        where ct.id = $3 and ct.tenant_id = $1 and ct.archived_at is null
          and ${ownerVisiblePredicate('ct.owner_id', '$1', '$2')}
        for key share of ct`,
@@ -203,6 +203,9 @@ async function validateCaseLinks(
     );
     if (!r.rowCount) throw bad('指定された担当者（コンタクト）が見つかりません。');
     if (String(r.rows[0].account_id) !== accountId) throw bad('担当者（コンタクト）と取引先が一致しません。');
+    if (r.rows[0].anonymized_at !== null && r.rows[0].anonymized_at !== undefined) {
+      throw new HttpError(422, '匿名化済みの担当者は変更・関連付けできません。新しく担当者を登録してください。', 'CONTACT_ANONYMIZED');
+    }
   }
   if (changedFlags.contract && links.contractId) {
     const r = await q(
@@ -418,7 +421,7 @@ async function updateCase(db: Db, ctx: Ctx, id: string, body: unknown): Promise<
       String(cur.account_id),
       { contactId: nextContactId, contractId: nextContractId, assetId: nextAssetId, productId: nextProductId },
       {
-        contact: nextContactId !== (cur.contact_id ? String(cur.contact_id) : null),
+        contact: (nextContactId?.toLowerCase() ?? null) !== (cur.contact_id ? String(cur.contact_id).toLowerCase() : null),
         contract: nextContractId !== (cur.contract_id ? String(cur.contract_id) : null),
         asset: nextAssetId !== (cur.asset_id ? String(cur.asset_id) : null),
         product: nextProductId !== (cur.product_id ? String(cur.product_id) : null),

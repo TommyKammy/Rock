@@ -29,7 +29,7 @@ test('retention API is admin-only, validated, and preview/run require explicit c
   const initial = await get(USER.director, '/retention');
   assert.deepEqual(initial.policy, { leadArchiveDays: 365, contactAnonymizeDays: 1095, dealArchiveDays: 730, syncedActivityPurgeDays: 180 });
   assert.equal(initial.updatedAt, null);
-  assert.deepEqual(Object.keys(initial.preview).sort(), ['contacts', 'deals', 'leads', 'syncedActivities']);
+  assert.deepEqual(Object.keys(initial.preview).sort(), ['contacts', 'contactsWithDeals', 'deals', 'leads', 'syncedActivities']);
   const badPolicies = [
     { leadArchiveDays: 365, contactAnonymizeDays: 1095 }, { leadArchiveDays: 29, contactAnonymizeDays: 1095, dealArchiveDays: 730 },
     { leadArchiveDays: 365, contactAnonymizeDays: 179, dealArchiveDays: 730 }, { leadArchiveDays: 365, contactAnonymizeDays: 1095, dealArchiveDays: 89 },
@@ -84,7 +84,14 @@ test('preview is read-only; run soft-archives old leads/deals and anonymizes eli
   assert.equal((await one('select anonymized_at from rock.contact where id=$1', [oldContact])).anonymized_at, null);
 
   // Then contacts + deals + syncedActivities: old unrecorded sync deleted; recorded/recent preserved.
-  const rest = await call(USER.director, 'POST', '/retention/run', { confirm: true, kinds: ['contacts', 'deals', 'syncedActivities'] });
+  const preRest = await get(USER.director, '/retention');
+  const rest = await call(USER.director, 'POST', '/retention/run', {
+    confirm: true,
+    kinds: ['contacts', 'deals', 'syncedActivities'],
+    confirmedKinds: ['contacts', 'deals', 'syncedActivities'],
+    confirmedPolicy: preRest.policy,
+    confirmedContacts: preRest.preview.contactsWithDeals,
+  });
   assert.equal(rest.status, 200, JSON.stringify(rest.body));
   assert.ok(rest.body.counts.deals >= 1); assert.ok(rest.body.counts.contacts >= 1); assert.equal(rest.body.counts.leads, 0); assert.equal(rest.body.counts.syncedActivities, 1);
   assert.equal(await one('select id from rock.synced_activity where id=$1', [oldUnrecordedSync]), undefined);
@@ -104,7 +111,14 @@ test('preview is read-only; run soft-archives old leads/deals and anonymizes eli
   assert.equal(JSON.stringify(audit.detail).includes('old-contact@example.test'), false);
   assert.deepEqual(audit.detail.kinds, ['contacts', 'deals', 'syncedActivities']); assert.ok(audit.detail.counts.contacts >= 1);
   assert.ok((await one("select count(*)::int as n from rock.outbox_event where event_type='retention.applied'"))!.n >= 2);
-  const again = await call(USER.director, 'POST', '/retention/run', { confirm: true });
+  const preAgain = await get(USER.director, '/retention');
+  const again = await call(USER.director, 'POST', '/retention/run', {
+    confirm: true,
+    kinds: ['leads', 'contacts', 'deals', 'syncedActivities'],
+    confirmedKinds: ['leads', 'contacts', 'deals', 'syncedActivities'],
+    confirmedPolicy: preAgain.policy,
+    confirmedContacts: preAgain.preview.contactsWithDeals,
+  });
   assert.equal(again.status, 200); assert.deepEqual(again.body.counts, { leads: 0, contacts: 0, deals: 0, syncedActivities: 0 });
 });
 
@@ -114,7 +128,14 @@ test('retention safeguards: recently won deal protects old contact; archived old
   await idOf("insert into rock.deal (tenant_id, account_id, owner_id, name, stage, amount, close_date, primary_contact_id, stage_since, created_at, updated_at) values ($1,$2,$3,'最近受注の保護商談','won',1000000,'2026-12-01',$4,now()-interval '10 days',now()-interval '10 days',now()-interval '10 days') returning id", [TENANT, account.id, USER.aoki, protectedContact]);
   const archivedContact = await idOf("insert into rock.contact (tenant_id, account_id, owner_id, name, email, updated_at, created_at) values ($1,$2,$3,'アーカイブ済み旧担当','archived-old-contact@example.test',now()-interval '1300 days',now()-interval '1300 days') returning id", [TENANT, account.id, USER.aoki]);
   await db.write((q) => q('update rock.contact set archived_at = now() where id = $1', [archivedContact]));
-  const run = await call(USER.director, 'POST', '/retention/run', { confirm: true, kinds: ['contacts'] });
+  const preRun = await get(USER.director, '/retention');
+  const run = await call(USER.director, 'POST', '/retention/run', {
+    confirm: true,
+    kinds: ['contacts'],
+    confirmedKinds: ['contacts'],
+    confirmedPolicy: preRun.policy,
+    confirmedContacts: preRun.preview.contacts,
+  });
   assert.equal(run.status, 200, JSON.stringify(run.body));
   const kept = await one('select name, email, anonymized_at from rock.contact where id=$1', [protectedContact]);
   assert.deepEqual([kept.name, kept.email, kept.anonymized_at], ['最近受注の旧担当', 'recent-won-contact@example.test', null], 'contact linked to a recently won deal stays intact');

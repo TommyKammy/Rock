@@ -66,7 +66,7 @@
 | `/api/mcp` (`mountTokens`) | API トークン（合成専用ゲート＋緊急停止＋事前開示監査） | 読み取り専用 MCP ツール |
 | `/api/agent/v1` (`mountAgentV1`) | AI担当者専用 Bearer トークン（`rock_aw_`、人間セッション併用拒否・`ROCK_AI_WORKER_ENABLED=true` かつ段階 2/3 限定・4入口のみ・単一Tx事前開示監査） | 停滞商談一覧・経緯・下書き保存・下書き状態照会（OpenAPI: `docs/agent-v1.openapi.json`） |
 | `pg-boss` | 内部ワーカー（最小権限 `rock_app`、`migrate: false`） | outbox / webhook / 外部通知配送 / 契約更新アラート（`rock.renewal.check`） |
-| CLI (`proposals:purge`, `proposals:investigate`, `proposals:reconcile`, `ai-worker:init`, `ai-worker:advance-stage`, `ai-worker:stop`, `deal-summary-trial:init`, `deal-summary-trial:advance-stage`, `monitor`) | ホスト実行（`ROCK_DB` 必須。`ai-worker:init` / `ai-worker:advance-stage` / `deal-summary-trial:init` / `deal-summary-trial:advance-stage` は所有者接続限定、`ai-worker:stop` は停止専用） | 提案保守・突合・AI担当者試行初期化/段階進行/緊急停止・要約試行初期化/段階進行・監視 |
+| CLI (`proposals:purge`, `proposals:investigate`, `proposals:reconcile`, `contacts:inspect-anonymized`, `contacts:reanonymize`, `ai-worker:init`, `ai-worker:advance-stage`, `ai-worker:stop`, `deal-summary-trial:init`, `deal-summary-trial:advance-stage`, `monitor`) | ホスト実行（`ROCK_DB` 必須。`ai-worker:init` / `ai-worker:advance-stage` / `deal-summary-trial:init` / `deal-summary-trial:advance-stage` は所有者接続限定、`ai-worker:stop` は停止専用、`contacts:reanonymize` は `synthetic-only` 環境限定・既定ドライラン） | 提案保守・突合・匿名化済み担当者点検/再匿名化・AI担当者試行初期化/段階進行/緊急停止・要約試行初期化/段階進行・監視 |
 | `mountAdmin`, `mountOrg`, `mountScimSettings`, `mountEgressPolicies`, `mountAccessPolicy`, `mountAiWorkers` | Session Cookie（SSO 時 `Origin` 必須）/ 管理者・上長（停止は有効責任者も可）認可。`mountAiWorkers` は `ROCK_AI_WORKER_ENABLED=true` 限定・AccessKit/動的ポリシー非依存 | 管理・組織・SCIM設定・外部送信ポリシー・動的権限ポリシー・AI担当者管理/停止 |
 | `mountContacts`, `mountLeads`, `mountTasks`, `mountCommerce`, `mountContracts`, `mountCases`, `mountDocuments`, `mountTimeline` | Session Cookie + AccessKit + RLS | 顧客・リード・タスク・見積/承認・契約/資産・ケース・議事録・タイムライン |
 | `mountForecast`, `mountQuotas`, `mountInsights`, `mountSemanticReports`, `mountDashboards`, `mountViews` | Session Cookie + AccessKit + RLS | 予測・予算・分析・定型レポート・保存ビュー |
@@ -105,7 +105,7 @@
 | 一覧 | 内容 |
 |---|---|
 | 正本から作り直すデータ（C-01c） | ダッシュボード集計・セマンティックレポート・通知未読数・検索（正本から毎回算出）。専用再構築手順はフェーズ B で整理 |
-| 業務処理を通さない更新（C-02b） | DB 移行（`packages/db/migrations/*.sql`）、合成データ投入（`packages/db/src/setup.ts`、L0 限定）、運用保守 CLI（`proposals:purge` / `investigate` / `reconcile`） |
+| 業務処理を通さない更新（C-02b） | DB 移行（`packages/db/migrations/*.sql`）、合成データ投入（`packages/db/src/setup.ts`、L0 限定）、運用保守 CLI（`proposals:purge` / `investigate` / `reconcile`、`contacts:inspect-anonymized` / `contacts:reanonymize`） |
 | 成功の監査を省く、途中の記録（C-06a） | なし（現時点では主要更新を監査記録） |
 | 外部送信の宛先と、止める操作（C-08a、C-08d） | AI（`ROCK_EXTERNAL_AI_ENABLED` / WebUI トグル / `emergency-stop`）、MCP（`ROCK_MCP_ENABLED` / `emergency-stop`）、Public API（`ROCK_PUBLIC_API_ENABLED`）、Webhook（`ROCK_WEBHOOK_EGRESS_ENABLED`）、外部同期（`ROCK_EXTERNAL_SYNC_ENABLED`）、メール/Slack 通知（利用者別オプトイン OFF） |
 | 企業IdPの通知の間隔と、利用者を結び付ける値 | Okta：`issuer + subject`（SCIM 即時）。Entra ID：`tid + oid`（`entra:<tid>:<oid>`、既存 pairwise `sub` からの自動移行対応。定期再照会 `directory-recheck` はフェーズ B） |
@@ -203,7 +203,7 @@
 | C-12a | 未確認 | — | — | 未確定 | 検証環境での切り戻し実地記録なし | — |
 | C-12b | 未確認 | — | — | 未確定 | 障害手順・未記入様式は整備済み（`docs/operations.md` §6.4/§6.5）。導入組織の記入待ち | — |
 | C-12c | 未確認 | — | — | 未確定 | 指標（`workers.*LastSuccessAt` 含む）・監視ツール設定例は整備済み（§6.6）。検証環境・実地到達は未確認 | — |
-| C-12d | 合格 | — | — | 未確定 | `pnpm check:mutations`（認可・監査・起動ガード・送信ゲート・AI下書き・最低単価承認・商談履歴除外・会話 `historyVersion` 判定・商談関係者 `contactRolesToken` 判定の 26 ケース全件 KILLED） | — |
+| C-12d | 合格 | — | — | 未確定 | `pnpm check:mutations`（認可・監査・起動ガード・送信ゲート・AI下書き・最低単価承認・商談履歴除外・会話 `historyVersion` 判定・商談関係者 `contactRolesToken` 判定・匿名化済み編集拒否・再匿名化識別子照合の 28 ケース全件 KILLED） | — |
 
 ## 8. 試した記録
 

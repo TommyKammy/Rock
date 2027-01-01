@@ -159,8 +159,15 @@ export function useData<T>(path: string, options?: { pollMs?: number | null; pre
   }, [path, preserveSignature]);
   useEffect(() => {
     const ac = new AbortController();
-    // Ignore both rejected and late-resolving requests from an effect that has already been cleaned up.
-    const load = () => api<T>('GET', path, undefined, ac.signal).then((data) => { if (!ac.signal.aborted) set({ data }); }, (e) => { if (!ac.signal.aborted && e.name !== 'AbortError') set((s) => ({ ...s, error: e.message })); });
+    let seq = 0;
+    // Ignore both rejected and late-resolving requests from an effect cleanup or an earlier overlapping poll.
+    const load = () => {
+      const mySeq = ++seq;
+      return api<T>('GET', path, undefined, ac.signal).then(
+        (data) => { if (!ac.signal.aborted && mySeq === seq) set({ data }); },
+        (e) => { if (!ac.signal.aborted && mySeq === seq && e.name !== 'AbortError') set((s) => ({ ...s, error: e.message })); },
+      );
+    };
     void load();
     let t: ReturnType<typeof setInterval> | undefined;
     const seen = () => { if (!document.hidden) void load(); };

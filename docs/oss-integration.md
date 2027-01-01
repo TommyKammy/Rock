@@ -267,8 +267,8 @@ Phase 1 のうち組織・通知・目標・レビュー/分析を追加し、Ph
 
 - `110bf92` **管理者設定のデータ保持・匿名化ポリシー（削除ではなく軟性アーカイブ／PII匿名化）**
   - migration 008: `rock.contact.anonymized_at` と `rock.retention_policy`（テナント単位、RLS付き）。既定はリード365日・担当者1095日・完了商談730日。
-  - 管理API（管理者のみ、拒否は監査）: `GET /api/retention`（ポリシー＋対象件数プレビュー、読み取り専用）、`PUT /api/retention`（3つの日数を範囲検証・監査・outbox）、`POST /api/retention/run`（`confirm: true` 必須、`kinds` で leads/contacts/deals を部分実行可能）。
-  - 実行内容：未変換リードは最終更新/接触から保持期間超過で `archived_at` 設定。受注・失注済み商談はステージ確定から保持期間超過でアーカイブ。担当者は保持期間超過かつ進行中商談の主担当・未完了タスクに紐づかない場合のみ、氏名を「匿名化済み担当者」、役職・部署・メール・電話・携帯・カスタム値を除去し `anonymized_at` を設定（進行中の取引履歴は保持）。ハード削除なし。監査・outboxには件数・対象種別・ポリシーのみ記録しPIIを含めない。
+  - 管理API（管理者のみ、拒否は監査）: `GET /api/retention`（ポリシー＋対象件数プレビュー［`contacts` と完了商談同時アーカイブ想定の `contactsWithDeals`］、読み取り専用）、`PUT /api/retention`（4項目の日数を範囲検証・監査・outbox）、`POST /api/retention/run`（`confirm: true`・`kinds` 必須。`contacts` を含む場合は `confirmedKinds`［集合一致］・`confirmedPolicy`［4項目一致］・`confirmedContacts`［上限照合：確定件数が超過した場合のみ `409 RETENTION_CONFLICT` で全体取消、減少時は続行し実件数を返却］も必須）。
+  - 実行内容：未変換リードは最終更新/接触から保持期間超過で `archived_at` 設定。受注・失注済み商談はステージ確定から保持期間超過でアーカイブ。担当者は保持期間超過かつ進行中商談の主担当・未完了タスクに紐づかない場合のみ、氏名を「匿名化済み担当者」、役職・部署・メール・電話・携帯・カスタム値を除去し `anonymized_at` を設定（進行中の取引履歴は保持）。ハード削除なし（未記録の同期メール・予定の保持期限超過削除を除く）。監査・outboxには件数・対象種別・ポリシーのみ記録しPIIを含めない。
   - Settingsの管理者パネルに保持日数の編集・対象件数プレビュー・確認ダイアログ付き実行者UIを追加（既定では自動実行しない）。
   - テスト: `apps/server/test/retention.test.ts` 2件（管理者限定・拒否監査・入力検証・confirm必須、プレビューの読み取り専用性、期限超過のみ処理・進行中保護・匿名化のPII除去・再実行の冪等性・監査にPIIなし）。
 

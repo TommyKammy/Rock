@@ -21,7 +21,7 @@ const gid = (kind: number, n: number) => `00000000-0000-4000-8000-${String(kind)
 const ACCOUNT = (n: number) => gid(4, n);
 const CONTACT = (n: number) => gid(6, n);
 const MISSING = '11111111-1111-4111-8111-111111111111';
-const DTO_KEYS = ['account_id', 'account_name', 'custom', 'department', 'email', 'id', 'is_primary', 'mobile', 'name', 'owner_id', 'owner_name', 'phone', 'title', 'version'];
+const DTO_KEYS = ['account_id', 'account_name', 'anonymized', 'custom', 'department', 'email', 'id', 'is_primary', 'mobile', 'name', 'owner_id', 'owner_name', 'phone', 'title', 'version'];
 const ACCOUNT_DETAIL_KEYS = ['id', 'name', 'industry', 'website', 'phone', 'address', 'description', 'account_code', 'corporate_number', 'customer_type', 'account_status', 'billing_address', 'payment_terms', 'parent_account_id', 'custom', 'owner_id', 'owner_name', 'version', 'can_edit', 'created_at', 'updated_at', 'contacts', 'open_count', 'open_amount', 'stalled_count'];
 
 const dbContact = async (id: string) => (await db.read((q) => q('select * from rock.contact where id = $1', [id]))).rows[0];
@@ -203,7 +203,7 @@ test('create: defaults, optional fields, assignment, audit and outbox', async ()
   assert.deepEqual(c, {
     id: c.id, account_id: ACCOUNT(2), account_name: 'みなと物流', owner_id: USER.fujino, owner_name: '藤野 澪',
     name: '新規 太郎', title: '課長', department: '購買部', email: 'taro.new@example.test',
-    phone: '03-0000-0001', mobile: '090-0000-0001', is_primary: true, custom: {}, version: 1,
+    phone: '03-0000-0001', mobile: '090-0000-0001', is_primary: true, custom: {}, version: 1, anonymized: false,
   });
   const row = await dbContact(c.id);
   assert.deepEqual([row.tenant_id, row.account_id, row.owner_id, row.archived_at, row.is_primary, row.custom], [TENANT, ACCOUNT(2), USER.fujino, null, true, {}]);

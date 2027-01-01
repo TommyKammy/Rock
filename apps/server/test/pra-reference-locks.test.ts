@@ -17,6 +17,7 @@ import {
   compareSnapshots,
   inspectMergeOrphans,
   type OrphanSnapshot,
+  runMergeOrphanInspectCli,
 } from '../src/merge-orphan-inspect-cli.ts';
 import { sha256Hex } from '../src/request-auth.ts';
 import { HttpError } from '../src/access.ts';
@@ -1020,6 +1021,33 @@ test('merge orphan inspection CLI separates archived co-merged parent refs, dete
   assert.ok(snap1.perTenant[0].normalParentRefs >= 1, 'co-merged archived parent ref must be reported separately');
   assert.equal(snap1.normalParentRefKeys.some((k) => k.includes(`${lower}|parent_account_id|${upper}`)), true);
   assert.equal(snap1.orphanRefKeys.some((k) => k.includes(`${lower}|parent_account_id|${upper}`)), false);
+
+  // Standalone runs (no baseline comparison) must reject mismatched or invalid configured connection metadata.
+  const snapWrongDb = await inspectMergeOrphans(db.app!, { host: '127.0.0.1', port: 55440, database: 'wrong_db_name' });
+  assert.equal(snapWrongDb.verified, false);
+  assert.equal(snapWrongDb.status, 'unverified');
+  const repWrongDb = buildPublicReport(snapWrongDb);
+  assert.equal(repWrongDb.verified, false);
+  assert.equal(repWrongDb.status, 'unverified');
+  assert.ok(repWrongDb.reasons.includes('connection_mismatch'));
+
+  const snapInvalidCfg = await inspectMergeOrphans(db.app!, { host: '', port: 0, database: '' });
+  assert.equal(snapInvalidCfg.verified, false);
+  assert.equal(snapInvalidCfg.status, 'unverified');
+  const repInvalidCfg = buildPublicReport(snapInvalidCfg);
+  assert.equal(repInvalidCfg.verified, false);
+  assert.equal(repInvalidCfg.status, 'unverified');
+  assert.ok(repInvalidCfg.reasons.includes('connection_mismatch'));
+
+  // Injected env must flow through to openAppDb (connecting to unreachable port 59999 instead of process.env port 55440).
+  const repInjectedEnv = await runMergeOrphanInspectCli([], {
+    ROCK_DB: DB,
+    ROCK_APP_URL: `postgres://127.0.0.1:59999/${DB}`,
+  });
+  assert.equal(repInjectedEnv.verified, false);
+  assert.equal(repInjectedEnv.status, 'unverified');
+  assert.ok(repInjectedEnv.reasons.includes('db_meta_failed'));
+  assert.equal(repInjectedEnv.reasons.includes('connection_mismatch'), false);
 
   // Real CLI run on clean DB exits 0 with verified: true and allowlisted counts only.
   const dirClean = mkdtempSync(join(tmpdir(), 'rock-pra-cli-clean-'));

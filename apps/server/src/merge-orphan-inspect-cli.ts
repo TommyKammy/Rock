@@ -745,9 +745,13 @@ export async function inspectMergeOrphans(
     }
   }
 
+  const configuredValid = isConfiguredConnection(configured);
+  const dbNameMatches = Boolean(configuredValid && dbIdentity && configured.database === dbIdentity.database);
   const uncheckableAuditTotal = perTenant.reduce((s, t) => s + t.uncheckableAudits, 0);
   const uncheckableEntryTotal = perTenant.reduce((s, t) => s + t.uncheckableEntries, 0);
-  const verified = failedTenants.length === 0
+  const verified = configuredValid
+    && dbNameMatches
+    && failedTenants.length === 0
     && perTenant.length === tenants.length
     && uncheckableAuditTotal === 0
     && uncheckableEntryTotal === 0;
@@ -789,15 +793,26 @@ export function buildPublicReport(snapshot: OrphanSnapshot, comparison?: PublicC
     uncheckableEntries += t.uncheckableEntries;
     for (const [k, v] of Object.entries(t.orphanRefs)) orphanByTable[k] = (orphanByTable[k] ?? 0) + v;
   }
+  const configuredValid = isConfiguredConnection(snapshot.connection.configured);
+  const dbNameMatches = Boolean(
+    configuredValid
+    && snapshot.connection.db !== null
+    && snapshot.connection.configured.database === snapshot.connection.db.database,
+  );
   const reasons: string[] = [];
   if (snapshot.failedTenants.length > 0) {
     reasons.push(snapshot.failedTenants.some((f) => f.tenantId === '*') ? 'db_meta_failed' : 'tenant_inspection_failed');
+  }
+  if (!configuredValid || (snapshot.connection.db !== null && !dbNameMatches)) {
+    reasons.push('connection_mismatch');
   }
   if (snapshot.inspectedTenantCount !== snapshot.listedTenantCount) reasons.push('tenant_inspection_incomplete');
   if (uncheckableAudits > 0 || uncheckableEntries > 0) reasons.push('uncheckable_audit_entries');
   if (comparison && !comparison.verified) reasons.push(...comparison.reasons);
 
   const verified = snapshot.verified
+    && configuredValid
+    && dbNameMatches
     && uncheckableAudits === 0
     && uncheckableEntries === 0
     && (comparison ? comparison.verified : true);
@@ -917,7 +932,7 @@ export async function runMergeOrphanInspectCli(
   const dbName = (env.ROCK_DB ?? '').trim();
   if (!dbName) throw new Error('環境変数 ROCK_DB に対象データベース名を必須で指定してください。');
   const cfg = resolveAppDbConfig(dbName, env);
-  const db = openAppDb(dbName);
+  const db = openAppDb(dbName, env);
   try {
     const snapshot = await inspectMergeOrphans(db, { host: cfg.host, port: cfg.port, database: cfg.database });
     if (writePath) {

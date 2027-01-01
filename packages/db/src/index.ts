@@ -119,8 +119,9 @@ function makePool(_name: string, conn: string | ResolvedDbConfig): pg.Pool {
 }
 
 /** Least-privilege app-role connection. Tenant-scoped tables are guarded by RLS using the AsyncLocalStorage tenant. */
-export function openAppDb(name = process.env.ROCK_DB ?? 'rock_mvp'): DbCore {
-  return buildDb(makePool(name, resolveAppDbConfig(name)), true);
+export function openAppDb(name?: string, env: Record<string, string | undefined> = process.env): DbCore {
+  const dbName = name ?? env.ROCK_DB ?? 'rock_mvp';
+  return buildDb(makePool(dbName, resolveAppDbConfig(dbName, env)), true);
 }
 
 /** Owner connection for setup, migrations, fixtures and direct test inspection; HTTP requests go through `.app`. */

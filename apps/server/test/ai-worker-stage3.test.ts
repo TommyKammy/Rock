@@ -923,8 +923,10 @@ test('Stage 3 [20, J, O, 22]: normal stop allows apply; incident stop blocks app
     applyAsOwner(USER.aoki, draftHoRace.draftId, 'ac20-ho-race-apply').catch((e) => ({ ok: false, err: e })),
     api(USER.director, 'POST', '/admin/handover', { fromUserId: USER.aoki, toUserId: USER_EXTRA_SALES, resources: ['deals'], includeClosed: false }),
   ]);
-  // Note: handover may return 500 on real PG 40P01 deadlock (same contract verified in Stage 2).
-  assert.ok([200, 409, 500, 503].includes(hoExecR.status), String(hoExecR.status));
+  assert.ok([200, 409, 503].includes(hoExecR.status), String(hoExecR.status));
+  if (hoExecR.status === 409) {
+    assert.equal(hoExecR.body?.code, 'LOCK_CONFLICT', JSON.stringify(hoExecR.body));
+  }
   const hoAppliedN = (await db.read((q) => q('select count(*)::int as n from rock.ai_proposal_apply where proposal_id = $1', [draftHoRace.draftId]))).rows[0].n;
   const hoEventN = (await db.read((q) => q("select count(*)::int as n from rock.deal_event where deal_id = $1 and kind = 'ai_draft'", [dHoRace]))).rows[0].n;
   assert.equal(hoAppliedN, hoEventN, `partial apply detected: apply=${hoAppliedN} event=${hoEventN} res=${JSON.stringify(hoApplyR)}`);
@@ -1269,11 +1271,12 @@ test('Stage 3 [AC20-both-orders]: true overlapping lock-wait contention in BOTH 
         draftId: string,
         updatedNextStep: string,
       ) => {
-        if (hoRes.status === 500) {
-          const errBody = await hoRes.json() as { errorId?: string };
+        if (hoRes.status === 409) {
+          const errBody = await hoRes.json() as { errorId?: string; code?: string };
+          assert.equal(errBody.code, 'LOCK_CONFLICT', `${label}: HTTP 409 must return LOCK_CONFLICT`);
           assert.ok(
             capturedErrors.some((rec) => rec.context === 'POST /api/admin/handover' && rec.code === '40P01' && rec.errorId === errBody.errorId),
-            `${label}: HTTP 500 must be an observed 40P01 deadlock matching errorId=${errBody.errorId}`,
+            `${label}: HTTP 409 LOCK_CONFLICT must be an observed 40P01 deadlock matching errorId=${errBody.errorId}`,
           );
           const retryHo = await env2.appR.request('/api/admin/handover', {
             method: 'POST',

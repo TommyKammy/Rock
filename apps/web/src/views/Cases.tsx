@@ -309,7 +309,7 @@ function CaseCreateModal({ accounts, onClose, onCreated }: { accounts: Account[]
   );
 }
 
-function CaseDrawer({ id, say, onClose, onChanged }: { id: string; say: (m: string, bad?: boolean) => void; onClose: () => void; onChanged: () => void }) {
+export function CaseDrawer({ id, say, onClose, onChanged }: { id: string; say: (m: string, bad?: boolean) => void; onClose: () => void; onChanged: () => void }) {
   const [detail, setDetail] = useState<CaseDetail | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -367,7 +367,7 @@ function CaseDrawer({ id, say, onClose, onChanged }: { id: string; say: (m: stri
       onChanged();
       say(`ステータスを「${STATUS_META[status].label}」に更新しました。`);
     } catch (e) {
-      if (e instanceof ApiError && e.status === 409) setConflict(true);
+      if (e instanceof ApiError && e.status === 409 && e.code !== 'LOCK_CONFLICT') setConflict(true);
       setError((e as Error).message);
     } finally { setBusy(false); }
   };
@@ -386,7 +386,7 @@ function CaseDrawer({ id, say, onClose, onChanged }: { id: string; say: (m: stri
       setDetail(updated); syncFields(updated); setConflict(false); onChanged();
       say('原因・対策・RMA情報を保存しました。');
     } catch (err) {
-      if (err instanceof ApiError && err.status === 409) setConflict(true);
+      if (err instanceof ApiError && err.status === 409 && err.code !== 'LOCK_CONFLICT') setConflict(true);
       setError((err as Error).message);
     } finally { setBusy(false); }
   };

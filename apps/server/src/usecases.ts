@@ -161,7 +161,7 @@ async function primaryContact(q: Q, ctx: Ctx, accountId: string, value: unknown)
   const id = uuid(value, '主な担当者');
   const r = await q(
     `select 1 from rock.contact c where c.id = $1 and c.tenant_id = $2 and c.account_id = $3 and c.archived_at is null
-       and ${ownerVisiblePredicate('c.owner_id', '$2', '$4')}`, [id, ctx.tenantId, accountId, ctx.userId]);
+       and ${ownerVisiblePredicate('c.owner_id', '$2', '$4')} for key share of c`, [id, ctx.tenantId, accountId, ctx.userId]);
   if (!r.rowCount) throw bad('その担当者は、この取引先の商談に付けられません。');
   return id;
 }
@@ -199,7 +199,7 @@ export const createDeal = (db: Db, ctx: Ctx, body: unknown) => writeWithDeniedAu
   const managementNote = text(b.managementNote ?? '', '上長メモ', 1000, false);
   const customJson = JSON.stringify(normalizeCustomValues(await customFieldDefs(q, ctx.tenantId, 'deal'), b.custom ?? {}, {}, { partial: false }));
   await assertAssignable(q, ctx, ownerId);
-  if (!(await q('select 1 from rock.account where id = $1 and tenant_id = $2 and archived_at is null', [accountId, ctx.tenantId])).rowCount) throw bad('取引先を選んでください。');
+  if (!(await q('select 1 from rock.account where id = $1 and tenant_id = $2 and archived_at is null for key share', [accountId, ctx.tenantId])).rowCount) throw bad('取引先を選んでください。');
   const contactId = await primaryContact(q, ctx, accountId, b.primaryContactId);
   if (pipelineId) {
     await assertStageExitCriteria(q, ctx.tenantId, pipelineId, stage, {

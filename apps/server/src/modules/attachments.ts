@@ -16,6 +16,7 @@ import { assertAllowed } from '../authz.ts';
 import { logServerError, newErrorId } from '../error-response.ts';
 import { requireId } from '../http.ts';
 import { isProduction } from '../runtime-config.ts';
+import { withLockConflictDb } from '../lock-conflict.ts';
 import { isUuid, oneOf } from '../validation.ts';
 
 export const ATTACHMENT_OBJECT_TYPES = ['deal', 'account', 'contact', 'quote'] as const;
@@ -181,7 +182,7 @@ function attachmentDto(row: Record<string, any>) {
 }
 
 /** Verifies AccessKit permission AND Layer-2 visibility on the parent record. Missing/invisible -> 404. */
-async function assertParentAccess(q: Q, ctx: Ctx, objectType: AttachmentObjectType, objectId: string, mode: 'read' | 'write'): Promise<void> {
+async function assertParentAccess(q: Q, ctx: Ctx, objectType: AttachmentObjectType, objectId: string, mode: 'read' | 'write', lock = false): Promise<void> {
   if (!isUuid(objectId)) throw new HttpError(404, PARENT_NOT_FOUND);
   const op = mode === 'read' ? 'read' : 'update';
   if (objectType === 'deal') {
@@ -195,7 +196,7 @@ async function assertParentAccess(q: Q, ctx: Ctx, objectType: AttachmentObjectTy
   if (objectType === 'account') {
     assertAllowed(ctx, 'Account', op);
     const r = await q(
-      `select id, (${ownerVisiblePredicate('owner_id', '$1', '$2')}) as can_edit from rock.account where id = $3 and tenant_id = $1 and archived_at is null`,
+      `select id, (${ownerVisiblePredicate('owner_id', '$1', '$2')}) as can_edit from rock.account where id = $3 and tenant_id = $1 and archived_at is null${lock && mode === 'write' ? ' for key share' : ''}`,
       [ctx.tenantId, ctx.userId, objectId],
     );
     if (!r.rows[0]) throw new HttpError(404, PARENT_NOT_FOUND);
@@ -205,7 +206,7 @@ async function assertParentAccess(q: Q, ctx: Ctx, objectType: AttachmentObjectTy
   if (objectType === 'contact') {
     assertAllowed(ctx, 'Contact', op);
     const r = await q(
-      `select id from rock.contact where id = $3 and tenant_id = $1 and archived_at is null and ${ownerVisiblePredicate('owner_id', '$1', '$2')}`,
+      `select id from rock.contact where id = $3 and tenant_id = $1 and archived_at is null and ${ownerVisiblePredicate('owner_id', '$1', '$2')}${lock && mode === 'write' ? ' for key share' : ''}`,
       [ctx.tenantId, ctx.userId, objectId],
     );
     if (!r.rows[0]) throw new HttpError(404, PARENT_NOT_FOUND);
@@ -279,8 +280,9 @@ export function mountAttachments(app: Hono<AppEnv>, db: Db): void {
     await storage.put(storageKey, bytes, meta.contentType);
     let saved: Record<string, any>;
     try {
-      saved = await db.write(async (q) => {
-        await assertParentAccess(q, ctx, objectType, objectId, 'write');
+      const writeDb = withLockConflictDb(db, `${c.req.method} ${c.req.path}`);
+      saved = await writeDb.write(async (q) => {
+        await assertParentAccess(q, ctx, objectType, objectId, 'write', true);
         const inserted = (await q(
           `insert into rock.attachment (id, tenant_id, object_type, object_id, uploader_id, file_name, content_type, size_bytes, storage_key, storage_backend, sha256, status)
            values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'ready')

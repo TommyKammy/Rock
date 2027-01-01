@@ -14,7 +14,7 @@ export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
 export const isUuid = (v: unknown): v is string => typeof v === 'string' && UUID.test(v);
 export const uuid = (v: unknown, label: string) => {
   if (typeof v !== 'string' || !UUID.test(v)) throw bad(`${label}を選んでください。`);
-  return v;
+  return v.toLowerCase();
 };
 export const optionalUuid = (v: unknown, label: string) => (v === null || v === undefined || v === '' ? null : uuid(v, label));
 export const oneOf = <T extends string>(v: unknown, xs: readonly T[], label: string) => {

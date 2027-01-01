@@ -13,5 +13,5 @@ export async function readJson(c: Context): Promise<unknown> {
 /** Rejects a malformed UUID with 404, keeping invisible and missing records indistinguishable. */
 export function requireId(v: string, message: string): string {
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v)) throw new HttpError(404, message);
-  return v;
+  return v.toLowerCase();
 }

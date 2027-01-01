@@ -186,7 +186,7 @@ export function DealDrawer({ id, me, onClose, changed, say }: { id: string; me: 
   const run = async (fn: () => Promise<DealDetail>, done: string, syncBase = true) => {
     setBusy(true); setError('');
     try { const d = await fn(); setDeal(d); if (syncBase) setBase(d); changed(); setFeedRev((x) => x + 1); say(done); return true; }
-    catch (e) { setError((e as Error).message + ((e as ApiError).status === 409 ? '（「読み直す」を押すと、入力中の内容は消えます）' : '')); return false; }
+    catch (e) { setError((e as Error).message + ((e as ApiError).status === 409 && (e as ApiError).code !== 'LOCK_CONFLICT' ? '（「読み直す」を押すと、入力中の内容は消えます）' : '')); return false; }
     finally { setBusy(false); }
   };
   const save = async (e: FormEvent<HTMLFormElement>) => {

@@ -20,8 +20,16 @@ function formatSize(bytes: number): string {
 
 /** Secure attachment list/upload/download/delete panel validated client-side via @uppy/core (MIT). */
 export function AttachmentsPanel({ objectType, objectId, canWrite = true }: { objectType: 'deal' | 'account' | 'contact' | 'quote'; objectId: string; canWrite?: boolean }) {
+  return <AttachmentsPanelInner key={`${objectType}:${objectId}`} objectType={objectType} objectId={objectId} canWrite={canWrite} />;
+}
+
+function AttachmentsPanelInner({ objectType, objectId, canWrite }: { objectType: 'deal' | 'account' | 'contact' | 'quote'; objectId: string; canWrite: boolean }) {
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
+  const uploadSeqRef = useRef(0);
   const [items, setItems] = useState<AttachmentRow[]>([]);
   const [error, setError] = useState('');
+  const [retryState, setRetryState] = useState<{ file: File; message: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -34,27 +42,42 @@ export function AttachmentsPanel({ objectType, objectId, canWrite = true }: { ob
     },
   }), []);
 
-  useEffect(() => () => { uppy.destroy(); }, [uppy]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      uppy.destroy();
+    };
+  }, [uppy]);
 
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     try {
       const r = await api<{ items: AttachmentRow[] }>('GET', `/attachments?objectType=${encodeURIComponent(objectType)}&objectId=${encodeURIComponent(objectId)}`);
+      if (!mountedRef.current || loadSeqRef.current !== seq) return;
       setItems(r.items); setError('');
-    } catch (e) { setError((e as Error).message); }
+    } catch (e) {
+      if (!mountedRef.current || loadSeqRef.current !== seq) return;
+      setError((e as Error).message);
+    }
   }, [objectType, objectId]);
 
   useEffect(() => { void load(); }, [load]);
 
   const uploadFile = async (file: File) => {
+    const reqSeq = ++uploadSeqRef.current;
+    const isCurrent = () => mountedRef.current && uploadSeqRef.current === reqSeq;
     setError('');
+    setRetryState(null);
     uppy.cancelAll();
     try {
       uppy.addFile({ name: file.name, type: file.type, data: file });
     } catch (e) {
-      setError((e as Error).message || 'このファイルはアップロードできません。');
+      if (isCurrent()) setError((e as Error).message || 'このファイルはアップロードできません。');
       return;
     }
     setBusy(true);
+    let keepSelected = false;
     try {
       const fd = new FormData();
       fd.append('objectType', objectType);
@@ -66,15 +89,28 @@ export function AttachmentsPanel({ objectType, objectId, canWrite = true }: { ob
         headers: { 'x-rock-user': currentUser() ?? '' },
         body: fd,
       });
-      const json = await res.json().catch(() => ({})) as { error?: string };
-      if (!res.ok) throw new Error(json.error || 'アップロードに失敗しました。');
+      const json = await res.json().catch(() => ({})) as { error?: string; code?: string };
+      if (!isCurrent()) return;
+      if (!res.ok) {
+        if (res.status === 409 && json.code === 'LOCK_CONFLICT') {
+          keepSelected = true;
+          setRetryState({
+            file,
+            message: json.error || 'ほかの処理と重なりました。もう一度お試しください。',
+          });
+          return;
+        }
+        throw new Error(json.error || 'アップロードに失敗しました。');
+      }
       uppy.cancelAll();
       await load();
     } catch (e) {
-      setError((e as Error).message);
+      if (isCurrent()) setError((e as Error).message);
     } finally {
-      setBusy(false);
-      if (inputRef.current) inputRef.current.value = '';
+      if (isCurrent()) {
+        setBusy(false);
+        if (!keepSelected && inputRef.current) inputRef.current.value = '';
+      }
     }
   };
 
@@ -86,11 +122,13 @@ export function AttachmentsPanel({ objectType, objectId, canWrite = true }: { ob
         credentials: 'include',
         headers: { 'x-rock-user': currentUser() ?? '' },
       });
+      if (!mountedRef.current) return;
       if (!res.ok) {
         const json = await res.json().catch(() => ({})) as { error?: string };
         throw new Error(json.error || 'ダウンロードに失敗しました。');
       }
       const blob = await res.blob();
+      if (!mountedRef.current) return;
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -99,7 +137,9 @@ export function AttachmentsPanel({ objectType, objectId, canWrite = true }: { ob
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
-    } catch (e) { setError((e as Error).message); }
+    } catch (e) {
+      if (mountedRef.current) setError((e as Error).message);
+    }
   };
 
   const deleteFile = async (id: string) => {
@@ -107,9 +147,13 @@ export function AttachmentsPanel({ objectType, objectId, canWrite = true }: { ob
     setBusy(true); setError('');
     try {
       await api('DELETE', `/attachments/${id}`);
+      if (!mountedRef.current) return;
       await load();
-    } catch (e) { setError((e as Error).message); }
-    finally { setBusy(false); }
+    } catch (e) {
+      if (mountedRef.current) setError((e as Error).message);
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
   };
 
   return (
@@ -131,7 +175,21 @@ export function AttachmentsPanel({ objectType, objectId, canWrite = true }: { ob
           </>
         )}
       </div>
-      {error && <p role="alert" className="mt-2 rounded-fu-md bg-fu-negative-soft px-2.5 py-1.5 text-fu-negative-text">{error}</p>}
+      {retryState ? (
+        <div role="alert" className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-fu-md bg-fu-negative-soft px-2.5 py-1.5 text-fu-negative-text">
+          <span>{retryState.message}（選択中: {retryState.file.name}）</span>
+          {canWrite && (
+            <Button size="sm" disabled={busy} onClick={() => void uploadFile(retryState.file)}>
+              <Upload className="size-3.5" />もう一度アップロード
+            </Button>
+          )}
+        </div>
+      ) : null}
+      {error && (
+        <div role="alert" className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-fu-md bg-fu-negative-soft px-2.5 py-1.5 text-fu-negative-text">
+          <span>{error}</span>
+        </div>
+      )}
       {items.length === 0 ? (
         <p className="mt-2 text-fu-muted">添付ファイルはありません（PDF / 画像 / Office / CSV / TXT）。</p>
       ) : (

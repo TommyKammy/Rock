@@ -9,6 +9,7 @@ import { type Ctx, HttpError } from '../access.ts';
 import { recordAudit, recordUnknownAuthAttempt, throwDenied } from '../audit.ts';
 import { evaluatePublicApiGate } from '../data-policy.ts';
 import { readJson } from '../http.ts';
+import { convertLockConflictError } from '../lock-conflict.ts';
 import { sha256Hex } from '../request-auth.ts';
 import { createAccount, createDeal, dealId, getDeal, listAccounts, listDeals, updateDeal } from '../usecases.ts';
 import { createContact, listContacts } from './contacts.ts';
@@ -160,43 +161,51 @@ async function withIdempotency(
   const path = c.req.path;
 
   // Single-transaction atomic idempotency: reservation, business mutation, and stored response commit or roll back together.
-  const outcome = await db.write(async (q) => {
-    await q(
-      `delete from rock.api_idempotency_key
-        where tenant_id = $1 and token_id = $2 and method = $3 and path = $4 and key_hash = $5 and expires_at <= now()`,
-      [ctx.tenantId, ctx.tokenId, method, path, keyHash],
-    );
-    const ins = await q(
-      `insert into rock.api_idempotency_key (tenant_id, token_id, method, path, key_hash, request_hash, status_code, response_json, expires_at)
-       values ($1, $2, $3, $4, $5, $6, 0, '{}'::jsonb, now() + interval '24 hours')
-       on conflict (tenant_id, token_id, method, path, key_hash) do nothing
-       returning id`,
-      [ctx.tenantId, ctx.tokenId, method, path, keyHash, requestHash],
-    );
-    if (!ins.rowCount || !ins.rows[0]?.id) {
-      const existing = (await q(
-        `select request_hash, status_code, response_json
-           from rock.api_idempotency_key
-          where tenant_id = $1 and token_id = $2 and method = $3 and path = $4 and key_hash = $5`,
+  let reserved = false;
+  let outcome: { replayed: true; existing: any } | { replayed: false; data: unknown };
+  try {
+    outcome = await db.write(async (q) => {
+      await q(
+        `delete from rock.api_idempotency_key
+          where tenant_id = $1 and token_id = $2 and method = $3 and path = $4 and key_hash = $5 and expires_at <= now()`,
         [ctx.tenantId, ctx.tokenId, method, path, keyHash],
-      )).rows[0];
-      return { replayed: true as const, existing };
-    }
-    const idemId = String(ins.rows[0].id);
-    // Run the usecase inside this SAME DB transaction; any thrown error rolls back both mutation and reservation.
-    const txDb: Db = {
-      ...db,
-      read: (fn) => fn(q),
-      write: (fn) => fn(q),
-      app: undefined,
-    };
-    const data = await exec(txDb);
-    await q(
-      `update rock.api_idempotency_key set status_code = $3, response_json = $4::jsonb where id = $1 and tenant_id = $2`,
-      [idemId, ctx.tenantId, statusOnCreate, JSON.stringify(data)],
-    );
-    return { replayed: false as const, data };
-  });
+      );
+      const ins = await q(
+        `insert into rock.api_idempotency_key (tenant_id, token_id, method, path, key_hash, request_hash, status_code, response_json, expires_at)
+         values ($1, $2, $3, $4, $5, $6, 0, '{}'::jsonb, now() + interval '24 hours')
+         on conflict (tenant_id, token_id, method, path, key_hash) do nothing
+         returning id`,
+        [ctx.tenantId, ctx.tokenId, method, path, keyHash, requestHash],
+      );
+      if (!ins.rowCount || !ins.rows[0]?.id) {
+        const existing = (await q(
+          `select request_hash, status_code, response_json
+             from rock.api_idempotency_key
+            where tenant_id = $1 and token_id = $2 and method = $3 and path = $4 and key_hash = $5`,
+          [ctx.tenantId, ctx.tokenId, method, path, keyHash],
+        )).rows[0];
+        return { replayed: true as const, existing };
+      }
+      reserved = true;
+      const idemId = String(ins.rows[0].id);
+      // Run the usecase inside this SAME DB transaction; any thrown error rolls back both mutation and reservation.
+      const txDb: Db = {
+        ...db,
+        read: (fn) => fn(q),
+        write: (fn) => fn(q),
+        app: undefined,
+      };
+      const data = await exec(txDb);
+      await q(
+        `update rock.api_idempotency_key set status_code = $3, response_json = $4::jsonb where id = $1 and tenant_id = $2`,
+        [idemId, ctx.tenantId, statusOnCreate, JSON.stringify(data)],
+      );
+      return { replayed: false as const, data };
+    });
+  } catch (e) {
+    if (reserved) convertLockConflictError(e, `${method} ${path}`);
+    throw e;
+  }
 
   if (outcome.replayed) {
     const ex = outcome.existing;

@@ -15,6 +15,7 @@ let dom: JSDOM;
 let ContactForm: any;
 let Contacts: any;
 let RetentionPanel: any;
+let useData: any;
 
 let fetchHandler: (method: string, path: string, body: any, init: any) => Promise<any>;
 const jsonResponse = (status: number, body: unknown) => ({
@@ -68,6 +69,7 @@ before(async () => {
   ContactForm = contactsMod.ContactForm;
   Contacts = contactsMod.Contacts;
   RetentionPanel = (await vite.ssrLoadModule('/src/views/Settings.tsx')).RetentionPanel;
+  useData = (await vite.ssrLoadModule('/src/lib/api.ts')).useData;
 });
 
 after(async () => {
@@ -559,6 +561,52 @@ test('useData ignores out-of-order stale contact list response so anonymized PII
     assert.equal(host.textContent?.includes('stale-pii@example.test'), false, 'late stale response must be ignored');
     assert.equal(host.textContent?.includes('匿名化前の旧氏名'), false, 'late stale name must be ignored');
     assert.equal([...host.querySelectorAll('button')].some((b) => b.textContent?.trim() === '編集'), false, 'Edit button must not reappear');
+  } finally {
+    if (origHidden) Object.defineProperty(document, 'hidden', origHidden);
+    else delete (document as any).hidden;
+    await act(async () => { root.unmount(); });
+    host.remove();
+  }
+});
+
+test('useData suppresses overlapping background polls so slow responses still populate the view', async () => {
+  let calls = 0;
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>((res) => { releaseFirst = res; });
+  fetchHandler = async (method, path) => {
+    if (method === 'GET' && path === '/api/slow-poll-test') {
+      calls += 1;
+      if (calls === 1) {
+        await firstGate;
+        return jsonResponse(200, { label: 'first-slow-value' });
+      }
+      return jsonResponse(200, { label: `poll-${calls}` });
+    }
+    return jsonResponse(200, {});
+  };
+  const origHidden = Object.getOwnPropertyDescriptor(document, 'hidden');
+  Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+  function Probe() {
+    const { data } = useData('/slow-poll-test', { pollMs: 30 });
+    return React.createElement('div', { 'data-testid': 'probe' }, data ? data.label : 'loading');
+  }
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  try {
+    await act(async () => { root.render(React.createElement(Probe)); });
+    await flush(100); // > 3x pollMs while first request is still in flight
+    assert.equal(calls, 1, 'background poll must not start while initial request is in flight');
+    assert.equal(host.textContent, 'loading');
+
+    await act(async () => { releaseFirst(); });
+    await flush(10);
+    assert.equal(host.textContent, 'first-slow-value', 'slow initial response must still update state');
+
+    // Subsequent poll runs once inFlight is cleared
+    await flush(60);
+    assert.ok(calls >= 2, 'subsequent poll must resume after in-flight request completes');
+    assert.match(host.textContent ?? '', /^poll-\d+$/);
   } finally {
     if (origHidden) Object.defineProperty(document, 'hidden', origHidden);
     else delete (document as any).hidden;

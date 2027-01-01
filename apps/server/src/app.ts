@@ -54,6 +54,7 @@ import { mountPageLayouts } from './modules/page-layouts.ts';
 import { mountAiWorkers } from './modules/ai-workers.ts';
 import { mountAgentV1 } from './modules/agent-v1.ts';
 import { mountDealSummary } from './modules/deal-summary.ts';
+import { withLockConflictDb } from './lock-conflict.ts';
 import { mountI18n } from './i18n.ts';
 import { recordHttpLatencyMs, withHttpSpan } from './observability.ts';
 import { authMiddleware } from './request-auth.ts';
@@ -190,13 +191,13 @@ export function createApp(ownerDb: Db, opts: { enforceDevRuntimeGate?: boolean }
   app.get('/members/:id', async (c) => c.json(await uc.getMemberProfile(db, c.var.ctx, c.req.param('id'))));
   app.get('/overview', async (c) => c.json(await uc.overview(db, c.var.ctx)));
   app.get('/deals', async (c) => c.json(await uc.listDeals(db, c.var.ctx)));
-  app.post('/deals', async (c) => c.json(await uc.createDeal(db, c.var.ctx, await json(c)), 201));
+  app.post('/deals', async (c) => c.json(await uc.createDeal(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, await json(c)), 201));
   app.get('/deals/:id', async (c) => c.json(await uc.getDeal(db, c.var.ctx, uc.dealId(c.req.param('id')))));
-  app.patch('/deals/:id', async (c) => c.json(await uc.updateDeal(db, c.var.ctx, uc.dealId(c.req.param('id')), await json(c))));
+  app.patch('/deals/:id', async (c) => c.json(await uc.updateDeal(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, uc.dealId(c.req.param('id')), await json(c))));
   app.post('/deals/:id/notes', async (c) => c.json(await uc.addNote(db, c.var.ctx, uc.dealId(c.req.param('id')), await json(c)), 201));
   app.get('/accounts', async (c) => c.json(await uc.listAccounts(db, c.var.ctx, { archived: c.req.query('archived') === '1' })));
-  app.post('/accounts', async (c) => c.json(await uc.createAccount(db, c.var.ctx, await json(c)), 201));
-  app.patch('/accounts/:id', async (c) => c.json(await uc.updateAccount(db, c.var.ctx, c.req.param('id'), await json(c))));
+  app.post('/accounts', async (c) => c.json(await uc.createAccount(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, await json(c)), 201));
+  app.patch('/accounts/:id', async (c) => c.json(await uc.updateAccount(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, c.req.param('id'), await json(c))));
 
   mountContacts(app, db);
   mountLeads(app, db);

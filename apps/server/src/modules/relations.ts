@@ -6,6 +6,7 @@ import { type Ctx, HttpError, VISIBLE_DEALS, dealForUpdate, ownerVisiblePredicat
 import { emitEvent, recordAudit, writeWithDeniedAudit } from '../audit.ts';
 import { assertAllowed, check } from '../authz.ts';
 import { readJson, requireId } from '../http.ts';
+import { withLockConflictDb } from '../lock-conflict.ts';
 import { bool, oneOf, only, text, uuid } from '../validation.ts';
 
 export const CONTACT_ROLES = ['decision_maker', 'champion', 'influencer', 'evaluator', 'procurement', 'other'] as const;
@@ -47,7 +48,7 @@ export async function validateParentAccount(q: Q, tenantId: string, accountId: s
   }
   await lockAccountHierarchy(q, tenantId);
   const parent = (await q(
-    'select id from rock.account where id = $1 and tenant_id = $2 and archived_at is null',
+    'select id from rock.account where id = $1 and tenant_id = $2 and archived_at is null for key share',
     [parentAccountId, tenantId],
   )).rows[0];
   if (!parent) {
@@ -107,8 +108,8 @@ async function assertDealReadable(q: Q, ctx: Ctx, dealId: string): Promise<void>
   if (!r.rows[0]) throw new HttpError(404, DEAL_NOT_FOUND);
 }
 
-async function assertContactVisible(q: Q, ctx: Ctx, contactId: string): Promise<{ id: string; name: string }> {
-  const r = await q(`select c.id, c.name from rock.contact c where c.id = $3 and ${VISIBLE_CONTACT}`, [ctx.tenantId, ctx.userId, contactId]);
+async function assertContactVisible(q: Q, ctx: Ctx, contactId: string, lock = false): Promise<{ id: string; name: string }> {
+  const r = await q(`select c.id, c.name from rock.contact c where c.id = $3 and ${VISIBLE_CONTACT}${lock ? ' for key share of c' : ''}`, [ctx.tenantId, ctx.userId, contactId]);
   if (!r.rows[0]) throw new HttpError(404, CONTACT_NOT_FOUND);
   return { id: String(r.rows[0].id), name: String(r.rows[0].name) };
 }
@@ -143,7 +144,7 @@ export function mountRelations(app: Hono<AppEnv>, db: Db): void {
   app.post('/deals/:id/contacts', async (c) => {
     const ctx = c.var.ctx;
     const dealId = requireId(c.req.param('id'), DEAL_NOT_FOUND);
-    const saved = await writeWithDeniedAudit(db, ctx, { action: 'deal_contact_role.upsert', objectType: 'deal', objectId: dealId, operation: 'update' }, async (q) => {
+    const saved = await writeWithDeniedAudit(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), ctx, { action: 'deal_contact_role.upsert', objectType: 'deal', objectId: dealId, operation: 'update' }, async (q) => {
       const b = only(await readJson(c), ['contactId', 'role', 'isPrimary', 'note']);
       const cur = await dealForUpdate(q, ctx, dealId);
       assertAllowed(ctx, 'Deal', 'update', cur);
@@ -151,7 +152,7 @@ export function mountRelations(app: Hono<AppEnv>, db: Db): void {
       const role = oneOf(b.role, CONTACT_ROLES, '役割');
       const isPrimary = b.isPrimary === undefined ? false : bool(b.isPrimary, '主担当');
       const note = text(b.note ?? '', 'メモ', 500, false);
-      await assertContactVisible(q, ctx, contactId);
+      await assertContactVisible(q, ctx, contactId, true);
 
       if (isPrimary) {
         await q('update rock.deal_contact_role set is_primary = false, updated_at = now() where tenant_id = $1 and deal_id = $2 and is_primary = true', [ctx.tenantId, dealId]);
@@ -195,11 +196,11 @@ export function mountRelations(app: Hono<AppEnv>, db: Db): void {
     const ctx = c.var.ctx;
     const dealId = requireId(c.req.param('id'), DEAL_NOT_FOUND);
     const contactId = requireId(c.req.param('contactId'), CONTACT_NOT_FOUND);
-    const saved = await writeWithDeniedAudit(db, ctx, { action: 'deal_contact_role.update', objectType: 'deal', objectId: dealId, operation: 'update' }, async (q) => {
+    const saved = await writeWithDeniedAudit(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), ctx, { action: 'deal_contact_role.update', objectType: 'deal', objectId: dealId, operation: 'update' }, async (q) => {
       const b = only(await readJson(c), ['role', 'isPrimary', 'note']);
       const cur = await dealForUpdate(q, ctx, dealId);
       assertAllowed(ctx, 'Deal', 'update', cur);
-      await assertContactVisible(q, ctx, contactId);
+      await assertContactVisible(q, ctx, contactId, true);
       const existing = (await q(
         'select id, role, is_primary, note from rock.deal_contact_role where tenant_id = $1 and deal_id = $2 and contact_id = $3 for update',
         [ctx.tenantId, dealId, contactId],
@@ -238,7 +239,7 @@ export function mountRelations(app: Hono<AppEnv>, db: Db): void {
     const ctx = c.var.ctx;
     const dealId = requireId(c.req.param('id'), DEAL_NOT_FOUND);
     const contactId = requireId(c.req.param('contactId'), CONTACT_NOT_FOUND);
-    await writeWithDeniedAudit(db, ctx, { action: 'deal_contact_role.delete', objectType: 'deal', objectId: dealId, operation: 'update' }, async (q) => {
+    await writeWithDeniedAudit(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), ctx, { action: 'deal_contact_role.delete', objectType: 'deal', objectId: dealId, operation: 'update' }, async (q) => {
       const cur = await dealForUpdate(q, ctx, dealId);
       assertAllowed(ctx, 'Deal', 'update', cur);
       await assertContactVisible(q, ctx, contactId);

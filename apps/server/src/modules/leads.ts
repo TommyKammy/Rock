@@ -5,6 +5,7 @@ import { emitEvent, readWithDeniedAudit, recordAudit, writeWithDeniedAudit } fro
 import { assertAllowed, validatePatch } from '../authz.ts';
 import type { AppEnv } from '../env.ts';
 import { readJson, requireId } from '../http.ts';
+import { withLockConflictDb } from '../lock-conflict.ts';
 import { STAGES, readDeal } from '../usecases.ts';
 import { readVisibleContact } from './contacts.ts';
 import { amount, bad, email, oneOf, only, optionalDay, text, uuid } from '../validation.ts';
@@ -228,7 +229,18 @@ export async function restoreLead(db: Db, ctx: Ctx, rawId: string, body: unknown
     if (!cur) throw new HttpError(404, NOT_FOUND);
     if (b.version !== cur.version) throw new HttpError(409, CONFLICT);
     assertAllowed(ctx, 'Lead', 'archive', cur);
-    const mergedLead = (await q("select 1 from rock.audit_event where tenant_id = $1 and action = 'lead.merge' and outcome = 'success' and detail->'mergedIds' ? $2 limit 1", [ctx.tenantId, id])).rowCount;
+    const mergedLead = (await q(
+      `select 1 from rock.audit_event e
+        where e.tenant_id = $1 and e.action = 'lead.merge' and e.outcome = 'success'
+          and exists (
+            select 1 from jsonb_array_elements_text(
+              case when jsonb_typeof(e.detail->'mergedIds') = 'array' then e.detail->'mergedIds' else '[]'::jsonb end
+            ) as m(val)
+             where lower(m.val) = ($2::uuid)::text
+          )
+        limit 1`,
+      [ctx.tenantId, id],
+    )).rowCount;
     if (mergedLead) throw new HttpError(409, 'このリードは重複統合済みのため復元できません。統合先のリードを利用してください。');
     const updated = await q('update rock.lead set archived_at = null, version = version + 1, updated_at = now() where id = $1 and tenant_id = $2', [id, ctx.tenantId]);
     if (!updated.rowCount) throw new HttpError(404, NOT_FOUND);
@@ -316,7 +328,7 @@ export async function convertLead(db: Db, ctx: Ctx, rawId: string, body: unknown
     }
     let accountId: string;
     if (existingAccountId) {
-      const existing = await q('select id from rock.account where id = $1 and tenant_id = $2 and archived_at is null', [existingAccountId, ctx.tenantId]);
+      const existing = await q('select id from rock.account where id = $1 and tenant_id = $2 and archived_at is null for key share', [existingAccountId, ctx.tenantId]);
       if (!existing.rowCount) throw bad('その取引先は使用できません。');
       accountId = existingAccountId;
     } else {
@@ -331,7 +343,8 @@ export async function convertLead(db: Db, ctx: Ctx, rawId: string, body: unknown
       const existing = await q(
         `select c.id from rock.contact c
            where c.id = $3 and c.tenant_id = $1 and c.account_id = $4 and c.archived_at is null
-             and ${ownerVisiblePredicate('c.owner_id', '$1', '$2')}`,
+             and ${ownerVisiblePredicate('c.owner_id', '$1', '$2')}
+           for key share of c`,
         [ctx.tenantId, ctx.userId, existingContactId, accountId],
       );
       if (!existing.rowCount) throw bad('その担当者は、この取引先の商談に付けられません。');
@@ -394,7 +407,7 @@ export function mountLeads(app: Hono<AppEnv>, db: Db): void {
   app.post('/leads/:id/archive', async (c) => c.json(await archiveLead(db, c.var.ctx, c.req.param('id'), await readJson(c))));
   app.post('/leads/:id/restore', async (c) => c.json(await restoreLead(db, c.var.ctx, c.req.param('id'), await readJson(c))));
   app.post('/leads/:id/convert', async (c) => {
-    const r = await convertLead(db, c.var.ctx, c.req.param('id'), await readOptionalJson(c));
+    const r = await convertLead(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, c.req.param('id'), await readOptionalJson(c));
     return c.json(r.body, r.status);
   });
 }

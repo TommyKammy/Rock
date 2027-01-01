@@ -1792,8 +1792,8 @@ test('Stage 2 [P1-02]: org.ts bulk handover vs agent context real-DB lock-wait c
       } else {
         assert.deepEqual(hoErrs, ['40P01'], `${label} handover victim PG SQLSTATE must be 40P01`);
         assert.equal(aiR.status, 200);
-        assert.equal(hoR.status, 500);
-        assert.equal(hoR.body.code, 'INTERNAL_ERROR');
+        assert.equal(hoR.status, 409);
+        assert.equal(hoR.body.code, 'LOCK_CONFLICT');
         assert.equal(after.ownerId, USER.aoki);
         assert.equal(after.ownerEvN, before.ownerEvN);
         assert.equal(after.handoverAuditN, before.handoverAuditN);

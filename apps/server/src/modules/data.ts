@@ -6,6 +6,7 @@ import { emitEvent, emitEventsBatch, extractRequestTargetIds, recordAudit, recor
 import { assertAllowed, check, type AccessType } from '../authz.ts';
 import type { AppEnv } from '../env.ts';
 import { readJson } from '../http.ts';
+import { runWriteWithLockConflict } from '../lock-conflict.ts';
 import { EMAIL_RE, only, uuid, validateCorporateNumber } from '../validation.ts';
 import { CsvFormatError, parseCsvRecords } from './admin.ts';
 import { moveAccountLookups } from './custom-objects.ts';
@@ -100,7 +101,7 @@ function resolveOwner(raw: string, ctx: Ctx, env: Context): string {
 }
 
 function resolveAccount(fields: Record<string, string>, env: Context): string {
-  const idRaw = (fields.accountId ?? '').trim();
+  const idRaw = (fields.accountId ?? '').trim().toLowerCase();
   if (idRaw) {
     const a = env.accounts.find((x) => x.id === idRaw);
     if (!a) fail('指定された取引先が見つかりません。');
@@ -542,7 +543,7 @@ function makeImportRoute(db: Db, importer: Importer) {
       const dbKeys = await importer.loadExisting(q, ctx);
       const existing = new Set(dbKeys.map(hashImportKey));
       for (const pk of priorKeys) existing.add(pk);
-      const errors: RowError[] = []; const accepted: { key: string; value: any }[] = [];
+      const errors: RowError[] = []; const accepted: { row: number; key: string; value: any }[] = [];
       const acceptedKeys: string[] = [];
       for (const rec of parsed.rows) {
         let planned: { key: string; extraKeys?: string[]; value: any };
@@ -553,7 +554,7 @@ function makeImportRoute(db: Db, importer: Importer) {
           existing.add(k);
           if (dryRun && trackDuplicates) acceptedKeys.push(k);
         }
-        accepted.push(planned);
+        accepted.push({ row: rec.row, ...planned });
       }
       for (const item of accepted) {
         const deniedField = findDeniedImportField(importer.objectType, allowedFields, item.value);
@@ -561,21 +562,41 @@ function makeImportRoute(db: Db, importer: Importer) {
           throw new HttpError(403, `この項目（${deniedField}）を変更する権限がありません。`, 'FIELD_NOT_ALLOWED');
         }
       }
+      let toInsert = accepted;
       if (!dryRun) {
-        for (let i = 0; i < accepted.length; i += INSERT_BATCH_SIZE) {
-          const slice = accepted.slice(i, i + INSERT_BATCH_SIZE).map((item) => item.value);
+        if (importer.resource === 'contacts' || importer.resource === 'deals') {
+          const accountIds = [...new Set(accepted.map((item) => String(item.value.accountId).toLowerCase()))].sort();
+          if (accountIds.length > 0) {
+            const lockedRows = (await q(
+              'select id from rock.account where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null order by id for key share',
+              [ctx.tenantId, accountIds],
+            )).rows;
+            const lockedAccountIds = new Set(lockedRows.map((r) => String(r.id).toLowerCase()));
+            const kept: typeof accepted = [];
+            for (const item of accepted) {
+              if (lockedAccountIds.has(String(item.value.accountId).toLowerCase())) kept.push(item);
+              else errors.push({ row: item.row, message: '指定された取引先が見つかりません。' });
+            }
+            if (kept.length !== accepted.length) {
+              errors.sort((a, b) => a.row - b.row);
+            }
+            toInsert = kept;
+          }
+        }
+        for (let i = 0; i < toInsert.length; i += INSERT_BATCH_SIZE) {
+          const slice = toInsert.slice(i, i + INSERT_BATCH_SIZE).map((item) => item.value);
           await importer.insertBatch(q, ctx, slice);
         }
-        await recordAudit(q, ctx, { action: importer.auditAction, objectType: importer.objectType, objectId: '', outcome: 'success', detail: { total: parsed.rows.length, imported: accepted.length, skipped: parsed.rows.length - accepted.length, errors: errors.length } });
-        await emitEvent(q, ctx, { type: importer.resource + '.imported', aggregateType: importer.objectType, aggregateId: ctx.userId, payload: { total: parsed.rows.length, imported: accepted.length, skipped: parsed.rows.length - accepted.length, errors: errors.length } });
+        await recordAudit(q, ctx, { action: importer.auditAction, objectType: importer.objectType, objectId: '', outcome: 'success', detail: { total: parsed.rows.length, imported: toInsert.length, skipped: parsed.rows.length - toInsert.length, errors: errors.length } });
+        await emitEvent(q, ctx, { type: importer.resource + '.imported', aggregateType: importer.objectType, aggregateId: ctx.userId, payload: { total: parsed.rows.length, imported: toInsert.length, skipped: parsed.rows.length - toInsert.length, errors: errors.length } });
       }
       const truncated = errors.length > MAX_RETURNED_ERRORS ? errors.length - MAX_RETURNED_ERRORS : 0;
       const returnedErrors = truncated ? errors.slice(0, MAX_RETURNED_ERRORS) : errors;
       return {
         dryRun,
         total: parsed.rows.length,
-        imported: accepted.length,
-        skipped: parsed.rows.length - accepted.length,
+        imported: toInsert.length,
+        skipped: parsed.rows.length - toInsert.length,
         errors: returnedErrors,
         ...(truncated ? { errorsTruncated: truncated } : {}),
         ...(dryRun && trackDuplicates ? { acceptedKeys } : {}),
@@ -583,7 +604,12 @@ function makeImportRoute(db: Db, importer: Importer) {
     };
     let res: ImportResult;
     try {
-      res = dryRun ? await db.read(run) : await db.write(run);
+      const convertLockConflict = !dryRun && (importer.resource === 'accounts' || importer.resource === 'contacts' || importer.resource === 'deals');
+      res = dryRun
+        ? await db.read(run)
+        : convertLockConflict
+          ? await runWriteWithLockConflict(db, `${c.req.method} ${c.req.path}`, run)
+          : await db.write(run);
     } catch (e) {
       if (e instanceof HttpError && e.status === 403 && !e.denialAudited) {
         await recordDenied(db, ctx, importer.auditAction, importer.objectType, '', { reason: e.code ?? 'FIELD_NOT_ALLOWED' });
@@ -777,8 +803,9 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
 
     let result: Record<string, unknown>;
     try {
-      result = await db.write(async (q) => {
+      result = await runWriteWithLockConflict(db, `${c.req.method} ${c.req.path}`, async (q) => {
       let counts: Record<string, number> = {}; let merged: Record<string, unknown> = {};
+      await q("set local lock_timeout = '3000ms'");
       // Account, contact and lead merges update overlapping tables in different orders, so run them one at a time per tenant. Taken before any other lock.
       await q('select pg_advisory_xact_lock(hashtext($1))', [`rock:duplicate_merge:${ctx.tenantId}`]);
       if (b.entity === 'account') {
@@ -805,9 +832,14 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
           parentId = next;
         }
         const count = async (sql: string) => (await q(sql, [ctx.tenantId, primaryId, duplicateIds])).rowCount ?? 0;
+        // Lock and move deals before contacts (each in ID order) to match contact merges and avoid deadlock cycles.
+        await q('select id from rock.deal where tenant_id = $1 and account_id = any($2::uuid[]) order by id for no key update', [ctx.tenantId, duplicateIds]);
+        const dealsCount = await count('update rock.deal set account_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and account_id = any($3::uuid[])');
+        await q('select id from rock.contact where tenant_id = $1 and account_id = any($2::uuid[]) order by id for no key update', [ctx.tenantId, duplicateIds]);
+        const contactsCount = await count('update rock.contact set account_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and account_id = any($3::uuid[])');
         counts = {
-          contacts: await count('update rock.contact set account_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and account_id = any($3::uuid[])'),
-          deals: await count('update rock.deal set account_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and account_id = any($3::uuid[])'),
+          contacts: contactsCount,
+          deals: dealsCount,
           leads: await count('update rock.lead set converted_account_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and converted_account_id = any($3::uuid[])'),
           tasks: await count('update rock.task set account_id = $2, version = version + 1, updated_at = now() where tenant_id = $1 and account_id = any($3::uuid[])'),
           documents: await count('update rock.note_document set account_id = $2 where tenant_id = $1 and account_id = any($3::uuid[])'),

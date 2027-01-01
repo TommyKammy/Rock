@@ -19,6 +19,7 @@ import { recordAudit, throwDenied } from '../audit.ts';
 import { assertAllowed, validatePatch } from '../authz.ts';
 import { logServerError, newErrorId } from '../error-response.ts';
 import { readJson, requireId } from '../http.ts';
+import { withLockConflictDb } from '../lock-conflict.ts';
 import { amount, bad, bool, day, integer, isUuid, oneOf, only, optionalDay, optionalUuid, text, uuid } from '../validation.ts';
 import { canReadProductCost, quoteContentHash, type BillingCycle, type TaxRounding } from './commerce.ts';
 import { createNotification } from './notifications.ts';
@@ -418,6 +419,8 @@ async function createContract(db: Db, ctx: Ctx, body: unknown): Promise<Dto> {
       if (qr.status !== 'confirmed') throw bad('契約化できるのは確定済みの見積のみです。');
 
       accountId = String(qr.account_id);
+      const acc = await q('select id from rock.account where id = $1 and tenant_id = $2 and archived_at is null for key share', [accountId, ctx.tenantId]);
+      if (!acc.rowCount) throw bad('指定された取引先が見つかりません。');
       dealId = String(qr.deal_id);
       sourceQuoteId = String(qr.id);
       sourceQuoteRevision = Number(qr.content_revision);
@@ -483,7 +486,7 @@ async function createContract(db: Db, ctx: Ctx, body: unknown): Promise<Dto> {
         : (cycles.has('annual') ? 'annual' : cycles.has('monthly') ? 'monthly' : 'one_time');
     } else {
       accountId = uuid(b.accountId, '取引先');
-      const acc = await q('select id from rock.account where id = $1 and tenant_id = $2 and archived_at is null', [accountId, ctx.tenantId]);
+      const acc = await q('select id from rock.account where id = $1 and tenant_id = $2 and archived_at is null for key share', [accountId, ctx.tenantId]);
       if (!acc.rowCount) throw bad('指定された取引先が見つかりません。');
       dealId = optionalUuid(b.dealId, '商談');
       if (dealId) {
@@ -616,6 +619,9 @@ async function renewContract(db: Db, ctx: Ctx, id: string, body: unknown): Promi
     const renewalNoticeDays = b.renewalNoticeDays === undefined ? Number(cur.renewal_notice_days) : integer(b.renewalNoticeDays, '更新通知日数', 1, 365);
     const notes = b.notes === undefined ? String(cur.notes ?? '') : text(b.notes, '備考', 4000, false);
 
+    const acc = await q('select id from rock.account where id = $1 and tenant_id = $2 and archived_at is null for key share', [cur.account_id, ctx.tenantId]);
+    if (!acc.rowCount) throw bad('指定された取引先が見つかりません。');
+
     await q(
       "update rock.contract set status = 'renewed', version = version + 1, updated_at = now() where id = $1 and tenant_id = $2",
       [id, ctx.tenantId],
@@ -734,7 +740,7 @@ async function createAsset(db: Db, ctx: Ctx, body: unknown): Promise<Dto> {
 
   return db.write(async (q) => {
     await assertAssignable(q, ctx, ownerId);
-    const acc = await q('select id from rock.account where id = $1 and tenant_id = $2 and archived_at is null', [accountId, ctx.tenantId]);
+    const acc = await q('select id from rock.account where id = $1 and tenant_id = $2 and archived_at is null for key share', [accountId, ctx.tenantId]);
     if (!acc.rowCount) throw bad('指定された取引先が見つかりません。');
     if (contractId) {
       const cRow = await q(
@@ -858,18 +864,18 @@ export function mountContracts(app: Hono<AppEnv>, db: Db): void {
   });
 
   app.get('/contracts', async (c) => c.json(await listContracts(db, c.var.ctx, c.req.query())));
-  app.post('/contracts', async (c) => c.json(await createContract(db, c.var.ctx, await readJson(c)), 201));
+  app.post('/contracts', async (c) => c.json(await createContract(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, await readJson(c)), 201));
   app.get('/contracts/:id', async (c) => {
     const id = requireId(c.req.param('id'), '契約が見つかりません。');
     const ctx = c.var.ctx;
     return c.json(await db.read((q) => readContractDetail(q, ctx, id)));
   });
   app.patch('/contracts/:id', async (c) => c.json(await updateContract(db, c.var.ctx, requireId(c.req.param('id'), '契約が見つかりません。'), await readJson(c))));
-  app.post('/contracts/:id/renew', async (c) => c.json(await renewContract(db, c.var.ctx, requireId(c.req.param('id'), '契約が見つかりません。'), await readJson(c)), 201));
+  app.post('/contracts/:id/renew', async (c) => c.json(await renewContract(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, requireId(c.req.param('id'), '契約が見つかりません。'), await readJson(c)), 201));
   app.post('/contracts/:id/archive', async (c) => c.json(await archiveContract(db, c.var.ctx, requireId(c.req.param('id'), '契約が見つかりません。'), await readJson(c))));
 
   app.get('/assets', async (c) => c.json(await listAssets(db, c.var.ctx, c.req.query())));
-  app.post('/assets', async (c) => c.json(await createAsset(db, c.var.ctx, await readJson(c)), 201));
+  app.post('/assets', async (c) => c.json(await createAsset(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, await readJson(c)), 201));
   app.get('/assets/:id', async (c) => {
     const id = requireId(c.req.param('id'), '導入資産が見つかりません。');
     const ctx = c.var.ctx;

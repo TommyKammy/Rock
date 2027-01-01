@@ -6,6 +6,7 @@ import { assertAllowed, validatePatch } from '../authz.ts';
 import { emitEvent, readWithDeniedAudit, recordAudit, writeWithDeniedAudit } from '../audit.ts';
 import { day, isUuid, oneOf, only, optionalDay, optionalUuid, text, uuid } from '../validation.ts';
 import { readJson } from '../http.ts';
+import { withLockConflictDb } from '../lock-conflict.ts';
 
 // Activities (ToDo / call / meeting / email) in the Activities tab.
 // Layer 1 (what a role may do) is AccessKit via authz.ts. Layer 2 (which rows exist for the caller) is the
@@ -108,16 +109,17 @@ const LINK_MESSAGES = {
 async function assertLinkVisibleToAssignee(q: Q, ctx: Ctx, assigneeId: string, kind: keyof typeof LINK_MESSAGES, id: string): Promise<void> {
   let ok: boolean;
   if (kind === 'account') {
-    ok = Boolean((await q('select 1 from rock.account where id = $1 and tenant_id = $2 and archived_at is null', [id, ctx.tenantId])).rowCount);
+    ok = Boolean((await q('select 1 from rock.account where id = $1 and tenant_id = $2 and archived_at is null for key share', [id, ctx.tenantId])).rowCount);
   } else if (kind === 'deal') {
     ok = Boolean((await q(
       `select 1 from rock.deal d where d.id = $1 and d.tenant_id = $2 and d.archived_at is null
          and ${dealReadablePredicate('d', '$2', '$3')}`, [id, ctx.tenantId, assigneeId])).rowCount);
   } else {
     const table = kind === 'contact' ? 'rock.contact' : 'rock.lead';
+    const lock = kind === 'contact' ? ' for key share' : '';
     ok = Boolean((await q(
       `select 1 from ${table} where id = $1 and tenant_id = $2 and archived_at is null
-         and ${ownerVisiblePredicate('owner_id', '$2', '$3')}`, [id, ctx.tenantId, assigneeId])).rowCount);
+         and ${ownerVisiblePredicate('owner_id', '$2', '$3')}${lock}`, [id, ctx.tenantId, assigneeId])).rowCount);
   }
   if (!ok) throw new HttpError(422, LINK_MESSAGES[kind]);
 }
@@ -386,10 +388,10 @@ export const restoreTask = (db: Db, ctx: Ctx, id: string, body: unknown) => writ
 
 export function mountTasks(app: Hono<AppEnv>, db: Db): void {
   app.get('/tasks', async (c) => c.json(await listTasks(db, c.var.ctx, c.req.query())));
-  app.post('/tasks', async (c) => c.json(await createTask(db, c.var.ctx, await readJson(c)), 201));
+  app.post('/tasks', async (c) => c.json(await createTask(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, await readJson(c)), 201));
   app.get('/tasks/:id', async (c) => c.json(await getTask(db, c.var.ctx, c.req.param('id'))));
-  app.patch('/tasks/:id', async (c) => c.json(await updateTask(db, c.var.ctx, c.req.param('id'), await readJson(c))));
+  app.patch('/tasks/:id', async (c) => c.json(await updateTask(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, c.req.param('id'), await readJson(c))));
   app.post('/tasks/:id/complete', async (c) => c.json(await completeTask(db, c.var.ctx, c.req.param('id'), await readJson(c))));
   app.post('/tasks/:id/archive', async (c) => c.json(await archiveTask(db, c.var.ctx, c.req.param('id'), await readJson(c))));
-  app.post('/tasks/:id/restore', async (c) => c.json(await restoreTask(db, c.var.ctx, c.req.param('id'), await readJson(c))));
+  app.post('/tasks/:id/restore', async (c) => c.json(await restoreTask(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, c.req.param('id'), await readJson(c))));
 }

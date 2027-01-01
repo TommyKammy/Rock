@@ -5,6 +5,7 @@ import { OPEN, type Ctx, HttpError, VISIBLE_DEALS, assertAssignable, ownerVisibl
 import { emitEvent, readWithDeniedAudit, recordAudit, writeWithDeniedAudit } from '../audit.ts';
 import { assertAllowed, projectRow, validatePatch } from '../authz.ts';
 import { readJson, requireId } from '../http.ts';
+import { withLockConflictDb } from '../lock-conflict.ts';
 import { bad, bool, email, only, text, uuid } from '../validation.ts';
 import { customFieldDefs, normalizeCustomValues } from './admin.ts';
 
@@ -140,7 +141,7 @@ export const createContact = (db: Db, ctx: Ctx, body: unknown) => writeWithDenie
   const isPrimary = b.isPrimary === undefined ? false : bool(b.isPrimary, '主担当');
   const customJson = JSON.stringify(normalizeCustomValues(await customFieldDefs(q, ctx.tenantId, 'contact'), b.custom ?? {}, {}, { partial: false }));
   if (b.ownerId !== undefined) await assertAssignable(q, ctx, ownerId);
-  const account = (await q('select 1 from rock.account where id = $1 and tenant_id = $2 and archived_at is null', [accountId, ctx.tenantId])).rowCount;
+  const account = (await q('select 1 from rock.account where id = $1 and tenant_id = $2 and archived_at is null for key share', [accountId, ctx.tenantId])).rowCount;
   if (!account) throw bad('取引先を選んでください。');
   const id = (await q(
     `insert into rock.contact (tenant_id, account_id, owner_id, name, title, department, email, phone, mobile, is_primary, custom)
@@ -278,9 +279,20 @@ export const restoreContact = (db: Db, ctx: Ctx, id: string, body: unknown) => w
   const b = only(body, ['version']);
   if (b.version !== cur.version) throw new HttpError(409, STALE_VERSION);
   assertAllowed(ctx, 'Contact', 'archive', cur);
-  const mergedContact = (await q("select 1 from rock.audit_event where tenant_id = $1 and action = 'contact.merge' and outcome = 'success' and detail->'mergedIds' ? $2 limit 1", [ctx.tenantId, id])).rowCount;
+  const mergedContact = (await q(
+    `select 1 from rock.audit_event e
+      where e.tenant_id = $1 and e.action = 'contact.merge' and e.outcome = 'success'
+        and exists (
+          select 1 from jsonb_array_elements_text(
+            case when jsonb_typeof(e.detail->'mergedIds') = 'array' then e.detail->'mergedIds' else '[]'::jsonb end
+          ) as m(val)
+           where lower(m.val) = ($2::uuid)::text
+        )
+      limit 1`,
+    [ctx.tenantId, id],
+  )).rowCount;
   if (mergedContact) throw new HttpError(409, 'この担当者は重複統合済みのため復元できません。統合先の担当者を利用してください。');
-  const parent = (await q('select 1 from rock.account where id = $1 and tenant_id = $2 and archived_at is null', [cur.account_id, ctx.tenantId])).rowCount;
+  const parent = (await q('select 1 from rock.account where id = $1 and tenant_id = $2 and archived_at is null for key share', [cur.account_id, ctx.tenantId])).rowCount;
   if (!parent) throw new HttpError(409, '取引先がアーカイブされています。先に取引先を復元してください。');
   await q('update rock.contact set archived_at = null, updated_at = now(), version = version + 1 where id = $1 and tenant_id = $2', [id, ctx.tenantId]);
   await recordAudit(q, ctx, { action: 'contact.restore', objectType: 'contact', objectId: id, detail: { accountId: cur.account_id } });
@@ -298,7 +310,18 @@ export const restoreAccount = (db: Db, ctx: Ctx, id: string, body: unknown) => w
   const b = only(body, ['version']);
   if (b.version !== cur.version) throw new HttpError(409, STALE_VERSION);
   assertAllowed(ctx, 'Account', 'archive', cur);
-  const mergedAccount = (await q("select 1 from rock.audit_event where tenant_id = $1 and action = 'account.merge' and outcome = 'success' and detail->'mergedIds' ? $2 limit 1", [ctx.tenantId, id])).rowCount;
+  const mergedAccount = (await q(
+    `select 1 from rock.audit_event e
+      where e.tenant_id = $1 and e.action = 'account.merge' and e.outcome = 'success'
+        and exists (
+          select 1 from jsonb_array_elements_text(
+            case when jsonb_typeof(e.detail->'mergedIds') = 'array' then e.detail->'mergedIds' else '[]'::jsonb end
+          ) as m(val)
+           where lower(m.val) = ($2::uuid)::text
+        )
+      limit 1`,
+    [ctx.tenantId, id],
+  )).rowCount;
   if (mergedAccount) throw new HttpError(409, 'この取引先は重複統合済みのため復元できません。統合先の取引先を利用してください。');
   let updated;
   try {
@@ -323,12 +346,12 @@ export const restoreAccount = (db: Db, ctx: Ctx, id: string, body: unknown) => w
 
 export function mountContacts(app: Hono<AppEnv>, db: Db): void {
   app.get('/contacts', async (c) => c.json(await listContacts(db, c.var.ctx, { accountId: c.req.query('accountId'), q: c.req.query('q'), archived: c.req.query('archived') === '1' })));
-  app.post('/contacts', async (c) => c.json(await createContact(db, c.var.ctx, await readJson(c)), 201));
+  app.post('/contacts', async (c) => c.json(await createContact(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, await readJson(c)), 201));
   app.get('/contacts/:id', async (c) => c.json(await getContact(db, c.var.ctx, requireId(c.req.param('id'), CONTACT_NOT_FOUND))));
-  app.patch('/contacts/:id', async (c) => c.json(await updateContact(db, c.var.ctx, requireId(c.req.param('id'), CONTACT_NOT_FOUND), await readJson(c))));
-  app.post('/contacts/:id/archive', async (c) => c.json(await archiveContact(db, c.var.ctx, requireId(c.req.param('id'), CONTACT_NOT_FOUND), await readJson(c))));
-  app.post('/contacts/:id/restore', async (c) => c.json(await restoreContact(db, c.var.ctx, requireId(c.req.param('id'), CONTACT_NOT_FOUND), await readJson(c))));
+  app.patch('/contacts/:id', async (c) => c.json(await updateContact(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, requireId(c.req.param('id'), CONTACT_NOT_FOUND), await readJson(c))));
+  app.post('/contacts/:id/archive', async (c) => c.json(await archiveContact(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, requireId(c.req.param('id'), CONTACT_NOT_FOUND), await readJson(c))));
+  app.post('/contacts/:id/restore', async (c) => c.json(await restoreContact(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, requireId(c.req.param('id'), CONTACT_NOT_FOUND), await readJson(c))));
   app.get('/accounts/:id', async (c) => c.json(await getAccountDetail(db, c.var.ctx, requireId(c.req.param('id'), ACCOUNT_NOT_FOUND))));
-  app.post('/accounts/:id/archive', async (c) => c.json(await archiveAccount(db, c.var.ctx, requireId(c.req.param('id'), ACCOUNT_NOT_FOUND), await readJson(c))));
-  app.post('/accounts/:id/restore', async (c) => c.json(await restoreAccount(db, c.var.ctx, requireId(c.req.param('id'), ACCOUNT_NOT_FOUND), await readJson(c))));
+  app.post('/accounts/:id/archive', async (c) => c.json(await archiveAccount(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, requireId(c.req.param('id'), ACCOUNT_NOT_FOUND), await readJson(c))));
+  app.post('/accounts/:id/restore', async (c) => c.json(await restoreAccount(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, requireId(c.req.param('id'), ACCOUNT_NOT_FOUND), await readJson(c))));
 }

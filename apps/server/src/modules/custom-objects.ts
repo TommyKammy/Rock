@@ -7,6 +7,7 @@ import { type Ctx, HttpError, dealReadablePredicate, ownerVisiblePredicate } fro
 import { recordAudit, throwDenied } from '../audit.ts';
 import type { AppEnv } from '../env.ts';
 import { readJson, requireId } from '../http.ts';
+import { runWriteWithLockConflict } from '../lock-conflict.ts';
 import { STANDARD_OBJECTS } from '../object-registry.ts';
 import { bool, isUuid, oneOf, only, text, uuid } from '../validation.ts';
 
@@ -888,7 +889,7 @@ export function mountCustomObjects(app: Hono<AppEnv>, db: Db): void {
     const name = text(b.name, 'レコード名', 120, true).trim();
     const ownerId = b.ownerId === undefined ? ctx.userId : uuid(b.ownerId, '担当者');
 
-    const created = await db.write(async (q) => {
+    const created = await runWriteWithLockConflict(db, `${c.req.method} ${c.req.path}`, async (q) => {
       const loaded = await loadObjectAndFields(q, ctx.tenantId, objKey, { activeOnly: true, lock: 'for share' });
       if (!loaded) throw new HttpError(404, 'カスタムオブジェクトが見つかりません。', 'NOT_FOUND');
       await assertOwnerAssignable(q, ctx, ownerId);
@@ -925,7 +926,7 @@ export function mountCustomObjects(app: Hono<AppEnv>, db: Db): void {
     const b = only(await readJson(c), ['version', 'name', 'ownerId', 'values']);
     const version = parseRevision(b.version, 'version');
 
-    const saved = await db.write(async (q) => {
+    const saved = await runWriteWithLockConflict(db, `${c.req.method} ${c.req.path}`, async (q) => {
       const loaded = await loadObjectAndFields(q, ctx.tenantId, objKey, { activeOnly: true, lock: 'for share' });
       if (!loaded) throw new HttpError(404, 'カスタムオブジェクトが見つかりません。', 'NOT_FOUND');
       const params: unknown[] = [ctx.tenantId, loaded.obj.id, recId];

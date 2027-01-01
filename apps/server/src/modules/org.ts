@@ -5,6 +5,7 @@ import type { AppEnv } from '../env.ts';
 import { type Ctx, HttpError, assertAdmin, visibleUserIds } from '../access.ts';
 import { emitEvent, recordAudit, recordDenied } from '../audit.ts';
 import { readJson, requireId } from '../http.ts';
+import { runWriteWithLockConflict } from '../lock-conflict.ts';
 import { bool, email, only, text, uuid } from '../validation.ts';
 
 // Phase 1: administrator user lifecycle and transactional ownership handover.
@@ -199,7 +200,7 @@ export function mountOrg(app: Hono<AppEnv>, db: Db): void {
   app.post('/admin/handover', async (c) => {
     const ctx = c.var.ctx; await denyNonAdmin(db, ctx, 'org.handover');
     const req = await parseHandover(db, ctx, await readJson(c));
-    const result = await db.write(async (q) => {
+    const result = await runWriteWithLockConflict(db, `${c.req.method} ${c.req.path}`, async (q) => {
       const users = (await q('select id, name, active from rock.app_user where tenant_id = $1 and id in ($2, $3) for update', [ctx.tenantId, req.fromUserId, req.toUserId])).rows;
       const source = users.find((u) => u.id === req.fromUserId); const target = users.find((u) => u.id === req.toUserId);
       if (!source) throw new HttpError(404, '移管元の利用者が見つかりません。');

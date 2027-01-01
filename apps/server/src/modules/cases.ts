@@ -18,6 +18,7 @@ import {
 import { recordAudit } from '../audit.ts';
 import { assertAllowed, validatePatch } from '../authz.ts';
 import { readJson, requireId } from '../http.ts';
+import { withLockConflictDb } from '../lock-conflict.ts';
 import { bad, isUuid, oneOf, only, optionalDay, optionalUuid, text, uuid } from '../validation.ts';
 import { createNotification } from './notifications.ts';
 
@@ -196,7 +197,8 @@ async function validateCaseLinks(
     const r = await q(
       `select ct.id, ct.account_id from rock.contact ct
        where ct.id = $3 and ct.tenant_id = $1 and ct.archived_at is null
-         and ${ownerVisiblePredicate('ct.owner_id', '$1', '$2')}`,
+         and ${ownerVisiblePredicate('ct.owner_id', '$1', '$2')}
+       for key share of ct`,
       [ctx.tenantId, ctx.userId, links.contactId],
     );
     if (!r.rowCount) throw bad('指定された担当者（コンタクト）が見つかりません。');
@@ -322,7 +324,7 @@ async function createCase(db: Db, ctx: Ctx, body: unknown): Promise<Dto> {
 
   return db.write(async (q) => {
     await assertAssignable(q, ctx, ownerId);
-    const acc = await q('select id from rock.account where id = $1 and tenant_id = $2 and archived_at is null', [accountId, ctx.tenantId]);
+    const acc = await q('select id from rock.account where id = $1 and tenant_id = $2 and archived_at is null for key share', [accountId, ctx.tenantId]);
     if (!acc.rowCount) throw bad('指定された取引先が見つかりません。');
     await validateCaseLinks(
       q,
@@ -569,13 +571,13 @@ async function archiveCase(db: Db, ctx: Ctx, id: string, body: unknown): Promise
 
 export function mountCases(app: Hono<AppEnv>, db: Db): void {
   app.get('/cases', async (c) => c.json(await listCases(db, c.var.ctx, c.req.query())));
-  app.post('/cases', async (c) => c.json(await createCase(db, c.var.ctx, await readJson(c)), 201));
+  app.post('/cases', async (c) => c.json(await createCase(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, await readJson(c)), 201));
   app.get('/cases/:id', async (c) => {
     const id = requireId(c.req.param('id'), 'ケースが見つかりません。');
     const ctx = c.var.ctx;
     return c.json(await db.read((q) => readCaseDetail(q, ctx, id)));
   });
-  app.patch('/cases/:id', async (c) => c.json(await updateCase(db, c.var.ctx, requireId(c.req.param('id'), 'ケースが見つかりません。'), await readJson(c))));
+  app.patch('/cases/:id', async (c) => c.json(await updateCase(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, requireId(c.req.param('id'), 'ケースが見つかりません。'), await readJson(c))));
   app.post('/cases/:id/events', async (c) => c.json(await addCaseEvent(db, c.var.ctx, requireId(c.req.param('id'), 'ケースが見つかりません。'), await readJson(c)), 201));
   app.post('/cases/:id/archive', async (c) => c.json(await archiveCase(db, c.var.ctx, requireId(c.req.param('id'), 'ケースが見つかりません。'), await readJson(c))));
 }

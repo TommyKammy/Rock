@@ -397,16 +397,18 @@ test('contact merge concurrent with every contact-referencing write (incl. attac
       name: 'contact role create',
       prepare: async (account, dup) => {
         const deal = await newDeal(account, '関係者作成商談');
-        return () => call(USER.east, 'POST', `/deals/${deal}/contacts`, { contactId: dup, role: 'champion', isPrimary: false });
+        const token = (await call(USER.east, 'GET', `/deals/${deal}/contacts`)).body.contactRolesToken;
+        return () => call(USER.east, 'POST', `/deals/${deal}/contacts`, { contactId: dup, role: 'champion', isPrimary: false, contactRolesToken: token });
       },
     },
     {
       name: 'contact role update',
       prepare: async (account, dup) => {
         const deal = await newDeal(account, '関係者更新商談');
-        const created = await call(USER.east, 'POST', `/deals/${deal}/contacts`, { contactId: dup, role: 'evaluator', isPrimary: false });
+        const token = (await call(USER.east, 'GET', `/deals/${deal}/contacts`)).body.contactRolesToken;
+        const created = await call(USER.east, 'POST', `/deals/${deal}/contacts`, { contactId: dup, role: 'evaluator', isPrimary: false, contactRolesToken: token });
         assert.equal(created.status, 201);
-        return () => call(USER.east, 'PATCH', `/deals/${deal}/contacts/${dup}`, { role: 'decision_maker', note: '更新メモ' });
+        return () => call(USER.east, 'PATCH', `/deals/${deal}/contacts/${dup}`, { role: 'decision_maker', note: '更新メモ', contactRolesToken: created.body.contactRolesToken });
       },
     },
     {
@@ -542,7 +544,9 @@ test('contact merge detects same-count swapped deal and rolls back with 409 CONT
   // Link dealA to dup ONLY via deal_contact_role (not primary_contact_id); dealB starts unlinked.
   const dealA = await newDeal(account, '当初の商談');
   const dealB = await newDeal(account, '入替後の商談');
-  const addA = await call(USER.east, 'POST', `/deals/${dealA}/contacts`, { contactId: dup, role: 'champion', isPrimary: false });
+  const tokenA = (await call(USER.east, 'GET', `/deals/${dealA}/contacts`)).body.contactRolesToken;
+  const tokenB = (await call(USER.east, 'GET', `/deals/${dealB}/contacts`)).body.contactRolesToken;
+  const addA = await call(USER.east, 'POST', `/deals/${dealA}/contacts`, { contactId: dup, role: 'champion', isPrimary: false, contactRolesToken: tokenA });
   assert.equal(addA.status, 201, JSON.stringify(addA.body));
 
   let merged!: ReturnType<typeof merge>;
@@ -554,7 +558,7 @@ test('contact merge detects same-count swapped deal and rolls back with 409 CONT
     await until('merge waits on gate contact', async () => (await blockedBy(pid)).length === 1);
     // Child-row delete does not block on dealA's FOR UPDATE row lock; add dealB so linkedDeals = {dealB} (still count = 1, different ID).
     await q('delete from rock.deal_contact_role where tenant_id = $1 and deal_id = $2 and contact_id = $3', [TENANT, dealA, dup]);
-    const addB = await call(USER.east, 'POST', `/deals/${dealB}/contacts`, { contactId: dup, role: 'champion', isPrimary: false });
+    const addB = await call(USER.east, 'POST', `/deals/${dealB}/contacts`, { contactId: dup, role: 'champion', isPrimary: false, contactRolesToken: tokenB });
     assert.equal(addB.status, 201, JSON.stringify(addB.body));
   });
   const res = await merged;
@@ -1474,9 +1478,10 @@ test('hidden and archived contact error responses remain unchanged', async () =>
   const archivedCt = await idOf("insert into rock.contact (tenant_id, account_id, owner_id, name, archived_at) values ($1,$2,$3,'保管担当者',now()) returning id", [TENANT, acc, USER.aoki]);
   const deal = await newDeal(acc, '不可視商談', USER.aoki);
 
+  const token = (await call(USER.aoki, 'GET', `/deals/${deal}/contacts`)).body.contactRolesToken;
   for (const cid of [hiddenCt, archivedCt]) {
     assert.equal((await call(USER.aoki, 'GET', `/contacts/${cid}`)).status, 404);
-    assert.equal((await call(USER.aoki, 'POST', `/deals/${deal}/contacts`, { contactId: cid, role: 'champion' })).status, 404);
+    assert.equal((await call(USER.aoki, 'POST', `/deals/${deal}/contacts`, { contactId: cid, role: 'champion', contactRolesToken: token })).status, 404);
     assert.equal((await call(USER.aoki, 'POST', '/tasks', { title: '不可視リンク', contactId: cid })).status, 422);
     assert.equal((await call(USER.aoki, 'POST', '/cases', { accountId: acc, contactId: cid, subject: '不可視ケース' })).status, 422);
   }
@@ -1490,7 +1495,8 @@ test('different-owner contact merge transfers role, note, and attachment visibil
   const deal = await newDeal(acc, '異所有者統合商談', USER.director);
   assert.equal((await call(USER.director, 'POST', `/deals/${deal}/team`, { userId: USER.aoki, role: 'support', accessLevel: 'read' })).status, 201);
   assert.equal((await call(USER.director, 'POST', `/deals/${deal}/team`, { userId: USER.koyanagi, role: 'support', accessLevel: 'read' })).status, 201);
-  const roleRes = await call(USER.director, 'POST', `/deals/${deal}/contacts`, { contactId: dup, role: 'champion', note: '機密メモ' });
+  const dirToken = (await call(USER.director, 'GET', `/deals/${deal}/contacts`)).body.contactRolesToken;
+  const roleRes = await call(USER.director, 'POST', `/deals/${deal}/contacts`, { contactId: dup, role: 'champion', note: '機密メモ', contactRolesToken: dirToken });
   assert.equal(roleRes.status, 201);
   const attRes = await uploadAttachment(USER.director, 'contact', dup, 'secret.txt', 'secret');
   assert.equal(attRes.status, 201);

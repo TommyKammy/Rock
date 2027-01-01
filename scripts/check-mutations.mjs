@@ -208,6 +208,14 @@ const MUTATION_CASES = [
     replacement: '    const hasCurrentHistoryVersion = true; /* MUTATION */',
     testFile: 'test/pr0-history-exclusion.test.ts',
   },
+  {
+    id: 'guard_contact_roles_token',
+    category: 'guard',
+    file: 'apps/server/src/modules/relations.ts',
+    target: '  if (String(deal.contact_roles_token).toLowerCase() !== expectedToken) {',
+    replacement: '  if (false && String(deal.contact_roles_token).toLowerCase() !== expectedToken) { /* MUTATION */',
+    testFile: 'test/prb-contact-roles-token.test.ts',
+  },
 ];
 
 function runCli() {

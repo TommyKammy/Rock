@@ -46,16 +46,20 @@ test('deal contact roles CRUD enforces deal & contact visibility and primary uni
   })).body;
 
   // Register c1 as primary decision_maker, then c2 as primary champion -> c1 demoted.
+  let token = (await api(USER.aoki, 'GET', `/deals/${deal.id}/contacts`)).body.contactRolesToken as string;
+  assert.ok(token);
   const r1 = await api(USER.aoki, 'POST', `/deals/${deal.id}/contacts`, {
-    contactId: c1.id, role: 'decision_maker', isPrimary: true, note: '最終承認',
+    contactId: c1.id, role: 'decision_maker', isPrimary: true, note: '最終承認', contactRolesToken: token,
   });
   assert.equal(r1.status, 201);
   assert.equal(r1.body.isPrimary, true);
+  token = r1.body.contactRolesToken;
 
   const r2 = await api(USER.aoki, 'POST', `/deals/${deal.id}/contacts`, {
-    contactId: c2.id, role: 'champion', isPrimary: true, note: '現場推進',
+    contactId: c2.id, role: 'champion', isPrimary: true, note: '現場推進', contactRolesToken: token,
   });
   assert.equal(r2.status, 201);
+  token = r2.body.contactRolesToken;
 
   const list = (await api(USER.aoki, 'GET', `/deals/${deal.id}/contacts`)).body.items as any[];
   assert.equal(list.length, 2);
@@ -72,16 +76,17 @@ test('deal contact roles CRUD enforces deal & contact visibility and primary uni
   // Invisible contact rejected with 404; invisible deal rejected with 404.
   if (westContacts[0]) {
     assert.equal((await api(USER.aoki, 'POST', `/deals/${deal.id}/contacts`, {
-      contactId: westContacts[0].id, role: 'influencer',
+      contactId: westContacts[0].id, role: 'influencer', contactRolesToken: token,
     })).status, 404);
   }
   assert.equal((await api(USER.west, 'GET', `/deals/${deal.id}/contacts`)).status, 404);
 
   // PATCH role & DELETE
-  const p = await api(USER.aoki, 'PATCH', `/deals/${deal.id}/contacts/${c1.id}`, { role: 'procurement', note: '法務確認' });
+  const p = await api(USER.aoki, 'PATCH', `/deals/${deal.id}/contacts/${c1.id}`, { role: 'procurement', note: '法務確認', contactRolesToken: token });
   assert.equal(p.status, 200);
   assert.equal(p.body.role, 'procurement');
-  assert.equal((await api(USER.aoki, 'DELETE', `/deals/${deal.id}/contacts/${c1.id}`)).status, 200);
+  token = p.body.contactRolesToken;
+  assert.equal((await api(USER.aoki, 'DELETE', `/deals/${deal.id}/contacts/${c1.id}`, { contactRolesToken: token })).status, 200);
   assert.equal((await api(USER.aoki, 'GET', `/deals/${deal.id}/contacts`)).body.items.length, 1);
 });
 

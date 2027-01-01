@@ -49,6 +49,8 @@ test('legacy v0.2 database upgrades in place, preserves data, backfills contact 
     const deal = (await c.query('select name, touched_at, last_contact_at from rock.deal where id = $1', [marker.dealId])).rows[0];
     assert.equal(deal.name, 'LEGACY 既存商談', 'existing row data survives the upgrade');
     assert.equal(new Date(deal.last_contact_at).getTime(), new Date(deal.touched_at).getTime(), 'legacy rows start the contact clock from touched_at');
+    const tokens = (await c.query('select count(*)::int as total, count(contact_roles_token)::int as non_null, count(distinct contact_roles_token)::int as distinct_count from rock.deal')).rows[0];
+    assert.ok(tokens.total >= 50 && tokens.non_null === tokens.total && tokens.distinct_count === tokens.total, 'every legacy deal gets a unique contact_roles_token');
     // Other baseline data such as audit/outbox/deals is untouched by the upgrade.
     assert.ok((await c.query('select count(*)::int as n from rock.deal')).rows[0].n >= 50);
     // No migration is executed twice.
@@ -72,8 +74,9 @@ test('fresh setup applies baseline and numbered migrations and fails closed on a
   try {
     const versions = (await c.query('select version from rock.schema_migration order by version')).rows.map((r) => r.version);
     assert.deepEqual(versions, ['001_v0_2_baseline', ...listMigrations().map((m) => m.version)]);
-    const seeded = (await c.query('select count(*)::int as n, count(last_contact_at)::int as with_contact from rock.deal')).rows[0];
+    const seeded = (await c.query('select count(*)::int as n, count(last_contact_at)::int as with_contact, count(contact_roles_token)::int as with_token, count(distinct contact_roles_token)::int as distinct_tokens from rock.deal')).rows[0];
     assert.ok(seeded.n >= 50 && seeded.with_contact === seeded.n);
+    assert.ok(seeded.with_token === seeded.n && seeded.distinct_tokens === seeded.n, 'every fresh deal gets a unique contact_roles_token');
     await c.query("update rock.schema_migration set checksum = repeat('0', 64) where version = '001_v0_2_baseline'");
   } finally { await c.end(); }
   await assert.rejects(() => setup('rock_mvp_test_migrations_fresh', false), /checksum mismatch for 001_v0_2_baseline/);

@@ -9,7 +9,7 @@ Rock を「1顧客1環境」の独立クラウド環境で限定パイロット�
 | DB 移行 | `packages/db/src/schema.sql` を v0.2 の凍結ベースライン（001）とし、以降は `packages/db/migrations/NNN_name.sql` を番号順に一度だけ適用。適用履歴と SHA-256 を `rock.schema_migration` に記録し、改変された移行を検出したら停止 |
 | 既存 DB の更新 | `pnpm db:setup` または `pnpm db:migrate` は既存データを消さずに未適用の移行だけを適用（`--reset` は従来どおり破壊的。開発専用） |
 | 実行時ロール分離 | HTTP アプリは `rock_app`（非所有者・非スーパーユーザー）で接続。`openDb()` の所有者接続は setup・移行・テスト専用で、`apps/server/src/main.ts` は `openAppDb()` のみを使う |
-| テナント RLS | Phase 0 時点の業務22表に加え、以降に追加したテナント単位の表を含め **全89表**（移行 `053` 時点、`rock` 全94表）に `tenant_isolation` ポリシーを強制。認証済みコンテキストの `tenant_id` を `AsyncLocalStorage` で伝播し、各トランザクションの先頭で `set_config('rock.tenant_id', ..., true)` を設定。コンテキストなしでは0行。クロステナント INSERT は WITH CHECK で拒否（全表の分類は [docs/data-ownership.md](data-ownership.md)） |
+| テナント RLS | Phase 0 時点の業務22表に加え、以降に追加したテナント単位の表を含め **全89表**（移行 `054` 時点、`rock` 全94表）に `tenant_isolation` ポリシーを強制。認証済みコンテキストの `tenant_id` を `AsyncLocalStorage` で伝播し、各トランザクションの先頭で `set_config('rock.tenant_id', ..., true)` を設定。コンテキストなしでは0行。クロステナント INSERT は WITH CHECK で拒否（全表の分類は [docs/data-ownership.md](data-ownership.md)） |
 | RLS の対象外 | ログイン解決に必要な `rock.tenant` / `rock.sales_role` / `rock.app_user`、環境全体1行の `rock.ai_environment_control`、移行履歴 `rock.schema_migration`（所有者専用）の5表は RLS 対象外。ディレクトリ表はアプリコード側のテナント条件と最小権限で保護する。残リスクとして明記 |
 | 監査の追記専用 | `rock_app` から `audit_event` の UPDATE/DELETE/TRUNCATE 権限を剥奪。さらに所有者を含む全ロール向けに UPDATE/DELETE/TRUNCATE を拒否するトリガーを追加。INSERT と SELECT はテナント内のみ |
 | 実行時設定ガード | `ROCK_ENV` / `NODE_ENV` が両方未設定またはどちらかが `production` の場合は本番として扱い、不明・不正な環境名は設定エラーとして起動を拒否する。本番では SSO必須・HTTPS公開URL・明示テナントID・`rock_app` 接続・強固な秘密（DB/カーソル/暗号化/OIDC/SAML/SCIM）・開発用/試作用/RLS回避設定の1つ以上の残存拒否・試験用IdPの結合試験環境（`ROCK_ENV=test` 明示）限定を検証。起動時には実行用DBロールが SUPERUSER / BYPASSRLS / CREATEROLE / 表所有者およびその一員でないことと `row_security=on` を確認し、不備があればポートを開く前に終了。仮ログイン（`ROCK_AUTH_MODE=dev`）は `development` / `test` かつ有効な合成データ専用宣言とループバック限定ホスト/URLの両方がある場合のみ許可 |
@@ -106,7 +106,7 @@ pnpm db:setup
 ```
 
 - リリース済みの移行ファイルは**編集しない**でください。チェックサム不一致で `pnpm db:migrate` が停止します。変更は新しい番号のファイルで追加します。
-- 新規DBは `schema.sql`（001）→ `002_contact_timestamps` → `003_least_privilege_rls_audit` → … → 最新の番号付き移行（移行 `053_adr0009_deal_summary_trial` 時点）の順に適用されます。
+- 新規DBは `schema.sql`（001）→ `002_contact_timestamps` → `003_least_privilege_rls_audit` → … → 最新の番号付き移行（移行 `054_deal_contact_roles_token` 時点）の順に適用されます。
 - デプロイ手順は「移行ジョブ（所有者）→ ヘルスチェック → 新コードのアプリ起動」の順。移行は前方互換（旧アプリでも動く追加変更）を原則とします。
 - 移行履歴は `select version, checksum, applied_at from rock.schema_migration order by version;` で確認できます（所有者接続）。
 - **商談経緯要約試行（`rock.deal_summary_verification`）の削除・完了確認手順**：試行終了（`stage='ended'`）時に `delete_after = ended_at + 30 days` が自動設定されます。PO の明示指示後、所有者接続で対象試行の検証行を削除し `select count(*) from rock.deal_summary_verification where tenant_id = '<tenant-uuid>' and trial_id = '<trial-id>';` が `0` 件であることを確認して運用記録に日時・実行者・残存件数を残します。使い捨て DB 全体を廃棄する場合は、廃棄コマンド実行日時・対象 DB 名・DB 一覧から消えたことの確認結果を完了証跡として記録します。段階進行 CLI（`deal-summary-trial:advance-stage`）は評価報告参照・データセット版・選定モデル・評価実行者・独立 3 回合格指定・PO 承認参照の機械的な一致と DB 状態を検査し、外部保存された評価報告書本文の内容妥当性と PO 意思決定の真正性は運用者および PO が確認します。
@@ -176,6 +176,7 @@ ROCK_RESTORE_FORCE=1 ./scripts/restore.sh .local/backups/rock_mvp-YYYYMMDDTHHMMS
 - 動的共有・項目グループ権限・マルチテナント共有 SaaS は対象外。1 顧客 1 環境を前提とする。
 
 - **取引先・担当者参照の行ロックと `LOCK_CONFLICT` 応答・過去取り残し点検**：取引先・担当者への参照を作成する主な書込経路では、参照先の未アーカイブ行に `FOR KEY SHARE` ロックを取ってから書き込みます（見積からの契約作成・契約更新でも、対象取引先がアーカイブ済みの場合は `422` で拒否）。CSV 取込の確定時は 500 件単位の分割登録より前に、その要求内の対象取引先を ID 順でまとめてロックし、アーカイブ済みの行のみエラーとします。重複統合（`POST /api/duplicates/merge`）は `lock_timeout = 3000ms` を設定し、取引先統合では商談→担当者の順に ID 順ロックの上で更新します。指定した書込経路（商談・取引先・担当者・関係者・契約作成/更新・導入資産作成・ケース作成/更新・タスク作成/更新/復元・リード変換・添付登録の DB 書込・カスタムレコード作成/更新・取引先/担当者/商談の CSV 確定・重複統合・一括引き継ぎ・Public API v1 の新規冪等予約成立後の業務書込）で PostgreSQL のデッドロック（`40P01`）またはロック待ちタイムアウト（`55P03`）が発生した場合は、`409` / `LOCK_CONFLICT`（`errorId` と元の SQLSTATE をログ記録）を返します（`57014` や上記以外の経路は従来どおり）。ID は値として大文字・小文字を区別せず比較します（統合済みレコードの復元拒否を含む）。過去の統合で取り残された参照を件数確認するための読み取り専用 CLI として `ROCK_DB=<DB名> pnpm --filter @rock/server merge:inspect-orphans [--write-snapshot <path>] [--compare-with <baseline>]` を提供します（テナントごとにトランザクションと `rock.tenant_id` を検証し、未完了・接続先違い・テナント範囲違いでは `verified: false`・非ゼロ終了）。
+- **商談関係者 API の競合制御（`contactRolesToken`）**：`GET /api/deals/:id/contacts` は商談を編集できる利用者にのみ、商談単位の競合確認トークン `contactRolesToken`（`rock.deal.contact_roles_token`）を返します（閲覧のみの利用者・動的権限で `Deal.update` 拒否の利用者、および通常の商談 DTO / Public API / MCP / AI / 監査 / イベントには出しません）。`POST /api/deals/:id/contacts`（新規登録専用、登録済みは `409 CONTACT_ROLE_EXISTS`）、`PATCH /api/deals/:id/contacts/:contactId`（省略項目は維持）、`DELETE /api/deals/:id/contacts/:contactId`（JSON 本文必須、本文なし・空白のみは `422`、壊れた JSON は `400`、`Content-Type` に依らず JSON 解析）はすべて `contactRolesToken` が必須です。判定順は「（壊れた JSON の `400` を除き）商談の閲覧/更新権限 → 入力形式・未知キー・トークン検証 → 担当者の可視性 → トークン比較（不一致は `409 STALE_CONTACT_ROLES`）→ 重複/存在確認」です。成功時および連絡先統合で関係者の行が移動・統合された商談のみ `contact_roles_token` を新しい乱数に更新し、商談の `version` / `updated_at` / `touched_at` は関係者の変更を理由には進めません。初回切り替え時は新旧混在を防ぎ、「旧版と関連書込処理を停止 → 実行中トランザクションの完了確認 → 移行 `054` 適用 → 新版起動」の順で切り替えてください。この変更より前の版へ一時的に戻して再び新しい版へ切り替える場合は、古い版がトークンを更新しないため、全商談の `contact_roles_token` を新しい乱数へ置き換えてから再開してください。
 
 ### 外部LLM等へのデータ送出（ADR-0006、2026-12-24制定）
 
@@ -394,7 +395,7 @@ curl -fsS --max-time 10 \
 - `docs/profile.md`：環境宣言・正本・保持期間・全入口・操作・監視指標・導入組織が決めること・全 38 項目自己評価を記録。
 - `pnpm check:arch`（`scripts/check-architecture.mjs`）：`C-01b`（他 DB 禁止）、`C-02a`（`app.ts` 入口と `docs/profile.md` 突き合わせ）、`C-02b`（画面→サーバー/DB 参照・入口直書き SQL・`eval`/`Function`・無許可 `psql`）、`C-07a`（`db.write`/`db.read` 内外部通信）を自己検査付きで検証。
 - `pnpm check:secrets`（`scripts/check-secrets.mjs`）：`C-09a` として Git 全履歴（shallow clone 拒否）・追跡ファイル・`apps/web/dist` の秘密（非ローカル DB URL 埋め込み認証情報含む）を自己検査付きで検出（テスト用ダミーのみ `security/secrets-allowlist.json` に SHA-256 と理由を登録）。
-- `pnpm check:mutations`（`scripts/check-mutations.mjs`）：`C-12d` として認可・CSRF・監査・事前開示監査・DB ロール検査・Webhook 送信ゲート・AI 担当者ガード・最低単価承認/ハッシュ秘匿/取下げ再計算/契約ハッシュ版整合・AI 下書き（所有者限定/根拠非表示/指紋不一致/事故停止/ロック後期限切れ）・AI/MCP 商談履歴除外・会話 `historyVersion` 判定の 25 箇所を 1 件ずつ破壊し、事前ベースライン合格を確認したうえで対象テストが正常な失敗（タイムアウト／実行エラーを除く）を返すことを検証。
+- `pnpm check:mutations`（`scripts/check-mutations.mjs`）：`C-12d` として認可・CSRF・監査・事前開示監査・DB ロール検査・Webhook 送信ゲート・AI 担当者ガード・最低単価承認/ハッシュ秘匿/取下げ再計算/契約ハッシュ版整合・AI 下書き（所有者限定/根拠非表示/指紋不一致/事故停止/ロック後期限切れ）・AI/MCP 商談履歴除外・会話 `historyVersion` 判定・商談関係者 `contactRolesToken` 判定の 26 箇所を 1 件ずつ破壊し、事前ベースライン合格を確認したうえで対象テストが正常な失敗（タイムアウト／実行エラーを除く）を返すことを検証。
 - Web UI の CSP（`apps/server/src/security-headers.ts`）は `script-src 'self'`（`'unsafe-inline'`・`'unsafe-eval'` 禁止）としつつ、Nobita 議事録のリモート画像互換のため `img-src 'self' data: blob: https:` を許可（平文 `http:` の混在コンテンツは遮断）。
 - **CI・定期実行**：
   - `.github/workflows/ci.yml`：`fetch-depth: 0` で全履歴を取得し、`pnpm audit:deps`・`pnpm check:arch`・`pnpm typecheck`・`pnpm test`・`pnpm build`・`pnpm check:secrets -- --require-build` を必須実行。

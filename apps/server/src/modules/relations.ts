@@ -2,10 +2,10 @@
 import type { Hono } from 'hono';
 import type { Db, Q } from '@rock/db';
 import type { AppEnv } from '../env.ts';
-import { type Ctx, HttpError, VISIBLE_DEALS, dealForUpdate, ownerVisiblePredicate } from '../access.ts';
+import { type Ctx, HttpError, READABLE_DEAL_PREDICATE, VISIBLE_DEALS, WRITABLE_DEAL_PREDICATE, dealForUpdate, ownerVisiblePredicate } from '../access.ts';
 import { emitEvent, recordAudit, writeWithDeniedAudit } from '../audit.ts';
 import { assertAllowed, check } from '../authz.ts';
-import { readJson, requireId } from '../http.ts';
+import { readJson, readOptionalJson, requireId } from '../http.ts';
 import { withLockConflictDb } from '../lock-conflict.ts';
 import { bool, oneOf, only, text, uuid } from '../validation.ts';
 
@@ -13,7 +13,23 @@ export const CONTACT_ROLES = ['decision_maker', 'champion', 'influencer', 'evalu
 const DEAL_NOT_FOUND = '商談が見つかりません。';
 const CONTACT_NOT_FOUND = '担当者が見つかりません。';
 const ACCOUNT_NOT_FOUND = '取引先が見つかりません。';
+const STALE_CONTACT_ROLES_MSG = 'ほかの人が先に関係者を更新しました。最新の一覧を読み直してからもう一度お試しください。';
+const CONTACT_ROLE_EXISTS_MSG = 'この担当者はすでに登録されています。';
 const VISIBLE_CONTACT = `c.tenant_id = $1 and c.archived_at is null and ${ownerVisiblePredicate('c.owner_id', '$1', '$2')}`;
+
+function assertContactRolesToken(deal: Record<string, any>, expectedToken: string): void {
+  if (String(deal.contact_roles_token).toLowerCase() !== expectedToken) {
+    throw new HttpError(409, STALE_CONTACT_ROLES_MSG, 'STALE_CONTACT_ROLES');
+  }
+}
+
+async function rotateContactRolesToken(q: Q, tenantId: string, dealId: string): Promise<string> {
+  const row = (await q(
+    'update rock.deal set contact_roles_token = gen_random_uuid() where id = $1 and tenant_id = $2 returning contact_roles_token',
+    [dealId, tenantId],
+  )).rows[0];
+  return String(row.contact_roles_token).toLowerCase();
+}
 
 function contactRoleDto(r: Record<string, any>, contactReadFields?: Set<string>) {
   const canRead = (f: string) => !contactReadFields || contactReadFields.has(f);
@@ -119,10 +135,18 @@ export function mountRelations(app: Hono<AppEnv>, db: Db): void {
   app.get('/deals/:id/contacts', async (c) => {
     const ctx = c.var.ctx;
     const dealId = requireId(c.req.param('id'), DEAL_NOT_FOUND);
-    const items = await db.read(async (q) => {
+    const payload = await db.read(async (q) => {
       assertAllowed(ctx, 'Deal', 'read');
       const contactReadFields = new Set(assertAllowed(ctx, 'Contact', 'read'));
-      await assertDealReadable(q, ctx, dealId);
+      const deal = (await q(
+        `select d.id, d.tenant_id, d.account_id, d.owner_id, d.stage, d.amount, d.pipeline_id, d.version, d.contact_roles_token,
+                (${WRITABLE_DEAL_PREDICATE}) as can_write
+           from rock.deal d
+          where d.id = $3 and d.tenant_id = $1 and d.archived_at is null and ${READABLE_DEAL_PREDICATE}`,
+        [ctx.tenantId, ctx.userId, dealId],
+      )).rows[0];
+      if (!deal) throw new HttpError(404, DEAL_NOT_FOUND);
+      const canEdit = Boolean(deal.can_write && check(ctx, 'Deal', 'update', deal).allow);
       const records = (await q(
         `select r.id, r.deal_id, r.contact_id, c.name as contact_name, c.title as contact_title,
                 c.department as contact_department, c.email as contact_email,
@@ -136,38 +160,51 @@ export function mountRelations(app: Hono<AppEnv>, db: Db): void {
           order by r.is_primary desc, c.name asc, r.id asc`,
         [ctx.tenantId, ctx.userId, dealId],
       )).rows;
-      return records.map((row) => contactRoleDto(row, contactReadFields));
+      return {
+        items: records.map((row) => contactRoleDto(row, contactReadFields)),
+        ...(canEdit ? { contactRolesToken: String(deal.contact_roles_token).toLowerCase() } : {}),
+      };
     });
-    return c.json({ items });
+    return c.json(payload);
   });
 
   app.post('/deals/:id/contacts', async (c) => {
     const ctx = c.var.ctx;
     const dealId = requireId(c.req.param('id'), DEAL_NOT_FOUND);
+    const rawBody = await readJson(c);
     const saved = await writeWithDeniedAudit(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), ctx, { action: 'deal_contact_role.upsert', objectType: 'deal', objectId: dealId, operation: 'update' }, async (q) => {
-      const b = only(await readJson(c), ['contactId', 'role', 'isPrimary', 'note']);
+      // 1. Deal visibility and update permission
       const cur = await dealForUpdate(q, ctx, dealId);
       assertAllowed(ctx, 'Deal', 'update', cur);
+      // 2. Input shape, field format, and required token validation
+      const b = only(rawBody, ['contactId', 'role', 'isPrimary', 'note', 'contactRolesToken']);
+      const contactRolesToken = uuid(b.contactRolesToken, '関係者の確認トークン');
       const contactId = uuid(b.contactId, '担当者');
       const role = oneOf(b.role, CONTACT_ROLES, '役割');
       const isPrimary = b.isPrimary === undefined ? false : bool(b.isPrimary, '主担当');
       const note = text(b.note ?? '', 'メモ', 500, false);
+      // 3. Contact visibility (incl. archived check) with FOR KEY SHARE lock
       await assertContactVisible(q, ctx, contactId, true);
+      // 4. Concurrency token comparison after locking deal
+      assertContactRolesToken(cur, contactRolesToken);
+      // 5. (Reserved for contact anonymized check in PR C)
+      // 6. Reject duplicate registration (POST is insert-only)
+      const duplicate = await q(
+        'select id from rock.deal_contact_role where tenant_id = $1 and deal_id = $2 and contact_id = $3 for update',
+        [ctx.tenantId, dealId, contactId],
+      );
+      if (duplicate.rows[0]) throw new HttpError(409, CONTACT_ROLE_EXISTS_MSG, 'CONTACT_ROLE_EXISTS');
 
       if (isPrimary) {
         await q('update rock.deal_contact_role set is_primary = false, updated_at = now() where tenant_id = $1 and deal_id = $2 and is_primary = true', [ctx.tenantId, dealId]);
       }
-      const upserted = (await q(
+      const inserted = (await q(
         `insert into rock.deal_contact_role (tenant_id, deal_id, contact_id, role, is_primary, note)
          values ($1, $2, $3, $4, $5, $6)
-         on conflict (tenant_id, deal_id, contact_id) do update
-           set role = excluded.role,
-               is_primary = excluded.is_primary,
-               note = excluded.note,
-               updated_at = now()
          returning id, deal_id, contact_id, role, is_primary, note, created_at, updated_at`,
         [ctx.tenantId, dealId, contactId, role, isPrimary, note],
       )).rows[0];
+      const nextToken = await rotateContactRolesToken(q, ctx.tenantId, dealId);
       // Do not persist contact PII name in deal_event.body so timeline visibility matches contact visibility.
       await q(
         `insert into rock.deal_event (tenant_id, deal_id, actor_id, kind, body, new_value)
@@ -183,11 +220,11 @@ export function mountRelations(app: Hono<AppEnv>, db: Db): void {
            from rock.deal_contact_role r
            join rock.contact c on c.id = r.contact_id and c.tenant_id = r.tenant_id
           where r.id = $1 and r.tenant_id = $2`,
-        [upserted.id, ctx.tenantId],
+        [inserted.id, ctx.tenantId],
       )).rows[0];
       const contactDecision = check(ctx, 'Contact', 'read');
       const contactReadFields = new Set(contactDecision.allow ? contactDecision.fields : []);
-      return contactRoleDto(joined, contactReadFields);
+      return { ...contactRoleDto(joined, contactReadFields), contactRolesToken: nextToken };
     });
     return c.json(saved, 201);
   });
@@ -196,20 +233,32 @@ export function mountRelations(app: Hono<AppEnv>, db: Db): void {
     const ctx = c.var.ctx;
     const dealId = requireId(c.req.param('id'), DEAL_NOT_FOUND);
     const contactId = requireId(c.req.param('contactId'), CONTACT_NOT_FOUND);
+    const rawBody = await readJson(c);
     const saved = await writeWithDeniedAudit(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), ctx, { action: 'deal_contact_role.update', objectType: 'deal', objectId: dealId, operation: 'update' }, async (q) => {
-      const b = only(await readJson(c), ['role', 'isPrimary', 'note']);
+      // 1. Deal visibility and update permission
       const cur = await dealForUpdate(q, ctx, dealId);
       assertAllowed(ctx, 'Deal', 'update', cur);
+      // 2. Input shape, field format, and required token validation
+      const b = only(rawBody, ['role', 'isPrimary', 'note', 'contactRolesToken']);
+      const contactRolesToken = uuid(b.contactRolesToken, '関係者の確認トークン');
+      const requestedRole = b.role === undefined ? undefined : oneOf(b.role, CONTACT_ROLES, '役割');
+      const requestedPrimary = b.isPrimary === undefined ? undefined : bool(b.isPrimary, '主担当');
+      const requestedNote = b.note === undefined ? undefined : text(b.note ?? '', 'メモ', 500, false);
+      // 3. Contact visibility (incl. archived check) with FOR KEY SHARE lock
       await assertContactVisible(q, ctx, contactId, true);
+      // 4. Concurrency token comparison after locking deal
+      assertContactRolesToken(cur, contactRolesToken);
+      // 5. (Reserved for contact anonymized check in PR C)
+      // 7. Existing row lookup
       const existing = (await q(
         'select id, role, is_primary, note from rock.deal_contact_role where tenant_id = $1 and deal_id = $2 and contact_id = $3 for update',
         [ctx.tenantId, dealId, contactId],
       )).rows[0];
       if (!existing) throw new HttpError(404, CONTACT_NOT_FOUND);
 
-      const nextRole = b.role === undefined ? existing.role : oneOf(b.role, CONTACT_ROLES, '役割');
-      const nextPrimary = b.isPrimary === undefined ? Boolean(existing.is_primary) : bool(b.isPrimary, '主担当');
-      const nextNote = b.note === undefined ? existing.note : text(b.note ?? '', 'メモ', 500, false);
+      const nextRole = requestedRole === undefined ? existing.role : requestedRole;
+      const nextPrimary = requestedPrimary === undefined ? Boolean(existing.is_primary) : requestedPrimary;
+      const nextNote = requestedNote === undefined ? existing.note : requestedNote;
       if (nextPrimary) {
         await q('update rock.deal_contact_role set is_primary = false, updated_at = now() where tenant_id = $1 and deal_id = $2 and contact_id <> $3 and is_primary = true', [ctx.tenantId, dealId, contactId]);
       }
@@ -217,6 +266,7 @@ export function mountRelations(app: Hono<AppEnv>, db: Db): void {
         'update rock.deal_contact_role set role = $2, is_primary = $3, note = $4, updated_at = now() where id = $1 and tenant_id = $5',
         [existing.id, nextRole, nextPrimary, nextNote, ctx.tenantId],
       );
+      const nextToken = await rotateContactRolesToken(q, ctx.tenantId, dealId);
       await recordAudit(q, ctx, { action: 'deal_contact_role.update', objectType: 'deal', objectId: dealId, detail: { contactId, role: nextRole, isPrimary: nextPrimary } });
       await emitEvent(q, ctx, { type: 'deal.updated', aggregateType: 'deal', aggregateId: dealId, payload: { fields: ['contact_roles'] } });
       const joined = (await q(
@@ -230,7 +280,7 @@ export function mountRelations(app: Hono<AppEnv>, db: Db): void {
       )).rows[0];
       const contactDecision = check(ctx, 'Contact', 'read');
       const contactReadFields = new Set(contactDecision.allow ? contactDecision.fields : []);
-      return contactRoleDto(joined, contactReadFields);
+      return { ...contactRoleDto(joined, contactReadFields), contactRolesToken: nextToken };
     });
     return c.json(saved);
   });
@@ -239,20 +289,30 @@ export function mountRelations(app: Hono<AppEnv>, db: Db): void {
     const ctx = c.var.ctx;
     const dealId = requireId(c.req.param('id'), DEAL_NOT_FOUND);
     const contactId = requireId(c.req.param('contactId'), CONTACT_NOT_FOUND);
-    await writeWithDeniedAudit(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), ctx, { action: 'deal_contact_role.delete', objectType: 'deal', objectId: dealId, operation: 'update' }, async (q) => {
+    const rawBody = await readOptionalJson(c);
+    const out = await writeWithDeniedAudit(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), ctx, { action: 'deal_contact_role.delete', objectType: 'deal', objectId: dealId, operation: 'update' }, async (q) => {
+      // 1. Deal visibility and update permission
       const cur = await dealForUpdate(q, ctx, dealId);
       assertAllowed(ctx, 'Deal', 'update', cur);
+      // 2. Input shape and required token validation (empty body also fails with 422)
+      const b = only(rawBody, ['contactRolesToken']);
+      const contactRolesToken = uuid(b.contactRolesToken, '関係者の確認トークン');
+      // 3. Contact visibility (incl. archived check)
       await assertContactVisible(q, ctx, contactId);
+      // 4. Concurrency token comparison after locking deal
+      assertContactRolesToken(cur, contactRolesToken);
+      // 7. Delete existing row
       const del = await q(
         'delete from rock.deal_contact_role where tenant_id = $1 and deal_id = $2 and contact_id = $3 returning id',
         [ctx.tenantId, dealId, contactId],
       );
       if (!del.rowCount) throw new HttpError(404, CONTACT_NOT_FOUND);
+      const nextToken = await rotateContactRolesToken(q, ctx.tenantId, dealId);
       await recordAudit(q, ctx, { action: 'deal_contact_role.delete', objectType: 'deal', objectId: dealId, detail: { contactId } });
       await emitEvent(q, ctx, { type: 'deal.updated', aggregateType: 'deal', aggregateId: dealId, payload: { fields: ['contact_roles'] } });
-      return { ok: true };
+      return { ok: true, contactRolesToken: nextToken };
     });
-    return c.json({ ok: true });
+    return c.json(out);
   });
 
   // Account Hierarchy (parent, direct children, and visible-deal rollup with amount redaction)

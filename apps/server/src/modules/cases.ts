@@ -18,6 +18,7 @@ import {
 import { recordAudit } from '../audit.ts';
 import { assertAllowed, validatePatch } from '../authz.ts';
 import { readJson, requireId } from '../http.ts';
+import { lockContactHierarchy } from './relations.ts';
 import { withLockConflictDb } from '../lock-conflict.ts';
 import { bad, isUuid, oneOf, only, optionalDay, optionalUuid, text, uuid } from '../validation.ts';
 import { createNotification } from './notifications.ts';
@@ -326,6 +327,10 @@ async function createCase(db: Db, ctx: Ctx, body: unknown): Promise<Dto> {
   const ownerId = requestedOwner ?? ctx.userId;
 
   return db.write(async (q) => {
+    if (contactId) {
+      // Acquire contact hierarchy lock before account/contact KEY SHARE locks to avoid deadlocks with account merge.
+      await lockContactHierarchy(q, ctx.tenantId);
+    }
     await assertAssignable(q, ctx, ownerId);
     const acc = await q('select id from rock.account where id = $1 and tenant_id = $2 and archived_at is null for key share', [accountId, ctx.tenantId]);
     if (!acc.rowCount) throw bad('指定された取引先が見つかりません。');
@@ -388,6 +393,10 @@ async function updateCase(db: Db, ctx: Ctx, id: string, body: unknown): Promise<
     'rootCause', 'correctiveAction', 'actionDueDate', 'rmaNumber', 'ownerId',
   ]);
   return db.write(async (q) => {
+    if (b.contactId !== undefined) {
+      // Acquire contact hierarchy lock before locking case row to avoid deadlock cycles with account merge updating contact.account_id.
+      await lockContactHierarchy(q, ctx.tenantId);
+    }
     const cur = await caseForUpdate(q, ctx, id);
     if (b.version !== Number(cur.version)) throw new HttpError(409, 'ほかの人が先に更新しました。最新の内容を読み直してください。');
 

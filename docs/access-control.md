@@ -83,7 +83,7 @@ AccessKit の catalog field はすべて `sensitivity: 'INTERNAL'`、`writable: 
 |---|---|---|
 | `Deal` | `id, name, stage, amount, close_date, next_step, owner_id, account_id, primary_contact_id, lost_reason, management_note` | `read` (read: 全11), `create`/`update` (write: `name, stage, amount, close_date, next_step, owner_id, primary_contact_id, lost_reason, management_note`), `archive` (write: `[]`), `export` (read: `[]`) |
 | `Account` | `id, name, industry, website, phone, address, description, owner_id` | `read` (read: 全8), `create`/`update` (write: `name, industry, website, phone, address, description, owner_id`), `archive` (write: `[]`), `export` (read: `[]`) |
-| `Contact` | `id, account_id, name, title, department, email, phone, mobile, is_primary, owner_id` | `read` (read: 全10), `create` (write: `account_id, name, title, department, email, phone, mobile, is_primary, owner_id`), `update` (write: `name, title, department, email, phone, mobile, is_primary, owner_id`), `archive` (write: `[]`), `export` (read: `[]`) |
+| `Contact` | `id, account_id, name, title, department, email, phone, mobile, is_primary, owner_id, reports_to_contact_id` | `read` (read: 全11。`reports_to_contact_id` は専用 API のみ), `create` (write: `account_id, name, title, department, email, phone, mobile, is_primary, owner_id`), `update` (write: `name, title, department, email, phone, mobile, is_primary, owner_id, reports_to_contact_id`。`reports_to_contact_id` は専用 API `PUT /api/contacts/:id/reports-to` のみ), `archive` (write: `[]`), `export` (read: `[]`) |
 | `Quote` | `id, deal_id, quote_number, title, status, valid_until, notes, subtotal, discount_total, total, requires_approval, content_revision, created_by` | `read` (全13), `create` (write: `deal_id, title, valid_until, notes`), `update` (write: `title, valid_until, notes`), `submit`/`approve`/`reject`/`withdraw_approval`/`confirm`/`cancel` (write: `[]`), `export` (read: `[]`) |
 | `Lead` | `id, company_name, contact_name, title, email, phone, source, status, estimated_amount, notes, owner_id` | `read` (全11), `create`/`update` (write: `company_name, contact_name, title, email, phone, source, status, estimated_amount, notes, owner_id`), `convert`/`archive`/`import` (write: `[]`), `export` (read: `[]`) |
 | `Task` | `id, title, kind, status, priority, due_date, notes, assignee_id, deal_id, account_id, contact_id, lead_id` | `read` (全12), `create`/`update` (write: `title, kind, status, priority, due_date, notes, assignee_id, deal_id, account_id, contact_id, lead_id`), `complete`/`archive` (write: `[]`) |
@@ -119,9 +119,9 @@ AccessKit の catalog field はすべて `sensitivity: 'INTERNAL'`、`writable: 
 | `Account.read` | 全8 field | 全8 field |
 | `Account.create` / `.update` | `name, industry, website, phone, address, description` | 上記 + `owner_id`（7 field） |
 | `Account.archive` / `.export` | `[]`（export は rep 拒否: —） | `[]` |
-| `Contact.read` | 全10 field | 全10 field |
+| `Contact.read` | 全11 field（`reports_to_contact_id` は専用 API のみ） | 全11 field（`reports_to_contact_id` は専用 API のみ） |
 | `Contact.create` | `account_id, name, title, department, email, phone, mobile, is_primary` | 上記 + `owner_id` |
-| `Contact.update` | `name, title, department, email, phone, mobile, is_primary` | 上記 + `owner_id` |
+| `Contact.update` | `name, title, department, email, phone, mobile, is_primary, reports_to_contact_id` | 上記 + `owner_id, reports_to_contact_id` |
 | `Contact.archive` / `.export` | `[]`（export は rep 拒否: —） | `[]` |
 | `Quote.read` | 全13 field | 全13 field |
 | `Quote.create` | `deal_id, title, valid_until, notes` | 同左 |

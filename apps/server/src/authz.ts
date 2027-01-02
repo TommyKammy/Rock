@@ -24,7 +24,7 @@ export const LOCKED_SENSITIVE_FIELDS: Partial<Record<AccessType, readonly string
 // Strictly fields whose read projection and/or write checks are enforced end-to-end by existing routes.
 export const OVERRIDABLE_FIELDS: Partial<Record<AccessType, readonly string[]>> = {
   Deal: ['management_note', 'lost_reason', 'next_step', 'primary_contact_id'],
-  Contact: ['email', 'phone', 'mobile', 'title', 'department'],
+  Contact: ['email', 'phone', 'mobile', 'title', 'department', 'reports_to_contact_id'],
   Product: ['cost_price'],
 };
 export type RoleOverride = {
@@ -79,6 +79,7 @@ const SPECS: Record<AccessType, Record<string, FieldSpec>> = {
   Contact: {
     id: F('string'), account_id: F('string'), name: W('string'), title: W('string'), department: W('string'),
     email: W('string'), phone: W('string'), mobile: W('string'), is_primary: W('boolean'), owner_id: W('string'),
+    reports_to_contact_id: W('string'),
   },
   Quote: {
     id: F('string'), deal_id: F('string'), quote_number: F('string'), title: W('string'), status: F('enum', { values: ['draft', 'pending_approval', 'approved', 'rejected', 'confirmed', 'cancelled'] }),
@@ -151,9 +152,9 @@ const ACTIONS: Record<AccessType, Record<string, ActionSpec>> = {
     export: { direction: 'read', fields: [] },
   },
   Contact: {
-    read: { direction: 'read', fields: ['id', 'account_id', 'name', 'title', 'department', 'email', 'phone', 'mobile', 'is_primary', 'owner_id'] },
+    read: { direction: 'read', fields: ['id', 'account_id', 'name', 'title', 'department', 'email', 'phone', 'mobile', 'is_primary', 'owner_id', 'reports_to_contact_id'] },
     create: { direction: 'write', fields: ['account_id', 'name', 'title', 'department', 'email', 'phone', 'mobile', 'is_primary', 'owner_id'] },
-    update: { direction: 'write', fields: ['name', 'title', 'department', 'email', 'phone', 'mobile', 'is_primary', 'owner_id'] },
+    update: { direction: 'write', fields: ['name', 'title', 'department', 'email', 'phone', 'mobile', 'is_primary', 'owner_id', 'reports_to_contact_id'] },
     archive: { direction: 'write', fields: [] },
     export: { direction: 'read', fields: [] },
   },
@@ -249,9 +250,9 @@ const GRANTS_TABLE: Record<AccessType, Record<Role, Record<string, readonly stri
     admin: { read: ACTIONS.Account.read.fields, create: ACCOUNT_MANAGER, update: ACCOUNT_MANAGER, archive: [], export: [] },
   },
   Contact: {
-    rep: { read: ACTIONS.Contact.read.fields, create: ['account_id', ...CONTACT_REP_WRITE], update: CONTACT_REP_WRITE, archive: [] },
-    manager: { read: ACTIONS.Contact.read.fields, create: ['account_id', ...CONTACT_MANAGER_WRITE], update: CONTACT_MANAGER_WRITE, archive: [], export: [] },
-    admin: { read: ACTIONS.Contact.read.fields, create: ['account_id', ...CONTACT_MANAGER_WRITE], update: CONTACT_MANAGER_WRITE, archive: [], export: [] },
+    rep: { read: ACTIONS.Contact.read.fields, create: ['account_id', ...CONTACT_REP_WRITE], update: [...CONTACT_REP_WRITE, 'reports_to_contact_id'], archive: [] },
+    manager: { read: ACTIONS.Contact.read.fields, create: ['account_id', ...CONTACT_MANAGER_WRITE], update: [...CONTACT_MANAGER_WRITE, 'reports_to_contact_id'], archive: [], export: [] },
+    admin: { read: ACTIONS.Contact.read.fields, create: ['account_id', ...CONTACT_MANAGER_WRITE], update: [...CONTACT_MANAGER_WRITE, 'reports_to_contact_id'], archive: [], export: [] },
   },
   Quote: {
     rep: { read: ACTIONS.Quote.read.fields, create: ['deal_id', ...QUOTE_WRITE], update: QUOTE_WRITE, submit: [], withdraw_approval: [], confirm: [], cancel: [], archive: [] },

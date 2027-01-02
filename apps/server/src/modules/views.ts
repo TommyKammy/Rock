@@ -384,7 +384,7 @@ function rowToDto(ctx: Ctx, objectType: ViewObjectType, r: Record<string, any>):
       id: String(r.id), account_id: String(r.account_id), name: String(r.name),
       title: String(r.title ?? ''), department: String(r.department ?? ''), email: String(r.email ?? ''),
       phone: String(r.phone ?? ''), mobile: String(r.mobile ?? ''), is_primary: Boolean(r.is_primary),
-      owner_id: String(r.owner_id),
+      owner_id: String(r.owner_id), reports_to_contact_id: '',
     });
     if (!projected) throw new HttpError(403, 'この担当者を読む権限がありません。', 'NO_GRANT');
     return {

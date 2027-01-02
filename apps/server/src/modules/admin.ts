@@ -345,7 +345,7 @@ async function exportContacts(q: Q, ctx: Ctx) {
   add('owner_name', readable.has('owner_id'));
   const raw = (await q(`select c.id, c.tenant_id, c.version, c.account_id, c.name, c.title, c.department, c.email, c.phone, c.mobile, c.is_primary, c.owner_id, a.name as account_name, u.name as owner_name from rock.contact c join rock.account a on a.id = c.account_id join rock.app_user u on u.id = c.owner_id where c.tenant_id = $1 and c.archived_at is null and ${ownerVisiblePredicate('c.owner_id', '$1', '$2')} order by c.created_at, c.id`, [ctx.tenantId, ctx.userId])).rows;
   const rows = raw.map((r) => {
-    const values = { id: str(r.id), account_id: str(r.account_id), name: str(r.name), title: str(r.title), department: str(r.department), email: str(r.email), phone: str(r.phone), mobile: str(r.mobile), is_primary: Boolean(r.is_primary), owner_id: str(r.owner_id) };
+    const values = { id: str(r.id), account_id: str(r.account_id), name: str(r.name), title: str(r.title), department: str(r.department), email: str(r.email), phone: str(r.phone), mobile: str(r.mobile), is_primary: Boolean(r.is_primary), owner_id: str(r.owner_id), reports_to_contact_id: '' };
     const p = projectExportRow(ctx, 'Contact', r, values);
     if (!p) throw new HttpError(403, 'この担当者を読む権限がありません。', 'NO_GRANT');
     return { ...p, account_name: r.account_name, owner_name: r.owner_name };
@@ -818,7 +818,7 @@ export function mountAdmin(app: Hono<AppEnv>, db: Db): void {
         if (contactDec.fields.includes('account_id')) contactClauses.push('a.name ilike $3 escape \'!\'');
         const contactsRaw = (await q(`select c.id, c.version, c.account_id, c.name, c.title, c.department, c.email, c.phone, c.mobile, c.is_primary, c.owner_id, a.name as account_name from rock.contact c join rock.account a on a.id = c.account_id where c.tenant_id = $1 and c.archived_at is null and ${ownerVisiblePredicate('c.owner_id', '$1', '$2')} and (${contactClauses.join(' or ')}) order by c.name, c.id limit 20`, [ctx.tenantId, ctx.userId, pattern])).rows;
         for (const r of contactsRaw) {
-          const p = projectRow(ctx, 'Contact', { id: String(r.id), version: Number(r.version), tenant_id: ctx.tenantId }, { id: String(r.id), account_id: String(r.account_id), name: String(r.name), title: String(r.title ?? ''), department: String(r.department ?? ''), email: String(r.email ?? ''), phone: String(r.phone ?? ''), mobile: String(r.mobile ?? ''), is_primary: Boolean(r.is_primary), owner_id: String(r.owner_id) });
+          const p = projectRow(ctx, 'Contact', { id: String(r.id), version: Number(r.version), tenant_id: ctx.tenantId }, { id: String(r.id), account_id: String(r.account_id), name: String(r.name), title: String(r.title ?? ''), department: String(r.department ?? ''), email: String(r.email ?? ''), phone: String(r.phone ?? ''), mobile: String(r.mobile ?? ''), is_primary: Boolean(r.is_primary), owner_id: String(r.owner_id), reports_to_contact_id: '' });
           if (!p || typeof p.name !== 'string') continue;
           const sub = [p.account_id ? r.account_name : '', typeof p.email === 'string' ? p.email : ''].filter(Boolean).join(' / ');
           contacts.push({ type: 'contact', id: String(p.id ?? r.id), title: p.name, subtitle: sub });

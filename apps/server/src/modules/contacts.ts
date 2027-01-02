@@ -46,7 +46,7 @@ function contactAccessValues(row: Record<string, any>): Record<string, unknown> 
     id: String(row.id), account_id: String(row.account_id), name: String(row.name),
     title: String(row.title ?? ''), department: String(row.department ?? ''), email: String(row.email ?? ''),
     phone: String(row.phone ?? ''), mobile: String(row.mobile ?? ''), is_primary: Boolean(row.is_primary),
-    owner_id: String(row.owner_id),
+    owner_id: String(row.owner_id), reports_to_contact_id: '',
   };
 }
 

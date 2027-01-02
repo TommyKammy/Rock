@@ -6,6 +6,7 @@ import type { AppEnv } from '../env.ts';
 import { readJson } from '../http.ts';
 import { withLockConflictDb } from '../lock-conflict.ts';
 import { only } from '../validation.ts';
+import { lockContactHierarchy } from './relations.ts';
 
 // Data retention: conservative, admin-only, explicit-run soft archive and contact PII anonymization.
 // No hard deletes (except unrecorded synced activities). The default policy keeps everything until an
@@ -192,6 +193,10 @@ export function mountRetention(app: Hono<AppEnv>, db: Db): void {
     const result = await writeDb.write(async (q) => {
       await q("set local lock_timeout = '3000ms'");
       await lockRetentionPolicy(q, ctx.tenantId);
+      if (includesContacts) {
+        // Must acquire contact hierarchy lock BEFORE touching leads, deals, or contacts (matches merge lock order).
+        await lockContactHierarchy(q, ctx.tenantId);
+      }
       const { policy } = await loadPolicy(q, ctx.tenantId);
       if (includesContacts && confirmedPolicy && !samePolicy(policy, confirmedPolicy)) {
         throw retentionConflict();
@@ -276,11 +281,21 @@ export function mountRetention(app: Hono<AppEnv>, db: Db): void {
               [ctx.tenantId, touchedRoleDealIds],
             );
           }
+          // Clear subordinate reporting lines pointing to confirmed anonymized contacts without modifying updated_at.
+          await q(
+            'select id from rock.contact where tenant_id = $1 and reports_to_contact_id = any($2::uuid[]) and id <> all($2::uuid[]) order by id for no key update',
+            [ctx.tenantId, confirmedIds],
+          );
+          await q(
+            'update rock.contact set reports_to_contact_id = null, version = version + 1 where tenant_id = $1 and reports_to_contact_id = any($2::uuid[]) and id <> all($2::uuid[])',
+            [ctx.tenantId, confirmedIds],
+          );
           // Anonymize confirmed contacts only.
           counts.contacts = (await q(
             `update rock.contact c
                 set name = '匿名化済み担当者', title = '', department = '', email = '', phone = '', mobile = '',
-                    custom = '{}'::jsonb, is_primary = false, anonymized_at = now(), updated_at = now(), version = c.version + 1
+                    custom = '{}'::jsonb, is_primary = false, reports_to_contact_id = null,
+                    anonymized_at = now(), updated_at = now(), version = c.version + 1
               where c.tenant_id = $1 and c.id = any($2::uuid[])
               returning c.id`,
             [ctx.tenantId, confirmedIds],

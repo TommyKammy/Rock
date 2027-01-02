@@ -174,7 +174,7 @@ export function mountXlsxExport(app: Hono<AppEnv>, db: Db): void {
           const dto = projectRow(ctx, 'Contact', { id: r.id, version: r.version, tenant_id: r.tenant_id ?? ctx.tenantId }, {
             id: String(r.id), account_id: String(r.account_id), name: String(r.name),
             title: String(r.title ?? ''), department: String(r.department ?? ''), email: String(r.email ?? ''),
-            phone: String(r.phone ?? ''), mobile: String(r.mobile ?? ''), is_primary: Boolean(r.is_primary), owner_id: String(r.owner_id),
+            phone: String(r.phone ?? ''), mobile: String(r.mobile ?? ''), is_primary: Boolean(r.is_primary), owner_id: String(r.owner_id), reports_to_contact_id: '',
           });
           if (!dto) return null;
           const out: Record<string, unknown> = {

@@ -31,6 +31,12 @@ export type DirtyRoleItem = {
   kinds: string[];
 };
 
+export type DirtySubordinateItem = {
+  id: string;
+  version: number;
+  reportsToContactId: string;
+};
+
 export type TenantAnonymizeInspection = {
   tenantId: string;
   counts: {
@@ -40,9 +46,11 @@ export type TenantAnonymizeInspection = {
     rolePrimaries: number;
     dirtyRoles: number;
     dirtyDeals: number;
+    dirtySubordinates: number;
   };
   contacts: DirtyContactItem[];
   roles: DirtyRoleItem[];
+  subordinates: DirtySubordinateItem[];
   fingerprint: string;
 };
 
@@ -63,9 +71,19 @@ export type AnonymizeInspectReport = {
     rolePrimaries: number;
     dirtyRoles: number;
     dirtyDeals: number;
+    dirtySubordinates: number;
   };
   tenants: TenantAnonymizeInspection[];
 };
+
+/** Checks whether rock.contact.reports_to_contact_id exists (migration 056+) so pre-056 DBs remain inspectable/remediable. */
+export async function hasReportsToColumnInTx(q: Q): Promise<boolean> {
+  const row = (await q(
+    `select 1 as ok from information_schema.columns
+      where table_schema = 'rock' and table_name = 'contact' and column_name = 'reports_to_contact_id'`,
+  )).rows[0];
+  return Boolean(row?.ok);
+}
 
 export async function readDbIdentityInTx(q: Q): Promise<DbIdentity> {
   const row = (await q(
@@ -111,9 +129,11 @@ export function computeAnonymizeFingerprint(params: {
   counts: TenantAnonymizeInspection['counts'];
   contacts: DirtyContactItem[];
   roles: DirtyRoleItem[];
+  subordinates?: DirtySubordinateItem[];
+  includeReportsTo?: boolean;
 }): string {
-  const canonical = JSON.stringify({
-    schemaVersion: 1,
+  const basePayload: Record<string, unknown> = {
+    schemaVersion: params.includeReportsTo ? 2 : 1,
     configured: {
       host: params.configured.host,
       port: params.configured.port,
@@ -126,18 +146,35 @@ export function computeAnonymizeFingerprint(params: {
       serverPort: params.db.serverPort,
     },
     tenantId: params.tenantId.toLowerCase(),
-    counts: {
-      contacts: params.counts.contacts,
-      contactReinputs: params.counts.contactReinputs,
-      roleNotes: params.counts.roleNotes,
-      rolePrimaries: params.counts.rolePrimaries,
-      dirtyRoles: params.counts.dirtyRoles,
-      dirtyDeals: params.counts.dirtyDeals,
-    },
+    counts: params.includeReportsTo
+      ? {
+        contacts: params.counts.contacts,
+        contactReinputs: params.counts.contactReinputs,
+        roleNotes: params.counts.roleNotes,
+        rolePrimaries: params.counts.rolePrimaries,
+        dirtyRoles: params.counts.dirtyRoles,
+        dirtyDeals: params.counts.dirtyDeals,
+        dirtySubordinates: params.counts.dirtySubordinates,
+      }
+      : {
+        contacts: params.counts.contacts,
+        contactReinputs: params.counts.contactReinputs,
+        roleNotes: params.counts.roleNotes,
+        rolePrimaries: params.counts.rolePrimaries,
+        dirtyRoles: params.counts.dirtyRoles,
+        dirtyDeals: params.counts.dirtyDeals,
+      },
     contacts: params.contacts.map((c) => ({ id: c.id, version: c.version, kinds: [...c.kinds].sort() })),
     roles: params.roles.map((r) => ({ id: r.id, dealId: r.dealId, contactId: r.contactId, updatedAtUs: r.updatedAtUs, kinds: [...r.kinds].sort() })),
-  });
-  return createHash('sha256').update(canonical, 'utf8').digest('hex');
+  };
+  if (params.includeReportsTo) {
+    basePayload.subordinates = (params.subordinates ?? []).map((s) => ({
+      id: s.id,
+      version: s.version,
+      reportsToContactId: s.reportsToContactId,
+    }));
+  }
+  return createHash('sha256').update(JSON.stringify(basePayload), 'utf8').digest('hex');
 }
 
 /** Inspects one tenant inside an existing transaction (caller must have set rock.tenant_id). Never reads/returns PII text. */
@@ -153,29 +190,68 @@ export async function inspectTenantAnonymizedInTx(
     throw new ConnectionOrTenantMismatchError('CONNECTION_MISMATCH', 'connection_identity_mismatch');
   }
   await verifyTenantSettingInTx(q, tenantId);
+  const hasReportsTo = await hasReportsToColumnInTx(q);
 
-  const reinputRows = (await q(
-    `select c.id, c.version,
-            (c.name <> $2) as bad_name,
-            (c.title <> '' or c.department <> '' or c.email <> '' or c.phone <> '' or c.mobile <> '') as bad_fields,
-            (c.custom <> '{}'::jsonb) as bad_custom,
-            (c.is_primary = true) as bad_primary
-       from rock.contact c
-      where c.tenant_id = $1
-        and c.anonymized_at is not null
-        and (
-          c.name <> $2
-          or c.title <> ''
-          or c.department <> ''
-          or c.email <> ''
-          or c.phone <> ''
-          or c.mobile <> ''
-          or c.custom <> '{}'::jsonb
-          or c.is_primary = true
-        )
-      order by c.id`,
-    [tenantId, ANONYMIZED_NAME],
-  )).rows;
+  const reinputRows = hasReportsTo
+    ? (await q(
+      `select c.id, c.version,
+              (c.name <> $2) as bad_name,
+              (c.title <> '' or c.department <> '' or c.email <> '' or c.phone <> '' or c.mobile <> '') as bad_fields,
+              (c.custom <> '{}'::jsonb) as bad_custom,
+              (c.is_primary = true) as bad_primary,
+              (c.reports_to_contact_id is not null) as bad_reports_to
+         from rock.contact c
+        where c.tenant_id = $1
+          and c.anonymized_at is not null
+          and (
+            c.name <> $2
+            or c.title <> ''
+            or c.department <> ''
+            or c.email <> ''
+            or c.phone <> ''
+            or c.mobile <> ''
+            or c.custom <> '{}'::jsonb
+            or c.is_primary = true
+            or c.reports_to_contact_id is not null
+          )
+        order by c.id`,
+      [tenantId, ANONYMIZED_NAME],
+    )).rows
+    : (await q(
+      `select c.id, c.version,
+              (c.name <> $2) as bad_name,
+              (c.title <> '' or c.department <> '' or c.email <> '' or c.phone <> '' or c.mobile <> '') as bad_fields,
+              (c.custom <> '{}'::jsonb) as bad_custom,
+              (c.is_primary = true) as bad_primary,
+              false as bad_reports_to
+         from rock.contact c
+        where c.tenant_id = $1
+          and c.anonymized_at is not null
+          and (
+            c.name <> $2
+            or c.title <> ''
+            or c.department <> ''
+            or c.email <> ''
+            or c.phone <> ''
+            or c.mobile <> ''
+            or c.custom <> '{}'::jsonb
+            or c.is_primary = true
+          )
+        order by c.id`,
+      [tenantId, ANONYMIZED_NAME],
+    )).rows;
+
+  const subordinateRows = hasReportsTo
+    ? (await q(
+      `select sub.id, sub.version, sub.reports_to_contact_id
+         from rock.contact sub
+         join rock.contact mgr on mgr.id = sub.reports_to_contact_id and mgr.tenant_id = sub.tenant_id
+        where sub.tenant_id = $1
+          and mgr.anonymized_at is not null
+        order by sub.id`,
+      [tenantId],
+    )).rows
+    : [];
 
   const roleRows = (await q(
     `select r.id, r.deal_id, r.contact_id,
@@ -195,6 +271,7 @@ export async function inspectTenantAnonymizedInTx(
     const kinds: string[] = [];
     if (r.bad_name || r.bad_fields || r.bad_custom) kinds.push('reinput');
     if (r.bad_primary) kinds.push('contact_primary');
+    if (r.bad_reports_to) kinds.push('reports_to');
     return { id: String(r.id).toLowerCase(), version: Number(r.version), kinds: kinds.sort() };
   });
 
@@ -211,9 +288,16 @@ export async function inspectTenantAnonymizedInTx(
     };
   });
 
+  const subordinates: DirtySubordinateItem[] = subordinateRows.map((r) => ({
+    id: String(r.id).toLowerCase(),
+    version: Number(r.version),
+    reportsToContactId: String(r.reports_to_contact_id).toLowerCase(),
+  }));
+
   const affectedContactIds = new Set<string>();
   for (const c of contacts) affectedContactIds.add(c.id);
   for (const r of roles) affectedContactIds.add(r.contactId);
+  for (const s of subordinates) affectedContactIds.add(s.reportsToContactId);
   const dirtyDeals = new Set(roles.map((r) => r.dealId)).size;
   const counts = {
     contacts: affectedContactIds.size,
@@ -222,6 +306,7 @@ export async function inspectTenantAnonymizedInTx(
     rolePrimaries: roleRows.filter((r) => Boolean(r.has_primary)).length,
     dirtyRoles: roles.length,
     dirtyDeals,
+    dirtySubordinates: subordinates.length,
   };
   const fingerprint = computeAnonymizeFingerprint({
     configured,
@@ -230,8 +315,10 @@ export async function inspectTenantAnonymizedInTx(
     counts,
     contacts,
     roles,
+    subordinates,
+    includeReportsTo: hasReportsTo,
   });
-  return { tenantId, counts, contacts, roles, fingerprint };
+  return { tenantId, counts, contacts, roles, subordinates, fingerprint };
 }
 
 export async function inspectAnonymizedContacts(
@@ -270,7 +357,7 @@ export async function inspectAnonymizedContacts(
       inspectedTenantCount: 0,
       failedTenantCount: 1,
       failedTenants: [{ tenantId: options.tenantId?.toLowerCase() ?? '*', reason: e instanceof Error ? e.message : 'db_meta_failed' }],
-      totals: { contacts: 0, contactReinputs: 0, roleNotes: 0, rolePrimaries: 0, dirtyRoles: 0, dirtyDeals: 0 },
+      totals: { contacts: 0, contactReinputs: 0, roleNotes: 0, rolePrimaries: 0, dirtyRoles: 0, dirtyDeals: 0, dirtySubordinates: 0 },
       tenants: [],
     };
   }
@@ -302,6 +389,7 @@ export async function inspectAnonymizedContacts(
     rolePrimaries: tenants.reduce((s, t) => s + t.counts.rolePrimaries, 0),
     dirtyRoles: tenants.reduce((s, t) => s + t.counts.dirtyRoles, 0),
     dirtyDeals: tenants.reduce((s, t) => s + t.counts.dirtyDeals, 0),
+    dirtySubordinates: tenants.reduce((s, t) => s + t.counts.dirtySubordinates, 0),
   };
   const verified = connValid && failedTenants.length === 0 && tenants.length === tenantIds.length;
   return {

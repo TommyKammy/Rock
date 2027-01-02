@@ -14,12 +14,14 @@ import {
   type ConfiguredConnection,
   type DbIdentity,
   type TenantAnonymizeInspection,
+  hasReportsToColumnInTx,
   inspectTenantAnonymizedInTx,
   readDbIdentityInTx,
   sameDbIdentity,
   verifyTenantSettingInTx,
 } from './contact-anonymize-inspect-cli.ts';
 import { isUuid } from './validation.ts';
+import { lockContactHierarchy } from './modules/relations.ts';
 
 export const REANONYMIZE_REASONS = ['pre_pr_c_remediation', 'post_incident_remediation'] as const;
 export type ReanonymizeReason = (typeof REANONYMIZE_REASONS)[number];
@@ -52,6 +54,7 @@ export type ReanonymizeResult = {
     contactReinputs: number;
     dirtyRoles: number;
     dirtyDeals: number;
+    dirtySubordinates: number;
   };
 };
 
@@ -235,7 +238,7 @@ export async function runContactReanonymize(
   env: Record<string, string | undefined> = process.env,
   hooks: ReanonymizeHooks = {},
 ): Promise<ReanonymizeResult> {
-  const zeroCounts = { contacts: 0, contactReinputs: 0, dirtyRoles: 0, dirtyDeals: 0 };
+  const zeroCounts = { contacts: 0, contactReinputs: 0, dirtyRoles: 0, dirtyDeals: 0, dirtySubordinates: 0 };
   const readEnv = () => (hooks.getEnv ? hooks.getEnv() : env);
 
   // Step 1: Verify connection identity and tenant BEFORE checking fingerprint or writing ANY audit rows.
@@ -301,15 +304,29 @@ export async function runContactReanonymize(
       const txIdentity = await verifyConnectionAndTenantInTx(q, opts.expectedDb, dbIdentity, opts.tenantId);
       await q("set local lock_timeout = '3000ms'");
 
-      // Lock admin principal FIRST (same order as handover), then check synthetic-only policy.
+      // Acquire contact hierarchy lock (when 056+ is applied) BEFORE sales_role/app_user locks
+      // so global lock order matches handover and cases: contact_hierarchy -> app_user -> deals -> contacts.
+      const hasReportsTo = await hasReportsToColumnInTx(q);
+      if (hasReportsTo) {
+        await lockContactHierarchy(q, opts.tenantId);
+      }
       await lockAndVerifyAdminInTx(q, opts.tenantId, opts.actorId);
       assertSyntheticOnly(readEnv());
 
-      // Discover candidate anonymized contacts and linked deals (including archived deals).
+      // Discover candidate anonymized contacts, subordinates pointing to ANY anonymized contact (even clean ones), and linked deals.
       const candidateContacts = (await q(
         `select c.id from rock.contact c where c.tenant_id = $1 and c.anonymized_at is not null order by c.id`,
         [opts.tenantId],
       )).rows.map((r) => String(r.id).toLowerCase());
+      const candidateSubs = hasReportsTo && candidateContacts.length > 0
+        ? (await q(
+          `select sub.id from rock.contact sub
+            where sub.tenant_id = $1 and sub.reports_to_contact_id = any($2::uuid[])
+            order by sub.id`,
+          [opts.tenantId, candidateContacts],
+        )).rows.map((r) => String(r.id).toLowerCase())
+        : [];
+      const allLockContactIds = [...new Set([...candidateContacts, ...candidateSubs])].sort();
 
       if (candidateContacts.length > 0) {
         // Lock deals before contacts (ID order) to align with deal-contact/merge lock order.
@@ -323,11 +340,12 @@ export async function runContactReanonymize(
             order by d.id for update of d`,
           [opts.tenantId, candidateContacts],
         );
+        // Lock all candidate anonymized contacts and subordinates in ONE ID-ordered query.
         await q(
           `select c.id from rock.contact c
             where c.tenant_id = $1 and c.id = any($2::uuid[])
             order by c.id for update`,
-          [opts.tenantId, candidateContacts],
+          [opts.tenantId, allLockContactIds],
         );
       }
 
@@ -354,21 +372,54 @@ export async function runContactReanonymize(
       }
 
       const expectedContactIds = plan.contacts.map((c) => c.id);
+      const expectedContactSet = new Set(expectedContactIds);
+      const expectedSubIds = hasReportsTo
+        ? plan.subordinates.map((s) => s.id).filter((id) => !expectedContactSet.has(id))
+        : [];
       const expectedRoleIds = plan.roles.map((r) => r.id);
       const expectedDealIds = [...new Set(plan.roles.map((r) => r.dealId))].sort();
 
-      // Update ONLY contacts with re-entered fields (keep original anonymized_at).
-      if (expectedContactIds.length > 0) {
-        const updatedContacts = (await q(
-          `update rock.contact c
-              set name = $3, title = '', department = '', email = '', phone = '', mobile = '',
-                  custom = '{}'::jsonb, is_primary = false, updated_at = now(), version = c.version + 1
-            where c.tenant_id = $1
-              and c.id = any($2::uuid[])
-              and c.anonymized_at is not null
-            returning c.id`,
-          [opts.tenantId, expectedContactIds, ANONYMIZED_NAME],
+      // Clear ONLY approved subordinate reporting lines pointing to ANY anonymized manager (incl. clean ones), keeping updated_at unchanged.
+      if (hasReportsTo && expectedSubIds.length > 0) {
+        const updatedSubs = (await q(
+          `update rock.contact sub
+              set reports_to_contact_id = null, version = sub.version + 1
+            where sub.tenant_id = $1
+              and sub.id = any($2::uuid[])
+              and sub.reports_to_contact_id is not null
+            returning sub.id`,
+          [opts.tenantId, expectedSubIds],
         )).rows.map((r) => String(r.id).toLowerCase());
+        if (!sameSortedSet(updatedSubs, expectedSubIds)) {
+          throw new ReanonymizeFailure('CHANGE_SET_MISMATCH', '更新された部下参照の集合が予定と一致しませんでした。');
+        }
+      }
+
+      // Update ONLY contacts with re-entered fields (or reports_to_contact_id on 056+), keeping original anonymized_at.
+      if (expectedContactIds.length > 0) {
+        const updatedContacts = hasReportsTo
+          ? (await q(
+            `update rock.contact c
+                set name = $3, title = '', department = '', email = '', phone = '', mobile = '',
+                    custom = '{}'::jsonb, is_primary = false, reports_to_contact_id = null,
+                    updated_at = now(), version = c.version + 1
+              where c.tenant_id = $1
+                and c.id = any($2::uuid[])
+                and c.anonymized_at is not null
+              returning c.id`,
+            [opts.tenantId, expectedContactIds, ANONYMIZED_NAME],
+          )).rows.map((r) => String(r.id).toLowerCase())
+          : (await q(
+            `update rock.contact c
+                set name = $3, title = '', department = '', email = '', phone = '', mobile = '',
+                    custom = '{}'::jsonb, is_primary = false,
+                    updated_at = now(), version = c.version + 1
+              where c.tenant_id = $1
+                and c.id = any($2::uuid[])
+                and c.anonymized_at is not null
+              returning c.id`,
+            [opts.tenantId, expectedContactIds, ANONYMIZED_NAME],
+          )).rows.map((r) => String(r.id).toLowerCase());
         if (!sameSortedSet(updatedContacts, expectedContactIds)) {
           throw new ReanonymizeFailure('CHANGE_SET_MISMATCH', '更新された担当者の集合が予定と一致しませんでした。');
         }
@@ -410,6 +461,7 @@ export async function runContactReanonymize(
         remaining.counts.contacts !== 0
         || remaining.counts.contactReinputs !== 0
         || remaining.counts.dirtyRoles !== 0
+        || remaining.counts.dirtySubordinates !== 0
       ) {
         throw new ReanonymizeFailure('REMAINING_ITEMS_FOUND', '再匿名化後の再検査で未処理の項目が残っていたため取り消しました。');
       }
@@ -423,6 +475,7 @@ export async function runContactReanonymize(
           contactReinputs: plan.counts.contactReinputs,
           dirtyRoles: plan.counts.dirtyRoles,
           dirtyDeals: plan.counts.dirtyDeals,
+          dirtySubordinates: plan.counts.dirtySubordinates,
         },
         apply: true,
       });
@@ -477,6 +530,7 @@ export async function runContactReanonymize(
       contactReinputs: txResult.counts.contactReinputs,
       dirtyRoles: txResult.counts.dirtyRoles,
       dirtyDeals: txResult.counts.dirtyDeals,
+      dirtySubordinates: txResult.counts.dirtySubordinates,
     },
   };
 }

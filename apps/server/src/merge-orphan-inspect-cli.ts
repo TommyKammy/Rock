@@ -150,7 +150,7 @@ function isDbIdentity(v: unknown): v is DbIdentity {
 
 const ORPHAN_TABLE_COLUMNS = new Map<string, Set<string>>([
   ['deal', new Set(['account_id', 'primary_contact_id'])],
-  ['contact', new Set(['account_id'])],
+  ['contact', new Set(['account_id', 'reports_to_contact_id'])],
   ['lead', new Set(['converted_account_id', 'converted_contact_id'])],
   ['contract', new Set(['account_id'])],
   ['installed_asset', new Set(['account_id'])],
@@ -334,6 +334,7 @@ export function isValidOrphanSnapshot(v: unknown): v is OrphanSnapshot {
     ['account', new Set(['parent_account_id'])],
   ]);
   const CONTACT_TARGET_COLS = new Map<string, Set<string>>([
+    ['contact', new Set(['reports_to_contact_id'])],
     ['deal', new Set(['primary_contact_id'])],
     ['lead', new Set(['converted_contact_id'])],
     ['case', new Set(['contact_id'])],
@@ -643,6 +644,16 @@ async function inspectOneTenant(db: Db, tenantId: string): Promise<{
       ] as const) {
         const rows = (await q(sql, [tenantId, archivedContacts])).rows;
         for (const r of rows) addOrphan(table, String(r.id), column, String(r.target_id));
+      }
+      const hasReportsToCol = Boolean((await q(
+        "select 1 from information_schema.columns where table_schema = 'rock' and table_name = 'contact' and column_name = 'reports_to_contact_id'",
+      )).rowCount);
+      if (hasReportsToCol) {
+        const rRows = (await q(
+          'select id, reports_to_contact_id as target_id from rock.contact where tenant_id = $1 and reports_to_contact_id = any($2::uuid[])',
+          [tenantId, archivedContacts],
+        )).rows;
+        for (const r of rRows) addOrphan('contact', String(r.id), 'reports_to_contact_id', String(r.target_id));
       }
     }
 

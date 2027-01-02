@@ -10,7 +10,7 @@ import { runWriteWithLockConflict } from '../lock-conflict.ts';
 import { EMAIL_RE, only, uuid, validateCorporateNumber } from '../validation.ts';
 import { CsvFormatError, parseCsvRecords } from './admin.ts';
 import { moveAccountLookups } from './custom-objects.ts';
-import { assertHierarchyShape, lockAccountHierarchy } from './relations.ts';
+import { assertAccountContactHierarchyValid, assertHierarchyShape, lockAccountHierarchy, lockContactHierarchy } from './relations.ts';
 
 // CSV migration for accounts, contacts and deals, plus duplicate detection and safe merge.
 // Only admins/managers may import or merge; managers are limited to their visible team for contacts/leads and owner assignment.
@@ -820,8 +820,9 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
       if (b.entity === 'account') {
         // Accounts are tenant-shared; any manager/admin may merge them.
         const ids = [primaryId, ...duplicateIds];
-        // Same order as account updates: hierarchy advisory lock first, then account rows.
+        // Same order as account updates: hierarchy advisory lock first, then contact hierarchy lock, then contract/account rows.
         await lockAccountHierarchy(q, ctx.tenantId);
+        await lockContactHierarchy(q, ctx.tenantId);
         // Contract renewals lock the contract, then its account through a foreign key, so lock the contracts before the accounts. Sorted like the
         // renewal alert batch, which also locks several; not "for update", which would block foreign key checks from installed assets and cases.
         const sourceContracts = 'select id from rock.contract where tenant_id = $1 and account_id = any($2::uuid[]) order by end_date, id';
@@ -868,10 +869,13 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
         await emitEvent(q, ctx, { type: 'account.merged', aggregateType: 'account', aggregateId: primaryId, payload: merged });
       } else if (b.entity === 'contact') {
         const ids = [primaryId, ...duplicateIds];
+        const contactMergeHierarchyError = () => new HttpError(422, '上司関係が循環するか階層の上限を超えるため、担当者を統合できません。', 'CONTACT_MERGE_HIERARCHY');
+        // Acquire contact hierarchy lock before deals/contacts to align with reports-to and retention lock order.
+        await lockContactHierarchy(q, ctx.tenantId);
         // Same order as the deal contact routes (deal, then contact/role) so a concurrent role edit neither deadlocks nor leaves two primaries.
         const linkedDeals = 'select id from rock.deal where tenant_id = $1 and (primary_contact_id = any($2::uuid[]) or id in (select deal_id from rock.deal_contact_role where tenant_id = $1 and contact_id = any($2::uuid[]))) order by id';
         const lockedDeals = new Set((await q(`${linkedDeals} for update`, [ctx.tenantId, ids])).rows.map((r) => r.id));
-        const rows = (await q(`select id, account_id, title, department, email, phone, mobile, custom, anonymized_at from rock.contact where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null and ${ownerVisiblePredicate('owner_id', '$1', '$3')} order by id for update`, [ctx.tenantId, ids, ctx.userId])).rows;
+        const rows = (await q(`select id, account_id, title, department, email, phone, mobile, custom, anonymized_at, reports_to_contact_id from rock.contact where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null and ${ownerVisiblePredicate('owner_id', '$1', '$3')} order by id for update`, [ctx.tenantId, ids, ctx.userId])).rows;
     if (rows.length !== ids.length) throw new HttpError(404, '統合対象の担当者が見つかりません。');
         // Merging would carry role notes out of an anonymized contact, or write personal data back into one. Checked after the 404 so hidden contacts reveal nothing.
         if (rows.some((r) => r.anonymized_at !== null)) throw new HttpError(422, '匿名化済みの担当者は統合できません。', 'CONTACT_ANONYMIZED');
@@ -882,6 +886,25 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
         // A deal may have been linked before the contacts were locked; from here on, foreign key checks make new links wait. Locking it now would
         // reverse the deal-then-contact order, and merging its roles unlocked could leave two primaries, so give up and let the user retry.
         if ((await q(linkedDeals, [ctx.tenantId, ids])).rows.some((r) => !lockedDeals.has(r.id))) throw mergeConflict('CONTACT_MERGE_CONFLICT');
+        // Compute primary's next manager from pre-merge reporting lines across the whole account (incl. invisible & archived).
+        const allAccountContacts = (await q(
+          'select id, reports_to_contact_id from rock.contact where tenant_id = $1 and account_id = $2',
+          [ctx.tenantId, primary.account_id],
+        )).rows;
+        const parentById = new Map<string, string | null>();
+        for (const r of allAccountContacts) {
+          parentById.set(String(r.id).toLowerCase(), r.reports_to_contact_id ? String(r.reports_to_contact_id).toLowerCase() : null);
+        }
+        const dupSet = new Set(duplicateIds.map((d) => d.toLowerCase()));
+        const primaryLower = primaryId.toLowerCase();
+        let nextPrimaryReportsTo: string | null = primary.reports_to_contact_id ? String(primary.reports_to_contact_id).toLowerCase() : null;
+        const walkVisited = new Set<string>([primaryLower]);
+        while (nextPrimaryReportsTo && dupSet.has(nextPrimaryReportsTo)) {
+          if (walkVisited.has(nextPrimaryReportsTo)) throw contactMergeHierarchyError();
+          walkVisited.add(nextPrimaryReportsTo);
+          nextPrimaryReportsTo = parentById.get(nextPrimaryReportsTo) ?? null;
+        }
+        if (nextPrimaryReportsTo === primaryLower) throw contactMergeHierarchyError();
         const count = async (sql: string) => (await q(sql, [ctx.tenantId, primaryId, duplicateIds])).rowCount ?? 0;
         const roles = await mergeContactRoles(q, ctx.tenantId, primaryId, duplicateIds);
         if (roles.affectedDealIds.length > 0) {
@@ -897,8 +920,18 @@ export function mountData(app: Hono<AppEnv>, db: Db): void {
           contactRolesFolded: roles.folded,
           attachments: await count("update rock.attachment set object_id = $2 where tenant_id = $1 and object_type = 'contact' and object_id = any($3::uuid[])"),
         };
-        await q('update rock.contact set version = version + 1, updated_at = now(), title = $3, department = $4, email = $5, phone = $6, mobile = $7, custom = $8::jsonb where tenant_id = $1 and id = $2', [ctx.tenantId, primaryId, filled.title, filled.department, filled.email, filled.phone, filled.mobile, fillCustom(primary.custom, dups.map((d) => d.custom))]);
-        await q('update rock.contact set archived_at = now(), version = version + 1, updated_at = now() where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null', [ctx.tenantId, duplicateIds]);
+        // Reparent subordinates of merged duplicates (incl. invisible & archived) to primary without changing their updated_at.
+        await q(
+          'select id from rock.contact where tenant_id = $1 and reports_to_contact_id = any($3::uuid[]) and id <> $2 and id <> all($3::uuid[]) order by id for no key update',
+          [ctx.tenantId, primaryId, duplicateIds],
+        );
+        await q(
+          'update rock.contact set reports_to_contact_id = $2, version = version + 1 where tenant_id = $1 and reports_to_contact_id = any($3::uuid[]) and id <> $2 and id <> all($3::uuid[])',
+          [ctx.tenantId, primaryId, duplicateIds],
+        );
+        await q('update rock.contact set version = version + 1, updated_at = now(), title = $3, department = $4, email = $5, phone = $6, mobile = $7, custom = $8::jsonb, reports_to_contact_id = $9 where tenant_id = $1 and id = $2', [ctx.tenantId, primaryId, filled.title, filled.department, filled.email, filled.phone, filled.mobile, fillCustom(primary.custom, dups.map((d) => d.custom)), nextPrimaryReportsTo]);
+        await q('update rock.contact set archived_at = now(), reports_to_contact_id = null, version = version + 1, updated_at = now() where tenant_id = $1 and id = any($2::uuid[]) and archived_at is null', [ctx.tenantId, duplicateIds]);
+        await assertAccountContactHierarchyValid(q, ctx.tenantId, String(primary.account_id), contactMergeHierarchyError);
         merged = { primaryId, mergedIds: duplicateIds, counts };
         await recordAudit(q, ctx, { action: 'contact.merge', objectType: 'contact', objectId: primaryId, detail: merged });
         await emitEvent(q, ctx, { type: 'contact.merged', aggregateType: 'contact', aggregateId: primaryId, payload: merged });

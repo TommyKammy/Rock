@@ -155,8 +155,13 @@ test('authz: Deal field grants — rep read/write exclude manager-only fields; m
   assert.deepEqual(check(repCtx(), 'Account', 'update').fields, ['name', 'industry', 'website', 'phone', 'address', 'description', 'account_code', 'corporate_number', 'customer_type', 'account_status', 'billing_address', 'payment_terms']);
   assert.deepEqual(check(managerCtx(), 'Account', 'update').fields, ['name', 'industry', 'website', 'phone', 'address', 'description', 'owner_id', 'account_code', 'corporate_number', 'customer_type', 'account_status', 'billing_address', 'payment_terms']);
   assert.deepEqual(check(adminCtx(), 'Account', 'update').fields, check(managerCtx(), 'Account', 'update').fields);
-  assert.deepEqual(check(repCtx(), 'Contact', 'update').fields, ['name', 'title', 'department', 'email', 'phone', 'mobile', 'is_primary']);
-  assert.deepEqual(check(managerCtx(), 'Contact', 'update').fields, ['name', 'title', 'department', 'email', 'phone', 'mobile', 'is_primary', 'owner_id']);
+  assert.deepEqual(check(repCtx(), 'Contact', 'update').fields, ['name', 'title', 'department', 'email', 'phone', 'mobile', 'is_primary', 'reports_to_contact_id']);
+  assert.deepEqual(check(managerCtx(), 'Contact', 'update').fields, ['name', 'title', 'department', 'email', 'phone', 'mobile', 'is_primary', 'owner_id', 'reports_to_contact_id']);
+  for (const roleCtx of [repCtx(), managerCtx(), adminCtx()]) {
+    assert.equal(check(roleCtx, 'Contact', 'read').fields.includes('reports_to_contact_id'), true);
+    assert.equal(check(roleCtx, 'Contact', 'update').fields.includes('reports_to_contact_id'), true);
+    assert.equal(check(roleCtx, 'Contact', 'create').fields.includes('reports_to_contact_id'), false);
+  }
   assert.deepEqual(check(repCtx(), 'Lead', 'update').fields, ['company_name', 'contact_name', 'title', 'email', 'phone', 'source', 'status', 'estimated_amount', 'notes']);
   assert.deepEqual(check(managerCtx(), 'Lead', 'update').fields, ['company_name', 'contact_name', 'title', 'email', 'phone', 'source', 'status', 'estimated_amount', 'notes', 'owner_id']);
   assert.deepEqual(check(repCtx(), 'Task', 'update').fields, ['title', 'kind', 'status', 'priority', 'due_date', 'notes', 'deal_id', 'account_id', 'contact_id', 'lead_id']);

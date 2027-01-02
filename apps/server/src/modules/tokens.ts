@@ -116,7 +116,12 @@ function buildMcpDestination(c: Context<AppEnv>, token: TokenCtx): McpDisclosure
 async function callTool(db: Db, ctx: TokenCtx, name: string, rawArgs: unknown): Promise<{ data: unknown; target: DisclosureTarget }> {
   const args = argObject(rawArgs);
   if (name === 'get_current_user') {
-    const data = await me(db, ctx);
+    const raw = await me(db, ctx);
+    const data = {
+      ...raw,
+      contactCreateFields: (raw.contactCreateFields ?? []).filter((f: string) => f !== 'reports_to_contact_id'),
+      contactUpdateFields: (raw.contactUpdateFields ?? []).filter((f: string) => f !== 'reports_to_contact_id'),
+    };
     return { data, target: { kind: 'user', objectType: 'app_user', ids: collectUniqueUuids([ctx.userId], 1), count: 1 } };
   }
   if (name === 'list_deals') {

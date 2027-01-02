@@ -6,7 +6,8 @@ import { assertAllowed, validatePatch } from '../authz.ts';
 import { emitEvent, readWithDeniedAudit, recordAudit, writeWithDeniedAudit } from '../audit.ts';
 import { day, isUuid, oneOf, only, optionalDay, optionalUuid, text, uuid } from '../validation.ts';
 import { readJson } from '../http.ts';
-import { withLockConflictDb } from '../lock-conflict.ts';
+import { convertLockConflictError, withLockConflictDb } from '../lock-conflict.ts';
+import { lockContactHierarchy } from './relations.ts';
 
 // Activities (ToDo / call / meeting / email) in the Activities tab.
 // Layer 1 (what a role may do) is AccessKit via authz.ts. Layer 2 (which rows exist for the caller) is the
@@ -272,6 +273,16 @@ export async function createTaskInTx(q: Q, ctx: Ctx, body: unknown) {
     dealId: optionalUuid(b.dealId, '商談'), accountId: optionalUuid(b.accountId, '取引先'),
     contactId: optionalUuid(b.contactId, '先方担当者'), leadId: optionalUuid(b.leadId, 'リード'),
   };
+  if (links.contactId) {
+    // Acquire contact hierarchy lock before checking/inserting contact-linked tasks to avoid deadlocks with account merge.
+    // Convert only this lock acquisition's 40P01/55P03 so keyless Public API task creation also returns 409 LOCK_CONFLICT
+    // without changing the existing 500 contract on other keyless lock paths.
+    try {
+      await lockContactHierarchy(q, ctx.tenantId);
+    } catch (err) {
+      convertLockConflictError(err, 'createTaskInTx:contact_hierarchy');
+    }
+  }
   await assertAssignable(q, ctx, assigneeId);
   await assertLinksForAssignee(q, ctx, assigneeId, links, { isNewContact: Boolean(links.contactId) });
   const id = (await q(
@@ -304,6 +315,10 @@ export const updateTask = (db: Db, ctx: Ctx, id: string, body: unknown) => write
   if (!isUuid(id)) throw new HttpError(404, TASK_NOT_FOUND);
   // status, completed_at and every other unknown key are refused here (422), so completion only goes through /complete.
   const b = only(body, PATCH_KEYS);
+  if (b.assigneeId !== undefined || b.dealId !== undefined || b.accountId !== undefined || b.contactId !== undefined || b.leadId !== undefined) {
+    // Acquire contact hierarchy lock before locking task row to prevent deadlocks with account merge updating contact.account_id.
+    await lockContactHierarchy(q, ctx.tenantId);
+  }
   const cur = await lockVisibleTask(q, ctx, id);
   if (b.version !== cur.version) throw new HttpError(409, TASK_STALE);
 
@@ -357,6 +372,8 @@ const DEAL_EVENT_KIND: Record<string, string> = { todo: 'task', call: 'call', me
 export const completeTask = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'task.complete', objectType: 'task', objectId: id, operation: 'update', existenceCheck: { table: 'task', id } }, async (q) => {
   if (!isUuid(id)) throw new HttpError(404, TASK_NOT_FOUND);
   const b = only(body, ['version']);
+  // Acquire contact hierarchy lock before task/deal locks to prevent 3-way deadlocks with account merge and cross-account deal contact roles.
+  await lockContactHierarchy(q, ctx.tenantId);
   const cur = await lockVisibleTask(q, ctx, id);
   if (b.version !== cur.version) throw new HttpError(409, TASK_STALE);
   assertAllowed(ctx, 'Task', 'complete', cur);
@@ -409,6 +426,7 @@ export const archiveTask = (db: Db, ctx: Ctx, id: string, body: unknown) => writ
 export const restoreTask = (db: Db, ctx: Ctx, id: string, body: unknown) => writeWithDeniedAudit(db, ctx, { action: 'task.restore', objectType: 'task', objectId: id }, async (q) => {
   if (!isUuid(id)) throw new HttpError(404, TASK_NOT_FOUND);
   const b = only(body, ['version']);
+  await lockContactHierarchy(q, ctx.tenantId);
   const cur = (await q(
     `select t.* from rock.task t where t.id = $3 and t.tenant_id = $1 and t.archived_at is not null and ${ownerVisiblePredicate('t.assignee_id', '$1', '$2')} for update`,
     [ctx.tenantId, ctx.userId, id])).rows[0];
@@ -434,7 +452,7 @@ export function mountTasks(app: Hono<AppEnv>, db: Db): void {
   app.post('/tasks', async (c) => c.json(await createTask(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, await readJson(c)), 201));
   app.get('/tasks/:id', async (c) => c.json(await getTask(db, c.var.ctx, c.req.param('id'))));
   app.patch('/tasks/:id', async (c) => c.json(await updateTask(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, c.req.param('id'), await readJson(c))));
-  app.post('/tasks/:id/complete', async (c) => c.json(await completeTask(db, c.var.ctx, c.req.param('id'), await readJson(c))));
-  app.post('/tasks/:id/archive', async (c) => c.json(await archiveTask(db, c.var.ctx, c.req.param('id'), await readJson(c))));
+  app.post('/tasks/:id/complete', async (c) => c.json(await completeTask(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, c.req.param('id'), await readJson(c))));
+  app.post('/tasks/:id/archive', async (c) => c.json(await archiveTask(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, c.req.param('id'), await readJson(c))));
   app.post('/tasks/:id/restore', async (c) => c.json(await restoreTask(withLockConflictDb(db, `${c.req.method} ${c.req.path}`), c.var.ctx, c.req.param('id'), await readJson(c))));
 }

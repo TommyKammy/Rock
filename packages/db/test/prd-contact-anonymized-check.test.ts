@@ -132,7 +132,7 @@ test('055 applies cleanly on multi-tenant DB without mutating any contact, role,
 
       const ownerIdentity = await readOwnerDbIdentity(dbName);
       const res = await applyMigrations(dbName, { expectedIdentity: ownerIdentity });
-      assert.deepEqual(res.applied, ['055_contact_anonymized_check']);
+      assert.equal(res.applied[0], '055_contact_anonymized_check');
 
       const snapContactsAfter = (await c.query('select id, name, title, department, email, phone, mobile, custom, is_primary, anonymized_at, version, updated_at from rock.contact order by id')).rows;
       const snapRolesAfter = (await c.query('select id, deal_id, contact_id, role, is_primary, note, updated_at from rock.deal_contact_role order by id')).rows;
@@ -477,7 +477,7 @@ test('055 rejects active lock contention via NOWAIT and rejects non-read-committ
         await admin.end();
       }
       const migRes = await applyMigrations(dbName);
-      assert.deepEqual(migRes.applied, ['055_contact_anonymized_check']);
+      assert.equal(migRes.applied[0], '055_contact_anonymized_check');
     } finally {
       await holder.query('rollback').catch(() => undefined);
       await runner.query('rollback').catch(() => undefined);

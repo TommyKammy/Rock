@@ -549,7 +549,7 @@ test('xlsx export omits headers and values of restricted Deal and Contact fields
 test('overridable field registry guard fails when OVERRIDABLE_FIELDS changes without updating tests', () => {
   const expected: Record<string, string[]> = {
     Deal: ['management_note', 'lost_reason', 'next_step', 'primary_contact_id'],
-    Contact: ['email', 'phone', 'mobile', 'title', 'department'],
+    Contact: ['email', 'phone', 'mobile', 'title', 'department', 'reports_to_contact_id'],
     Product: ['cost_price'],
   };
   assert.deepEqual(OVERRIDABLE_FIELDS, expected);

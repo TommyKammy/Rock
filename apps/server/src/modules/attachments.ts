@@ -18,6 +18,7 @@ import { requireId } from '../http.ts';
 import { isProduction } from '../runtime-config.ts';
 import { withLockConflictDb } from '../lock-conflict.ts';
 import { isUuid, oneOf } from '../validation.ts';
+import { lockContactHierarchy } from './relations.ts';
 
 export const ATTACHMENT_OBJECT_TYPES = ['deal', 'account', 'contact', 'quote'] as const;
 export type AttachmentObjectType = (typeof ATTACHMENT_OBJECT_TYPES)[number];
@@ -285,6 +286,10 @@ export function mountAttachments(app: Hono<AppEnv>, db: Db): void {
     try {
       const writeDb = withLockConflictDb(db, `${c.req.method} ${c.req.path}`);
       saved = await writeDb.write(async (q) => {
+        if (objectType === 'contact') {
+          // Acquire contact hierarchy lock before contact FOR KEY SHARE so global order matches account merge and handover.
+          await lockContactHierarchy(q, ctx.tenantId);
+        }
         await assertParentAccess(q, ctx, objectType, objectId, 'write', true, true);
         const inserted = (await q(
           `insert into rock.attachment (id, tenant_id, object_type, object_id, uploader_id, file_name, content_type, size_bytes, storage_key, storage_backend, sha256, status)

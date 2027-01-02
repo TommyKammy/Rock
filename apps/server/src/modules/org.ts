@@ -7,6 +7,7 @@ import { emitEvent, recordAudit, recordDenied } from '../audit.ts';
 import { readJson, requireId } from '../http.ts';
 import { runWriteWithLockConflict } from '../lock-conflict.ts';
 import { bool, email, only, text, uuid } from '../validation.ts';
+import { lockContactHierarchy } from './relations.ts';
 
 // Phase 1: administrator user lifecycle and transactional ownership handover.
 // These routes are admin-only; denials are audited in a separate transaction like the other admin endpoints.
@@ -201,6 +202,10 @@ export function mountOrg(app: Hono<AppEnv>, db: Db): void {
     const ctx = c.var.ctx; await denyNonAdmin(db, ctx, 'org.handover');
     const req = await parseHandover(db, ctx, await readJson(c));
     const result = await runWriteWithLockConflict(db, `${c.req.method} ${c.req.path}`, async (q) => {
+      // Acquire contact hierarchy lock unconditionally BEFORE app_user FOR UPDATE so any handover
+      // (accounts/deals/contacts/leads/tasks) keeps global order contact_hierarchy -> app_user -> business rows
+      // and avoids 3-way deadlocks with account/contact merge and contact-linked writes.
+      await lockContactHierarchy(q, ctx.tenantId);
       const users = (await q('select id, name, active from rock.app_user where tenant_id = $1 and id in ($2, $3) for update', [ctx.tenantId, req.fromUserId, req.toUserId])).rows;
       const source = users.find((u) => u.id === req.fromUserId); const target = users.find((u) => u.id === req.toUserId);
       if (!source) throw new HttpError(404, '移管元の利用者が見つかりません。');

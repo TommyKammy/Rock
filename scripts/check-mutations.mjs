@@ -232,6 +232,30 @@ const MUTATION_CASES = [
     replacement: '      if (false && plan.fingerprint !== opts.fingerprint) { /* MUTATION */',
     testFile: 'test/prc-anonymization.test.ts',
   },
+  {
+    id: 'guard_reports_to_invisible_clear_noop',
+    category: 'guard',
+    file: 'apps/server/src/modules/relations.ts',
+    target: '          if (!managerVisible) {',
+    replacement: '          if (false && !managerVisible) { /* MUTATION */',
+    testFile: 'test/pre1-contact-reports-to.test.ts',
+  },
+  {
+    id: 'guard_mcp_me_strip_reports_to',
+    category: 'authz',
+    file: 'apps/server/src/modules/tokens.ts',
+    target: "      contactUpdateFields: (raw.contactUpdateFields ?? []).filter((f: string) => f !== 'reports_to_contact_id'),",
+    replacement: '      contactUpdateFields: raw.contactUpdateFields ?? [], /* MUTATION */',
+    testFile: 'test/pre1-contact-reports-to.test.ts',
+  },
+  {
+    id: 'guard_contact_hierarchy_cycle_check',
+    category: 'guard',
+    file: 'apps/server/src/modules/relations.ts',
+    target: '      if (seen.has(cur)) throw errorFactory();',
+    replacement: '      if (seen.has(cur)) return; /* MUTATION */',
+    testFile: 'test/pre1-contact-reports-to.test.ts',
+  },
 ];
 
 function runCli() {

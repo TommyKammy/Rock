@@ -33,7 +33,7 @@ export async function setup(name: string, reset: boolean): Promise<SetupResult> 
   const c = new pg.Client({ connectionString: dbUrl(name), options: '-c timezone=Asia/Tokyo' });
   await c.connect();
   try {
-    await c.query('begin');
+    await c.query('begin isolation level read committed');
     await c.query(readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'));
     await seed((s, p) => c.query(s, p as any[]));
     await migrateInTransaction(c);

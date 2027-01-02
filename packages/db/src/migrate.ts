@@ -20,7 +20,7 @@ const DB_NAME_RE = /^rock_mvp(_test(_[a-z0-9_]+)?)?$/;
 const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
 
 /** Creates/synchronises the least-privilege runtime role. Only the migration/owner connection runs this. */
-async function ensureAppRole(client: Client): Promise<void> {
+export async function ensureAppRole(client: Client): Promise<void> {
   if (!/^[a-z_][a-z0-9_]*$/.test(APP_ROLE)) throw new Error('invalid app role name');
   const literal = "'" + appPassword().replaceAll("'", "''") + "'";
   const exists = await client.query('select 1 from pg_roles where rolname = $1', [APP_ROLE]);
@@ -110,14 +110,66 @@ export async function migrateInTransaction(client: Client): Promise<MigrationRes
   return { applied: newlyApplied, versions: migrations.map((m) => m.version) };
 }
 
+export type OwnerDbIdentity = {
+  database: string;
+  oid: string;
+  serverAddr: string | null;
+  serverPort: number | null;
+};
+
+export async function readDbIdentityInTx(client: Client): Promise<OwnerDbIdentity> {
+  const row = (await client.query(
+    `select current_database() as db,
+            (select oid::text from pg_database where datname = current_database()) as oid,
+            host(inet_server_addr()) as addr,
+            inet_server_port() as port`,
+  )).rows[0];
+  return {
+    database: String(row.db),
+    oid: String(row.oid),
+    serverAddr: row.addr === null || row.addr === undefined ? null : String(row.addr),
+    serverPort: row.port === null || row.port === undefined ? null : Number(row.port),
+  };
+}
+
+function sameOwnerDbIdentity(a: OwnerDbIdentity, b: OwnerDbIdentity): boolean {
+  return a.database === b.database
+    && a.oid === b.oid
+    && a.serverAddr === b.serverAddr
+    && a.serverPort === b.serverPort;
+}
+
+/** Reads the target database identity using the migration/owner connection (read-only). */
+export async function readOwnerDbIdentity(name = process.env.ROCK_DB ?? 'rock_mvp'): Promise<OwnerDbIdentity> {
+  if (!DB_NAME_RE.test(name)) throw new Error(`refusing to manage database ${name}`);
+  const client = new pg.Client({ connectionString: dbUrl(name), options: '-c timezone=Asia/Tokyo' });
+  await client.connect();
+  try {
+    return await readDbIdentityInTx(client);
+  } finally {
+    await client.end();
+  }
+}
+
 /** Applies pending migrations to an existing database in its own transaction. */
-export async function applyMigrations(name = process.env.ROCK_DB ?? 'rock_mvp'): Promise<MigrationResult> {
+export async function applyMigrations(
+  name = process.env.ROCK_DB ?? 'rock_mvp',
+  opts?: { expectedIdentity?: OwnerDbIdentity },
+): Promise<MigrationResult> {
   if (!DB_NAME_RE.test(name)) throw new Error(`refusing to manage database ${name}`);
   const client = new pg.Client({ connectionString: dbUrl(name), options: '-c timezone=Asia/Tokyo' });
   await client.connect();
   let result: MigrationResult;
   try {
-    await client.query('begin');
+    await client.query('begin isolation level read committed');
+    if (opts?.expectedIdentity) {
+      const actual = await readDbIdentityInTx(client);
+      if (!sameOwnerDbIdentity(actual, opts.expectedIdentity)) {
+        throw new Error(
+          `Migration aborted: owner DB identity mismatch (expected=${JSON.stringify(opts.expectedIdentity)}, actual=${JSON.stringify(actual)})`,
+        );
+      }
+    }
     result = await migrateInTransaction(client);
     await client.query('commit');
   } catch (e) {
@@ -130,8 +182,82 @@ export async function applyMigrations(name = process.env.ROCK_DB ?? 'rock_mvp'):
   return result;
 }
 
+function parseMigrateCliArgs(args: string[]): { printIdentity: boolean; expectedIdentity?: OwnerDbIdentity } {
+  let printIdentity = false;
+  let expectedDb: string | undefined;
+  let expectedOid: string | undefined;
+  let expectedServerAddr: string | undefined;
+  let expectedServerPortRaw: string | undefined;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i]!;
+    if (a === '--') continue;
+    if (a === '--print-identity') { printIdentity = true; continue; }
+    const eq = a.indexOf('=');
+    const key = eq >= 0 ? a.slice(0, eq) : a;
+    const readAllowEmpty = (): string => {
+      if (eq >= 0) return a.slice(eq + 1).trim();
+      const v = args[++i];
+      if (v === undefined || v.startsWith('--')) throw new Error(`${key} の値を指定してください。`);
+      return v.trim();
+    };
+    if (key === '--expected-db') expectedDb = readAllowEmpty();
+    else if (key === '--expected-oid') expectedOid = readAllowEmpty();
+    else if (key === '--expected-server-addr') expectedServerAddr = readAllowEmpty();
+    else if (key === '--expected-server-port') expectedServerPortRaw = readAllowEmpty();
+    else throw new Error(`不明な引数です: ${a}`);
+  }
+
+  const hasAnyExpected = expectedDb !== undefined
+    || expectedOid !== undefined
+    || expectedServerAddr !== undefined
+    || expectedServerPortRaw !== undefined;
+
+  if (printIdentity && hasAnyExpected) {
+    throw new Error('--print-identity と --expected-* は同時に指定できません。');
+  }
+  if (!hasAnyExpected) return { printIdentity };
+
+  if (!expectedDb || !expectedOid || expectedServerAddr === undefined || expectedServerPortRaw === undefined) {
+    throw new Error('--expected-db / --expected-oid / --expected-server-addr / --expected-server-port は 4 つすべて指定してください。');
+  }
+  const serverAddr = expectedServerAddr === '' || expectedServerAddr.toLowerCase() === 'null' ? null : expectedServerAddr;
+  let serverPort: number | null;
+  if (expectedServerPortRaw === '' || expectedServerPortRaw.toLowerCase() === 'null') {
+    serverPort = null;
+  } else {
+    const parsed = Number(expectedServerPortRaw);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65_535) {
+      throw new Error('--expected-server-port には null または 1〜65535 の整数を指定してください。');
+    }
+    serverPort = parsed;
+  }
+  return {
+    printIdentity: false,
+    expectedIdentity: {
+      database: expectedDb,
+      oid: expectedOid,
+      serverAddr,
+      serverPort,
+    },
+  };
+}
+
 if (import.meta.main) {
-  const name = process.env.ROCK_DB ?? 'rock_mvp';
-  const result = await applyMigrations(name);
-  console.log(result.applied.length ? `適用した移行: ${result.applied.join(', ')}` : 'すべての移行は適用済みです。');
+  const cli = parseMigrateCliArgs(process.argv.slice(2));
+  if (cli.printIdentity || cli.expectedIdentity) {
+    const envDb = (process.env.ROCK_DB ?? '').trim();
+    if (!envDb) throw new Error('環境変数 ROCK_DB に対象データベース名を必須で指定してください。');
+    if (cli.printIdentity) {
+      const id = await readOwnerDbIdentity(envDb);
+      console.log(JSON.stringify(id, null, 2));
+    } else {
+      const result = await applyMigrations(envDb, { expectedIdentity: cli.expectedIdentity });
+      console.log(result.applied.length ? `適用した移行: ${result.applied.join(', ')}` : 'すべての移行は適用済みです。');
+    }
+  } else {
+    const name = process.env.ROCK_DB ?? 'rock_mvp';
+    const result = await applyMigrations(name);
+    console.log(result.applied.length ? `適用した移行: ${result.applied.join(', ')}` : 'すべての移行は適用済みです。');
+  }
 }

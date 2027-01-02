@@ -381,16 +381,25 @@ test('6.5 multi-tenant inspection, deterministic fingerprint, and approved re-an
   const secondRole = randomUUID().toLowerCase();
   const secondAcc = randomUUID().toLowerCase();
   const secondCt = randomUUID().toLowerCase();
-  await db.write(async (q) => {
-    await q("insert into rock.tenant (id, name) values ($1, 'PRC第二テナント')", [secondTenant]);
-    await q("insert into rock.sales_role (id, tenant_id, name, is_admin) values ($1, $2, '管理者', true)", [secondRole, secondTenant]);
-    await q("insert into rock.app_user (id, tenant_id, role_id, name, sort, email, active) values ($1, $2, $3, '第二管理者', 1, 'adm2@example.test', true)", [secondAdmin, secondTenant, secondRole]);
-    await q("insert into rock.account (id, tenant_id, owner_id, name) values ($1, $2, $3, '第二取引先')", [secondAcc, secondTenant, secondAdmin]);
-    await q(
-      "insert into rock.contact (id, tenant_id, account_id, owner_id, name, is_primary, anonymized_at) values ($1, $2, $3, $4, '再入力名', true, now())",
-      [secondCt, secondTenant, secondAcc, secondAdmin],
-    );
-  });
+  // Simulate a pre-055 legacy dirty anonymized contact in the second tenant.
+  const constraintDef = (await one(
+    "select pg_get_constraintdef(oid) as def from pg_constraint where conrelid = 'rock.contact'::regclass and conname = 'contact_anonymized_invariants'",
+  ))?.def as string | undefined;
+  assert.ok(constraintDef, 'migration 055 must install contact_anonymized_invariants');
+  try {
+    await db.write(async (q) => {
+      await q("insert into rock.tenant (id, name) values ($1, 'PRC第二テナント')", [secondTenant]);
+      await q("insert into rock.sales_role (id, tenant_id, name, is_admin) values ($1, $2, '管理者', true)", [secondRole, secondTenant]);
+      await q("insert into rock.app_user (id, tenant_id, role_id, name, sort, email, active) values ($1, $2, $3, '第二管理者', 1, 'adm2@example.test', true)", [secondAdmin, secondTenant, secondRole]);
+      await q("insert into rock.account (id, tenant_id, owner_id, name) values ($1, $2, $3, '第二取引先')", [secondAcc, secondTenant, secondAdmin]);
+      await q('alter table rock.contact drop constraint contact_anonymized_invariants');
+      await q(
+        "insert into rock.contact (id, tenant_id, account_id, owner_id, name, is_primary, anonymized_at) values ($1, $2, $3, $4, '再入力名', true, now())",
+        [secondCt, secondTenant, secondAcc, secondAdmin],
+      );
+      // Re-attach constraint immediately as NOT VALID so subsequent writes stay protected during the test.
+      await q(`alter table rock.contact add constraint contact_anonymized_invariants ${constraintDef} not valid`);
+    });
 
   // Insert dirty anonymized contact + dirty role note on primary tenant
   const acc1 = await newAccount('PRC再匿名商社', USER.aoki);
@@ -653,6 +662,19 @@ test('6.5 multi-tenant inspection, deterministic fingerprint, and approved re-an
   assert.equal(finalInsp.verified, true);
   assert.equal(finalInsp.tenants.find((t) => t.tenantId === TENANT.toLowerCase())!.counts.contacts, 0);
   assert.equal(finalInsp.tenants.find((t) => t.tenantId === secondTenant)!.counts.contacts, 1);
+  } finally {
+    await db.write(async (q) => {
+      await q(
+        "update rock.contact set name = '匿名化済み担当者', title = '', department = '', email = '', phone = '', mobile = '', custom = '{}'::jsonb, is_primary = false where id = $1",
+        [secondCt],
+      );
+      await q('alter table rock.contact validate constraint contact_anonymized_invariants');
+    });
+    const validated = await one(
+      "select convalidated from pg_constraint where conrelid = 'rock.contact'::regclass and conname = 'contact_anonymized_invariants'",
+    );
+    assert.equal(validated?.convalidated, true, 'contact_anonymized_invariants must be validated after test 6.5');
+  }
 });
 
 test('retention serializes PUT /retention and POST /retention/run via advisory lock and coordinates lock wait with stage change', async () => {
